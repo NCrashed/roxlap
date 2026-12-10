@@ -7,8 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.0] — 2026-12-10
+
+**Strategy-map fog, view-plane billboards, actor previews** — the fog
+of war grew the shape an outdoor map needs: a party of observers
+instead of one, a mask coarser than the grid, and never-seen ground
+drawn black rather than as air. Billboards can align to the view plane
+the way Doom and Build sprites did, actors can be drawn translucent,
+and relief terrain writes in one batch. Plus fixes: a replacement
+scene that kept the old one's geometry on the GPU, chunk colour slots
+that overflowed on the first carve, a tall step-up that hovered, and
+`project_point` under a scaled render resolution. MINOR: `BillboardMode` gained variants, `VisionConfig`
+gained fields and `pack_fog_mask` gained arguments — see *Breaking*.
+
 ### Fixed
 
+- **A replacement scene could keep the old one's geometry on the GPU.**
+  The GPU backend kept its resident data while the incoming scene had
+  the same grid ids, then refreshed only chunks whose version changed.
+  A fresh `Scene` built the same way as the last one (a game loading
+  its next level) reuses both, so every chunk it did not edit drew the
+  previous level while collision and raycasts used the new one. The
+  resident now records the `SceneInstance` it was built from and
+  re-uploads on any other.
+- **The first carve into dense terrain broke its distant colours.**
+  Colour slots were sized exactly to the densest chunk at upload, so
+  the first carve, which exposes new wall and adds colours, overflowed
+  the slot and dropped the coarsest mip's colours. See *Changed*.
+- **A tall step-up hovered over a low ledge, then fell.** With
+  `step_up` above one voxel, the snap-down after the lift was a single
+  move that clamped inside the ledge and was rejected. It now snaps
+  down at most one voxel per move.
 - **`project_point` answered in march pixels, not window pixels.** Its
   contract is `view_ray` run backwards — window pixels in, window pixels
   out — and `view_ray` maps the window into the march grid (RP.0), but
@@ -21,6 +50,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **View-plane billboard modes** — `BillboardMode::CylindricalViewPlane`
+  and `SphericalViewPlane` take a card's normal from the camera's
+  forward axis rather than from the camera *point*, so every card in
+  the scene shares one orientation. The point-facing modes turn a card
+  away from the viewer as it drifts off-centre (about 45° at the edge
+  of a 90° field of view): right for a card standing in for a volume,
+  wrong for 2D sprite art drawn to be seen flat. `set_actor_mode`
+  switches an actor's mode at runtime, without a respawn.
+- **Translucent actors** — `set_actor_material`, `set_actor_alpha` and
+  `set_actor_shadow_flags` reach an actor's clip instance the way
+  `set_actor_tint` and `set_actor_lighting` already did, and survive
+  the directional clip swaps an actor makes as the camera turns. What
+  it is for: a placement preview, a see-through copy of a character
+  that casts no shadow, so it does not read as one already standing
+  there.
+- **A party of fog observers** — `FogOfWar::update_many` takes a slice
+  of observers and unions their sight; `update` is now a slice of one.
+  A 360° observer is one with a zero-length facing. The skip-the-
+  shadowcast cache is keyed per observer, so one unit moving while the
+  rest stand still still refreshes the fog. One deck at a time: the
+  deck comes from the first observer, and observers on another deck
+  are ignored.
+- **Never-seen ground can occlude** — `VisionConfig::unseen_occludes`
+  (default `false`) draws Unseen cells on the observer's own deck as
+  opaque black, the way Unseen on a deck below already did. Inside a
+  hull a ray should pass through an unexplored hole to the wall behind
+  it; seen from above and outdoors, the same rule shows sky through
+  the ground. Both backends; GPU-side it is `FOG_FLAG_UNSEEN_OCCLUDES`
+  in the fog-mask header's flags word, beside `FOG_FLAG_ON`.
+- **`Grid::set_columns`** — one z span per column (`ColumnSpan { x, y,
+  z0, z1, color }`), the whole batch in one edit context per chunk, in
+  any order. Relief terrain is a height per column, and a `set_rect`
+  per column paid for a fresh chunk-wide row cache each time: 45× the
+  cost of the same voxels written together.
+- **`Scene::instance`** — every `Scene` carries a `SceneInstance`,
+  fresh from `new`, `default` and `from_snapshot`, so per-scene state
+  can tell a replacement scene from the one it was built for.
 - **The fog mask can be coarser than the grid** —
   `VisionConfig::cell_span`, grid columns per mask cell (default `1`,
   which is every existing mask unchanged, byte for byte). A hull is
@@ -44,6 +110,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   GPU: `GpuFowMask` carries the span and `pack_fog_mask` takes it,
   packed as its `log2` into the flags word (`FOG_SPAN_SHIFT`); the
   shader shifts a voxel's XY down by it before indexing.
+
+### Changed
+
+- **GPU chunk colour slots leave room to grow.** A grid's colour
+  stride is now its densest chunk plus a quarter (`colors_stride_for`),
+  and a chunk that still outgrows its slot after an edit makes the
+  facade rebuild the resident at the new size instead of drawing it
+  clipped. The clip warning is now a debug line; the rebuild logs at
+  info.
+
+### Breaking
+
+- `BillboardMode` has two new variants; exhaustive `match`es need arms
+  for them.
+- `VisionConfig` has two new public fields, `cell_span` (`1` keeps the
+  old mask) and `unseen_occludes` (`false` keeps the old look). Struct
+  literals need them, or `..Default::default()`.
+- `GpuFowMask` carries `cell_span`, and `roxlap_gpu::pack_fog_mask`
+  takes `cell_span` and `unseen_occludes`. Only hosts that pack the fog
+  mask themselves see this; the facade passes both.
 
 ## [0.32.0] — 2026-08-08
 
@@ -3685,7 +3771,8 @@ Initial public release of the roxlap workspace.
 [0.1.1]: https://github.com/NCrashed/roxlap/releases/tag/v0.1.1
 [0.1.0]: https://github.com/NCrashed/roxlap/releases/tag/v0.1.0
 
-[Unreleased]: https://github.com/NCrashed/roxlap/compare/v0.32.0...HEAD
+[Unreleased]: https://github.com/NCrashed/roxlap/compare/v0.33.0...HEAD
+[0.33.0]: https://github.com/NCrashed/roxlap/compare/v0.32.0...v0.33.0
 [0.32.0]: https://github.com/NCrashed/roxlap/compare/v0.31.1...v0.32.0
 [0.31.1]: https://github.com/NCrashed/roxlap/compare/v0.31.0...v0.31.1
 [0.31.0]: https://github.com/NCrashed/roxlap/compare/v0.30.1...v0.31.0
