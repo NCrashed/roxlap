@@ -1695,7 +1695,9 @@ impl GpuBackend {
                 let upload = roxlap_gpu::decompress_chunk(vxl);
                 let outcome = resident.refresh_chunk(queue, scene_idx, idx3, &upload);
                 if outcome == roxlap_gpu::RefreshOutcome::ColorsTruncated {
-                    log::info!("chunk {chunk_ivec3} outgrew its colour slot; re-uploading the scene");
+                    log::info!(
+                        "chunk {chunk_ivec3} outgrew its colour slot; re-uploading the scene"
+                    );
                     fits = false;
                 }
                 if outcome == roxlap_gpu::RefreshOutcome::ChunkOutOfBbox {

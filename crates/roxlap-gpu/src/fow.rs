@@ -207,14 +207,29 @@ mod tests {
 
         let shrouded = pack_fog_mask(0, [0, 0], 1, 1, 1, &[[0, 1]], 0, 1.0, 0.0, true, &[0]);
         assert_eq!(shrouded[0] & FOG_FLAG_ON, FOG_FLAG_ON, "still on");
-        assert_eq!(shrouded[0] & FOG_FLAG_UNSEEN_OCCLUDES, FOG_FLAG_UNSEEN_OCCLUDES);
+        assert_eq!(
+            shrouded[0] & FOG_FLAG_UNSEEN_OCCLUDES,
+            FOG_FLAG_UNSEEN_OCCLUDES
+        );
         assert_ne!(shrouded[0], 0, "a zero word 0 is the disabled buffer");
     }
 
     #[test]
     fn active_deck_clamps_to_deck_count() {
         // A stale/over-range active deck must not index past the layers.
-        let w = pack_fog_mask(0, [0, 0], 1, 1, 1, &[[0, 1], [2, 3]], 9, 1.0, 0.0, false, &[0]);
+        let w = pack_fog_mask(
+            0,
+            [0, 0],
+            1,
+            1,
+            1,
+            &[[0, 1], [2, 3]],
+            9,
+            1.0,
+            0.0,
+            false,
+            &[0],
+        );
         assert_eq!(w[FOG_ACTIVE_DECK], 1, "clamped to last valid deck");
     }
 }

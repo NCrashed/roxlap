@@ -2267,10 +2267,7 @@ mod tests {
         let mut party = FogOfWar::new(c);
         party.update_many(
             &g,
-            &[
-                observer(near_a, Vec2::ZERO),
-                observer(near_b, Vec2::ZERO),
-            ],
+            &[observer(near_a, Vec2::ZERO), observer(near_b, Vec2::ZERO)],
             SETTLE,
         );
         assert_eq!(party.state(0, near_a).0, CellState::Visible);
@@ -2324,11 +2321,19 @@ mod tests {
         let mut fow = FogOfWar::new(c);
         let anchor = observer(IVec2::new(-30, 0), Vec2::ZERO);
 
-        fow.update_many(&g, &[anchor, observer(IVec2::new(0, 0), Vec2::ZERO)], SETTLE);
+        fow.update_many(
+            &g,
+            &[anchor, observer(IVec2::new(0, 0), Vec2::ZERO)],
+            SETTLE,
+        );
         assert_eq!(fow.state(0, IVec2::new(30, 0)).0, CellState::Unseen);
 
         // The anchor is unchanged; only the second one walked.
-        fow.update_many(&g, &[anchor, observer(IVec2::new(30, 0), Vec2::ZERO)], SETTLE);
+        fow.update_many(
+            &g,
+            &[anchor, observer(IVec2::new(30, 0), Vec2::ZERO)],
+            SETTLE,
+        );
         assert_eq!(fow.state(0, IVec2::new(30, 0)).0, CellState::Visible);
         assert_eq!(fow.state(0, IVec2::new(-30, 0)).0, CellState::Visible);
     }

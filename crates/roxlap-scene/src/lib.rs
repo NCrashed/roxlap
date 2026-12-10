@@ -2139,7 +2139,10 @@ mod instance_tests {
         // Same grids, same ids, still another scene.
         let mut c = Scene::new();
         let mut d = Scene::new();
-        assert_eq!(c.add_grid(GridTransform::identity()), d.add_grid(GridTransform::identity()));
+        assert_eq!(
+            c.add_grid(GridTransform::identity()),
+            d.add_grid(GridTransform::identity())
+        );
         assert_ne!(c.instance(), d.instance());
         assert_eq!(c.instance(), c.instance());
     }

@@ -806,9 +806,7 @@ fn billboard_transform(
     let ny = match mode {
         BillboardMode::Cylindrical => bb_norm(bb_reject(to_cam, up)).unwrap_or(FALLBACK),
         BillboardMode::Spherical => bb_norm(to_cam).unwrap_or(FALLBACK),
-        BillboardMode::CylindricalViewPlane => {
-            bb_norm(bb_reject(to_view, up)).unwrap_or(FALLBACK)
-        }
+        BillboardMode::CylindricalViewPlane => bb_norm(bb_reject(to_view, up)).unwrap_or(FALLBACK),
         BillboardMode::SphericalViewPlane => bb_norm(to_view).unwrap_or(FALLBACK),
         BillboardMode::None => return None,
     };
@@ -5378,8 +5376,9 @@ mod tests {
         let centre = [0.0, 0.0, 0.0];
         let edge = [0.0, 100.0, 0.0]; // 45° off-axis from the eye
 
-        let eye_c = billboard_transform(centre, &cam, BillboardMode::Cylindrical, BillboardUp::World)
-            .expect("non-degenerate");
+        let eye_c =
+            billboard_transform(centre, &cam, BillboardMode::Cylindrical, BillboardUp::World)
+                .expect("non-degenerate");
         let eye_e = billboard_transform(edge, &cam, BillboardMode::Cylindrical, BillboardUp::World)
             .expect("non-degenerate");
         // The reported defect, as a number: 45° apart.
@@ -5390,12 +5389,20 @@ mod tests {
             eye_e.up,
         );
 
-        let flat_c =
-            billboard_transform(centre, &cam, BillboardMode::CylindricalViewPlane, BillboardUp::World)
-                .expect("non-degenerate");
-        let flat_e =
-            billboard_transform(edge, &cam, BillboardMode::CylindricalViewPlane, BillboardUp::World)
-                .expect("non-degenerate");
+        let flat_c = billboard_transform(
+            centre,
+            &cam,
+            BillboardMode::CylindricalViewPlane,
+            BillboardUp::World,
+        )
+        .expect("non-degenerate");
+        let flat_e = billboard_transform(
+            edge,
+            &cam,
+            BillboardMode::CylindricalViewPlane,
+            BillboardUp::World,
+        )
+        .expect("non-degenerate");
         assert!(close(flat_c.up, flat_e.up), "view-plane cards share a yaw");
         assert!(orthonormal(&flat_c));
         assert!(orthonormal(&flat_e));
@@ -5413,16 +5420,26 @@ mod tests {
         let cam = Camera::from_yaw_pitch([80.0, 0.0, -60.0], std::f64::consts::PI, 0.6);
         let at = [0.0, 40.0, 0.0];
 
-        let cyl = billboard_transform(at, &cam, BillboardMode::CylindricalViewPlane, BillboardUp::World)
-            .expect("non-degenerate");
+        let cyl = billboard_transform(
+            at,
+            &cam,
+            BillboardMode::CylindricalViewPlane,
+            BillboardUp::World,
+        )
+        .expect("non-degenerate");
         assert_eq!(cyl.forward, BILLBOARD_UP, "image vertical is world up");
         assert!(dot(cyl.up, BILLBOARD_UP).abs() < 1e-5, "normal is level");
         assert!(orthonormal(&cyl));
 
         // Spherical pitches with the view, so its normal is the view axis
         // itself rather than a levelled copy of it.
-        let sph = billboard_transform(at, &cam, BillboardMode::SphericalViewPlane, BillboardUp::World)
-            .expect("non-degenerate");
+        let sph = billboard_transform(
+            at,
+            &cam,
+            BillboardMode::SphericalViewPlane,
+            BillboardUp::World,
+        )
+        .expect("non-degenerate");
         let view = to_f32([-cam.forward[0], -cam.forward[1], -cam.forward[2]]);
         assert!(close(sph.up, view), "normal is the view axis");
         assert!(orthonormal(&sph));
