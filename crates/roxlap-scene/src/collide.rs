@@ -29,10 +29,10 @@
 //! leaks. An exact OBB-vs-voxel test is out of scope for a
 //! controller-grade query.
 
-use glam::{DQuat, DVec3, IVec3};
+use glam::{DQuat, DVec3, IVec3, UVec3};
 use roxlap_core::world_query::{getcube, Cube};
 
-use crate::{voxel_split, Grid, Scene, CHUNK_SIZE_Z};
+use crate::{voxel_global, voxel_split, Grid, Scene, CHUNK_SIZE_XY, CHUNK_SIZE_Z};
 
 /// What counts as solid for a collision probe.
 #[derive(Debug, Clone, Copy, Default)]
@@ -141,31 +141,38 @@ pub fn grid_box_overlaps_solid(grid: &Grid, min: DVec3, max: DVec3, solidity: So
     #[allow(clippy::cast_possible_truncation)]
     let (lo, hi) = (lmin.floor().as_ivec3(), lmax.floor().as_ivec3());
 
-    let bedrock_z = CHUNK_SIZE_Z - 1;
-    for vz in lo.z..=hi.z {
-        for vy in lo.y..=hi.y {
-            for vx in lo.x..=hi.x {
-                let (chunk_idx, in_chunk) = voxel_split(IVec3::new(vx, vy, vz));
-                if !solidity.bedrock_blocks && in_chunk.z == bedrock_z {
-                    // Bedrock placeholder treated as air (fn docs).
-                    continue;
-                }
-                let Some(chunk) = grid.chunk(chunk_idx) else {
-                    // Implicit-air chunk.
-                    continue;
-                };
-                // rem_euclid postcondition: components in [0, chunk
-                // size), far below i32::MAX.
-                #[allow(clippy::cast_possible_wrap)]
-                let cube = getcube(
-                    &chunk.data,
-                    &chunk.column_offset,
-                    chunk.vsid,
-                    in_chunk.x as i32,
-                    in_chunk.y as i32,
-                    in_chunk.z as i32,
-                );
-                if solidity.cube_blocks(cube) {
+    // A person's box can cover tens of thousands of cells in a miniature
+    // rotated grid. Skip absent chunks before enumerating any of them.
+    let last = UVec3::new(CHUNK_SIZE_XY - 1, CHUNK_SIZE_XY - 1, CHUNK_SIZE_Z - 1);
+    any_cell(voxel_split(lo).0, voxel_split(hi).0, |index| {
+        let Some(chunk) = grid.chunk(index) else {
+            return false;
+        };
+        let origin = voxel_global(index, UVec3::ZERO);
+        let start = lo.max(origin) - origin;
+        let mut end = hi.min(voxel_global(index, last)) - origin;
+        if !solidity.bedrock_blocks {
+            end.z = end.z.min(last.as_ivec3().z - 1);
+        }
+        any_cell(start, end, |p| {
+            solidity.cube_blocks(getcube(
+                &chunk.data,
+                &chunk.column_offset,
+                chunk.vsid,
+                p.x,
+                p.y,
+                p.z,
+            ))
+        })
+    })
+}
+
+/// Visit a closed box in either chunk or voxel coordinates.
+fn any_cell(lo: IVec3, hi: IVec3, mut hit: impl FnMut(IVec3) -> bool) -> bool {
+    for z in lo.z..=hi.z {
+        for y in lo.y..=hi.y {
+            for x in lo.x..=hi.x {
+                if hit(IVec3::new(x, y, z)) {
                     return true;
                 }
             }
@@ -198,6 +205,37 @@ mod tests {
     fn cube_probe(scene: &Scene, world: [f64; 3], r: f64) -> bool {
         let p = DVec3::from(world);
         box_overlaps_solid(scene, p - r, p + r, AIR_BEDROCK)
+    }
+
+    #[test]
+    fn small_rotated_grid_checks_both_sides_of_a_chunk_corner() {
+        let rotation = DQuat::from_rotation_z(0.39);
+        let mut scene = Scene::new();
+        let id = scene.add_grid(GridTransform {
+            origin: DVec3::ZERO,
+            rotation,
+            voxel_world_size: 0.4,
+        });
+        let g = scene.grid_mut(id).unwrap();
+        let at = IVec3::new(-2, 128, 256);
+        g.set_voxel(at, Some(VoxColor(0x80_aa_bb_cc)));
+        let corner = rotation * DVec3::new(0.0, 128.0, 256.0) * 0.4;
+        assert!(!grid_box_overlaps_solid(
+            g,
+            corner - 0.1,
+            corner + 0.1,
+            AIR_BEDROCK
+        ));
+        assert!(grid_box_overlaps_solid(
+            g,
+            corner - 0.8,
+            corner + 0.8,
+            AIR_BEDROCK
+        ));
+        let below = corner - DVec3::Z * 0.2;
+        assert!(!grid_box_overlaps_solid(g, below, below, AIR_BEDROCK));
+        let inside = rotation * (at.as_dvec3() + 0.5) * 0.4;
+        assert!(grid_box_overlaps_solid(g, inside, inside, AIR_BEDROCK));
     }
 
     #[test]
@@ -282,6 +320,29 @@ mod tests {
                 bedrock_blocks: true,
                 passable: None,
             },
+        ));
+    }
+
+    #[test]
+    fn only_the_last_local_z_is_optional_when_a_chunk_has_real_bedrock() {
+        let mut scene = Scene::new();
+        let id = scene.add_grid(GridTransform::identity());
+        let g = scene.grid_mut(id).unwrap();
+        let floor = IVec3::new(4, 17, -1);
+        g.set_voxel(floor, Some(VoxColor(0x80_aa_bb_cc)));
+        let point = floor.as_dvec3() + 0.5;
+        let solid_floor = Solidity {
+            bedrock_blocks: true,
+            passable: None,
+        };
+        assert!(grid_box_overlaps_solid(g, point, point, solid_floor));
+        assert!(!grid_box_overlaps_solid(g, point, point, AIR_BEDROCK));
+        g.set_voxel(floor - IVec3::Z, Some(VoxColor(0x80_aa_bb_cc)));
+        assert!(grid_box_overlaps_solid(
+            g,
+            point - DVec3::Z,
+            point,
+            AIR_BEDROCK
         ));
     }
 
