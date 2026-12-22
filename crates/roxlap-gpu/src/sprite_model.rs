@@ -270,7 +270,7 @@ pub struct SpriteInstanceTransform {
     /// by it (exact for rotation × uniform-or-per-axis scale; a
     /// sheared basis can still exceed it, which nothing produces
     /// today). Rides the former std430 pad slot, so the GPU layout is
-    /// unchanged.
+    /// unchanged. Zero marks a singular basis, culled before tile binning.
     pub max_scale: f32,
 }
 
@@ -280,7 +280,14 @@ impl SpriteInstanceTransform {
     /// keep the longest column length for cull-sphere / LOD scaling.
     #[must_use]
     pub fn from_sprite(sprite: &Sprite) -> Self {
-        let inv = mat3_inverse([sprite.s, sprite.h, sprite.f]);
+        let Some(inv) = mat3_inverse([sprite.s, sprite.h, sprite.f]) else {
+            // A zero inverse would map every ray in the sprite's tiles
+            // to its pivot, covering whole tiles with the centre voxel.
+            return Self {
+                pos: sprite.p,
+                ..Self::zeroed()
+            };
+        };
         let len = |c: [f32; 3]| (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
         Self {
             inv_rot: [
@@ -1055,7 +1062,7 @@ struct SpriteInstanceGpu {
 /// returning the inverse as columns. For an orthonormal basis this is
 /// the transpose; the general path covers rotation + non-unit scale.
 #[must_use]
-fn mat3_inverse(cols: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+fn mat3_inverse(cols: [[f32; 3]; 3]) -> Option<[[f32; 3]; 3]> {
     let [a, b, c] = cols; // columns
                           // Determinant via scalar triple product a · (b × c).
     let cross = |u: [f32; 3], v: [f32; 3]| {
@@ -1069,14 +1076,17 @@ fn mat3_inverse(cols: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
     let ca = cross(c, a);
     let ab = cross(a, b);
     let det = a[0] * bc[0] + a[1] * bc[1] + a[2] * bc[2];
-    let inv_det = if det.abs() < 1e-12 { 0.0 } else { 1.0 / det };
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
     // Inverse rows are (b×c, c×a, a×b)/det; return as columns of the
     // inverse, i.e. transpose of those rows.
-    [
+    Some([
         [bc[0] * inv_det, ca[0] * inv_det, ab[0] * inv_det],
         [bc[1] * inv_det, ca[1] * inv_det, ab[1] * inv_det],
         [bc[2] * inv_det, ca[2] * inv_det, ab[2] * inv_det],
-    ]
+    ])
 }
 
 /// GPU-resident registry + instances: every model's occupancy /
@@ -2032,7 +2042,7 @@ impl SpriteRegistryResident {
         counts.resize(n_tiles, 0u32);
         let pack_colmul = self.any_colmul;
 
-        for ci in &self.cull {
+        for ci in self.cull.iter().filter(|ci| ci.max_scale > 0.0) {
             // Skip instances of a removed model (tombstoned chain) — they
             // linger in `cull` until the caller drops them, but draw as
             // nothing.
@@ -2608,7 +2618,10 @@ mod tests {
     #[test]
     fn identity_basis_inverts_to_identity() {
         let inv = mat3_inverse([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
-        assert_eq!(inv, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        assert_eq!(
+            inv,
+            Some([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        );
     }
 
     #[test]
@@ -3413,6 +3426,44 @@ mod tests {
         // Out-of-range index is a safe no-op.
         res.set_instance_model(&reg, 99, c1);
         assert_eq!(res.cull[0].chain_id, c0);
+    }
+
+    #[test]
+    fn singular_basis_has_no_drawable_scale() {
+        let mut sprite = Sprite::axis_aligned(kv6_unsorted(), [3.0, 4.0, 5.0]);
+        for axis in [[0.0; 3], sprite.h, [1e-13, 0.0, 0.0], [f32::NAN; 3]] {
+            sprite.s = axis;
+            let xf = SpriteInstanceTransform::from_sprite(&sprite);
+            assert_eq!(xf.pos, sprite.p);
+            assert_eq!(xf.max_scale, 0.0);
+        }
+        // A mirrored basis at the CPU determinant threshold still draws.
+        sprite.s = [-1e-12, 0.0, 0.0];
+        let xf = SpriteInstanceTransform::from_sprite(&sprite);
+        assert_eq!(xf.max_scale, 1.0);
+        assert_eq!(xf.inv_rot[0][0], -1e12);
+    }
+
+    #[test]
+    fn singular_pose_never_reaches_screen_tiles() {
+        let Some(h) = headless() else { return };
+        let (reg, model) = one_model_registry();
+        let pos = [0.0, 0.0, 5.0];
+        let mut sprite = Sprite::axis_aligned(kv6_unsorted(), pos);
+        sprite.s = [0.0; 3];
+        let hidden = SpriteInstance::new(model, SpriteInstanceTransform::from_sprite(&sprite));
+        let mut res = SpriteRegistryResident::upload(&h.device, &reg, &[hidden]);
+        let f = test_frustum();
+        let count = |res: &mut SpriteRegistryResident| {
+            res.cull_bin_upload(&h.device, &h.queue, &f, 64, 64, 16, 1.0, &[], None, 0)
+                .0
+        };
+        assert_eq!(count(&mut res), 0);
+        res.update_transforms(&[inst(model, pos)]);
+        assert_eq!(count(&mut res), 1);
+        res.update_transforms(&[hidden]);
+        assert_eq!(count(&mut res), 0);
+        assert!(res.scratch.boxes.is_empty());
     }
 
     fn test_frustum() -> ViewFrustum {
