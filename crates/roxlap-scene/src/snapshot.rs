@@ -523,8 +523,9 @@ impl Scene {
             };
             // World↔grid conversions invert the rotation as a unit
             // quaternion. A valid one is left untouched, bit for bit.
+            // `is_normalized` allows 2e-4, enough to move a far voxel.
             let q = transform.rotation;
-            if !q.is_normalized() {
+            if !(1.0 - 1e-12..=1.0 + 1e-12).contains(&q.length_squared()) {
                 let len = q.length();
                 transform.rotation = if len.is_finite() && len > 1e-6 {
                     q.normalize()
@@ -1075,6 +1076,11 @@ mod tests {
         assert_eq!(
             restore(DQuat::from_xyzw(0.0, 0.0, 2.0, 0.0)).to_array(),
             [0.0, 0.0, 1.0, 0.0]
+        );
+        // Within `is_normalized`'s tolerance, but it scales positions.
+        assert_eq!(
+            restore(DQuat::from_xyzw(0.0, 0.0, 0.0, 1.000_09)).to_array(),
+            DQuat::IDENTITY.to_array()
         );
         for bad in [
             DQuat::from_xyzw(0.0, 0.0, 0.0, 0.0),

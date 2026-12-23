@@ -264,9 +264,13 @@ impl VoxelFrame {
     /// prefix-sum bounds/monotonicity, or a column whose occupancy
     /// popcount disagrees with its colour-run length).
     pub fn validate(&self, dims: [u32; 3]) -> Result<(), FrameError> {
-        let cols = (dims[0] as usize) * (dims[1] as usize);
         let owpc = occ_words_per_col(dims) as usize;
-        if self.occupancy.len() != cols * owpc {
+        // `dims` can be hand-built past the parser's cap, so the sizes may
+        // not fit a 32-bit `usize`.
+        let cols = (dims[0] as usize)
+            .checked_mul(dims[1] as usize)
+            .ok_or(FrameError::OccupancyLen)?;
+        if cols.checked_mul(owpc) != Some(self.occupancy.len()) {
             return Err(FrameError::OccupancyLen);
         }
         if self.color_offsets.len() != cols + 1 {
@@ -677,7 +681,6 @@ impl StreamingClip {
             return Err(DecodeError::DeltaBeforeKey);
         }
         let owpc = occ_words_per_col(clip.dims) as usize;
-        let cols = (clip.dims[0] as usize) * (clip.dims[1] as usize);
         let keyframes = clip
             .frames
             .iter()
@@ -690,6 +693,8 @@ impl StreamingClip {
             clip.durations.clone()
         };
         let (work_occ, work_cols) = working_set(&clip.frames, clip.dims)?;
+        // One entry per column, sized after `dims` passed validation.
+        let cols = work_cols.len();
         let mut s = Self {
             dims: clip.dims,
             pivot: clip.pivot,
@@ -1112,11 +1117,12 @@ impl VoxelClip {
     /// frame fails validation.
     pub fn decode(&self) -> Result<DecodedClip, DecodeError> {
         let owpc = occ_words_per_col(self.dims) as usize;
-        let cols = (self.dims[0] as usize) * (self.dims[1] as usize);
 
         // Reconstruct incrementally via a per-column working set so a
         // delta is an O(changed columns) overwrite, not a flat-array splice.
         let (mut work_occ, mut work_cols) = working_set(&self.frames, self.dims)?;
+        // One entry per column, sized after `dims` passed validation.
+        let cols = work_cols.len();
         let mut frames: Vec<VoxelFrame> = Vec::with_capacity(self.frames.len());
         let mut started = false;
 
