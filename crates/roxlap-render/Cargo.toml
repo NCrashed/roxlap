@@ -46,7 +46,7 @@ softbuffer = "0.4"
 # WebGL2 blit (`cpu_blit.rs`). `wasm-bindgen` is pinned to the same
 # exact version the web crates use so the workspace lock unifies.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wasm-bindgen = "=0.2.117"
+wasm-bindgen = "=0.2.130"
 # Unsafe-free `u32`-framebuffer / `f32`-quad → byte reinterpretation
 # for the WebGL2 uploads (the facade is `#![forbid(unsafe_code)]`).
 bytemuck = "1"

@@ -100,7 +100,7 @@
               # Node (V8). `wasm-bindgen-cli` produces the JS shim
               # (its `wasm-bindgen-test-runner` is the cargo runner);
               # Node executes the shim.
-              wasm-bindgen-cli_0_2_117
+              wasm-bindgen-cli_0_2_130
               nodejs
               # R10.2: `trunk` is the dev-server / bundler for the
               # `roxlap-web` + `roxlap-cave-web` crates.
