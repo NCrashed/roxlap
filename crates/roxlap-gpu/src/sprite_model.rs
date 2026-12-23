@@ -29,6 +29,8 @@ use roxlap_formats::material::material_for_color;
 use roxlap_formats::sprite::Sprite;
 use roxlap_formats::voxel_clip::{DecodedClip, VoxelFrame};
 
+mod tile_bounds;
+
 /// CPU-built voxel volume for one KV6 model.
 #[derive(Debug, Clone)]
 pub struct SpriteModel {
@@ -2201,6 +2203,15 @@ impl SpriteRegistryResident {
                 [tx_max, ty_max],
             );
             let instance = ci.at_lod(chain, center[2], px_per_world, lod_px);
+            let bounds = tile_bounds::tighten(
+                bounds,
+                &instance,
+                &self.meta[instance.model_id as usize],
+                f,
+                [cx, cy],
+                px_per_world,
+                ts,
+            );
             scratch.push(
                 instance,
                 bounds,
@@ -3516,6 +3527,62 @@ mod tests {
         for z in [3., 2., 0., -1.] {
             assert_eq!(bounds([-1., 1., z]), [0, 31, 0, 23]);
         }
+    }
+
+    #[test]
+    fn tile_bounds_respect_mirrored_mip_pivot_and_eye_plane() {
+        let model = SpriteModelMeta {
+            dims: [8, 2, 2],
+            pivot: [0., 1., 1.],
+            voxel_world_size: 2.,
+            ..SpriteModelMeta::zeroed()
+        };
+        let mut instance = SpriteInstanceGpu {
+            inv_rot0: [0., -1., 0., 0.],
+            inv_rot1: [-0.5, 0., 0., 0.],
+            inv_rot2: [0., 0., 1., 0.],
+            pos: [4., 3., 16.],
+            ..SpriteInstanceGpu::zeroed()
+        };
+        let screen = [0, 15, 0, 15];
+        let tiles = |i: &SpriteInstanceGpu, bounds| {
+            tile_bounds::tighten(bounds, i, &model, &test_frustum(), [128.; 2], 128., 16.)
+        };
+        // Camera box x=2..6, y=-29..3, z=14..18. Never extend the
+        // original tile list, even if a coarse mip grew at an odd edge.
+        assert_eq!(tiles(&instance, screen), [8, 11, 0, 9]);
+        assert_eq!(tiles(&instance, [9, 12, 1, 12]), [9, 11, 1, 9]);
+        instance.pos[2] = 1.;
+        // The near face is behind us. The far face still bounds the
+        // inner edge on the right, and on the left after reflection.
+        assert_eq!(tiles(&instance, screen), [13, 15, 0, 15]);
+        instance.pos[0] = -4.;
+        assert_eq!(tiles(&instance, screen), [0, 2, 0, 15]);
+        instance.pos[0] = 0.;
+        assert_eq!(tiles(&instance, screen), screen);
+        instance.pos[2] = -5.;
+        assert_eq!(tiles(&instance, screen), screen);
+        instance.inv_rot2 = [0.; 4];
+        assert_eq!(tiles(&instance, screen), screen);
+    }
+
+    #[test]
+    fn thin_sprite_only_reaches_the_tiles_along_its_length() {
+        let Some(h) = headless() else { return };
+        let beam = Kv6::from_fn(80, 2, 2, |_, _, _| {
+            Some(roxlap_formats::VoxColor(0x80_ff_80_40))
+        });
+        let mut reg = SpriteModelRegistry::new();
+        let mut model = build_sprite_model(&beam);
+        model.pivot = [40., 1., 1.];
+        let id = reg.add(model);
+        let mut res = SpriteRegistryResident::upload(&h.device, &reg, &[inst(id, [0., 0., 32.])]);
+        let f = test_frustum();
+        res.cull_bin_upload(&h.device, &h.queue, &f, 256, 256, 16, 1., &[], None, 0);
+        // The bounding sphere covers the screen. The actual beam is
+        // only nine pixels thick, straddling the two central tile rows.
+        assert_eq!(res.scratch.boxes, [[0, 15, 7, 8]]);
+        assert_eq!(res.scratch.tile_instances.len(), 32);
     }
 
     #[test]
