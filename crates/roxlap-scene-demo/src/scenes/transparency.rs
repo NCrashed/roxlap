@@ -31,7 +31,7 @@ use roxlap_scene::{
     CharacterBody, CharacterDef, GridTransform, MoveMode, Scene, Solidity, WalkInput,
 };
 
-use crate::scene_api::{frame_params, opticast_settings, CameraPose, DemoScene, SceneCtx};
+use crate::scene_api::{CameraPose, DemoScene, SceneCtx, frame_params, opticast_settings};
 
 /// Palette ids (id 0 is the reserved opaque material).
 const MAT_GLASS: u8 = 1;

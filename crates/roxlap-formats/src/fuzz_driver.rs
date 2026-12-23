@@ -11,8 +11,8 @@
 //! wrapper.
 
 use crate::color::VoxColor;
-use crate::edit::{expandrle, set_rect, set_sphere, MAXZDIM};
-use crate::vxl::{parse, serialize, Vxl};
+use crate::edit::{MAXZDIM, expandrle, set_rect, set_sphere};
+use crate::vxl::{Vxl, parse, serialize};
 
 /// World side used by the edit fuzzer — small keeps iterations fast
 /// while still exercising multi-column exposure re-encodes.

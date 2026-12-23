@@ -11,23 +11,23 @@ use std::num::NonZeroU32;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
+use roxlap_core::Camera;
 use roxlap_core::camera_math;
 use roxlap_core::dda_sprite::{
-    draw_sprite_dense_shaded, ClipFlipbook, SpriteDense, SpriteOccluder, SpriteShade,
+    ClipFlipbook, SpriteDense, SpriteOccluder, SpriteShade, draw_sprite_dense_shaded,
 };
 use roxlap_core::kfa_draw::solve_kfa_limbs;
 use roxlap_core::render_sky_fill;
-use roxlap_core::Camera;
 use roxlap_core::{CompositeOccluder, WorldOccluder};
 use roxlap_formats::kv6::Kv6;
 
 use roxlap_formats::sprite::Sprite;
 use roxlap_formats::voxel_clip::{DecodedClip, VoxelFrame};
+use roxlap_scene::Scene;
 use roxlap_scene::occluder::SceneOccluder;
 use roxlap_scene::render::{
-    render_scene_composed_frame, ComposedFrameParams, CpuFog, SceneRenderScratch, SceneViewCutout,
+    ComposedFrameParams, CpuFog, SceneRenderScratch, SceneViewCutout, render_scene_composed_frame,
 };
-use roxlap_scene::Scene;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{DynDisplay, DynWindow, HasDisplayHandle, HasWindowHandle};
@@ -422,9 +422,10 @@ fn dense_or_decode(
     sprite: &Sprite,
 ) -> std::sync::Arc<SpriteDense> {
     if let Some(Some(e)) = cache.get(m)
-        && e.key == kv6_key(&sprite.kv6) {
-            return e.dense.clone();
-        }
+        && e.key == kv6_key(&sprite.kv6)
+    {
+        return e.dense.clone();
+    }
     std::sync::Arc::new(decode_dense(sprite))
 }
 
@@ -728,11 +729,7 @@ impl CpuBackend {
             return None;
         }
         let t = *self.zbuffer.get((ly * lw + lx) as usize)?;
-        if t.is_finite() {
-            Some(t)
-        } else {
-            None
-        }
+        if t.is_finite() { Some(t) } else { None }
     }
 
     /// Pre-build one [`Sprite`] per instance (model KV6 cloned, the
@@ -2426,7 +2423,7 @@ mod cpu_ray_tests {
 
 #[cfg(test)]
 mod image_raster_tests {
-    use super::{clip_near, fill_textured_tri, ClipVert, CpuImage, ScreenVert, NEAR_Z};
+    use super::{ClipVert, CpuImage, NEAR_Z, ScreenVert, clip_near, fill_textured_tri};
 
     fn cv(cam: [f32; 3], uv: [f32; 2]) -> ClipVert {
         ClipVert { cam, uv }

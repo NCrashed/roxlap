@@ -16,8 +16,8 @@ use std::collections::{HashMap, HashSet};
 
 use glam::{DMat3, DQuat, DVec3, IVec3};
 use roxlap_audio::{
-    doppler_factor, source_acoustics, synth, AcousticsConfig, AudioOut, CavityConfig,
-    CavityEstimator, KiraAudio, SoundKey, SourceId, DEFAULT_SPEED_OF_SOUND,
+    AcousticsConfig, AudioOut, CavityConfig, CavityEstimator, DEFAULT_SPEED_OF_SOUND, KiraAudio,
+    SoundKey, SourceId, doppler_factor, source_acoustics, synth,
 };
 use roxlap_core::Camera;
 use roxlap_scene::{GridId, Scene};
@@ -261,11 +261,7 @@ impl DemoAudio {
         match prev {
             Some(p) if dt > 1e-4 => {
                 let v = (listener - p) / dt;
-                if v.length() > 200.0 {
-                    DVec3::ZERO
-                } else {
-                    v
-                }
+                if v.length() > 200.0 { DVec3::ZERO } else { v }
             }
             _ => DVec3::ZERO,
         }
@@ -347,7 +343,7 @@ mod tests {
     #[test]
     fn radius_hysteresis_holds_a_boundary_crystal() {
         let pos = xs(&[85.0]); // between HUM_ENTER (80) and HUM_EXIT (92)
-                               // Inactive at 85 ⇒ NOT admitted (past the 80 enter radius).
+        // Inactive at 85 ⇒ NOT admitted (past the 80 enter radius).
         assert!(select_near(&pos, DVec3::ZERO, &HashSet::new()).is_empty());
         // Already active at 85 ⇒ HELD (within the 92 exit radius).
         let active: HashSet<usize> = [0].into_iter().collect();

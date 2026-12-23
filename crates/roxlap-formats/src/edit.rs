@@ -2109,8 +2109,8 @@ mod tests {
         assert_eq!(cbuf[1], 10); // z1
         assert_eq!(cbuf[2], 10); // z1c (only one exposed voxel)
         assert_eq!(cbuf[3], 0); // z0 dummy
-                                // expandrle on output reproduces the spans shape (still solid
-                                // from z=10 onward, despite the compressed encoding).
+        // expandrle on output reproduces the spans shape (still solid
+        // from z=10 onward, despite the compressed encoding).
         let mut b2_round = vec![0i32; (MAXZDIM as usize) + 4];
         expandrle(&cbuf[..written], &mut b2_round);
         assert_eq!(b2_round[0], 10);

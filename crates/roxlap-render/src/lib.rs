@@ -68,10 +68,10 @@ mod particles;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
+use roxlap_core::Camera;
 use roxlap_core::kfa_draw::{compose_attachment, solve_kfa_limbs};
 use roxlap_core::opticast::OpticastSettings;
 use roxlap_core::sky::Sky;
-use roxlap_core::Camera;
 use roxlap_formats::material::MaterialTable;
 use roxlap_formats::voxel_clip::{duration_prefix_sums, frame_at_prefix};
 use roxlap_scene::Scene;
@@ -79,8 +79,8 @@ use roxlap_scene::Scene;
 pub use debris::{DebrisImpact, DebrisSystem};
 pub use light::{DirectionalLight, LightRig, PointLight, SpotLight};
 pub use particles::{
-    CollisionMode, ConeDef, EmitterId, EmitterShape, Particle, ParticleEmitterDef, ParticleSystem,
-    SpawnMode, VelocityDef, CARVE_DEBRIS_CAP, DEFAULT_MAX_PARTICLES,
+    CARVE_DEBRIS_CAP, CollisionMode, ConeDef, DEFAULT_MAX_PARTICLES, EmitterId, EmitterShape,
+    Particle, ParticleEmitterDef, ParticleSystem, SpawnMode, VelocityDef,
 };
 pub use roxlap_formats::character::{Attachment, Character, MeshRef};
 pub use roxlap_formats::color::{OverlayColor, Rgb, VoxColor};
@@ -1998,13 +1998,14 @@ fn resolve_quad(sprite: &ImageSprite, camera: &Camera) -> Option<QuadDraw> {
 
     // Back-face cull for fixed world quads (billboards always face us).
     if !sprite.double_sided
-        && let ImageFacing::World { .. } = sprite.facing {
-            let normal = v_cross(du, dv);
-            // Front-facing when the quad normal points toward the camera.
-            if v_dot(normal, v_sub(cam_pos, tl)) <= 0.0 {
-                return None;
-            }
+        && let ImageFacing::World { .. } = sprite.facing
+    {
+        let normal = v_cross(du, dv);
+        // Front-facing when the quad normal points toward the camera.
+        if v_dot(normal, v_sub(cam_pos, tl)) <= 0.0 {
+            return None;
         }
+    }
 
     Some(QuadDraw {
         corners: [tl, tr, bl, br],
@@ -2693,9 +2694,10 @@ impl SceneRenderer {
             // Occlusion: a depth-tested sprite behind nearer geometry loses.
             if sprite.depth_test
                 && let Some(st) = scene_t
-                    && d_eucl > st + PICK_DEPTH_BIAS {
-                        continue;
-                    }
+                && d_eucl > st + PICK_DEPTH_BIAS
+            {
+                continue;
+            }
 
             best = Some(ImagePickHit {
                 image: sprite.image,
@@ -4926,14 +4928,25 @@ mod tests {
         let mut map = EpochSlotMap::default();
         // `set_sprites(3 models)` seeds ids 0..3, all live.
         map.reset_live(3);
-        let ids: Vec<SpriteModelId> = (0..3).map(|s| SpriteModelId { slot: s, generation: 0 }).collect();
+        let ids: Vec<SpriteModelId> = (0..3)
+            .map(|s| SpriteModelId {
+                slot: s,
+                generation: 0,
+            })
+            .collect();
         for (i, &id) in ids.iter().enumerate() {
             assert_eq!(map.index(id), Some(i));
         }
 
         // Incrementally add a fourth model.
         let extra = map.alloc(3);
-        assert_eq!(extra, SpriteModelId { slot: 3, generation: 0 });
+        assert_eq!(
+            extra,
+            SpriteModelId {
+                slot: 3,
+                generation: 0
+            }
+        );
         assert_eq!(map.index(extra), Some(3));
 
         // Remove model 1: its handle goes stale, the rest stay valid.
@@ -4947,13 +4960,19 @@ mod tests {
         assert!(!map.remove(ids[1]));
 
         // A bogus / out-of-range handle resolves to nothing, no panic.
-        let bogus = SpriteModelId { slot: 999, generation: 0 };
+        let bogus = SpriteModelId {
+            slot: 999,
+            generation: 0,
+        };
         assert_eq!(map.index(bogus), None);
         assert!(!map.remove(bogus));
 
         // A handle with a mismatched generation never resolves (guards a
         // future compacting registry).
-        let wrong_gen = SpriteModelId { slot: 0, generation: 7 };
+        let wrong_gen = SpriteModelId {
+            slot: 0,
+            generation: 7,
+        };
         assert_eq!(map.index(wrong_gen), None);
     }
 
@@ -4966,7 +4985,13 @@ mod tests {
         // Two clips registered incrementally (indices 0, 1).
         let c0 = map.alloc(0);
         let c1 = map.alloc(1);
-        assert_eq!(c0, VoxelClipId { slot: 0, generation: 0 });
+        assert_eq!(
+            c0,
+            VoxelClipId {
+                slot: 0,
+                generation: 0
+            }
+        );
         assert_eq!(map.index(c0), Some(0));
         assert_eq!(map.index(c1), Some(1));
 
@@ -4976,16 +5001,31 @@ mod tests {
         assert_eq!(map.index(c1), Some(1));
         // Double / stale / out-of-range removes are false, no panic.
         assert!(!map.remove(c0));
-        assert!(!map.remove(VoxelClipId { slot: 99, generation: 0 }));
+        assert!(!map.remove(VoxelClipId {
+            slot: 99,
+            generation: 0
+        }));
         // Mismatched generation never resolves.
-        assert_eq!(map.index(VoxelClipId { slot: 1, generation: 5 }), None);
+        assert_eq!(
+            map.index(VoxelClipId {
+                slot: 1,
+                generation: 5
+            }),
+            None
+        );
 
         // `set_sprites` resets the clip layer → ids restart at slot 0, but
         // the epoch bumps so old handles don't alias the new clips.
         map.reset();
         assert_eq!(map.index(c1), None, "reset invalidates old handles");
         let again = map.alloc(0); // re-takes slot 0 under the new epoch
-        assert_eq!(again, VoxelClipId { slot: 0, generation: 1 });
+        assert_eq!(
+            again,
+            VoxelClipId {
+                slot: 0,
+                generation: 1
+            }
+        );
         assert_eq!(map.index(again), Some(0));
         // The footgun fix: c0 (slot 0, old epoch) must NOT resolve to the new
         // clip now occupying slot 0.
@@ -5003,7 +5043,13 @@ mod tests {
         let mut map = EpochSlotMap::default();
         let a = map.alloc(0);
         let b = map.alloc(1);
-        assert_eq!(a, CharacterId { slot: 0, generation: 0 });
+        assert_eq!(
+            a,
+            CharacterId {
+                slot: 0,
+                generation: 0
+            }
+        );
         assert_eq!(map.index(a), Some(0));
         assert_eq!(map.index(b), Some(1));
 
@@ -5011,12 +5057,27 @@ mod tests {
         assert_eq!(map.index(a), None);
         assert_eq!(map.index(b), Some(1));
         assert!(!map.remove(a)); // double remove is a no-op
-        assert!(!map.remove(CharacterId { slot: 9, generation: 0 }));
-        assert_eq!(map.index(CharacterId { slot: 1, generation: 7 }), None);
+        assert!(!map.remove(CharacterId {
+            slot: 9,
+            generation: 0
+        }));
+        assert_eq!(
+            map.index(CharacterId {
+                slot: 1,
+                generation: 7
+            }),
+            None
+        );
 
         map.reset();
         assert_eq!(map.index(b), None);
-        assert_eq!(map.alloc(0), CharacterId { slot: 0, generation: 1 });
+        assert_eq!(
+            map.alloc(0),
+            CharacterId {
+                slot: 0,
+                generation: 1
+            }
+        );
         assert_eq!(map.index(a), None, "pre-reset handle must not alias slot 0");
     }
 
@@ -5027,7 +5088,13 @@ mod tests {
         let mut map = EpochSlotMap::default();
         let a = map.alloc(0);
         let b = map.alloc(1);
-        assert_eq!(a, StreamingClipId { slot: 0, generation: 0 });
+        assert_eq!(
+            a,
+            StreamingClipId {
+                slot: 0,
+                generation: 0
+            }
+        );
         assert_eq!(map.index(a), Some(0));
         assert_eq!(map.index(b), Some(1));
 
@@ -5035,12 +5102,27 @@ mod tests {
         assert_eq!(map.index(a), None);
         assert_eq!(map.index(b), Some(1));
         assert!(!map.remove(a)); // double remove is a no-op
-        assert!(!map.remove(StreamingClipId { slot: 9, generation: 0 }));
-        assert_eq!(map.index(StreamingClipId { slot: 1, generation: 7 }), None);
+        assert!(!map.remove(StreamingClipId {
+            slot: 9,
+            generation: 0
+        }));
+        assert_eq!(
+            map.index(StreamingClipId {
+                slot: 1,
+                generation: 7
+            }),
+            None
+        );
 
         map.reset();
         assert_eq!(map.index(b), None);
-        assert_eq!(map.alloc(0), StreamingClipId { slot: 0, generation: 1 });
+        assert_eq!(
+            map.alloc(0),
+            StreamingClipId {
+                slot: 0,
+                generation: 1
+            }
+        );
         assert_eq!(map.index(a), None, "pre-reset handle must not alias slot 0");
     }
 
@@ -5056,7 +5138,7 @@ mod tests {
         assert_eq!(c.clock_ms as u32, 100);
         assert_eq!(c.tick(0.15), 2); // t=250 → frame 2
         assert_eq!(c.tick(0.10), 0); // t=350 → 350%300=50 → frame 0
-                                     // 0.5× speed advances half as fast.
+        // 0.5× speed advances half as fast.
         let mut slow = ClipClock::new(&[100, 100], LoopMode::Once, 128, 0.0); // 0.5×
         assert_eq!(slow.tick(0.20), 1); // 200ms wall → 100ms clock → frame 1
         assert!((slow.clock_ms - 100.0).abs() < 1e-6);
@@ -5078,7 +5160,7 @@ mod tests {
         assert_eq!(c.loop_mode, LoopMode::Once); // new clip's loop mode
         assert!((c.clock_ms - 0.0).abs() < 1e-9); // restarted at frame 0
         assert_eq!(c.speed_q8, 512); // playback rate preserved
-                                     // After retarget, ticking advances on the *new* timeline.
+        // After retarget, ticking advances on the *new* timeline.
         assert_eq!(c.tick(0.0), 0);
         assert_eq!(c.tick(0.025), 1); // 25ms wall × 2× = 50ms → frame 1
     }
@@ -5119,8 +5201,8 @@ mod tests {
         assert_eq!(xf.up, [1.0, 0.0, 0.0]); // normal → toward camera
         assert_eq!(xf.forward, BILLBOARD_UP); // image vertical → world up (-z)
         assert_eq!(xf.right, [0.0, -1.0, 0.0]); // image horizontal = screen-right
-                                                // Cylindrical ignores camera height: a camera at a different z gives
-                                                // the same (vertical) basis.
+        // Cylindrical ignores camera height: a camera at a different z gives
+        // the same (vertical) basis.
         let high = billboard_transform(
             [0.0, 0.0, 0.0],
             &cam_at([10.0, 0.0, -50.0]),
@@ -5278,13 +5360,15 @@ mod tests {
         assert_eq!(xf.pos, [1.0, 2.0, 0.0]);
         assert!(orthonormal(&xf), "fallback basis is still usable");
         // None mode is never auto-oriented.
-        assert!(billboard_transform(
-            [0.0, 0.0, 0.0],
-            &cam_at([10.0, 0.0, 0.0]),
-            BillboardMode::None,
-            BillboardUp::World
-        )
-        .is_none());
+        assert!(
+            billboard_transform(
+                [0.0, 0.0, 0.0],
+                &cam_at([10.0, 0.0, 0.0]),
+                BillboardMode::None,
+                BillboardUp::World
+            )
+            .is_none()
+        );
     }
 
     // ---- BB.6: billboard up axis -----------------------------------------
@@ -5454,7 +5538,10 @@ mod tests {
         let cam = Camera::from_yaw_pitch([100.0, 0.0, 0.0], std::f64::consts::PI, 0.0);
         let mut actor = BillboardActor {
             scale: 1.0,
-            inst: SpriteInstanceId { slot: 0, generation: 0 },
+            inst: SpriteInstanceId {
+                slot: 0,
+                generation: 0,
+            },
             states: vec![ActorState {
                 name: "idle".to_string(),
                 dirs: Vec::new(),
@@ -5662,7 +5749,10 @@ mod tests {
         // Top-left at (-5, 10, -5); u = +X (width), v = +Z (down). A
         // 10×10 quad facing the camera (its +Y normal points back at us).
         let sprite = ImageSprite {
-            image: ImageId { slot: 0, generation: 0 },
+            image: ImageId {
+                slot: 0,
+                generation: 0,
+            },
             origin: [-5.0, 10.0, -5.0],
             facing: ImageFacing::World {
                 u: [1.0, 0.0, 0.0],
@@ -5686,7 +5776,10 @@ mod tests {
         // Same plane but spanned so its normal (u × v) points *away* from
         // the camera: swap u/v so the winding flips.
         let sprite = ImageSprite {
-            image: ImageId { slot: 0, generation: 0 },
+            image: ImageId {
+                slot: 0,
+                generation: 0,
+            },
             origin: [-5.0, 10.0, -5.0],
             facing: ImageFacing::World {
                 u: [0.0, 0.0, 1.0], // v-ish
@@ -5713,7 +5806,10 @@ mod tests {
     #[test]
     fn double_sided_never_culls() {
         let mut sprite = ImageSprite {
-            image: ImageId { slot: 0, generation: 0 },
+            image: ImageId {
+                slot: 0,
+                generation: 0,
+            },
             origin: [-5.0, 10.0, -5.0],
             facing: ImageFacing::World {
                 u: [0.0, 0.0, 1.0],
@@ -5776,7 +5872,10 @@ mod tests {
         // must point away from `up`, and u/v must be ⟂ the view direction.
         let up = [0.0, 0.0, -1.0];
         let sprite = ImageSprite {
-            image: ImageId { slot: 0, generation: 0 },
+            image: ImageId {
+                slot: 0,
+                generation: 0,
+            },
             origin: [0.0, 50.0, 0.0],
             facing: ImageFacing::Billboard { up },
             size: [4.0, 4.0],
@@ -5825,7 +5924,16 @@ mod image_map_tests {
         // Appending past the end still works.
         let c = m.alloc(1);
         assert_eq!(m.index(c), Some(1));
-        let _ = ImageId { slot: 9, generation: 9 };
-        assert_eq!(m.index(ImageId { slot: 9, generation: 9 }), None);
+        let _ = ImageId {
+            slot: 9,
+            generation: 9,
+        };
+        assert_eq!(
+            m.index(ImageId {
+                slot: 9,
+                generation: 9
+            }),
+            None
+        );
     }
 }

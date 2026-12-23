@@ -148,7 +148,7 @@ fn widen_to_rgba(src: &[u8], ct: png::ColorType) -> Result<Vec<u8>, String> {
             .flat_map(|c| [c[0], c[0], c[0], 255])
             .collect(),
         png::ColorType::Indexed => {
-            return Err("indexed PNG not expanded — re-export as RGBA".into())
+            return Err("indexed PNG not expanded — re-export as RGBA".into());
         }
     };
     Ok(rgba)
@@ -182,9 +182,10 @@ pub fn voxel_clip_from_png_frames(
             None => {
                 let dims = [w, thickness, h];
                 if let Some(max) = opts.max_dims
-                    && (dims[0] > max[0] || dims[1] > max[1] || dims[2] > max[2]) {
-                        return Err(PngImportError::TooLarge { dims, max });
-                    }
+                    && (dims[0] > max[0] || dims[1] > max[1] || dims[2] > max[2])
+                {
+                    return Err(PngImportError::TooLarge { dims, max });
+                }
                 size = Some((w, h));
             }
             Some((ew, eh)) if (w, h) != (ew, eh) => {
@@ -240,9 +241,10 @@ pub fn voxel_clip_from_apng(
     }
     let dims = [cw as u32, thickness, ch as u32];
     if let Some(max) = opts.max_dims
-        && (dims[0] > max[0] || dims[1] > max[1] || dims[2] > max[2]) {
-            return Err(PngImportError::TooLarge { dims, max });
-        }
+        && (dims[0] > max[0] || dims[1] > max[1] || dims[2] > max[2])
+    {
+        return Err(PngImportError::TooLarge { dims, max });
+    }
     let num_frames = reader
         .info()
         .animation_control()

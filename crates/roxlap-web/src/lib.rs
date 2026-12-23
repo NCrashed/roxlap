@@ -490,9 +490,10 @@ fn install_input_handlers(
     let key_state = state.clone();
     let on_keyup = Closure::<dyn FnMut(KeyboardEvent)>::new(move |ev: KeyboardEvent| {
         if let Ok(mut s) = key_state.try_borrow_mut()
-            && set_key(&mut s.input, &ev.code(), false) {
-                ev.prevent_default();
-            }
+            && set_key(&mut s.input, &ev.code(), false)
+        {
+            ev.prevent_default();
+        }
     });
     document.add_event_listener_with_callback("keyup", on_keyup.as_ref().unchecked_ref())?;
     on_keyup.forget();

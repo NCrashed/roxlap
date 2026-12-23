@@ -37,7 +37,7 @@ use roxlap_cavegen::{CaveParams, Generator};
 use roxlap_formats::vxl::Vxl;
 
 use crate::chunks::empty_chunk_vxl;
-use crate::{ChunkGenerator, CHUNK_SIZE_XY};
+use crate::{CHUNK_SIZE_XY, ChunkGenerator};
 
 /// Wrap a [`Generator`] (typically
 /// [`roxlap_cavegen::BlueCaveGenerator`] or
@@ -210,9 +210,10 @@ pub fn plant_crystals(grid: &mut crate::Grid, seed: u64, params: &CrystalParams)
     };
     let mut planted = 0;
     if let Some(spawn) = params.guaranteed
-        && plant_at(grid, spawn, IVec3::new(0, 0, 1)) {
-            planted += 1;
-        }
+        && plant_at(grid, spawn, IVec3::new(0, 0, 1))
+    {
+        planted += 1;
+    }
 
     let mut attempts = 0;
     while planted < params.count && attempts < 800 {
@@ -247,7 +248,7 @@ mod tests {
     use super::*;
     use crate::chunks::tests::voxel_is_solid;
     use crate::{
-        Grid, GridTransform, Scene, StreamRadius, CHUNK_SIZE_XY as CXY, CHUNK_SIZE_Z as CZ,
+        CHUNK_SIZE_XY as CXY, CHUNK_SIZE_Z as CZ, Grid, GridTransform, Scene, StreamRadius,
     };
     use glam::DVec3;
     use roxlap_cavegen::{BlueCaveGenerator, MagCaveGenerator};
@@ -340,7 +341,8 @@ mod tests {
         // chz != 0 → an all-air chunk (the standard scene empty-chunk
         // shape). CT.2 — that shape is the empty sentinel now: air
         // everywhere INCLUDING z=255 (no bedrock placeholder).
-        let generator = CaveChunkGenerator::new(BlueCaveGenerator, BlueCaveGenerator::default_params());
+        let generator =
+            CaveChunkGenerator::new(BlueCaveGenerator, BlueCaveGenerator::default_params());
         let vxl = generator.generate(IVec3::new(0, 0, 1));
         for &(x, y, z) in &[
             (0u32, 0u32, 0u32),

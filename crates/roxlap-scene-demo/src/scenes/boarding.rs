@@ -23,18 +23,18 @@ use roxlap_render::{
     VoxelClip,
 };
 use roxlap_scene::{
-    voxel_global, world_to_grid_local, BakeLight, BakeMode, CharacterBody, CharacterDef, DeckBand,
-    FogOfWar, FowObserver, FowTwin, GridId, LightGate, Scene, VisionConfig, WalkInput,
+    BakeLight, BakeMode, CharacterBody, CharacterDef, DeckBand, FogOfWar, FowObserver, FowTwin,
+    GridId, LightGate, Scene, VisionConfig, WalkInput, voxel_global, world_to_grid_local,
 };
 use winit::keyboard::KeyCode;
 
 use super::decks::{
-    build_ship_world, cabin_lights, DECK_CLIPS, FLOOR_TOPS, HULL_X, HULL_Y, MAT_WATER, ROOF_Z,
-    SHIP_ORIGIN_Z, WATER_RGB,
+    DECK_CLIPS, FLOOR_TOPS, HULL_X, HULL_Y, MAT_WATER, ROOF_Z, SHIP_ORIGIN_Z, WATER_RGB,
+    build_ship_world, cabin_lights,
 };
-use super::world::{figure_frame, FIGURE_H_VOX};
+use super::world::{FIGURE_H_VOX, figure_frame};
 use crate::scene_api::{
-    frame_params, opticast_settings, CameraPose, CameraRig, DemoScene, SceneCtx, SceneInput,
+    CameraPose, CameraRig, DemoScene, SceneCtx, SceneInput, frame_params, opticast_settings,
 };
 
 /// Character proportions in ship voxels (≈ ×6.7 the stock human-scale
@@ -356,10 +356,9 @@ impl BoardingScene {
     fn set_fow(&mut self, on: bool) {
         if on && self.twin.is_none() {
             self.twin = Some(FowTwin::attach(&mut self.scene, self.ship));
-        } else if !on
-            && let Some(t) = self.twin.take() {
-                t.detach(&mut self.scene);
-            }
+        } else if !on && let Some(t) = self.twin.take() {
+            t.detach(&mut self.scene);
+        }
         eprintln!("boarding: fog of war = {}", if on { "ON" } else { "off" });
     }
 

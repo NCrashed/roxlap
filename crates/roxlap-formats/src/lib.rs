@@ -68,5 +68,5 @@ pub mod vxl;
 pub mod xform;
 
 pub use color::{OverlayColor, Rgb, VoxColor};
-pub use material::{material_for_color, BlendMode, Material, MaterialTable};
+pub use material::{BlendMode, Material, MaterialTable, material_for_color};
 pub use palette::Rgb6;

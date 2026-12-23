@@ -30,9 +30,9 @@
 //! controller-grade query.
 
 use glam::{DQuat, DVec3, IVec3, UVec3};
-use roxlap_core::world_query::{getcube, Cube};
+use roxlap_core::world_query::{Cube, getcube};
 
-use crate::{voxel_global, voxel_split, Grid, Scene, CHUNK_SIZE_XY, CHUNK_SIZE_Z};
+use crate::{CHUNK_SIZE_XY, CHUNK_SIZE_Z, Grid, Scene, voxel_global, voxel_split};
 
 /// What counts as solid for a collision probe.
 #[derive(Debug, Clone, Copy, Default)]

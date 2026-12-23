@@ -547,37 +547,36 @@ impl ParticleSystem {
             // `CollisionMode` for the sampling caveats).
             if let Some(scene) = scene
                 && !matches!(def.collision, CollisionMode::None)
-                    && scene_solid_ahead(scene, p.pos, p.vel)
-                {
-                    match def.collision {
-                        CollisionMode::Kill => {
-                            p.age = p.lifetime; // swept below
-                            continue;
-                        }
-                        CollisionMode::Bounce { restitution } => {
-                            // Reflect the axes whose voxel boundary
-                            // was crossed this step; a same-cell hit
-                            // (spawned against a wall / nudge-early
-                            // contact) reverses outright.
-                            let mut crossed = false;
-                            for ((prev_a, pos_a), vel_a) in prev.iter().zip(&p.pos).zip(&mut p.vel)
-                            {
-                                if prev_a.floor() != pos_a.floor() {
-                                    *vel_a = -*vel_a;
-                                    crossed = true;
-                                }
-                            }
-                            for vel_a in &mut p.vel {
-                                if !crossed {
-                                    *vel_a = -*vel_a;
-                                }
-                                *vel_a *= restitution;
-                            }
-                            p.pos = prev;
-                        }
-                        CollisionMode::None => unreachable!("guarded above"),
+                && scene_solid_ahead(scene, p.pos, p.vel)
+            {
+                match def.collision {
+                    CollisionMode::Kill => {
+                        p.age = p.lifetime; // swept below
+                        continue;
                     }
+                    CollisionMode::Bounce { restitution } => {
+                        // Reflect the axes whose voxel boundary
+                        // was crossed this step; a same-cell hit
+                        // (spawned against a wall / nudge-early
+                        // contact) reverses outright.
+                        let mut crossed = false;
+                        for ((prev_a, pos_a), vel_a) in prev.iter().zip(&p.pos).zip(&mut p.vel) {
+                            if prev_a.floor() != pos_a.floor() {
+                                *vel_a = -*vel_a;
+                                crossed = true;
+                            }
+                        }
+                        for vel_a in &mut p.vel {
+                            if !crossed {
+                                *vel_a = -*vel_a;
+                            }
+                            *vel_a *= restitution;
+                        }
+                        p.pos = prev;
+                    }
+                    CollisionMode::None => unreachable!("guarded above"),
                 }
+            }
             p.yaw += p.spin_rate * dtf;
             // Over-life curves (PS.2), all keyed on the life fraction.
             let frac = p.age / p.lifetime;
@@ -1338,8 +1337,8 @@ mod tests {
         assert_eq!(fade_alpha(0.75, 1.0, 0.0, 0.5), 127); // mid-fade
         assert_eq!(fade_alpha(1.0, 1.0, 0.0, 0.5), 0);
         assert_eq!(fade_alpha(0.99, 1.0, 0.0, 0.0), 255); // no fade
-                                                          // Fade-in (PS.2): born dark, ramps up, then the out-window
-                                                          // takes over; overlap picks the darker.
+        // Fade-in (PS.2): born dark, ramps up, then the out-window
+        // takes over; overlap picks the darker.
         assert_eq!(fade_alpha(0.0, 1.0, 0.25, 0.0), 0);
         assert_eq!(fade_alpha(0.125, 1.0, 0.25, 0.0), 127);
         assert_eq!(fade_alpha(0.25, 1.0, 0.25, 0.0), 255);

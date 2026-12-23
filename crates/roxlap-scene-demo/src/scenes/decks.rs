@@ -26,7 +26,7 @@ use winit::keyboard::KeyCode;
 
 use crate::build_sprites;
 use crate::scene_api::{
-    frame_params, opticast_settings, CameraPose, CameraRig, DemoScene, SceneCtx, SceneInput,
+    CameraPose, CameraRig, DemoScene, SceneCtx, SceneInput, frame_params, opticast_settings,
 };
 
 // ---- ship geometry (ship-grid-local, z-down) -------------------------

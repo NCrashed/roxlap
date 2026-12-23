@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use roxlap_formats::vxl::Vxl;
 use roxlap_gpu::{
-    decompress_chunk, GpuChunkResident, GpuInitError, GpuRendererSettings, HeadlessGpu, CHUNK_Z,
+    CHUNK_Z, GpuChunkResident, GpuInitError, GpuRendererSettings, HeadlessGpu, decompress_chunk,
 };
 
 /// Serialise the GPU-touching tests. `cargo test` runs test fns on

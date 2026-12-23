@@ -50,11 +50,11 @@
 //! Multi-mip and bigger resolutions are a S6.4 polish concern.
 
 use glam::{DVec3, IVec3};
-use roxlap_core::dda::{render_dda, DdaEnv, RasterSink};
-use roxlap_core::opticast::OpticastSettings;
 use roxlap_core::Camera;
+use roxlap_core::dda::{DdaEnv, RasterSink, render_dda};
+use roxlap_core::opticast::OpticastSettings;
 
-use crate::{Grid, CHUNK_SIZE_XY, CHUNK_SIZE_Z};
+use crate::{CHUNK_SIZE_XY, CHUNK_SIZE_Z, Grid};
 
 /// Per-grid bounding metadata in grid-local space — computed once
 /// per render dispatch by `grid_local_centre_and_radius`.

@@ -51,8 +51,8 @@ mod readback;
 mod shader_src;
 
 pub use camera::Camera;
-pub use decompress::{decompress_chunk, ChunkUpload, BEDROCK_RGB, CHUNK_Z};
-pub use grid::{bounding_box_of, GridUpload};
+pub use decompress::{BEDROCK_RGB, CHUNK_Z, ChunkUpload, decompress_chunk};
+pub use grid::{GridUpload, bounding_box_of};
 #[cfg(not(target_arch = "wasm32"))]
 pub use headless::HeadlessGpu;
 pub use resident::GpuChunkResident;
@@ -60,13 +60,13 @@ pub use scene::{
     GpuSceneResident, GridRuntimeTransform, GridStaticMeta, RefreshOutcome, SceneUpload,
 };
 pub use sprite_model::{
-    build_sprite_model, build_sprite_model_with_materials, sprite_model_from_clip_frame,
-    sprite_model_from_clip_frame_with_materials, sprite_model_from_voxel_frame,
-    sprite_model_from_voxel_frame_with_materials, SpriteInstance, SpriteInstanceTransform,
-    SpriteModel, SpriteModelRegistry, SpriteRegistryResident,
+    SpriteInstance, SpriteInstanceTransform, SpriteModel, SpriteModelRegistry,
+    SpriteRegistryResident, build_sprite_model, build_sprite_model_with_materials,
+    sprite_model_from_clip_frame, sprite_model_from_clip_frame_with_materials,
+    sprite_model_from_voxel_frame, sprite_model_from_voxel_frame_with_materials,
 };
 
-pub use lights::{GpuLight, SceneLights, MAX_POINT_LIGHTS, MAX_SHADOW_CASTERS};
+pub use lights::{GpuLight, MAX_POINT_LIGHTS, MAX_SHADOW_CASTERS, SceneLights};
 pub use overlay::{GpuImageQuad, GpuLine, GpuLineCamera};
 pub use readback::pinhole_pixel_ray;
 
@@ -76,8 +76,8 @@ use bytemuck::{Pod, Zeroable};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use roxlap_formats::color::Rgb;
 
-use lights::{inject_grid_sun_dirs, pack_scene_lights, upload_grid_point_lights, GpuPointLight};
-use overlay::{ImageResident, ImageResources, LineResources, LINE_NEAR_Z};
+use lights::{GpuPointLight, inject_grid_sun_dirs, pack_scene_lights, upload_grid_point_lights};
+use overlay::{ImageResident, ImageResources, LINE_NEAR_Z, LineResources};
 use shader_src::{scene_shader_source, sprite_shader_source};
 
 /// Caller-controllable knobs for [`GpuRenderer::new`]. Defaults

@@ -28,7 +28,7 @@ use roxlap_scene::{GridTransform, Scene};
 use winit::keyboard::KeyCode;
 
 use crate::scene_api::{
-    frame_params, opticast_settings, CameraPose, DemoScene, SceneCtx, SceneInput,
+    CameraPose, DemoScene, SceneCtx, SceneInput, frame_params, opticast_settings,
 };
 
 // Voxlap-packed `0x80_RR_GG_BB` (high byte = full ambient brightness).
@@ -236,15 +236,16 @@ impl DemoScene for LightingScene {
             })
             .collect();
         if let Ok(clip) = VoxelClip::from_kv6_frames(&frames, 1.0, LoopMode::Loop, &[], 150, 1)
-            && let Ok(decoded) = clip.decode() {
-                let id = ctx.renderer.add_voxel_clip(&decoded);
-                ctx.renderer.add_clip_instance_playing(
-                    id,
-                    Self::pose([(c.x + 22.0) as f32, c.y as f32, (c.z - 8.0) as f32]),
-                    1.0,
-                    0,
-                );
-            }
+            && let Ok(decoded) = clip.decode()
+        {
+            let id = ctx.renderer.add_voxel_clip(&decoded);
+            ctx.renderer.add_clip_instance_playing(
+                id,
+                Self::pose([(c.x + 22.0) as f32, c.y as f32, (c.z - 8.0) as f32]),
+                1.0,
+                0,
+            );
+        }
     }
 
     fn update(&mut self, ctx: &mut SceneCtx, dt: f64) {

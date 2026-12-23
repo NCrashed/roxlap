@@ -29,8 +29,8 @@
 
 use core::fmt;
 
-use crate::bytes::{Cursor, OutOfBounds};
 use crate::Rgb6;
+use crate::bytes::{Cursor, OutOfBounds};
 
 /// One run of consecutive voxels at a fixed (x, y) column.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -402,7 +402,7 @@ mod tests {
     fn parse_hostile_dims_rejected_without_alloc() {
         let mut b = vec![0xffu8; HEADER_LEN + PALETTE_LEN + 64];
         b[0..4].copy_from_slice(&0u32.to_le_bytes()); // numbytes (unused)
-                                                      // xsiz/ysiz/zsiz/pivots stay 0xffffffff from the fill.
+        // xsiz/ysiz/zsiz/pivots stay 0xffffffff from the fill.
         let r = parse(&b);
         assert!(
             matches!(r, Err(ParseError::Truncated { at: 28, .. })),

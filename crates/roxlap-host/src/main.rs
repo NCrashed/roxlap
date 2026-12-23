@@ -27,14 +27,14 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use flate2::read::GzDecoder;
-use roxlap_core::camera_math;
-use roxlap_core::dda::{render_dda_parallel, BrickCache, DdaEnv};
-use roxlap_core::dda_sprite::draw_sprite_dda;
-use roxlap_core::kfa_draw::solve_kfa_limbs;
-use roxlap_core::world_query::{getcube, Cube};
 use roxlap_core::Camera;
 use roxlap_core::Engine;
 use roxlap_core::OpticastSettings;
+use roxlap_core::camera_math;
+use roxlap_core::dda::{BrickCache, DdaEnv, render_dda_parallel};
+use roxlap_core::dda_sprite::draw_sprite_dda;
+use roxlap_core::kfa_draw::solve_kfa_limbs;
+use roxlap_core::world_query::{Cube, getcube};
 use roxlap_formats::kfa::{Hinge, KfaSprite, Point3};
 use roxlap_formats::sprite::Sprite;
 use roxlap_formats::{kv6, vxl};
@@ -710,7 +710,13 @@ impl App {
             } else {
                 eprintln!(
                     "capture: roxlap-capture.txt + .ppm (pos=[{:.4}, {:.4}, {:.4}], yaw={:.6}, pitch={:.6}, size={}x{})",
-                    self.cam_pos[0], self.cam_pos[1], self.cam_pos[2], self.yaw, self.pitch, size.width, size.height,
+                    self.cam_pos[0],
+                    self.cam_pos[1],
+                    self.cam_pos[2],
+                    self.yaw,
+                    self.pitch,
+                    size.width,
+                    size.height,
                 );
             }
         }
@@ -810,11 +816,7 @@ impl ApplicationHandler for App {
                             && self.cam_pos[1] < f64::from(vsid);
                         eprintln!(
                             "F: vsid={vsid}  pos=({:.2}, {:.2}, {:.2})  yaw={:.4}  pitch={:.4}  in_xy={in_xy}",
-                            self.cam_pos[0],
-                            self.cam_pos[1],
-                            self.cam_pos[2],
-                            self.yaw,
-                            self.pitch,
+                            self.cam_pos[0], self.cam_pos[1], self.cam_pos[2], self.yaw, self.pitch,
                         );
                     }
                     KeyCode::KeyL if pressed => {
@@ -862,10 +864,11 @@ impl ApplicationHandler for App {
         event: DeviceEvent,
     ) {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
-            && self.grabbed {
-                self.yaw += dx * MOUSE_SENS;
-                self.pitch = (self.pitch + dy * MOUSE_SENS).clamp(-PITCH_LIMIT, PITCH_LIMIT);
-            }
+            && self.grabbed
+        {
+            self.yaw += dx * MOUSE_SENS;
+            self.pitch = (self.pitch + dy * MOUSE_SENS).clamp(-PITCH_LIMIT, PITCH_LIMIT);
+        }
     }
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
@@ -973,7 +976,7 @@ fn load_oracle_vxl() -> vxl::Vxl {
     clippy::cast_precision_loss
 )]
 fn build_small_test_scene() -> vxl::Vxl {
-    use roxlap_cavegen::{pack_dense_grid_to_vxl, MAXZDIM};
+    use roxlap_cavegen::{MAXZDIM, pack_dense_grid_to_vxl};
 
     /// Top of the ground plane. Anything at z ≥ this is solid
     /// ground; anything above is air.

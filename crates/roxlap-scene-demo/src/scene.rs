@@ -7,7 +7,7 @@
 
 use glam::{DQuat, DVec3, IVec3};
 use roxlap_core::Camera;
-use roxlap_scene::{Grid, GridId, GridTransform, Scene, CHUNK_SIZE_XY, CHUNK_SIZE_Z};
+use roxlap_scene::{CHUNK_SIZE_XY, CHUNK_SIZE_Z, Grid, GridId, GridTransform, Scene};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 

@@ -12,7 +12,7 @@
 
 use roxlap_formats::voxel_clip::{LoopMode, VoxelClip};
 use roxlap_formats::vxl::Vxl;
-use roxlap_formats::{kv6, vox, VoxColor};
+use roxlap_formats::{VoxColor, kv6, vox};
 
 /// A minimal in-memory `.vox` file (what MagicaVoxel writes): the
 /// `"VOX "` header, a `MAIN` container, one `SIZE` + `XYZI` model pair

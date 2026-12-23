@@ -369,12 +369,12 @@ mod native {
 pub(crate) mod tests {
     use super::*;
     use crate::chunks::tests::voxel_is_solid;
-    use crate::{Grid, GridTransform, Scene, CHUNK_SIZE_XY, CHUNK_SIZE_Z};
+    use crate::{CHUNK_SIZE_XY, CHUNK_SIZE_Z, Grid, GridTransform, Scene};
     use glam::DQuat;
     use roxlap_formats::color::VoxColor;
-    use roxlap_formats::edit::{set_spans, Vspan};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use roxlap_formats::edit::{Vspan, set_spans};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Test-only generator that stamps a chunk-idx-derived solid pad
     /// (one voxel at local origin) into an otherwise air chunk, and

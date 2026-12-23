@@ -22,8 +22,8 @@ use glam::DVec3;
 use roxlap_core::opticast::OpticastSettings;
 use roxlap_core::{Camera, Engine};
 use roxlap_render::VoxColor;
-use roxlap_scene::render::render_scene_composed;
 use roxlap_scene::render::CpuFog;
+use roxlap_scene::render::render_scene_composed;
 use roxlap_scene::{GridTransform, Scene};
 
 use crate::terrain;

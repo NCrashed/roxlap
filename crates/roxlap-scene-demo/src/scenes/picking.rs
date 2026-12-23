@@ -9,11 +9,11 @@
 use roxlap_render::{DynSpriteTransform, Sprite, SpriteInstanceId, SpriteModelId, SpriteSet};
 use winit::event::MouseButton;
 
-use crate::scene::{build_demo, SceneAndCamera, StreamingBakeTracker};
+use crate::scene::{SceneAndCamera, StreamingBakeTracker, build_demo};
 use crate::scene_api::{
-    frame_params, opticast_settings, CameraPose, DemoScene, SceneCtx, SceneInput,
+    CameraPose, DemoScene, SceneCtx, SceneInput, frame_params, opticast_settings,
 };
-use crate::{build_sprites, plane_hit, PICK_CAM_PITCH, PICK_CAM_POS, PICK_GROUND_Z};
+use crate::{PICK_CAM_PITCH, PICK_CAM_POS, PICK_GROUND_Z, build_sprites, plane_hit};
 
 pub struct PickingScene {
     /// Streaming hills to pick against.
@@ -122,9 +122,10 @@ impl DemoScene for PickingScene {
         if let Some(ray) = ctx
             .renderer
             .view_ray(&cam, self.mouse_px.0, self.mouse_px.1)
-            && let Some(w) = plane_hit(ray.origin.to_array(), ray.dir.to_array(), PICK_GROUND_Z) {
-                self.cursor_world = w;
-            }
+            && let Some(w) = plane_hit(ray.origin.to_array(), ray.dir.to_array(), PICK_GROUND_Z)
+        {
+            self.cursor_world = w;
+        }
         // PF.13 (S5) — the cursor follows the mouse via one incremental
         // pose write; markers were already added on click.
         if let Some(inst) = self.cursor_inst {
@@ -155,8 +156,14 @@ impl DemoScene for PickingScene {
                         self.placed.push(h.world);
                         eprintln!(
                             "surface [{:.1}, {:.1}, {:.1}] → grid #{} voxel ({}, {}, {}) ({} placed)",
-                            h.world[0], h.world[1], h.world[2], h.grid.raw(),
-                            h.voxel.x, h.voxel.y, h.voxel.z, self.placed.len(),
+                            h.world[0],
+                            h.world[1],
+                            h.world[2],
+                            h.grid.raw(),
+                            h.voxel.x,
+                            h.voxel.y,
+                            h.voxel.z,
+                            self.placed.len(),
                         );
                     }
                     None => {

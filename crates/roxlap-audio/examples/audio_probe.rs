@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use glam::{DQuat, DVec3, IVec3};
 use roxlap_audio::{
-    source_acoustics, AcousticsConfig, AudioOut, CavityConfig, CavityEstimator, KiraAudio,
+    AcousticsConfig, AudioOut, CavityConfig, CavityEstimator, KiraAudio, source_acoustics,
 };
 use roxlap_scene::{GridTransform, Scene, VoxColor};
 

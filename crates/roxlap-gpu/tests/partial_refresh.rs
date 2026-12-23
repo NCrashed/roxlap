@@ -6,11 +6,11 @@
 
 #![allow(clippy::cast_possible_truncation)]
 
-use roxlap_formats::edit::{set_spans, Vspan};
-use roxlap_formats::vxl::Vxl;
 use roxlap_formats::VoxColor;
+use roxlap_formats::edit::{Vspan, set_spans};
+use roxlap_formats::vxl::Vxl;
 use roxlap_gpu::{
-    decompress_chunk, GpuRendererSettings, GpuSceneResident, GridUpload, HeadlessGpu, SceneUpload,
+    GpuRendererSettings, GpuSceneResident, GridUpload, HeadlessGpu, SceneUpload, decompress_chunk,
 };
 
 /// One textured floor voxel per column at z = 100 (scene_render.rs's

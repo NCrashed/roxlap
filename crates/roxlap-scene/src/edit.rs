@@ -22,12 +22,12 @@ use std::collections::BTreeMap;
 use glam::IVec3;
 use roxlap_formats::color::VoxColor;
 use roxlap_formats::edit::{
-    insslab, set_cube, set_rect, set_rect_with_colfunc, set_sphere, set_sphere_with_colfunc,
-    ScumCtx,
+    ScumCtx, insslab, set_cube, set_rect, set_rect_with_colfunc, set_sphere,
+    set_sphere_with_colfunc,
 };
 
-use crate::addr::{voxel_split, GridLocalPos};
-use crate::{Grid, CHUNK_SIZE_XY, CHUNK_SIZE_Z};
+use crate::addr::{GridLocalPos, voxel_split};
+use crate::{CHUNK_SIZE_XY, CHUNK_SIZE_Z, Grid};
 
 /// Re-export of [`roxlap_formats::edit::SpanOp`] so scene callers can
 /// name the add-vs-carve flag without depending on `roxlap-formats`
@@ -468,8 +468,8 @@ pub fn voxel_at(local: &GridLocalPos) -> IVec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chunks::tests::voxel_is_solid;
     use crate::GridTransform;
+    use crate::chunks::tests::voxel_is_solid;
 
     const TEST_COL: VoxColor = VoxColor(0x80_aa_bb_cc);
 

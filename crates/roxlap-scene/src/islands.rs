@@ -28,7 +28,7 @@ use roxlap_formats::color::VoxColor;
 use roxlap_formats::kv6::Kv6;
 use roxlap_formats::vxl::Vxl;
 
-use crate::{grid_local_to_world, BakeMode, Grid, GridTransform, CHUNK_SIZE_XY, CHUNK_SIZE_Z};
+use crate::{BakeMode, CHUNK_SIZE_XY, CHUNK_SIZE_Z, Grid, GridTransform, grid_local_to_world};
 
 /// Default flood budget in voxels: a component that grows past this is
 /// declared supported (early exit). Tuned for carve-sized overhangs;
@@ -466,11 +466,12 @@ impl<'a> Flood<'a> {
                 let anchored = is_final;
                 if runs.len() > start
                     && let Some(last) = runs.last_mut()
-                        && last.bot == top_g {
-                            last.bot = bot_g;
-                            last.anchored |= anchored;
-                            return;
-                        }
+                    && last.bot == top_g
+                {
+                    last.bot = bot_g;
+                    last.anchored |= anchored;
+                    return;
+                }
                 runs.push(Run {
                     top: top_g,
                     bot: bot_g,

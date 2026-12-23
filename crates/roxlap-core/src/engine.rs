@@ -2,8 +2,8 @@
 //! the API surface with a sky-fill stub; R4 wires in the real
 //! opticast + grouscan rasterizer behind the same call signatures.
 
-use crate::sky::Sky;
 use crate::Camera;
+use crate::sky::Sky;
 
 /// Voxlap's `vx5.kv6col` default — mid-grey, equal R/G/B so the
 /// sprite `update_reflects` nolighta optimisation kicks in.

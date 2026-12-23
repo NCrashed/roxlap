@@ -32,10 +32,10 @@
 )]
 
 use glam::IVec3;
-use roxlap_formats::edit::{set_spans_with_colfunc, SpanOp, Vspan};
+use roxlap_formats::edit::{SpanOp, Vspan, set_spans_with_colfunc};
 use roxlap_formats::vxl::Vxl;
 use roxlap_render::VoxColor;
-use roxlap_scene::{ChunkGenerator, Grid, GridTransform, CHUNK_SIZE_XY, CHUNK_SIZE_Z};
+use roxlap_scene::{CHUNK_SIZE_XY, CHUNK_SIZE_Z, ChunkGenerator, Grid, GridTransform};
 
 /// Per-column metadata the colfunc closure consults: each
 /// column's surface z and whether the top is stone (steep slope)
@@ -227,14 +227,14 @@ pub fn build_ground_extent_at_chz(grid: &mut Grid, chunks_x: i32, chunks_y: i32,
     };
 
     let z_max = (CHUNK_SIZE_Z as i32) - 1; // bedrock placeholder z
-                                           // S4B.6.k: don't cap the hill 2 short of bedrock — the previous
-                                           // attempt (`z_max - 2`) caused a regression at the usual
-                                           // downward-looking render path where drawcwall on the new
-                                           // bedrock slab rendered a spurious black region at world z=510
-                                           // in chz=1. The merged hill+bedrock slab structure is fine
-                                           // because drawflor / drawfwall's own bedrock-z byte check
-                                           // (`column[vptr+1] == 0xff >> mip`) treats the bedrock implicit
-                                           // at z=255 as air without needing a separate slab.
+    // S4B.6.k: don't cap the hill 2 short of bedrock — the previous
+    // attempt (`z_max - 2`) caused a regression at the usual
+    // downward-looking render path where drawcwall on the new
+    // bedrock slab rendered a spurious black region at world z=510
+    // in chz=1. The merged hill+bedrock slab structure is fine
+    // because drawflor / drawfwall's own bedrock-z byte check
+    // (`column[vptr+1] == 0xff >> mip`) treats the bedrock implicit
+    // at z=255 as air without needing a separate slab.
     let z_hill_max = z_max - 1;
 
     for chy in -half_chunks_y..(chunks_y - half_chunks_y) {

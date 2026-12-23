@@ -72,7 +72,7 @@ use crate::bytes::{Cursor, OutOfBounds};
 // `loadnul` slab shape then carving/inserting via the edit pipeline, so
 // callers never hand-roll the slab format.
 use crate::color::VoxColor;
-use crate::edit::{set_spans, set_spans_with_colfunc, SpanOp, Vspan};
+use crate::edit::{SpanOp, Vspan, set_spans, set_spans_with_colfunc};
 
 const MAGIC: u32 = 0x0907_2000;
 const HEADER_LEN: usize = 4 + 4 + 4 + 4 * 24;
@@ -846,11 +846,7 @@ pub fn slab_is_empty_column(slab: &[u8]) -> bool {
 #[inline]
 fn p2m(k: u32) -> u32 {
     debug_assert!(k <= 31, "p2m takes 0..=31 (got {k})");
-    if k == 0 {
-        0
-    } else {
-        (1u32 << k) - 1
-    }
+    if k == 0 { 0 } else { (1u32 << k) - 1 }
 }
 
 #[inline]
@@ -2079,8 +2075,8 @@ mod tests {
         // in word 1.
         let off = vxl.voxalloc(16);
         assert_eq!(off, 32 * 4); // dword 32 → byte 128
-                                 // Place a slab whose slng = 16 at off.
-                                 // [nextptr=0, z1=0, z1c=2, z0=0] + 3 colours = 16 bytes.
+        // Place a slab whose slng = 16 at off.
+        // [nextptr=0, z1=0, z1c=2, z0=0] + 3 colours = 16 bytes.
         vxl.data[off as usize..off as usize + 16]
             .copy_from_slice(&[0, 0, 2, 0, 0xa, 0, 0, 0, 0xb, 0, 0, 0, 0xc, 0, 0, 0]);
         // The dword range to clear is [32, 36) — but it's within
@@ -2315,7 +2311,7 @@ mod tests {
     /// on-disk format. Re-inserting below restores solidity.
     #[test]
     fn carve_to_bottom_leaves_air_below_survivor() {
-        use crate::edit::{expandrle, set_rect, MAXZDIM};
+        use crate::edit::{MAXZDIM, expandrle, set_rect};
         let mut vxl = Vxl::empty(4);
         let c = VoxColor(0x80aa_bb00);
         set_rect(&mut vxl, [2, 2, 10], [2, 2, 255], Some(c));
@@ -2427,7 +2423,7 @@ mod tests {
     /// slab was always the uncapped terminal).
     #[test]
     fn oversized_exposed_run_splits_slabs() {
-        use crate::edit::{expandrle, set_rect, MAXZDIM};
+        use crate::edit::{MAXZDIM, expandrle, set_rect};
         let mut vxl = Vxl::empty(4);
         vxl.reserve_edit_capacity(16 * 1200);
         let c = VoxColor(0x80_11_22_33);

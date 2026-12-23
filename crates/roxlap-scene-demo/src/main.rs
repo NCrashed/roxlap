@@ -955,11 +955,12 @@ impl Spinner {
             });
 
             if self.ring.len() > Self::MAX
-                && let Some(old) = self.ring.pop_front() {
-                    renderer.remove_sprite_instance(old.inst);
-                    renderer.remove_sprite_model(old.model);
-                    self.dead_models += 1;
-                }
+                && let Some(old) = self.ring.pop_front()
+            {
+                renderer.remove_sprite_instance(old.inst);
+                renderer.remove_sprite_model(old.model);
+                self.dead_models += 1;
+            }
             // Periodically reclaim the removed models' GPU buffer holes.
             if self.dead_models >= Self::COMPACT_EVERY {
                 renderer.compact_sprite_models();

@@ -54,8 +54,8 @@
 
 use roxlap_render::Rgb;
 use roxlap_render::VoxColor;
-use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender};
 use std::thread;
 use std::time::Instant;
 
@@ -63,14 +63,14 @@ use std::time::Instant;
 mod audio;
 
 use glam::{IVec3, Vec3};
-use roxlap_cavegen::{BlueCaveGenerator, CaveParams, MagCaveGenerator, MAXZDIM};
-use roxlap_core::update_lighting;
-use roxlap_core::world_query::{getcube, Cube};
+use roxlap_cavegen::{BlueCaveGenerator, CaveParams, MAXZDIM, MagCaveGenerator};
 use roxlap_core::Camera;
 use roxlap_core::Engine;
 use roxlap_core::LightSrc;
 use roxlap_core::OpticastSettings;
-use roxlap_formats::edit::{set_sphere_with_colfunc, Vspan};
+use roxlap_core::update_lighting;
+use roxlap_core::world_query::{Cube, getcube};
+use roxlap_formats::edit::{Vspan, set_sphere_with_colfunc};
 use roxlap_formats::kv6::Kv6;
 use roxlap_formats::vxl::Vxl;
 use roxlap_render::{
@@ -79,10 +79,10 @@ use roxlap_render::{
     SpriteModelId, Tint,
 };
 use roxlap_scene::cavegen::CaveChunkGenerator;
-use roxlap_scene::islands::{detect_islands, FracturePattern, Island, DEFAULT_ISLAND_BUDGET};
+use roxlap_scene::islands::{DEFAULT_ISLAND_BUDGET, FracturePattern, Island, detect_islands};
 use roxlap_scene::{
-    BakeLight, BakeMode, CharacterBody, CharacterDef, ChunkGenerator, Grid, GridId, GridTransform,
-    MoveMode, Scene, Solidity, SpanOp, WalkInput, CHUNK_SIZE_XY,
+    BakeLight, BakeMode, CHUNK_SIZE_XY, CharacterBody, CharacterDef, ChunkGenerator, Grid, GridId,
+    GridTransform, MoveMode, Scene, Solidity, SpanOp, WalkInput,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -1126,9 +1126,11 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(new_size) => {
                 if let Some(renderer) = self.renderer.as_mut()
-                    && new_size.width > 0 && new_size.height > 0 {
-                        renderer.resize(new_size.width, new_size.height);
-                    }
+                    && new_size.width > 0
+                    && new_size.height > 0
+                {
+                    renderer.resize(new_size.width, new_size.height);
+                }
             }
             WindowEvent::RedrawRequested => {
                 self.redraw();

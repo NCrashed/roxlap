@@ -12,7 +12,7 @@
 //! `0x80RRGGBB`; a pure-black pixel is nudged to `0x010101` because `rgb == 0`
 //! is the engine's air/empty sentinel.
 
-use crate::voxel_clip::{occ_words_per_col, LoopMode, VoxelClip, VoxelFrame};
+use crate::voxel_clip::{LoopMode, VoxelClip, VoxelFrame, occ_words_per_col};
 
 /// Where the clip's pivot sits in the slab (the point that maps to the
 /// instance's world position). `z = 0` is the bottom of the image.

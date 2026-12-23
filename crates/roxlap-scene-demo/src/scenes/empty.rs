@@ -4,7 +4,7 @@
 
 use roxlap_scene::Scene;
 
-use crate::scene_api::{frame_params, opticast_settings, CameraPose, DemoScene, SceneCtx};
+use crate::scene_api::{CameraPose, DemoScene, SceneCtx, frame_params, opticast_settings};
 
 /// An empty scene — no grids, no sprites; the renderer fills the sky.
 pub struct EmptyScene {

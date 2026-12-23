@@ -26,8 +26,8 @@
 
 use glam::{DVec2, DVec3};
 
-use crate::collide::{box_overlaps_solid, Solidity};
 use crate::Scene;
+use crate::collide::{Solidity, box_overlaps_solid};
 
 /// Collision skin: contact rests this far off the blocking plane so
 /// the next probe of the resting pose stays clear.
@@ -345,11 +345,7 @@ impl CharacterBody {
             return (depth / self.def.height).clamp(0.0, 1.0);
         }
         let head = self.pos - DVec3::new(0.0, 0.0, self.def.height);
-        if scene.in_water(head) {
-            1.0
-        } else {
-            0.0
-        }
+        if scene.in_water(head) { 1.0 } else { 0.0 }
     }
 
     /// WT.1 — `true` while the EYE (the camera anchor,

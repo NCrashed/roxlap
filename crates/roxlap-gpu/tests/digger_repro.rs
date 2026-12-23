@@ -21,8 +21,8 @@ use std::sync::Mutex;
 use roxlap_formats::edit::set_rect as vxl_set_rect;
 use roxlap_formats::vxl::Vxl;
 use roxlap_gpu::{
-    decompress_chunk, Camera, GpuInitError, GpuRendererSettings, GpuSceneResident, GridUpload,
-    GridWorldTransform, HeadlessGpu, HeadlessSceneRenderer, SceneUpload,
+    Camera, GpuInitError, GpuRendererSettings, GpuSceneResident, GridUpload, GridWorldTransform,
+    HeadlessGpu, HeadlessSceneRenderer, SceneUpload, decompress_chunk,
 };
 
 static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());

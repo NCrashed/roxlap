@@ -67,18 +67,18 @@ use glam::{DQuat, DVec3, IVec3, UVec3};
 use roxlap_formats::vxl::Vxl;
 use serde::{Deserialize, Serialize};
 
-pub use addr::{grid_local_to_world, voxel_global, voxel_split, world_to_grid_local, GridLocalPos};
-pub use billboard::{canonical_viewpoints, BillboardCache, BillboardSnapshot};
+pub use addr::{GridLocalPos, grid_local_to_world, voxel_global, voxel_split, world_to_grid_local};
+pub use billboard::{BillboardCache, BillboardSnapshot, canonical_viewpoints};
 pub use character::{CharacterBody, CharacterDef, MoveMode, WalkInput};
 pub use chunks::{BakeLight, BakeMode};
-pub use collide::{box_overlaps_solid, grid_box_overlaps_solid, point_overlaps_solid, Solidity};
+pub use collide::{Solidity, box_overlaps_solid, grid_box_overlaps_solid, point_overlaps_solid};
 pub use edit::{ColumnSpan, SpanOp};
 pub use fow::{
     CellState, DeckBand, FogOfWar, FowObserver, FowRender, FowTwin, GpuFowMask, LightGate,
     VisionConfig,
 };
-pub use islands::{detect_islands, FracturePattern, Island, DEFAULT_ISLAND_BUDGET};
-pub use lod::{select_lod, Lod, LodThresholds};
+pub use islands::{DEFAULT_ISLAND_BUDGET, FracturePattern, Island, detect_islands};
+pub use lod::{Lod, LodThresholds, select_lod};
 pub use roxlap_core::AoParams;
 pub use roxlap_formats::color::{OverlayColor, Rgb, VoxColor};
 pub use streaming::{ChunkGenerator, ChunkStore, StreamRadius};
@@ -747,9 +747,11 @@ impl Grid {
         // PF.13 (H9) — quiet frame at the same requested mip ⇒ nothing
         // in the cache can be stale: skip the whole O(chunks) sweep.
         if let Some((counter, req, eff)) = self.last_bricks
-            && counter == self.mutations && req == requested_mip {
-                return eff;
-            }
+            && counter == self.mutations
+            && req == requested_mip
+        {
+            return eff;
+        }
         let mutations = self.mutations;
         let Self {
             chunks,
@@ -1612,9 +1614,10 @@ fn evict_grid_chunks_with_cam(grid: &mut Grid, cam_local: DVec3) {
         if let Some(store) = grid.store.as_ref() {
             let version = grid.chunk_version(*idx);
             if version != 0
-                && let Some(vxl) = grid.chunks.get(idx) {
-                    store.store(*idx, vxl, version);
-                }
+                && let Some(vxl) = grid.chunks.get(idx)
+            {
+                store.store(*idx, vxl, version);
+            }
         }
         grid.chunks.remove(idx);
         grid.note_chunk_set_changed();

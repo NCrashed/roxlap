@@ -25,7 +25,7 @@ fn cpu_gpu_hit_verdicts_agree_at_carve_sites() {
     const TER: VoxColor = VoxColor(0x80_aa_bb_00);
     let vsid = 16u32;
     let mut vxl = Vxl::empty(vsid); // placeholder columns: z=255, RGB-0
-                                    // Terrain slab with implicit (record-less) interior.
+    // Terrain slab with implicit (record-less) interior.
     set_rect(&mut vxl, [2, 2, 100], [13, 13, 140], Some(TER));
     // Mid-column pocket (exposes an untextured top → CT.6 inherit).
     set_rect(&mut vxl, [4, 4, 110], [6, 6, 120], None);
@@ -64,13 +64,14 @@ fn cpu_gpu_hit_verdicts_agree_at_carve_sites() {
                 // (non-zero-RGB) record, the CPU must hit with the
                 // same colour.
                 if let Some(c) = up.voxel_at(x, y, z)
-                    && c & 0x00ff_ffff != 0 {
-                        assert_eq!(
-                            cpu_hit.map(|v| v.0),
-                            Some(c),
-                            "textured colour diverges at ({x},{y},{z})"
-                        );
-                    }
+                    && c & 0x00ff_ffff != 0
+                {
+                    assert_eq!(
+                        cpu_hit.map(|v| v.0),
+                        Some(c),
+                        "textured colour diverges at ({x},{y},{z})"
+                    );
+                }
             }
         }
     }

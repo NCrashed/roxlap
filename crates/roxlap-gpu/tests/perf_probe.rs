@@ -11,8 +11,8 @@
 
 use roxlap_formats::vxl::Vxl;
 use roxlap_gpu::{
-    decompress_chunk, Camera, GpuRendererSettings, GpuSceneResident, GridUpload, HeadlessGpu,
-    HeadlessSceneRenderer, SceneUpload,
+    Camera, GpuRendererSettings, GpuSceneResident, GridUpload, HeadlessGpu, HeadlessSceneRenderer,
+    SceneUpload, decompress_chunk,
 };
 
 /// One textured floor voxel per column at z = 100 (same as scene_render.rs).

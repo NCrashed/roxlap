@@ -6,13 +6,13 @@
 
 #![allow(clippy::cast_possible_truncation)]
 
+use roxlap_formats::VoxColor;
 use roxlap_formats::kv6::Kv6;
 use roxlap_formats::sprite::Sprite;
-use roxlap_formats::VoxColor;
 use roxlap_gpu::sprite_model::ViewFrustum;
 use roxlap_gpu::{
-    build_sprite_model, GpuRendererSettings, HeadlessGpu, SpriteInstance, SpriteInstanceTransform,
-    SpriteModelRegistry, SpriteRegistryResident,
+    GpuRendererSettings, HeadlessGpu, SpriteInstance, SpriteInstanceTransform, SpriteModelRegistry,
+    SpriteRegistryResident, build_sprite_model,
 };
 
 fn read_u32(gpu: &HeadlessGpu, buf: &wgpu::Buffer, words: u64) -> Vec<u32> {
