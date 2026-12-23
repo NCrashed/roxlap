@@ -870,8 +870,7 @@ impl ParticleSystem {
         let to_world = |v: glam::IVec3| -> [f32; 3] {
             let local = (v.as_dvec3() + glam::DVec3::splat(0.5)) * transform.voxel_world_size;
             let w = transform.origin + transform.rotation * local;
-            #[allow(clippy::cast_possible_truncation)]
-            [w.x as f32, w.y as f32, w.z as f32]
+            w.as_vec3().to_array()
         };
         let stride = samples.len().div_ceil(self.carve_debris_cap).max(1);
         let sites: Vec<([f32; 3], Rgb)> = samples
@@ -1124,8 +1123,8 @@ fn cone_dir(rng: &mut Pcg32, axis: [f32; 3], half_angle_deg: f32) -> [f32; 3] {
 ///
 /// [`Scene::resolve_voxel`]: roxlap_scene::Scene::resolve_voxel
 fn scene_solid_ahead(scene: &roxlap_scene::Scene, pos: [f32; 3], vel: [f32; 3]) -> bool {
-    let world = glam::DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
-    let dir = glam::DVec3::new(f64::from(vel[0]), f64::from(vel[1]), f64::from(vel[2]));
+    let world = glam::DVec3::from_array(pos.map(f64::from));
+    let dir = glam::DVec3::from_array(vel.map(f64::from));
     scene.resolve_voxel(world, dir).is_some()
 }
 

@@ -198,7 +198,7 @@ pub fn plant_crystals(grid: &mut crate::Grid, seed: u64, params: &CrystalParams)
                 // surface so the pool spreads over the wall around it.
                 let lp = air + dir * (k - 3).max(0);
                 grid.bake_lights.push(crate::BakeLight {
-                    pos: glam::Vec3::new(lp.x as f32, lp.y as f32, lp.z as f32),
+                    pos: lp.as_vec3(),
                     radius: params.light_radius,
                     strength: params.light_strength,
                 });
@@ -230,7 +230,7 @@ pub fn plant_crystals(grid: &mut crate::Grid, seed: u64, params: &CrystalParams)
         // Spread the crystals out: reject candidates inside another
         // light's pool core.
         let too_close = grid.bake_lights.iter().any(|l| {
-            let d = glam::Vec3::new(cand.x as f32, cand.y as f32, cand.z as f32) - l.pos;
+            let d = cand.as_vec3() - l.pos;
             d.length_squared() < 24.0 * 24.0
         });
         if too_close {

@@ -91,12 +91,7 @@ pub fn voxel_split(voxel: IVec3) -> (IVec3, UVec3) {
     let in_chunk_i = voxel.rem_euclid(cs);
     // rem_euclid postcondition: each component in [0, divisor).
     // Cast is safe.
-    #[allow(clippy::cast_sign_loss)]
-    let in_chunk = UVec3::new(
-        in_chunk_i.x as u32,
-        in_chunk_i.y as u32,
-        in_chunk_i.z as u32,
-    );
+    let in_chunk = in_chunk_i.as_uvec3();
     (chunk, in_chunk)
 }
 
@@ -113,14 +108,9 @@ pub fn voxel_global(chunk: IVec3, voxel_in_chunk: UVec3) -> IVec3 {
     debug_assert!(voxel_in_chunk.y < CHUNK_SIZE_XY, "voxel.y out of range");
     debug_assert!(voxel_in_chunk.z < CHUNK_SIZE_Z, "voxel.z out of range");
     let cs = chunk_size_ivec3();
-    // `as i32` is safe: voxel_in_chunk components are < CHUNK_SIZE_*,
+    // The cast is safe: voxel_in_chunk components are < CHUNK_SIZE_*,
     // which fit comfortably in i32.
-    #[allow(clippy::cast_possible_wrap)]
-    let in_chunk_i = IVec3::new(
-        voxel_in_chunk.x as i32,
-        voxel_in_chunk.y as i32,
-        voxel_in_chunk.z as i32,
-    );
+    let in_chunk_i = voxel_in_chunk.as_ivec3();
     chunk * cs + in_chunk_i
 }
 
@@ -161,8 +151,7 @@ pub fn world_to_grid_local(world_pos: DVec3, transform: &GridTransform) -> GridL
         clippy::cast_precision_loss,
         clippy::cast_sign_loss
     )]
-    let voxel = IVec3::new(voxel_d.x as i32, voxel_d.y as i32, voxel_d.z as i32);
-    #[allow(clippy::cast_possible_truncation)]
+    let voxel = voxel_d.as_ivec3();
     let fract = (local_d - voxel_d).as_vec3();
     let (chunk, in_chunk) = voxel_split(voxel);
     GridLocalPos {

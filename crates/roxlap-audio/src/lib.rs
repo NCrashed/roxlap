@@ -366,8 +366,7 @@ fn grid_thickness(
     // last surface colour crossed in THIS grid (1.0 before the first).
     let mut last_weight = 1.0f64;
 
-    #[allow(clippy::cast_possible_truncation)]
-    let mut cell = IVec3::new(a.x.floor() as i32, a.y.floor() as i32, a.z.floor() as i32);
+    let mut cell = a.floor().as_ivec3();
 
     // Per-axis DDA state: t at the next cell boundary and t per cell.
     let mut t_max = [f64::INFINITY; 3];
