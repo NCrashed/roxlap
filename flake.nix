@@ -72,9 +72,9 @@
           # QE — the workspace's declared MSRV (keep in lockstep with
           # `rust-version` in Cargo.toml AND the CI `msrv` job). The
           # nightly above must stay the shell's primary toolchain, so
-          # 1.77 is exposed as a wrapper command instead of on PATH:
+          # 1.95 is exposed as a wrapper command instead of on PATH:
           # `msrv-check` = what CI's msrv job runs.
-          msrvToolchain = pkgs.rust-bin.stable."1.92.0".minimal;
+          msrvToolchain = pkgs.rust-bin.stable."1.95.0".minimal;
           msrvCheck = pkgs.writeShellScriptBin "msrv-check" ''
             export PATH="${msrvToolchain}/bin:$PATH"
             echo "msrv-check: $(rustc --version)"
@@ -121,7 +121,7 @@
               # Needs the nightly toolchain the shell already ships.
               cargo-fuzz
               # QE — `msrv-check`: the CI msrv job locally (cargo check
-              # --workspace --all-targets on the pinned 1.77).
+              # --workspace --all-targets on the pinned 1.95).
               msrvCheck
             ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux linuxRuntimeLibs;
 
