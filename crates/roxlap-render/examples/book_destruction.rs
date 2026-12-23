@@ -17,7 +17,7 @@
 
 use glam::IVec3;
 use roxlap_render::DebrisSystem;
-use roxlap_scene::islands::{detect_islands, FracturePattern, DEFAULT_ISLAND_BUDGET};
+use roxlap_scene::islands::{DEFAULT_ISLAND_BUDGET, FracturePattern, detect_islands};
 use roxlap_scene::{BakeMode, GridTransform, Scene, VoxColor};
 
 const STONE: VoxColor = VoxColor(0x80_8a_7a_5a);

@@ -33,7 +33,7 @@
 //! meta_idx = rel.x + rel.y * chunks_dims.x + rel.z * chunks_dims.x * chunks_dims.y
 //! ```
 
-use crate::decompress::{ChunkUpload, CHUNK_Z, OCC_WORDS_PER_COLUMN};
+use crate::decompress::{CHUNK_Z, ChunkUpload, OCC_WORDS_PER_COLUMN};
 
 /// CPU-side aggregation of a grid's chunks ready to upload. Host
 /// (e.g. `roxlap-scene-demo`) builds this by iterating its

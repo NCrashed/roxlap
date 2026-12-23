@@ -30,8 +30,8 @@ use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
     RawWindowHandle, WindowHandle,
 };
-use roxlap_core::opticast::OpticastSettings;
 use roxlap_core::Camera;
+use roxlap_core::opticast::OpticastSettings;
 use roxlap_render::{BackendPreference, FrameParams, RenderOptions, SceneRenderer};
 use roxlap_scene::{GridTransform, Scene};
 

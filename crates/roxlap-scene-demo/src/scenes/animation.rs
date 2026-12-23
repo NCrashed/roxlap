@@ -9,7 +9,7 @@
 use roxlap_render::{CharacterId, KfaSprite};
 use roxlap_scene::Scene;
 
-use crate::scene_api::{frame_params, opticast_settings, CameraPose, DemoScene, SceneCtx};
+use crate::scene_api::{CameraPose, DemoScene, SceneCtx, frame_params, opticast_settings};
 use crate::{build_kfa, flame_character};
 
 pub struct AnimationScene {

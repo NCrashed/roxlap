@@ -18,7 +18,7 @@ readme.workspace = true
 # blocks on the async device-request inside `App::resumed`; bytemuck
 # casts the hand-built voxel chunk and uniforms to `&[u8]` for
 # `Queue::write_buffer`.
-wgpu = "29"
+wgpu = "30"
 bytemuck = { version = "1", features = ["derive"] }
 glam = { workspace = true }
 # FW.3 — one-time warn when a fog mask exceeds the shader's deck cap.
@@ -32,14 +32,14 @@ raw-window-handle = "0.6"
 # Optional `hud` feature: egui-wgpu paints an egui UI over the marcher's
 # frame (LoadOp::Load on the pending surface view). egui supplies the
 # tessellation + texture-delta types the host hands in.
-egui-wgpu = { version = "0.34", optional = true }
-egui = { version = "0.34", optional = true }
+egui-wgpu = { version = "0.38", optional = true }
+egui = { version = "0.38", features = ["default_fonts"], optional = true }
 
 # `pollster::block_on` powers the native `new_blocking` / headless
 # helpers; on wasm the host awaits the async `new_from_canvas` through
 # the browser event loop instead, so pollster isn't pulled in.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-pollster = "0.3"
+pollster = "1"
 
 # wasm/WebGPU surface entry: `new_from_canvas` takes an
 # `HtmlCanvasElement` and binds the wgpu surface via
@@ -58,7 +58,7 @@ winit = "0.30"
 # Static WGSL validation in unit tests (no GPU device needed) — same
 # front-end + validator wgpu runs at pipeline creation. Pinned to the
 # version wgpu 22 vendors so the dialect matches.
-naga = { version = "29", features = ["wgsl-in"] }
+naga = { version = "30", features = ["wgsl-in"] }
 
 [lints]
 workspace = true

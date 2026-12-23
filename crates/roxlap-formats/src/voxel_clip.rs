@@ -41,7 +41,7 @@
 //! raw. **v1** (no `flags` byte, every payload raw) still parses.
 
 use crate::bytes::{Cursor, OutOfBounds};
-use crate::kv6::{compute_vis_dir, Kv6, Voxel};
+use crate::kv6::{Kv6, Voxel, compute_vis_dir};
 
 const MAGIC: [u8; 4] = *b"RVCL";
 /// Current on-disk version. v2 adds a per-chunk `flags` byte (deflate).
@@ -507,11 +507,7 @@ pub fn frame_at_prefix(prefix: &[u64], loop_mode: LoopMode, elapsed_ms: u32) -> 
         LoopMode::Once => elapsed.min(total - 1),
         LoopMode::PingPong => {
             let p = elapsed % (2 * total);
-            if p < total {
-                p
-            } else {
-                2 * total - 1 - p
-            }
+            if p < total { p } else { 2 * total - 1 - p }
         }
     };
     // First frame whose (inclusive) end time exceeds `t` — the same
@@ -2411,8 +2407,8 @@ mod tests {
             palette: None,
         };
         let f = VoxelFrame::from_kv6(&bad); // must not panic
-                                            // The result is still a consistent frame (only the one real voxel,
-                                            // mapped into column 0).
+        // The result is still a consistent frame (only the one real voxel,
+        // mapped into column 0).
         f.validate([2, 2, 4]).expect("frame is well-formed");
         assert_eq!(f.colors, vec![0x80FF_FFFF]);
     }

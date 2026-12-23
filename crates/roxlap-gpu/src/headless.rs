@@ -39,6 +39,7 @@ impl HeadlessGpu {
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference,
                 compatible_surface: None,
+                apply_limit_buckets: false,
                 force_fallback_adapter: false,
             })
             .await

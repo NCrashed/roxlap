@@ -19,8 +19,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use glam::{DVec3, IVec3};
-use roxlap_core::opticast::OpticastSettings;
 use roxlap_core::Camera;
+use roxlap_core::opticast::OpticastSettings;
 use roxlap_render::{
     BackendPreference, FrameParams, Line3, OverlayColor, RenderOptions, Rgb, SceneRenderer,
     VoxColor,

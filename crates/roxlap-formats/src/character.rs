@@ -525,12 +525,12 @@ impl Character {
             .collect();
         let hinges = self.bones.iter().map(|b| b.hinge).collect();
         let mut k = KfaSprite::new(limbs, hinges, self.root);
-        if let Some(ci) = clip {
-            if let ClipData::Skeletal { frmval, seq } = &self.clips[ci].data {
-                // Clip frames are already per-bone TRS — hand them straight to
-                // the poser.
-                k.set_animation(frmval.clone(), seq.clone());
-            }
+        if let Some(ci) = clip
+            && let ClipData::Skeletal { frmval, seq } = &self.clips[ci].data
+        {
+            // Clip frames are already per-bone TRS — hand them straight to
+            // the poser.
+            k.set_animation(frmval.clone(), seq.clone());
         }
         k
     }

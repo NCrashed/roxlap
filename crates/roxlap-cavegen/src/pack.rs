@@ -15,7 +15,7 @@
 //!
 //! [`set_spans_with_colfunc`]: roxlap_formats::edit::set_spans_with_colfunc
 
-use roxlap_formats::edit::{set_spans_with_colfunc, SpanOp, Vspan};
+use roxlap_formats::edit::{SpanOp, Vspan, set_spans_with_colfunc};
 use roxlap_formats::vxl::Vxl;
 
 /// Voxlap's `MAXZDIM` (``) — world height, one byte
@@ -263,7 +263,7 @@ mod tests {
         // worley_classify_grid → pack_dense_grid_to_vxl yields a Vxl
         // whose every column is parseable. Tests the integration
         // between cave shape generation and slab packing.
-        use crate::{worley_classify_grid, CaveParams};
+        use crate::{CaveParams, worley_classify_grid};
         let params = CaveParams {
             seed: 42,
             seed_count: 16,

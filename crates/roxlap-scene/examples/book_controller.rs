@@ -77,7 +77,7 @@ fn main() {
         ..CharacterDef::default()
     });
     body.teleport(DVec3::new(50.0, 50.0, 95.0)); // FEET position
-                                                 // ANCHOR_END: setup
+    // ANCHOR_END: setup
 
     // ANCHOR: frame
     // Per frame: build a wish direction from input (unit-length or
@@ -93,7 +93,7 @@ fn main() {
         body.walk(&scene, dt, input);
     }
     let eye = body.eye_pos(); // = Camera::from_yaw_pitch(eye.into(), yaw, pitch)
-                              // ANCHOR_END: frame
+    // ANCHOR_END: frame
 
     // The trajectory the walk above promises, pinned:
     assert!(body.on_ground(), "settled after the hop");

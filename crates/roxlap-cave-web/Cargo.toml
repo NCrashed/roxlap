@@ -43,7 +43,7 @@ roxlap-audio = { path = "../roxlap-audio", version = "0.33", features = [
 # wasm-bindgen / web-sys versions pinned to the same major+minor as
 # the `wasm-bindgen-cli` shipped by nixpkgs — a schema mismatch between
 # the macro-generated glue and the CLI fails the build.
-wasm-bindgen = "=0.2.117"
+wasm-bindgen = "=0.2.130"
 console_error_panic_hook = "0.1"
 # R10.X.2: Web-Worker-backed rayon thread pool. `init_thread_pool`
 # is re-exported from lib.rs so JS awaits the worker spin-up

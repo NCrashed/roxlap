@@ -32,7 +32,7 @@ raw-window-handle = "0.6"
 # Optional `hud` feature: egui overlay support. CPU backend needs only
 # egui's tessellation types (software-rasterised here); the GPU backend
 # delegates to egui-wgpu inside roxlap-gpu (enabled via roxlap-gpu/hud).
-egui = { version = "0.34", optional = true }
+egui = { version = "0.38", features = ["default_fonts"], optional = true }
 
 # CPU-backend presentation on native: a windowed software framebuffer
 # (softbuffer). The GPU backend presents via roxlap-gpu's own wgpu
@@ -46,7 +46,7 @@ softbuffer = "0.4"
 # WebGL2 blit (`cpu_blit.rs`). `wasm-bindgen` is pinned to the same
 # exact version the web crates use so the workspace lock unifies.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wasm-bindgen = "=0.2.117"
+wasm-bindgen = "=0.2.130"
 # Unsafe-free `u32`-framebuffer / `f32`-quad → byte reinterpretation
 # for the WebGL2 uploads (the facade is `#![forbid(unsafe_code)]`).
 bytemuck = "1"

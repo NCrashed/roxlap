@@ -51,8 +51,8 @@ mod readback;
 mod shader_src;
 
 pub use camera::Camera;
-pub use decompress::{decompress_chunk, ChunkUpload, BEDROCK_RGB, CHUNK_Z};
-pub use grid::{bounding_box_of, GridUpload};
+pub use decompress::{BEDROCK_RGB, CHUNK_Z, ChunkUpload, decompress_chunk};
+pub use grid::{GridUpload, bounding_box_of};
 #[cfg(not(target_arch = "wasm32"))]
 pub use headless::HeadlessGpu;
 pub use resident::GpuChunkResident;
@@ -60,13 +60,13 @@ pub use scene::{
     GpuSceneResident, GridRuntimeTransform, GridStaticMeta, RefreshOutcome, SceneUpload,
 };
 pub use sprite_model::{
-    build_sprite_model, build_sprite_model_with_materials, sprite_model_from_clip_frame,
-    sprite_model_from_clip_frame_with_materials, sprite_model_from_voxel_frame,
-    sprite_model_from_voxel_frame_with_materials, SpriteInstance, SpriteInstanceTransform,
-    SpriteModel, SpriteModelRegistry, SpriteRegistryResident,
+    SpriteInstance, SpriteInstanceTransform, SpriteModel, SpriteModelRegistry,
+    SpriteRegistryResident, build_sprite_model, build_sprite_model_with_materials,
+    sprite_model_from_clip_frame, sprite_model_from_clip_frame_with_materials,
+    sprite_model_from_voxel_frame, sprite_model_from_voxel_frame_with_materials,
 };
 
-pub use lights::{GpuLight, SceneLights, MAX_POINT_LIGHTS, MAX_SHADOW_CASTERS};
+pub use lights::{GpuLight, MAX_POINT_LIGHTS, MAX_SHADOW_CASTERS, SceneLights};
 pub use overlay::{GpuImageQuad, GpuLine, GpuLineCamera};
 pub use readback::pinhole_pixel_ray;
 
@@ -76,8 +76,8 @@ use bytemuck::{Pod, Zeroable};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use roxlap_formats::color::Rgb;
 
-use lights::{inject_grid_sun_dirs, pack_scene_lights, upload_grid_point_lights, GpuPointLight};
-use overlay::{ImageResident, ImageResources, LineResources, LINE_NEAR_Z};
+use lights::{GpuPointLight, inject_grid_sun_dirs, pack_scene_lights, upload_grid_point_lights};
+use overlay::{ImageResident, ImageResources, LINE_NEAR_Z, LineResources};
 use shader_src::{scene_shader_source, sprite_shader_source};
 
 /// Caller-controllable knobs for [`GpuRenderer::new`]. Defaults
@@ -1285,6 +1285,7 @@ impl GpuRenderer {
                 power_preference,
                 compatible_surface,
                 force_fallback_adapter: false,
+                apply_limit_buckets: false,
             })
             .await
             .map_err(|_| GpuInitError::NoAdapter)
@@ -1371,6 +1372,7 @@ impl GpuRenderer {
         );
         let (init_w, init_h) = size;
         let surface_config = wgpu::SurfaceConfiguration {
+            color_space: wgpu::SurfaceColorSpace::Auto,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: surface_format,
             width: init_w.max(1),
@@ -1799,7 +1801,7 @@ impl GpuRenderer {
             });
         }
         self.queue.submit(std::iter::once(encoder.finish()));
-        surf_tex.present();
+        self.queue.present(surf_tex);
         self.frame_count = self.frame_count.wrapping_add(1);
     }
 
@@ -2440,7 +2442,7 @@ impl GpuRenderer {
     /// if nothing is pending (e.g. the surface was lost mid-render).
     pub fn present(&mut self) {
         if let Some((surf_tex, _view)) = self.pending_frame.take() {
-            surf_tex.present();
+            self.queue.present(surf_tex);
         }
     }
 
@@ -3629,7 +3631,6 @@ impl HeadlessSceneRenderer {
     /// every grid (cross-grid shadows). Empty `grid_world` ⇒ identity.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub fn render_with_transforms(
         &self,
         device: &wgpu::Device,
@@ -3936,12 +3937,14 @@ impl HeadlessSceneRenderer {
         device.poll(wgpu::PollType::wait_indefinitely()).ok();
         rx.recv().expect("map_async channel").expect("map_async");
 
-        let data = slice.get_mapped_range();
+        let data = slice.get_mapped_range().expect("buffer is mapped");
         // Tight `width*height` packed pixels — the shader's
         // `pack4x8unorm(vec4(r,g,b,a))` already yields `0xAABBGGRR`
         // little-endian, so a straight u32 read reconstructs each pixel.
         let out: Vec<u32> = data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|px| u32::from_le_bytes([px[0], px[1], px[2], px[3]]))
             .collect();
         drop(data);
@@ -3956,9 +3959,11 @@ impl HeadlessSceneRenderer {
             });
             device.poll(wgpu::PollType::wait_indefinitely()).ok();
             drx.recv().expect("depth channel").expect("depth map");
-            let dd = ds.get_mapped_range();
+            let dd = ds.get_mapped_range().expect("buffer is mapped");
             let v: Vec<f32> = dd
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|b| f32::from_bits(u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
                 .collect();
             drop(dd);

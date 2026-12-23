@@ -109,10 +109,11 @@ impl std::error::Error for PngImportError {}
 /// palette / sub-8-bit grayscale / `tRNS` so we only have to widen the four
 /// 8-bit colour types to RGBA. 16-bit inputs are rejected (rare for sprites).
 fn decode_rgba(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
-    let mut dec = png::Decoder::new(bytes);
+    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
     dec.set_transformations(png::Transformations::EXPAND);
     let mut reader = dec.read_info().map_err(|e| e.to_string())?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let size = reader.output_buffer_size().ok_or("image too large")?;
+    let mut buf = vec![0u8; size];
     let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
     if info.bit_depth != png::BitDepth::Eight {
         return Err(format!(
@@ -129,19 +130,25 @@ fn widen_to_rgba(src: &[u8], ct: png::ColorType) -> Result<Vec<u8>, String> {
     let rgba = match ct {
         png::ColorType::Rgba => src.to_vec(),
         png::ColorType::Rgb => src
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .flat_map(|c| [c[0], c[1], c[2], 255])
             .collect(),
         png::ColorType::GrayscaleAlpha => src
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .flat_map(|c| [c[0], c[0], c[0], c[1]])
             .collect(),
         png::ColorType::Grayscale => src
-            .chunks_exact(1)
+            .as_chunks::<1>()
+            .0
+            .iter()
             .flat_map(|c| [c[0], c[0], c[0], 255])
             .collect(),
         png::ColorType::Indexed => {
-            return Err("indexed PNG not expanded — re-export as RGBA".into())
+            return Err("indexed PNG not expanded — re-export as RGBA".into());
         }
     };
     Ok(rgba)
@@ -174,10 +181,10 @@ pub fn voxel_clip_from_png_frames(
         match size {
             None => {
                 let dims = [w, thickness, h];
-                if let Some(max) = opts.max_dims {
-                    if dims[0] > max[0] || dims[1] > max[1] || dims[2] > max[2] {
-                        return Err(PngImportError::TooLarge { dims, max });
-                    }
+                if let Some(max) = opts.max_dims
+                    && (dims[0] > max[0] || dims[1] > max[1] || dims[2] > max[2])
+                {
+                    return Err(PngImportError::TooLarge { dims, max });
                 }
                 size = Some((w, h));
             }
@@ -222,7 +229,7 @@ pub fn voxel_clip_from_apng(
     opts: &PngImportOpts,
 ) -> Result<VoxelClip, PngImportError> {
     let thickness = opts.thickness.max(1);
-    let mut dec = png::Decoder::new(bytes);
+    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
     dec.set_transformations(png::Transformations::EXPAND);
     let mut reader = dec
         .read_info()
@@ -233,10 +240,10 @@ pub fn voxel_clip_from_apng(
         return Err(PngImportError::Empty);
     }
     let dims = [cw as u32, thickness, ch as u32];
-    if let Some(max) = opts.max_dims {
-        if dims[0] > max[0] || dims[1] > max[1] || dims[2] > max[2] {
-            return Err(PngImportError::TooLarge { dims, max });
-        }
+    if let Some(max) = opts.max_dims
+        && (dims[0] > max[0] || dims[1] > max[1] || dims[2] > max[2])
+    {
+        return Err(PngImportError::TooLarge { dims, max });
     }
     let num_frames = reader
         .info()
@@ -249,7 +256,10 @@ pub fn voxel_clip_from_apng(
     let mut durations = Vec::with_capacity(num_frames);
 
     for _ in 0..num_frames {
-        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let size = reader
+            .output_buffer_size()
+            .ok_or_else(|| PngImportError::Decode("image too large".into()))?;
+        let mut buf = vec![0u8; size];
         let info = reader
             .next_frame(&mut buf)
             .map_err(|e| PngImportError::Decode(e.to_string()))?;

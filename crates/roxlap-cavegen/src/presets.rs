@@ -10,8 +10,8 @@
 
 use crate::pack::pack_dense_grid_to_vxl;
 use crate::perlin::PerlinNoise3D;
-use crate::worley::{anisotropic_dist_sq, place_seeds, worley_classify_grid, Seed};
-use crate::{CaveParams, Generator, Vxl, MAXZDIM};
+use crate::worley::{Seed, anisotropic_dist_sq, place_seeds, worley_classify_grid};
+use crate::{CaveParams, Generator, MAXZDIM, Vxl};
 
 /// Frequency of the colour-Perlin sampler in voxel units. Lower
 /// values give larger colour patches.

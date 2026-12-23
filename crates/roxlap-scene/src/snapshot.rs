@@ -693,8 +693,8 @@ impl Scene {
 #[allow(clippy::cast_possible_wrap, clippy::type_complexity)]
 mod tests {
     use super::*;
-    use crate::chunks::tests::voxel_is_solid;
     use crate::CHUNK_SIZE_XY;
+    use crate::chunks::tests::voxel_is_solid;
     use glam::DVec3;
     use roxlap_formats::color::VoxColor;
 

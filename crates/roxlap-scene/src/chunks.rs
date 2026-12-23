@@ -9,10 +9,10 @@
 //! [`Grid::chunks`]: crate::Grid::chunks
 
 use glam::IVec3;
-use roxlap_formats::edit::{set_spans, Vspan};
+use roxlap_formats::edit::{Vspan, set_spans};
 use roxlap_formats::vxl::Vxl;
 
-use crate::{Grid, CHUNK_SIZE_XY, CHUNK_SIZE_Z};
+use crate::{CHUNK_SIZE_XY, CHUNK_SIZE_Z, Grid};
 
 /// Bytes of edit-pool headroom reserved per chunk on creation.
 /// 256 bytes/column × 128² columns ≈ 4 MiB; a generous budget for
@@ -763,7 +763,7 @@ pub struct ChunkXyBacking<'a> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::{GridTransform, CHUNK_SIZE_Z};
+    use crate::{CHUNK_SIZE_Z, GridTransform};
     use roxlap_formats::color::VoxColor;
 
     /// Decode `column`'s slab bytes and return `true` iff `z` is
@@ -953,11 +953,11 @@ pub(crate) mod tests {
         assert_eq!(backing.origin_chunk_xy, [0, 0]);
         assert_eq!(backing.origin_chunk_z, 0);
         assert_eq!(backing.chunks.len(), 4); // dims [2, 1, 2]
-                                             // Index layout: [(dz * chunks_y + dy) * chunks_x + dx]
-                                             // (0, 0, 0) → dx=0, dy=0, dz=0 → 0
-                                             // (1, 0, 0) → dx=1, dy=0, dz=0 → 1
-                                             // (0, 0, 1) → dx=0, dy=0, dz=1 → 2
-                                             // (1, 0, 1) → dx=1, dy=0, dz=1 → 3 (implicit-air → None)
+        // Index layout: [(dz * chunks_y + dy) * chunks_x + dx]
+        // (0, 0, 0) → dx=0, dy=0, dz=0 → 0
+        // (1, 0, 0) → dx=1, dy=0, dz=0 → 1
+        // (0, 0, 1) → dx=0, dy=0, dz=1 → 2
+        // (1, 0, 1) → dx=1, dy=0, dz=1 → 3 (implicit-air → None)
         assert!(backing.chunks[0].is_some(), "(0, 0, 0) present");
         assert!(backing.chunks[1].is_some(), "(1, 0, 0) present");
         assert!(backing.chunks[2].is_some(), "(0, 0, 1) present");
@@ -1120,7 +1120,7 @@ pub(crate) mod tests {
     /// columns.
     #[test]
     fn remip_bbox_matches_generate_mips() {
-        use roxlap_formats::edit::{set_sphere_with_colfunc, SpanOp};
+        use roxlap_formats::edit::{SpanOp, set_sphere_with_colfunc};
 
         // Realistic chunk: terrain + caves, then a full initial ladder.
         let mut g = Grid::new(GridTransform::identity());

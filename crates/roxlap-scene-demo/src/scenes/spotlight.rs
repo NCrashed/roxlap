@@ -22,7 +22,7 @@ use roxlap_scene::{GridTransform, Scene};
 use winit::keyboard::KeyCode;
 
 use crate::scene_api::{
-    frame_params, opticast_settings, CameraPose, DemoScene, SceneCtx, SceneInput,
+    CameraPose, DemoScene, SceneCtx, SceneInput, frame_params, opticast_settings,
 };
 
 // Voxlap-packed `0x80_RR_GG_BB` (high byte = full ambient brightness).

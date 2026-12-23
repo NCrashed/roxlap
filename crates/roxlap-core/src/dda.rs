@@ -36,14 +36,14 @@ use std::collections::HashMap;
 
 use rayon::prelude::*;
 
+use crate::Camera;
 use crate::camera_math::{self, CameraState};
 use crate::grid_view::GridView;
 use crate::opticast::OpticastSettings;
 use crate::raster_target::RasterTarget;
 use crate::sky::Sky;
-use crate::Camera;
-use roxlap_formats::material::{material_for_color, Material, MaterialTable};
 use roxlap_formats::Rgb;
+use roxlap_formats::material::{Material, MaterialTable, material_for_color};
 
 /// Per-frame environment for DDA shading (Substage DDA.5): a textured
 /// sky panorama, distance fog, and per-face side shading.
@@ -692,11 +692,7 @@ pub(crate) fn shade_dynamic(
             let occ = shadow
                 .as_deref_mut()
                 .is_some_and(|s| s.occluded(shadow_origin, l.sun_dir, l.shadow_max_dist));
-            if occ {
-                ndl * in_shadow
-            } else {
-                ndl
-            }
+            if occ { ndl * in_shadow } else { ndl }
         } else {
             ndl
         }
@@ -2741,10 +2737,10 @@ mod tests {
             let row = &mask[y * w..(y + 1) * w];
             let first = row.iter().position(|&b| b);
             let last = row.iter().rposition(|&b| b);
-            if let (Some(f), Some(l)) = (first, last) {
-                if row[f..=l].iter().any(|&b| !b) {
-                    return false;
-                }
+            if let (Some(f), Some(l)) = (first, last)
+                && row[f..=l].iter().any(|&b| !b)
+            {
+                return false;
             }
         }
         true
@@ -2758,10 +2754,10 @@ mod tests {
             let col: Vec<bool> = (0..h).map(|y| mask[y * w + x]).collect();
             let first = col.iter().position(|&b| b);
             let last = col.iter().rposition(|&b| b);
-            if let (Some(f), Some(l)) = (first, last) {
-                if col[f..=l].iter().any(|&b| !b) {
-                    return false;
-                }
+            if let (Some(f), Some(l)) = (first, last)
+                && col[f..=l].iter().any(|&b| !b)
+            {
+                return false;
             }
         }
         true
@@ -3152,8 +3148,8 @@ mod tests {
     fn terrain_volumetric_thickness_deepens_opacity() {
         let smoke = VoxColor(0x80_90_90_90); // grey
         let floor = VoxColor(0x80_C0_20_20); // red (low green)
-                                             // Centre green channel for a smoke column `depth` voxels deep (filled),
-                                             // floor at z>=12, camera looking straight down.
+        // Centre green channel for a smoke column `depth` voxels deep (filled),
+        // floor at z>=12, camera looking straight down.
         let green_at = |depth: u32| -> u32 {
             let vxl = roxlap_formats::vxl::Vxl::from_dense(16, |_, _, z| {
                 if (4..4 + depth).contains(&z) {
@@ -3224,11 +3220,7 @@ mod tests {
         let (idx, depth) = zb.iter().enumerate().filter(|(_, z)| z.is_finite()).fold(
             (0usize, 0.0f32),
             |acc, (i, &z)| {
-                if z > acc.1 {
-                    (i, z)
-                } else {
-                    acc
-                }
+                if z > acc.1 { (i, z) } else { acc }
             },
         );
         assert!(depth > 20.0, "need a deep pixel to test fog (got {depth})");

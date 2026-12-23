@@ -65,8 +65,9 @@ Cross-Origin-Embedder-Policy: require-corp
 
 Without them the thread pool silently doesn't spin up and you get the
 single-threaded rate. (Building with threads also needs the nightly
-toolchain pinned in the web crates — `-Z build-std` with atomics;
-plain library consumers on stable are unaffected.) Per-host header
+toolchain pinned in the workspace's `rust-toolchain.toml` —
+`-Z build-std` with atomics; library consumers on stable are
+unaffected.) Per-host header
 recipes, mobile touch controls, and the full setup live in
 [`crates/roxlap-web/README.md`](https://github.com/NCrashed/roxlap/blob/master/crates/roxlap-web/README.md).
 
@@ -144,11 +145,10 @@ Symptoms first — each of these has burned somebody:
   system SDL2, and it is excluded from the workspace's
   `default-members` for exactly this reason. Install the SDL2 dev
   package or just don't build `-p roxlap-sdl-demo`.
-- **Web crates fail on stable Rust** — `roxlap-web` /
-  `roxlap-cave-web` pin a nightly via `rust-toolchain.toml`
-  (`-Z build-std` + atomics for the worker pool). Rustup honours the
-  pin automatically inside those directories; library consumers on
-  stable are unaffected.
+- **Web crates fail on stable Rust** — the workspace pins a nightly
+  via `rust-toolchain.toml` (`-Z build-std` + atomics for the worker
+  pool). Rustup honours the pin automatically inside the repository;
+  library consumers on stable are unaffected.
 - **Browser runs single-threaded** — the COOP/COEP headers above are
   missing. `crossOriginIsolated === false` in the console confirms
   it; the thread pool fails *silently* by design.

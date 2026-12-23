@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use glam::{DQuat, DVec3, IVec3};
 use roxlap_formats::vxl::Vxl;
 use roxlap_scene::{
-    ChunkGenerator, ChunkStore, GridTransform, Scene, SpanOp, StreamRadius, VoxColor, CHUNK_SIZE_XY,
+    CHUNK_SIZE_XY, ChunkGenerator, ChunkStore, GridTransform, Scene, SpanOp, StreamRadius, VoxColor,
 };
 
 const GRASS: VoxColor = VoxColor::rgb(0x4d, 0x8a, 0x3a);
@@ -222,7 +222,7 @@ fn main() {
         .expect("ray hits the scaled voxel");
     assert_eq!(hit.voxel, IVec3::new(5, 5, 10)); // grid-local, unscaled
     assert!((hit.t - 20.0).abs() < 1e-4); // WORLD distance: 10 voxels × 2.0
-                                          // ANCHOR_END: grid_scale
+    // ANCHOR_END: grid_scale
 
     println!("book_scene_graph: all scene-graph assertions hold");
 }

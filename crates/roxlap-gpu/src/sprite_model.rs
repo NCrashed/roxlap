@@ -1204,7 +1204,7 @@ struct SpriteInstanceGpu {
 #[must_use]
 fn mat3_inverse(cols: [[f32; 3]; 3]) -> Option<[[f32; 3]; 3]> {
     let [a, b, c] = cols; // columns
-                          // Determinant via scalar triple product a · (b × c).
+    // Determinant via scalar triple product a · (b × c).
     let cross = |u: [f32; 3], v: [f32; 3]| {
         [
             u[1] * v[2] - u[2] * v[1],
@@ -1643,9 +1643,9 @@ impl SpriteRegistryResident {
         chain_id: u32,
     ) {
         self.last_cull = None; // PF.10 — model binding changed
-                               // Guard `chain_id` (the `cull.get_mut` below only covers `idx`): a
-                               // public caller could pass an out-of-range / tombstoned chain, which
-                               // `registry.model` would index-panic on.
+        // Guard `chain_id` (the `cull.get_mut` below only covers `idx`): a
+        // public caller could pass an out-of-range / tombstoned chain, which
+        // `registry.model` would index-panic on.
         let Some(model_radius) = registry
             .model_checked(chain_id)
             .map(SpriteModel::bound_radius)
@@ -2053,8 +2053,8 @@ impl SpriteRegistryResident {
         registry: &SpriteModelRegistry,
     ) {
         self.last_cull = None; // PF.10 — entry ids / chains renumbered
-                               // occupancy + color_offsets: re-pack live entries tightly, rewrite
-                               // each live entry's meta offset, zero the dead ones.
+        // occupancy + color_offsets: re-pack live entries tightly, rewrite
+        // each live entry's meta offset, zero the dead ones.
         self.compact_concat(device, registry, ConcatBuf::Occupancy);
         self.compact_concat(device, registry, ConcatBuf::ColorOffsets);
         // colors/dirs: the dead-aware repack already drops dead entries.
@@ -2147,10 +2147,10 @@ impl SpriteRegistryResident {
         // state, same view, same screen): the four buffers already hold
         // exactly this frame's data — skip the whole cull/bin/upload.
         let key = CullKey::new(f, screen_w, screen_h, tile_size, lod_px, clips, fog_version);
-        if let Some((k, res)) = self.last_cull {
-            if k == key {
-                return res;
-            }
+        if let Some((k, res)) = self.last_cull
+            && k == key
+        {
+            return res;
         }
 
         let nw = (1.0 + f.half_w * f.half_w).sqrt();
@@ -2509,6 +2509,7 @@ fn storage_dst_u32_cap(device: &wgpu::Device, label: &str, data: &[u32], cap: u3
     if !data.is_empty() {
         buf.slice(..(data.len() as u64 * 4))
             .get_mapped_range_mut()
+            .expect("buffer is mapped")
             .copy_from_slice(bytemuck::cast_slice(data));
     }
     buf.unmap();
@@ -2537,6 +2538,7 @@ fn storage_dst_pod<T: Pod + Zeroable>(
     });
     buf.slice(..)
         .get_mapped_range_mut()
+        .expect("buffer is mapped")
         .copy_from_slice(bytemuck::cast_slice(src));
     buf.unmap();
     buf
@@ -2565,6 +2567,7 @@ fn storage_dst_pod_cap<T: Pod + Zeroable>(
     if !data.is_empty() {
         buf.slice(..(data.len() as u64 * rec))
             .get_mapped_range_mut()
+            .expect("buffer is mapped")
             .copy_from_slice(bytemuck::cast_slice(data));
     }
     buf.unmap();
@@ -2661,7 +2664,7 @@ mod tests {
         let m = build_sprite_model(&kv6_unsorted());
         assert_eq!(m.dims, [2, 1, 8]);
         assert_eq!(m.occ_words_per_col, 1); // ceil(8/32)
-                                            // col 0: bits 1 and 5; col 1: bit 3.
+        // col 0: bits 1 and 5; col 1: bit 3.
         assert_eq!(m.occupancy[0], (1 << 1) | (1 << 5));
         assert_eq!(m.occupancy[1], 1 << 3);
     }
@@ -2888,10 +2891,12 @@ mod tests {
         reg.rebuild_lod(id);
         // The mip-1 average of all-0x2000 voxels is still 0x2000.
         let lvl1_entry = reg.chains[id as usize][1] as usize;
-        assert!(reg.entries[lvl1_entry]
-            .colors
-            .iter()
-            .all(|&c| c == 0x0000_2000));
+        assert!(
+            reg.entries[lvl1_entry]
+                .colors
+                .iter()
+                .all(|&c| c == 0x0000_2000)
+        );
     }
 
     // ---- GPU.12 incremental: colors/dirs suballocator -----------------
@@ -3145,7 +3150,7 @@ mod tests {
         slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
         h.device.poll(wgpu::PollType::wait_indefinitely()).ok();
         rx.recv().unwrap().unwrap();
-        let data = slice.get_mapped_range();
+        let data = slice.get_mapped_range().expect("buffer is mapped");
         let out = bytemuck::cast_slice::<u8, u32>(&data).to_vec();
         drop(data);
         staging.unmap();

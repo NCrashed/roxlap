@@ -28,7 +28,7 @@ glam = { workspace = true }
 # The window provider under test. The `raw-window-handle` feature pulls
 # rwh 0.6 (matching softbuffer/wgpu inside roxlap-render) and makes
 # `sdl2::video::Window` implement `HasWindowHandle`/`HasDisplayHandle`.
-sdl2 = { version = "0.37", features = ["raw-window-handle"] }
+sdl2 = { version = "0.39", features = ["raw-window-handle"] }
 # Same rwh version roxlap-render re-exports — used for the Send+Sync
 # handle wrapper (SDL windows are !Send/!Sync; see `main.rs`).
 raw-window-handle = "0.6"

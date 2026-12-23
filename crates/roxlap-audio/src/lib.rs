@@ -33,14 +33,14 @@ pub mod synth;
 mod kira_out;
 
 pub use backend::{
-    AudioOut, SoundKey, SourceId, SourcePool, LISTENER_LOWPASS_OPEN_HZ,
-    LISTENER_LOWPASS_SUBMERGED_HZ,
+    AudioOut, LISTENER_LOWPASS_OPEN_HZ, LISTENER_LOWPASS_SUBMERGED_HZ, SoundKey, SourceId,
+    SourcePool,
 };
-pub use cavity::{probe_cavity, CavityConfig, CavityEstimator, CavityProbe, ListenerAcoustics};
+pub use cavity::{CavityConfig, CavityEstimator, CavityProbe, ListenerAcoustics, probe_cavity};
 pub use synth::SoundBuffer;
 
 #[cfg(feature = "kira")]
-pub use kira_out::{KiraAudio, DEFAULT_POOL};
+pub use kira_out::{DEFAULT_POOL, KiraAudio};
 
 /// Tuning knobs for [`source_acoustics`]. The defaults are the cave-demo
 /// tuning; every field is plain data so hosts can persist or lerp them.

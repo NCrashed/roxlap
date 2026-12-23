@@ -59,7 +59,7 @@ impl GpuRenderer {
         rx.recv().ok()?.ok()?;
 
         let t = {
-            let data = slice.get_mapped_range();
+            let data = slice.get_mapped_range().expect("buffer is mapped");
             let bytes: [u8; 4] = data[0..4].try_into().ok()?;
             f32::from_le_bytes(bytes)
         };
@@ -107,7 +107,7 @@ impl GpuRenderer {
             if let Some(res) = resolved {
                 let staging = st.staging.take();
                 let depth = res.ok().and(staging).and_then(|buf| {
-                    let data = buf.slice(..4).get_mapped_range();
+                    let data = buf.slice(..4).get_mapped_range().expect("buffer is mapped");
                     let bytes: [u8; 4] = data[0..4].try_into().ok()?;
                     let t = f32::from_le_bytes(bytes);
                     // Reject sky / no-hit (T_INF == 1e30) + non-finite.
@@ -206,10 +206,12 @@ impl GpuRenderer {
         rx.recv().ok()?.ok()?;
 
         let pixels = {
-            let data = slice.get_mapped_range();
+            let data = slice.get_mapped_range().expect("buffer is mapped");
             // The shaders store `pack4x8unorm(r, g, b, a)` — r in the
             // low byte. Repack to the facade's `0x00RRGGBB`.
-            data.chunks_exact(4)
+            data.as_chunks::<4>()
+                .0
+                .iter()
                 .map(|px| {
                     let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
                     let (r, g, b) = (v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff);

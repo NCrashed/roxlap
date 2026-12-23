@@ -26,7 +26,7 @@ use roxlap_scene::{GridTransform, Scene};
 use winit::event::MouseButton;
 
 use crate::scene_api::{
-    frame_params, opticast_settings, CameraPose, DemoScene, SceneCtx, SceneInput,
+    CameraPose, DemoScene, SceneCtx, SceneInput, frame_params, opticast_settings,
 };
 
 /// Palette ids (0 is the reserved opaque material).

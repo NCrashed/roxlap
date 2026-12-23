@@ -28,11 +28,11 @@ mod presets;
 mod rng;
 mod worley;
 
-pub use pack::{pack_dense_grid_to_vxl, MAXZDIM};
+pub use pack::{MAXZDIM, pack_dense_grid_to_vxl};
 pub use perlin::PerlinNoise3D;
 pub use presets::{BlueCaveGenerator, MagCaveGenerator};
 pub use worley::{
-    classify_voxel, classify_voxel_with_perlin, place_seeds, worley_classify_grid, Seed,
+    Seed, classify_voxel, classify_voxel_with_perlin, place_seeds, worley_classify_grid,
 };
 
 /// Parameters for the procedural cave generators.
