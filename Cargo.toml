@@ -47,8 +47,8 @@ repository = "https://github.com/NCrashed/roxlap"
 authors = ["Anton Gushcha <ncrashed@gmail.com>"]
 # QE — keep in lockstep with CI's `msrv` job and flake.nix's
 # `msrvToolchain` (the `msrv-check` shell command verifies all three
-# agree). Raised to 1.95 ahead of the egui 0.38 bump, which declares
-# it; the current dependency graph itself needs only 1.92.
+# agree). Floor set by the dependency graph: egui 0.38.x declares
+# rust-version 1.95.
 rust-version = "1.95"
 # Workspace-root README; per-crate Cargo.toml inherits via
 # `readme.workspace = true` so all published crates point at the

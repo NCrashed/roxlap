@@ -2211,8 +2211,7 @@ impl CpuBackend {
         // QE.7a — capture BEFORE the UI rasterises over the logical
         // buffer (the GPU capture reads resolve_buf, also pre-UI).
         self.capture_logical(logical_src, logical);
-        self.egui_raster
-            .update_textures(&textures.set, &textures.free);
+        self.egui_raster.update_textures(textures);
         if logical == native {
             // Logical == window — rasterise egui straight into the logical
             // buffer at window res (Native + ssaa==1 ⇒ pre-RP), then present.

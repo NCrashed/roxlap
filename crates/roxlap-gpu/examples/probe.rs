@@ -177,6 +177,7 @@ impl Renderer {
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: Some(&surface),
+                apply_limit_buckets: false,
                 force_fallback_adapter: false,
             })
             .await
@@ -211,6 +212,7 @@ impl Renderer {
             .unwrap_or(caps.formats[0]);
         let physical = window.inner_size();
         let surface_config = wgpu::SurfaceConfiguration {
+            color_space: wgpu::SurfaceColorSpace::Auto,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: surface_format,
             width: physical.width.max(1),
@@ -488,7 +490,7 @@ impl Renderer {
             rpass.draw(0..3, 0..1);
         }
         self.queue.submit(std::iter::once(encoder.finish()));
-        surf_tex.present();
+        self.queue.present(surf_tex);
 
         // FPS rolling-window — update title every ~500 ms.
         self.frames += 1;

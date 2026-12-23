@@ -154,7 +154,7 @@ jobs:
       # QE — nothing validated the declared `rust-version` until now:
       # a dep bump or new syntax could silently break downstream users
       # pinned to the MSRV (the long-declared 1.77 turned out to be
-      # exactly that — egui 0.34 needs 1.92). Keep the toolchain here
+      # exactly that — egui 0.34 needed 1.92). Keep the toolchain here
       # in lockstep with [workspace.package] rust-version and
       # flake.nix's msrvToolchain; `msrv-check` in the dev shell runs
       # this same command locally. `check` doesn't link, so the

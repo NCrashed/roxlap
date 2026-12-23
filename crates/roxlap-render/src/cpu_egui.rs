@@ -22,8 +22,8 @@
 
 use std::collections::HashMap;
 
-use egui::epaint::{ClippedPrimitive, ImageDelta, Primitive, Vertex};
-use egui::{Color32, ImageData, TextureId};
+use egui::epaint::{ClippedPrimitive, Primitive, Vertex};
+use egui::{Color32, ImageData, TextureId, TexturesDelta};
 
 /// One cached egui texture: premultiplied sRGBA pixels, row-major
 /// (top-to-bottom), `w × h`.
@@ -44,13 +44,18 @@ pub(crate) struct EguiRaster {
 impl EguiRaster {
     /// Apply a frame's texture delta: full uploads, partial patches, and
     /// frees. Call before [`Self::paint`].
-    pub(crate) fn update_textures(&mut self, set: &[(TextureId, ImageDelta)], free: &[TextureId]) {
+    pub(crate) fn update_textures(&mut self, textures: &TexturesDelta) {
+        // Deltas for one texture are ordered, so apply them in sequence.
+        let set = textures
+            .set
+            .iter()
+            .flat_map(|(id, deltas)| deltas.iter().map(move |delta| (id, delta)));
         for (id, delta) in set {
-            let [pw, ph] = delta.image.size();
+            let [pw, ph] = delta.image.resolution();
             // egui 0.34 merged font atlases into `Color` (the `Font`
             // variant is gone); pixels are premultiplied sRGBA.
             let ImageData::Color(img) = &delta.image;
-            let patch: Vec<Color32> = img.pixels.clone();
+            let patch: Vec<Color32> = img.pixels().to_vec();
             match delta.pos {
                 // Whole-texture (re)upload.
                 None => {
@@ -83,7 +88,7 @@ impl EguiRaster {
                 }
             }
         }
-        for id in free {
+        for id in &textures.free {
             self.textures.remove(id);
         }
     }
@@ -231,5 +236,15 @@ fn raster_tri(
             let ob = (sb + db * inv).clamp(0.0, 255.0) as u32;
             fb[idx] = (or << 16) | (og << 8) | ob;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// egui 0.37 stopped bundling fonts by default. Without the
+    /// `default_fonts` feature every HUD glyph renders as an empty box.
+    #[test]
+    fn default_fonts_are_bundled() {
+        assert!(!egui::FontDefinitions::default().font_data.is_empty());
     }
 }

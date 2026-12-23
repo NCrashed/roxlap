@@ -2509,6 +2509,7 @@ fn storage_dst_u32_cap(device: &wgpu::Device, label: &str, data: &[u32], cap: u3
     if !data.is_empty() {
         buf.slice(..(data.len() as u64 * 4))
             .get_mapped_range_mut()
+            .expect("buffer is mapped")
             .copy_from_slice(bytemuck::cast_slice(data));
     }
     buf.unmap();
@@ -2537,6 +2538,7 @@ fn storage_dst_pod<T: Pod + Zeroable>(
     });
     buf.slice(..)
         .get_mapped_range_mut()
+        .expect("buffer is mapped")
         .copy_from_slice(bytemuck::cast_slice(src));
     buf.unmap();
     buf
@@ -2565,6 +2567,7 @@ fn storage_dst_pod_cap<T: Pod + Zeroable>(
     if !data.is_empty() {
         buf.slice(..(data.len() as u64 * rec))
             .get_mapped_range_mut()
+            .expect("buffer is mapped")
             .copy_from_slice(bytemuck::cast_slice(data));
     }
     buf.unmap();
@@ -3145,7 +3148,7 @@ mod tests {
         slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
         h.device.poll(wgpu::PollType::wait_indefinitely()).ok();
         rx.recv().unwrap().unwrap();
-        let data = slice.get_mapped_range();
+        let data = slice.get_mapped_range().expect("buffer is mapped");
         let out = bytemuck::cast_slice::<u8, u32>(&data).to_vec();
         drop(data);
         staging.unmap();

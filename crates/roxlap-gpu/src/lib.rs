@@ -1285,6 +1285,7 @@ impl GpuRenderer {
                 power_preference,
                 compatible_surface,
                 force_fallback_adapter: false,
+                apply_limit_buckets: false,
             })
             .await
             .map_err(|_| GpuInitError::NoAdapter)
@@ -1371,6 +1372,7 @@ impl GpuRenderer {
         );
         let (init_w, init_h) = size;
         let surface_config = wgpu::SurfaceConfiguration {
+            color_space: wgpu::SurfaceColorSpace::Auto,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: surface_format,
             width: init_w.max(1),
@@ -1799,7 +1801,7 @@ impl GpuRenderer {
             });
         }
         self.queue.submit(std::iter::once(encoder.finish()));
-        surf_tex.present();
+        self.queue.present(surf_tex);
         self.frame_count = self.frame_count.wrapping_add(1);
     }
 
@@ -2440,7 +2442,7 @@ impl GpuRenderer {
     /// if nothing is pending (e.g. the surface was lost mid-render).
     pub fn present(&mut self) {
         if let Some((surf_tex, _view)) = self.pending_frame.take() {
-            surf_tex.present();
+            self.queue.present(surf_tex);
         }
     }
 
@@ -3935,7 +3937,7 @@ impl HeadlessSceneRenderer {
         device.poll(wgpu::PollType::wait_indefinitely()).ok();
         rx.recv().expect("map_async channel").expect("map_async");
 
-        let data = slice.get_mapped_range();
+        let data = slice.get_mapped_range().expect("buffer is mapped");
         // Tight `width*height` packed pixels — the shader's
         // `pack4x8unorm(vec4(r,g,b,a))` already yields `0xAABBGGRR`
         // little-endian, so a straight u32 read reconstructs each pixel.
@@ -3957,7 +3959,7 @@ impl HeadlessSceneRenderer {
             });
             device.poll(wgpu::PollType::wait_indefinitely()).ok();
             drx.recv().expect("depth channel").expect("depth map");
-            let dd = ds.get_mapped_range();
+            let dd = ds.get_mapped_range().expect("buffer is mapped");
             let v: Vec<f32> = dd
                 .as_chunks::<4>()
                 .0

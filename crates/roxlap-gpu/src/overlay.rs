@@ -571,7 +571,7 @@ impl GpuRenderer {
                     module: &shader,
                     entry_point: Some("vs_main"),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[wgpu::VertexBufferLayout {
+                    buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<LineVertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &wgpu::vertex_attr_array![
@@ -580,7 +580,7 @@ impl GpuRenderer {
                             2 => Float32,   // depth_test
                             3 => Float32x4, // color
                         ],
-                    }],
+                    })],
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
@@ -920,7 +920,7 @@ impl GpuRenderer {
                     module: &shader,
                     entry_point: Some("vs_main"),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[wgpu::VertexBufferLayout {
+                    buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<ImageVertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &wgpu::vertex_attr_array![
@@ -932,7 +932,7 @@ impl GpuRenderer {
                             5 => Float32x2, // uv
                             6 => Float32x4, // tint
                         ],
-                    }],
+                    })],
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
@@ -1022,8 +1022,10 @@ impl GpuRenderer {
             size_in_pixels: [self.surface_config.width, self.surface_config.height],
             pixels_per_point,
         };
-        for (id, delta) in &textures.set {
-            egui_rend.update_texture(&self.device, &self.queue, *id, delta);
+        for (id, deltas) in &textures.set {
+            for delta in deltas {
+                egui_rend.update_texture(&self.device, &self.queue, *id, delta);
+            }
         }
         let mut encoder = self
             .device
@@ -1063,7 +1065,7 @@ impl GpuRenderer {
                 .into_iter()
                 .chain(std::iter::once(encoder.finish())),
         );
-        surf_tex.present();
+        self.queue.present(surf_tex);
     }
 }
 

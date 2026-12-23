@@ -824,7 +824,7 @@ fn hud_panel(
     scene_controls: &str,
     scene_lines: &[String],
 ) {
-    egui::Area::new(egui::Id::new("roxlap-hud"))
+    egui::Area::new(egui::Id::unique("roxlap-hud"))
         .fixed_pos(egui::pos2(8.0, 8.0))
         .show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {

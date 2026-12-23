@@ -235,7 +235,7 @@ impl GpuChunkResident {
             .expect("recv map result")
             .expect("map_async returned an error");
 
-        let bytes = slice.get_mapped_range();
+        let bytes = slice.get_mapped_range().expect("buffer is mapped");
         let value = u32::from_le_bytes(bytes[..4].try_into().expect("4 bytes"));
         drop(bytes);
         self.probe_readback.unmap();
