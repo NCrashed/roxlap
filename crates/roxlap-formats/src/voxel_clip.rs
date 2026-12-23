@@ -61,11 +61,10 @@ const CHUNK_FLAG_DEFLATED: u8 = 0x01;
 /// rejected before it can drive a giant allocation.
 const MAX_CHUNK_INFLATE: usize = 64 << 20; // 64 MiB
 
-/// QE.6b - per-axis clip dimension cap. Bounds every dims-derived
-/// allocation (`cols * occ_words_per_col` peaks at ~512 MiB of u32s at
-/// 4096 cubed - large but finite; real clips are orders of magnitude
-/// smaller) and keeps `cols * owpc` far from usize overflow on 32-bit
-/// targets (wasm).
+/// QE.6b - per-axis clip dimension cap. Keeps `cols * owpc` far from usize
+/// overflow on 32-bit targets (wasm). The occupancy of one frame can still
+/// reach about 8 GiB at 4096 cubed, so it is only allocated once a keyframe
+/// of that size is present.
 const MAX_CLIP_DIM: u32 = 4096;
 /// miniz_oxide deflate level for `.rvc` writes (clips are written once,
 /// read often — favour ratio over encode speed, but level 10 is overkill).
@@ -690,6 +689,7 @@ impl StreamingClip {
         } else {
             clip.durations.clone()
         };
+        let (work_occ, work_cols) = working_set(&clip.frames, clip.dims)?;
         let mut s = Self {
             dims: clip.dims,
             pivot: clip.pivot,
@@ -700,8 +700,8 @@ impl StreamingClip {
             frames: clip.frames.clone(),
             durations,
             keyframes,
-            work_occ: vec![0u32; cols * owpc],
-            work_cols: vec![Vec::new(); cols],
+            work_occ,
+            work_cols,
             current: 0,
             cur_frame: VoxelFrame {
                 occupancy: Vec::new(),
@@ -1116,8 +1116,7 @@ impl VoxelClip {
 
         // Reconstruct incrementally via a per-column working set so a
         // delta is an O(changed columns) overwrite, not a flat-array splice.
-        let mut work_occ = vec![0u32; cols * owpc];
-        let mut work_cols: Vec<Vec<u32>> = vec![Vec::new(); cols];
+        let (mut work_occ, mut work_cols) = working_set(&self.frames, self.dims)?;
         let mut frames: Vec<VoxelFrame> = Vec::with_capacity(self.frames.len());
         let mut started = false;
 
@@ -1290,6 +1289,28 @@ impl VoxelClip {
 }
 
 // ---- decode helpers ------------------------------------------------------
+
+/// Allocate the zeroed occupancy and per-column colour working set.
+///
+/// `dims` alone can ask for about 8 GiB, so the first keyframe is validated
+/// first: the allocation then tracks data that is actually present. A stream
+/// with no frames gets an empty set.
+#[allow(clippy::type_complexity)]
+fn working_set(
+    frames: &[EncodedFrame],
+    dims: [u32; 3],
+) -> Result<(Vec<u32>, Vec<Vec<u32>>), DecodeError> {
+    match frames.first() {
+        None => Ok((Vec::new(), Vec::new())),
+        Some(EncodedFrame::Delta(_)) => Err(DecodeError::DeltaBeforeKey),
+        Some(EncodedFrame::Key(frame)) => {
+            frame.validate(dims).map_err(DecodeError::Frame)?;
+            let cols = (dims[0] as usize) * (dims[1] as usize);
+            let owpc = occ_words_per_col(dims) as usize;
+            Ok((vec![0u32; cols * owpc], vec![Vec::new(); cols]))
+        }
+    }
+}
 
 /// Apply one I/P frame to the per-column working set (`work_occ` +
 /// `work_cols`): a keyframe overwrites the whole set, a delta rewrites only
@@ -2500,5 +2521,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The working set must not be allocated until a keyframe has proven
+    /// that the file holds data for `dims`. These dims need about 128 TiB,
+    /// so allocating up front aborts instead of passing by lazy zeroing.
+    #[test]
+    fn oversized_dims_do_not_allocate_without_matching_keyframe() {
+        let mut clip = VoxelClip {
+            dims: [1 << 20, 1 << 20, 1024],
+            pivot: [0.0; 3],
+            voxel_world_size: 1.0,
+            loop_mode: LoopMode::Loop,
+            default_frame_ms: 1,
+            frames: Vec::new(),
+            durations: Vec::new(),
+            extra_chunks: Vec::new(),
+        };
+        assert!(clip.decode().expect("no frames").frames.is_empty());
+        assert_eq!(
+            StreamingClip::new(&clip).err(),
+            Some(DecodeError::DeltaBeforeKey)
+        );
+
+        clip.frames.push(EncodedFrame::Key(VoxelFrame {
+            occupancy: Vec::new(),
+            colors: Vec::new(),
+            color_offsets: Vec::new(),
+        }));
+        let short = Some(DecodeError::Frame(FrameError::OccupancyLen));
+        assert_eq!(clip.decode().err(), short);
+        assert_eq!(StreamingClip::new(&clip).err(), short);
     }
 }
