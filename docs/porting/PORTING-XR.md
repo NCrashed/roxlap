@@ -72,6 +72,29 @@ Levers, roughly multiplicative:
 Shadow rays are a large share of the Decks cost and are the first candidate
 for caching across frames.
 
+### Single-view resolution sweep
+
+The [I Stand Here measurements](PORTING-PERF.md#i-stand-here-gpu-measurements-2026-12-24-landed)
+used the optimized bay scene on an RTX 3070 Laptop (NVK). This separate
+sweep used a symmetric desktop camera at the proposed eye aspect ratio,
+20 warm-up frames and 50 measured frames. Times cover terrain and sprites
+only. There was no headset, stereo dispatch or compositor in the test.
+
+| Linear scale | Rays per view | GPU median | GPU p95 |
+|---|---|---:|---:|
+| 0.25 | 516×552 | 3.64 ms | 3.71 ms |
+| 0.50 | 1032×1104 | 10.57 ms | 11.88 ms |
+| 0.70 | 1445×1546 | 19.99 ms | 20.45 ms |
+| 1.00 | 2064×2208 | 40.31 ms | 43.01 ms |
+
+At 90 Hz both eyes share 11.11 ms. Two serial full-resolution views
+would cost roughly 81 ms just for these passes. Even half scale leaves
+too little time for a second eye. In XR.4, measure fixed foveation against
+this sweep, budget GPU time for resolve and composition, and check central
+detail and peripheral stability in motion. Keep sky uploads and simulation
+once per stereo pair. Reprofile with asymmetric eye poses and the runtime's
+recommended swapchain size before choosing a shipping scale.
+
 ## Engine work
 
 1. **Asymmetric per-eye projection.** Ray generation builds a symmetric

@@ -678,3 +678,61 @@ Order chosen by (impact ÷ effort), byte-identical mechanical wins first.
 Verification per stage: `cargo test` workspace (CPU golden hashes must not
 move unless the stage says so), the GPU headless diff harness for shader
 stages, plus a manual FPS spot-check in scene-demo/cave-demo where relevant.
+
+## I Stand Here GPU measurements (2026-12-24, landed)
+
+The game uses dynamic lighting without shadow casters, an opaque world and
+many large, flat sprites. Three changes keep the same image and render size.
+
+- The terrain and sprite compute pipelines use a WGSL override to compile
+  out shadow traversal when no active light casts shadows. Terrain also
+  needs the general pipeline for translucency or emission. The choice is
+  per frame. Sprites retain their own materials in either variant. Both
+  pipelines share one layout and survive resolution changes. Compiling
+  both on first use can increase startup work.
+- The sprite cull still uses the original sphere for visibility and LOD.
+  For footprints above six tiles, it intersects the tile list with the
+  projected camera-space box of the selected mip. This leaves caster order
+  and visibility unchanged. The bay went from 29,725 to about 9,181
+  instance-to-tile references per frame at 768×432.
+- A sky update with unchanged dimensions writes into the existing texture
+  and keeps its view and cached bind group. The game still computes and
+  uploads a 1024×2048 RGBA panorama (8 MiB) on most frames.
+
+### Captured workload
+
+Compared engine baseline `e24f118` and the changes above with the same
+`istandhere` sources (`25fd319`), release builds on Linux/Vulkan. An
+offscreen harness drove the game's `Habitat::render` at 1280×720 output.
+Each step applied `look(0.0025, 0.0003)` and `tick(Motion::default(), 1./60.)`.
+Night and dusk started at 130 and 54 seconds. Other viewpoints used the
+game's named trial constructors. Each run warmed up for 20 frames and
+measured the next 100. Every tenth frame was captured, including warm-up.
+All 84 pixel-buffer hashes matched their baseline on the same adapter.
+
+Values are milliseconds, **median / p95**. GPU is the sum of terrain and
+sprite pass timestamps per frame. Render includes CPU preparation, sky,
+resolve, blit and a GPU wait, excluding capture frames, simulation, UI and
+window presentation. Background load varied. These are local timings of
+a synchronized workload and cannot predict presented FPS.
+
+| Adapter and view | GPU before | GPU after | Render before | Render after |
+|---|---:|---:|---:|---:|
+| RTX 3070 Laptop (NVK), bay | 15.05 / 15.42 | 3.68 / 4.56 | 20.33 / 21.53 | 9.44 / 10.35 |
+| RTX, night | 19.02 / 19.81 | 4.64 / 4.77 | 25.47 / 27.40 | 9.44 / 11.29 |
+| RTX, dusk | 15.07 / 15.38 | 3.68 / 4.14 | 20.82 / 23.02 | 9.05 / 10.90 |
+| RTX, temple | 14.08 / 14.41 | 3.96 / 4.38 | 21.30 / 22.82 | 10.75 / 13.49 |
+| RTX, pipes | 12.33 / 12.73 | 2.97 / 3.26 | 18.86 / 21.53 | 9.48 / 12.07 |
+| RTX, bearers | 12.08 / 12.34 | 4.27 / 5.85 | 18.42 / 20.57 | 10.40 / 13.10 |
+| Intel Iris Xe (ADL GT2), bay | 27.52 / 30.70 | 3.72 / 5.68 | 34.31 / 37.31 | 9.53 / 11.66 |
+
+The game chose 768×432 on RTX and 360×203 on Intel. Compare columns
+within a row. Shadow-heavy scenes such as Decks still use the full shader.
+The next game-side candidate is sky generation, repacking and staging
+(3.8–5.5 ms median in the six RTX runs). Share that work between eyes.
+See [the XR resolution sweep](PORTING-XR.md#single-view-resolution-sweep).
+
+For a small standalone colour and depth parity check with timing, run
+`cargo test --release -p roxlap-gpu --test perf_probe -- --nocapture`.
+It renders a synthetic floor and includes readback. The material variant
+uses an absent colour to force the general path on the same geometry.
