@@ -100,7 +100,7 @@
               # Node (V8). `wasm-bindgen-cli` produces the JS shim
               # (its `wasm-bindgen-test-runner` is the cargo runner);
               # Node executes the shim.
-              wasm-bindgen-cli
+              wasm-bindgen-cli_0_2_117
               nodejs
               # R10.2: `trunk` is the dev-server / bundler for the
               # `roxlap-web` + `roxlap-cave-web` crates.
@@ -123,20 +123,20 @@
               # QE — `msrv-check`: the CI msrv job locally (cargo check
               # --workspace --all-targets on the pinned 1.77).
               msrvCheck
-            ] ++ pkgs.lib.optionals pkgs.stdenv.isLinux linuxRuntimeLibs;
+            ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux linuxRuntimeLibs;
 
             # `sdl2` (roxlap-sdl-demo) links libSDL2 at build time via
             # pkg-config; mkShell exposes `buildInputs` on
             # PKG_CONFIG_PATH so `sdl2.pc` is discoverable. macOS uses
             # the SDL2 framework / Homebrew copy on the default path.
             buildInputs =
-              pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.SDL2 pkgs.alsa-lib ];
+              pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.SDL2 pkgs.alsa-lib ];
 
             # winit + softbuffer link these via dlopen at runtime;
             # nix mkShell only sets PATH / PKG_CONFIG_PATH, so we add
             # the lib search path explicitly. macOS skips this — the
             # Cocoa / Metal frameworks are always on the dyld path.
-            shellHook = pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+            shellHook = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
               export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath linuxRuntimeLibs}:''${LD_LIBRARY_PATH:-}"
             '';
           };
