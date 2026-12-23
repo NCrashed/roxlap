@@ -27,8 +27,8 @@ use std::collections::{HashMap, HashSet};
 
 use glam::{DMat3, DQuat, DVec3, IVec3};
 use roxlap_audio::{
-    doppler_factor, source_acoustics, synth, AcousticsConfig, AudioOut, CavityConfig,
-    CavityEstimator, KiraAudio, SoundKey, SourceId, DEFAULT_SPEED_OF_SOUND,
+    AcousticsConfig, AudioOut, CavityConfig, CavityEstimator, DEFAULT_SPEED_OF_SOUND, KiraAudio,
+    SoundKey, SourceId, doppler_factor, source_acoustics, synth,
 };
 use roxlap_core::Camera;
 use roxlap_scene::{GridId, Scene};
@@ -249,11 +249,7 @@ impl WebAudio {
         match prev {
             Some(p) if dt > 1e-4 => {
                 let v = (listener - p) / dt;
-                if v.length() > 200.0 {
-                    DVec3::ZERO
-                } else {
-                    v
-                }
+                if v.length() > 200.0 { DVec3::ZERO } else { v }
             }
             _ => DVec3::ZERO,
         }

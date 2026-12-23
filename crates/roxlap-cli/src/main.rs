@@ -334,7 +334,7 @@ fn kv62vox(input: &Path, output: &Path) -> Result<(), String> {
 }
 
 fn gif2rvc(input: &Path, output: &Path, thickness: u32) -> Result<(), String> {
-    use roxlap_formats::gif_import::{voxel_clip_from_gif, GifImportOpts};
+    use roxlap_formats::gif_import::{GifImportOpts, voxel_clip_from_gif};
     let opts = GifImportOpts {
         thickness,
         ..GifImportOpts::default()
@@ -344,7 +344,7 @@ fn gif2rvc(input: &Path, output: &Path, thickness: u32) -> Result<(), String> {
 }
 
 fn png2rvc_apng(input: &Path, output: &Path, thickness: u32) -> Result<(), String> {
-    use roxlap_formats::png_import::{voxel_clip_from_apng, PngImportOpts};
+    use roxlap_formats::png_import::{PngImportOpts, voxel_clip_from_apng};
     let opts = PngImportOpts {
         thickness,
         ..PngImportOpts::default()
@@ -354,7 +354,7 @@ fn png2rvc_apng(input: &Path, output: &Path, thickness: u32) -> Result<(), Strin
 }
 
 fn png2rvc_frames(inputs: &[&Path], output: &Path) -> Result<(), String> {
-    use roxlap_formats::png_import::{voxel_clip_from_png_frames, PngImportOpts};
+    use roxlap_formats::png_import::{PngImportOpts, voxel_clip_from_png_frames};
     let bytes: Vec<Vec<u8>> = inputs.iter().map(|p| read(p)).collect::<Result<_, _>>()?;
     let frames: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
     // Uniform default timing; per-frame delays belong to the APNG form.
@@ -636,17 +636,21 @@ mod tests {
         assert_eq!(f.models[0].voxels.len(), 2);
 
         // Error paths name the problem.
-        assert!(extract_chunk_bytes(&scene, raw, idx, Path::new("c.png"))
-            .unwrap_err()
-            .contains("unsupported output extension"));
+        assert!(
+            extract_chunk_bytes(&scene, raw, idx, Path::new("c.png"))
+                .unwrap_err()
+                .contains("unsupported output extension")
+        );
         assert!(
             extract_chunk_bytes(&scene, raw, IVec3::new(9, 9, 0), Path::new("c.vxl"))
                 .unwrap_err()
                 .contains("has no chunk")
         );
-        assert!(extract_chunk_bytes(&scene, 77, idx, Path::new("c.vxl"))
-            .unwrap_err()
-            .contains("no grid 77"));
+        assert!(
+            extract_chunk_bytes(&scene, 77, idx, Path::new("c.vxl"))
+                .unwrap_err()
+                .contains("no grid 77")
+        );
         // And the arg parser.
         assert_eq!(parse_chunk_idx("1,-2, 3"), Some(IVec3::new(1, -2, 3)));
         assert_eq!(parse_chunk_idx("1,2"), None);

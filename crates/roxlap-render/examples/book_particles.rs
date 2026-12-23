@@ -18,8 +18,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use glam::{DVec3, IVec3};
-use roxlap_core::opticast::OpticastSettings;
 use roxlap_core::Camera;
+use roxlap_core::opticast::OpticastSettings;
 use roxlap_render::{
     BackendPreference, BillboardLighting, CollisionMode, ConeDef, EmitterShape, FrameParams, Kv6,
     Material, ParticleEmitterDef, ParticleSystem, RenderOptions, Rgb, SceneRenderer, SpawnMode,

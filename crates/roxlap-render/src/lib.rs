@@ -68,10 +68,10 @@ mod particles;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
+use roxlap_core::Camera;
 use roxlap_core::kfa_draw::{compose_attachment, solve_kfa_limbs};
 use roxlap_core::opticast::OpticastSettings;
 use roxlap_core::sky::Sky;
-use roxlap_core::Camera;
 use roxlap_formats::material::MaterialTable;
 use roxlap_formats::voxel_clip::{duration_prefix_sums, frame_at_prefix};
 use roxlap_scene::Scene;
@@ -79,8 +79,8 @@ use roxlap_scene::Scene;
 pub use debris::{DebrisImpact, DebrisSystem};
 pub use light::{DirectionalLight, LightRig, PointLight, SpotLight};
 pub use particles::{
-    CollisionMode, ConeDef, EmitterId, EmitterShape, Particle, ParticleEmitterDef, ParticleSystem,
-    SpawnMode, VelocityDef, CARVE_DEBRIS_CAP, DEFAULT_MAX_PARTICLES,
+    CARVE_DEBRIS_CAP, CollisionMode, ConeDef, DEFAULT_MAX_PARTICLES, EmitterId, EmitterShape,
+    Particle, ParticleEmitterDef, ParticleSystem, SpawnMode, VelocityDef,
 };
 pub use roxlap_formats::character::{Attachment, Character, MeshRef};
 pub use roxlap_formats::color::{OverlayColor, Rgb, VoxColor};
@@ -143,14 +143,14 @@ pub struct SpriteInstanceDesc {
 /// incrementally registered model, and accepted by
 /// [`remove_sprite_model`](SceneRenderer::remove_sprite_model). A handle
 /// to a removed model is **stale**: it resolves to nothing, so passing
-/// it anywhere is a safe no-op. The `gen` (generation) field guards a
+/// it anywhere is a safe no-op. The `generation` field guards a
 /// future compacting registry; it stays `0` today because model slots
 /// are tombstoned in place and never reused (GPU chain ids are
 /// append-only).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct SpriteModelId {
     pub(crate) slot: u32,
-    pub(crate) gen: u32,
+    pub(crate) generation: u32,
 }
 
 /// Stable handle to a **dynamically added** sprite instance — the result
@@ -164,7 +164,7 @@ pub struct SpriteModelId {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct SpriteInstanceId {
     slot: u32,
-    gen: u32,
+    generation: u32,
 }
 
 /// Facade-side slotmap that turns the backends' swap-remove indexing into
@@ -191,17 +191,17 @@ impl DynInstanceMap {
             self.slots.push((0, None));
             (self.slots.len() - 1) as u32
         });
-        let gen = self.slots[slot as usize].0;
+        let generation = self.slots[slot as usize].0;
         self.slots[slot as usize].1 = Some(dyn_index);
         self.order.push(slot);
-        SpriteInstanceId { slot, gen }
+        SpriteInstanceId { slot, generation }
     }
 
     /// Resolve a handle to its current backend `dyn_index`, or `None` if
     /// it's stale / already removed.
     fn dyn_index(&self, id: SpriteInstanceId) -> Option<u32> {
-        let (gen, idx) = *self.slots.get(id.slot as usize)?;
-        (gen == id.gen).then_some(idx).flatten()
+        let (generation, idx) = *self.slots.get(id.slot as usize)?;
+        (generation == id.generation).then_some(idx).flatten()
     }
 
     /// Apply a removal: the backend swap-removed `removed` and reported
@@ -228,18 +228,18 @@ impl DynInstanceMap {
 /// type (so a `CharacterId` can never be passed where a `VoxelClipId`
 /// is expected).
 trait SlotHandle: Copy {
-    fn mint(slot: u32, gen: u32) -> Self;
+    fn mint(slot: u32, generation: u32) -> Self;
     fn parts(self) -> (u32, u32);
 }
 
 macro_rules! impl_slot_handle {
     ($($t:ty),+ $(,)?) => {$(
         impl SlotHandle for $t {
-            fn mint(slot: u32, gen: u32) -> Self {
-                Self { slot, gen }
+            fn mint(slot: u32, generation: u32) -> Self {
+                Self { slot, generation }
             }
             fn parts(self) -> (u32, u32) {
-                (self.slot, self.gen)
+                (self.slot, self.generation)
             }
         }
     )+};
@@ -303,19 +303,19 @@ impl<I: SlotHandle> EpochSlotMap<I> {
     /// Resolve a handle to its backend positional index, or `None` if
     /// it's stale / already removed.
     fn index(&self, id: I) -> Option<usize> {
-        let (slot, gen) = id.parts();
+        let (slot, generation) = id.parts();
         let (epoch, live) = *self.slots.get(slot as usize)?;
-        (epoch == gen && live).then_some(slot as usize)
+        (epoch == generation && live).then_some(slot as usize)
     }
 
     /// Tombstone a slot in place. Returns `false` if the handle is
     /// stale / already removed.
     fn remove(&mut self, id: I) -> bool {
-        let (slot, gen) = id.parts();
+        let (slot, generation) = id.parts();
         let Some(entry) = self.slots.get_mut(slot as usize) else {
             return false;
         };
-        if entry.0 != gen || !entry.1 {
+        if entry.0 != generation || !entry.1 {
             return false;
         }
         entry.1 = false;
@@ -360,7 +360,7 @@ impl<I: SlotHandle> EpochSlotMap<I> {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct VoxelClipId {
     slot: u32,
-    gen: u32,
+    generation: u32,
 }
 
 /// Stable handle to a registered animated character (VCL.6) — the result
@@ -371,7 +371,7 @@ pub struct VoxelClipId {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct CharacterId {
     slot: u32,
-    gen: u32,
+    generation: u32,
 }
 
 /// Stable handle to a registered **streaming** voxel clip (follow-up #3) —
@@ -383,7 +383,7 @@ pub struct CharacterId {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct StreamingClipId {
     slot: u32,
-    gen: u32,
+    generation: u32,
 }
 
 /// Handle to an instance of a streaming clip
@@ -871,7 +871,7 @@ pub(crate) fn apply_lighting_flags(flags: &mut u32, mode: BillboardLighting) {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct BillboardActorId {
     slot: u32,
-    gen: u32,
+    generation: u32,
 }
 
 /// One animation state of a [`BillboardActorDef`]: its name plus the clips
@@ -1519,7 +1519,7 @@ pub struct Line3 {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ImageId {
     slot: u32,
-    gen: u32,
+    generation: u32,
 }
 
 /// QE-B6 — generational guard for image slots. Unlike
@@ -1546,14 +1546,14 @@ impl ImageSlotMap {
         }
         ImageId {
             slot: u32::try_from(slot).expect("image slots fit u32"),
-            gen: self.slots[slot].0,
+            generation: self.slots[slot].0,
         }
     }
 
     /// Resolve to the backend slot, or `None` when stale / removed.
     fn index(&self, id: ImageId) -> Option<usize> {
         let e = *self.slots.get(id.slot as usize)?;
-        (e.0 == id.gen && e.1).then_some(id.slot as usize)
+        (e.0 == id.generation && e.1).then_some(id.slot as usize)
     }
 
     /// Tombstone; `false` when the handle was already stale.
@@ -1561,7 +1561,7 @@ impl ImageSlotMap {
         let Some(e) = self.slots.get_mut(id.slot as usize) else {
             return false;
         };
-        if e.0 != id.gen || !e.1 {
+        if e.0 != id.generation || !e.1 {
             return false;
         }
         e.1 = false;
@@ -1997,13 +1997,13 @@ fn resolve_quad(sprite: &ImageSprite, camera: &Camera) -> Option<QuadDraw> {
     let br = v_add(tr, dv);
 
     // Back-face cull for fixed world quads (billboards always face us).
-    if !sprite.double_sided {
-        if let ImageFacing::World { .. } = sprite.facing {
-            let normal = v_cross(du, dv);
-            // Front-facing when the quad normal points toward the camera.
-            if v_dot(normal, v_sub(cam_pos, tl)) <= 0.0 {
-                return None;
-            }
+    if !sprite.double_sided
+        && let ImageFacing::World { .. } = sprite.facing
+    {
+        let normal = v_cross(du, dv);
+        // Front-facing when the quad normal points toward the camera.
+        if v_dot(normal, v_sub(cam_pos, tl)) <= 0.0 {
+            return None;
         }
     }
 
@@ -2692,12 +2692,11 @@ impl SceneRenderer {
             }
 
             // Occlusion: a depth-tested sprite behind nearer geometry loses.
-            if sprite.depth_test {
-                if let Some(st) = scene_t {
-                    if d_eucl > st + PICK_DEPTH_BIAS {
-                        continue;
-                    }
-                }
+            if sprite.depth_test
+                && let Some(st) = scene_t
+                && d_eucl > st + PICK_DEPTH_BIAS
+            {
+                continue;
             }
 
             best = Some(ImagePickHit {
@@ -2809,6 +2808,10 @@ impl SceneRenderer {
     /// `jobs` ([`egui::Context::tessellate`]) and the per-frame
     /// `textures` delta from [`egui::FullOutput`]; `pixels_per_point` is
     /// the UI scale (`ctx.pixels_per_point()`).
+    ///
+    /// The delta is only borrowed: call `textures_delta.clear()` on your
+    /// [`egui::FullOutput`] afterwards, or egui asserts in debug builds
+    /// when it is dropped.
     ///
     /// The GPU backend paints via `egui-wgpu`; the CPU backend
     /// software-rasterises the tessellation into its framebuffer. Use
@@ -4929,14 +4932,25 @@ mod tests {
         let mut map = EpochSlotMap::default();
         // `set_sprites(3 models)` seeds ids 0..3, all live.
         map.reset_live(3);
-        let ids: Vec<SpriteModelId> = (0..3).map(|s| SpriteModelId { slot: s, gen: 0 }).collect();
+        let ids: Vec<SpriteModelId> = (0..3)
+            .map(|s| SpriteModelId {
+                slot: s,
+                generation: 0,
+            })
+            .collect();
         for (i, &id) in ids.iter().enumerate() {
             assert_eq!(map.index(id), Some(i));
         }
 
         // Incrementally add a fourth model.
         let extra = map.alloc(3);
-        assert_eq!(extra, SpriteModelId { slot: 3, gen: 0 });
+        assert_eq!(
+            extra,
+            SpriteModelId {
+                slot: 3,
+                generation: 0
+            }
+        );
         assert_eq!(map.index(extra), Some(3));
 
         // Remove model 1: its handle goes stale, the rest stay valid.
@@ -4950,13 +4964,19 @@ mod tests {
         assert!(!map.remove(ids[1]));
 
         // A bogus / out-of-range handle resolves to nothing, no panic.
-        let bogus = SpriteModelId { slot: 999, gen: 0 };
+        let bogus = SpriteModelId {
+            slot: 999,
+            generation: 0,
+        };
         assert_eq!(map.index(bogus), None);
         assert!(!map.remove(bogus));
 
         // A handle with a mismatched generation never resolves (guards a
         // future compacting registry).
-        let wrong_gen = SpriteModelId { slot: 0, gen: 7 };
+        let wrong_gen = SpriteModelId {
+            slot: 0,
+            generation: 7,
+        };
         assert_eq!(map.index(wrong_gen), None);
     }
 
@@ -4969,7 +4989,13 @@ mod tests {
         // Two clips registered incrementally (indices 0, 1).
         let c0 = map.alloc(0);
         let c1 = map.alloc(1);
-        assert_eq!(c0, VoxelClipId { slot: 0, gen: 0 });
+        assert_eq!(
+            c0,
+            VoxelClipId {
+                slot: 0,
+                generation: 0
+            }
+        );
         assert_eq!(map.index(c0), Some(0));
         assert_eq!(map.index(c1), Some(1));
 
@@ -4979,16 +5005,31 @@ mod tests {
         assert_eq!(map.index(c1), Some(1));
         // Double / stale / out-of-range removes are false, no panic.
         assert!(!map.remove(c0));
-        assert!(!map.remove(VoxelClipId { slot: 99, gen: 0 }));
+        assert!(!map.remove(VoxelClipId {
+            slot: 99,
+            generation: 0
+        }));
         // Mismatched generation never resolves.
-        assert_eq!(map.index(VoxelClipId { slot: 1, gen: 5 }), None);
+        assert_eq!(
+            map.index(VoxelClipId {
+                slot: 1,
+                generation: 5
+            }),
+            None
+        );
 
         // `set_sprites` resets the clip layer → ids restart at slot 0, but
         // the epoch bumps so old handles don't alias the new clips.
         map.reset();
         assert_eq!(map.index(c1), None, "reset invalidates old handles");
         let again = map.alloc(0); // re-takes slot 0 under the new epoch
-        assert_eq!(again, VoxelClipId { slot: 0, gen: 1 });
+        assert_eq!(
+            again,
+            VoxelClipId {
+                slot: 0,
+                generation: 1
+            }
+        );
         assert_eq!(map.index(again), Some(0));
         // The footgun fix: c0 (slot 0, old epoch) must NOT resolve to the new
         // clip now occupying slot 0.
@@ -5006,7 +5047,13 @@ mod tests {
         let mut map = EpochSlotMap::default();
         let a = map.alloc(0);
         let b = map.alloc(1);
-        assert_eq!(a, CharacterId { slot: 0, gen: 0 });
+        assert_eq!(
+            a,
+            CharacterId {
+                slot: 0,
+                generation: 0
+            }
+        );
         assert_eq!(map.index(a), Some(0));
         assert_eq!(map.index(b), Some(1));
 
@@ -5014,12 +5061,27 @@ mod tests {
         assert_eq!(map.index(a), None);
         assert_eq!(map.index(b), Some(1));
         assert!(!map.remove(a)); // double remove is a no-op
-        assert!(!map.remove(CharacterId { slot: 9, gen: 0 }));
-        assert_eq!(map.index(CharacterId { slot: 1, gen: 7 }), None);
+        assert!(!map.remove(CharacterId {
+            slot: 9,
+            generation: 0
+        }));
+        assert_eq!(
+            map.index(CharacterId {
+                slot: 1,
+                generation: 7
+            }),
+            None
+        );
 
         map.reset();
         assert_eq!(map.index(b), None);
-        assert_eq!(map.alloc(0), CharacterId { slot: 0, gen: 1 });
+        assert_eq!(
+            map.alloc(0),
+            CharacterId {
+                slot: 0,
+                generation: 1
+            }
+        );
         assert_eq!(map.index(a), None, "pre-reset handle must not alias slot 0");
     }
 
@@ -5030,7 +5092,13 @@ mod tests {
         let mut map = EpochSlotMap::default();
         let a = map.alloc(0);
         let b = map.alloc(1);
-        assert_eq!(a, StreamingClipId { slot: 0, gen: 0 });
+        assert_eq!(
+            a,
+            StreamingClipId {
+                slot: 0,
+                generation: 0
+            }
+        );
         assert_eq!(map.index(a), Some(0));
         assert_eq!(map.index(b), Some(1));
 
@@ -5038,12 +5106,27 @@ mod tests {
         assert_eq!(map.index(a), None);
         assert_eq!(map.index(b), Some(1));
         assert!(!map.remove(a)); // double remove is a no-op
-        assert!(!map.remove(StreamingClipId { slot: 9, gen: 0 }));
-        assert_eq!(map.index(StreamingClipId { slot: 1, gen: 7 }), None);
+        assert!(!map.remove(StreamingClipId {
+            slot: 9,
+            generation: 0
+        }));
+        assert_eq!(
+            map.index(StreamingClipId {
+                slot: 1,
+                generation: 7
+            }),
+            None
+        );
 
         map.reset();
         assert_eq!(map.index(b), None);
-        assert_eq!(map.alloc(0), StreamingClipId { slot: 0, gen: 1 });
+        assert_eq!(
+            map.alloc(0),
+            StreamingClipId {
+                slot: 0,
+                generation: 1
+            }
+        );
         assert_eq!(map.index(a), None, "pre-reset handle must not alias slot 0");
     }
 
@@ -5059,7 +5142,7 @@ mod tests {
         assert_eq!(c.clock_ms as u32, 100);
         assert_eq!(c.tick(0.15), 2); // t=250 → frame 2
         assert_eq!(c.tick(0.10), 0); // t=350 → 350%300=50 → frame 0
-                                     // 0.5× speed advances half as fast.
+        // 0.5× speed advances half as fast.
         let mut slow = ClipClock::new(&[100, 100], LoopMode::Once, 128, 0.0); // 0.5×
         assert_eq!(slow.tick(0.20), 1); // 200ms wall → 100ms clock → frame 1
         assert!((slow.clock_ms - 100.0).abs() < 1e-6);
@@ -5081,7 +5164,7 @@ mod tests {
         assert_eq!(c.loop_mode, LoopMode::Once); // new clip's loop mode
         assert!((c.clock_ms - 0.0).abs() < 1e-9); // restarted at frame 0
         assert_eq!(c.speed_q8, 512); // playback rate preserved
-                                     // After retarget, ticking advances on the *new* timeline.
+        // After retarget, ticking advances on the *new* timeline.
         assert_eq!(c.tick(0.0), 0);
         assert_eq!(c.tick(0.025), 1); // 25ms wall × 2× = 50ms → frame 1
     }
@@ -5122,8 +5205,8 @@ mod tests {
         assert_eq!(xf.up, [1.0, 0.0, 0.0]); // normal → toward camera
         assert_eq!(xf.forward, BILLBOARD_UP); // image vertical → world up (-z)
         assert_eq!(xf.right, [0.0, -1.0, 0.0]); // image horizontal = screen-right
-                                                // Cylindrical ignores camera height: a camera at a different z gives
-                                                // the same (vertical) basis.
+        // Cylindrical ignores camera height: a camera at a different z gives
+        // the same (vertical) basis.
         let high = billboard_transform(
             [0.0, 0.0, 0.0],
             &cam_at([10.0, 0.0, -50.0]),
@@ -5281,13 +5364,15 @@ mod tests {
         assert_eq!(xf.pos, [1.0, 2.0, 0.0]);
         assert!(orthonormal(&xf), "fallback basis is still usable");
         // None mode is never auto-oriented.
-        assert!(billboard_transform(
-            [0.0, 0.0, 0.0],
-            &cam_at([10.0, 0.0, 0.0]),
-            BillboardMode::None,
-            BillboardUp::World
-        )
-        .is_none());
+        assert!(
+            billboard_transform(
+                [0.0, 0.0, 0.0],
+                &cam_at([10.0, 0.0, 0.0]),
+                BillboardMode::None,
+                BillboardUp::World
+            )
+            .is_none()
+        );
     }
 
     // ---- BB.6: billboard up axis -----------------------------------------
@@ -5457,7 +5542,10 @@ mod tests {
         let cam = Camera::from_yaw_pitch([100.0, 0.0, 0.0], std::f64::consts::PI, 0.0);
         let mut actor = BillboardActor {
             scale: 1.0,
-            inst: SpriteInstanceId { slot: 0, gen: 0 },
+            inst: SpriteInstanceId {
+                slot: 0,
+                generation: 0,
+            },
             states: vec![ActorState {
                 name: "idle".to_string(),
                 dirs: Vec::new(),
@@ -5665,7 +5753,10 @@ mod tests {
         // Top-left at (-5, 10, -5); u = +X (width), v = +Z (down). A
         // 10×10 quad facing the camera (its +Y normal points back at us).
         let sprite = ImageSprite {
-            image: ImageId { slot: 0, gen: 0 },
+            image: ImageId {
+                slot: 0,
+                generation: 0,
+            },
             origin: [-5.0, 10.0, -5.0],
             facing: ImageFacing::World {
                 u: [1.0, 0.0, 0.0],
@@ -5689,7 +5780,10 @@ mod tests {
         // Same plane but spanned so its normal (u × v) points *away* from
         // the camera: swap u/v so the winding flips.
         let sprite = ImageSprite {
-            image: ImageId { slot: 0, gen: 0 },
+            image: ImageId {
+                slot: 0,
+                generation: 0,
+            },
             origin: [-5.0, 10.0, -5.0],
             facing: ImageFacing::World {
                 u: [0.0, 0.0, 1.0], // v-ish
@@ -5716,7 +5810,10 @@ mod tests {
     #[test]
     fn double_sided_never_culls() {
         let mut sprite = ImageSprite {
-            image: ImageId { slot: 0, gen: 0 },
+            image: ImageId {
+                slot: 0,
+                generation: 0,
+            },
             origin: [-5.0, 10.0, -5.0],
             facing: ImageFacing::World {
                 u: [0.0, 0.0, 1.0],
@@ -5779,7 +5876,10 @@ mod tests {
         // must point away from `up`, and u/v must be ⟂ the view direction.
         let up = [0.0, 0.0, -1.0];
         let sprite = ImageSprite {
-            image: ImageId { slot: 0, gen: 0 },
+            image: ImageId {
+                slot: 0,
+                generation: 0,
+            },
             origin: [0.0, 50.0, 0.0],
             facing: ImageFacing::Billboard { up },
             size: [4.0, 4.0],
@@ -5828,7 +5928,16 @@ mod image_map_tests {
         // Appending past the end still works.
         let c = m.alloc(1);
         assert_eq!(m.index(c), Some(1));
-        let _ = ImageId { slot: 9, gen: 9 };
-        assert_eq!(m.index(ImageId { slot: 9, gen: 9 }), None);
+        let _ = ImageId {
+            slot: 9,
+            generation: 9,
+        };
+        assert_eq!(
+            m.index(ImageId {
+                slot: 9,
+                generation: 9
+            }),
+            None
+        );
     }
 }

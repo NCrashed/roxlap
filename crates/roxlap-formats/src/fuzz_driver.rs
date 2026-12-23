@@ -6,13 +6,13 @@
 //! tails) — applies them to a small world, then asserts the format
 //! invariants every consumer relies on. Lives in the library (not the
 //! fuzz crate) so the committed seed streams also run as plain unit
-//! tests on stable CI (`edit_fuzz_seeds_hold_invariants`); the
+//! tests in CI (`edit_fuzz_seeds_hold_invariants`); the
 //! libFuzzer target (`fuzz/fuzz_targets/edit.rs`) is a one-line
 //! wrapper.
 
 use crate::color::VoxColor;
-use crate::edit::{expandrle, set_rect, set_sphere, MAXZDIM};
-use crate::vxl::{parse, serialize, Vxl};
+use crate::edit::{MAXZDIM, expandrle, set_rect, set_sphere};
+use crate::vxl::{Vxl, parse, serialize};
 
 /// World side used by the edit fuzzer — small keeps iterations fast
 /// while still exercising multi-column exposure re-encodes.
@@ -46,7 +46,7 @@ pub fn run_edit_ops(data: &[u8]) {
     // format bugs).
     vxl.reserve_edit_capacity((vsid * vsid) as usize * 1100);
 
-    for op in data.chunks_exact(8).take(48) {
+    for op in data.as_chunks::<8>().0.iter().take(48) {
         let x0 = i32::from(op[1]) % m;
         let y0 = i32::from(op[2]) % m;
         let z0 = i32::from(op[3]);
@@ -105,7 +105,7 @@ mod tests {
 
     /// The committed `fuzz/corpus/edit/` seeds, byte-mirrored (the
     /// corpus files are not packaged with the crate): CT shapes run
-    /// through the full invariant battery on stable CI, not just
+    /// through the full invariant battery in CI, not just
     /// under the nightly fuzzer.
     #[test]
     fn edit_fuzz_seeds_hold_invariants() {

@@ -714,9 +714,9 @@ mod tests {
         // Bedrock is stripped — only the 1 textured voxel/column
         // ends up in colours.
         let per_col = 1;
-        for i in 0..=n_cols {
+        for (i, &offset) in chunk.color_offsets.iter().enumerate() {
             assert_eq!(
-                chunk.color_offsets[i],
+                offset,
                 u32::try_from(i).expect("test fixture small") * per_col,
             );
         }

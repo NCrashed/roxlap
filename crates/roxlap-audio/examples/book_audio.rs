@@ -16,8 +16,8 @@
 
 use glam::{DVec3, IVec3};
 use roxlap_audio::{
-    doppler_factor, source_acoustics, AcousticsConfig, CavityConfig, CavityEstimator,
-    SourceAcoustics, DEFAULT_SPEED_OF_SOUND,
+    AcousticsConfig, CavityConfig, CavityEstimator, DEFAULT_SPEED_OF_SOUND, SourceAcoustics,
+    doppler_factor, source_acoustics,
 };
 use roxlap_scene::{GridTransform, Scene, VoxColor};
 
@@ -46,7 +46,7 @@ fn main() {
     grid.set_rect(IVec3::new(60, 62, 100), IVec3::new(62, 66, 112), None); // doorway
 
     let source = DVec3::new(22.0, 64.0, 120.0); // inside the room
-                                                // ANCHOR_END: scene
+    // ANCHOR_END: scene
 
     // ANCHOR: occlusion
     // Occlusion is a fan of rays from the source to the listener, each

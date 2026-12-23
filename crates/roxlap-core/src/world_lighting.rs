@@ -91,11 +91,7 @@ impl Default for AoParams {
 /// [`expandbit256`] to fill from an air→solid transition up to the
 /// top of a 32-bit word.
 pub(crate) const fn xbsflor(k: usize) -> u32 {
-    if k >= 32 {
-        0
-    } else {
-        (-1i32 << k) as u32
-    }
+    if k >= 32 { 0 } else { (-1i32 << k) as u32 }
 }
 
 /// `~xbsflor[k]` — low `k` bits set. Fills from the bottom of a word
@@ -519,11 +515,7 @@ impl EstNormCache {
                 }
             }
         }
-        if total <= 0.0 {
-            0.0
-        } else {
-            occ / total
-        }
+        if total <= 0.0 { 0.0 } else { occ / total }
     }
 
     /// Voxel-grid limit; used by callers to bound their iteration.

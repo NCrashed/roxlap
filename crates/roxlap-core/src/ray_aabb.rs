@@ -56,11 +56,7 @@ pub fn clip_ray_to_aabb(
         let (t1, t2) = {
             let a = (lo - o) * inv;
             let b = (hi - o) * inv;
-            if a <= b {
-                (a, b)
-            } else {
-                (b, a)
-            }
+            if a <= b { (a, b) } else { (b, a) }
         };
         if t1 > t_enter {
             t_enter = t1;

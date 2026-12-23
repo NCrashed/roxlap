@@ -30,9 +30,9 @@
 )]
 
 use glam::IVec3;
-use roxlap_formats::edit::{set_spans, Vspan};
+use roxlap_formats::edit::{Vspan, set_spans};
 use roxlap_render::VoxColor;
-use roxlap_scene::{Grid, CHUNK_SIZE_XY};
+use roxlap_scene::{CHUNK_SIZE_XY, Grid};
 
 /// Voxlap-packed colours. `0x80` is voxlap's neutral brightness.
 const HULL: VoxColor = VoxColor(0x80_8a_8a_8a); // gunmetal
@@ -177,7 +177,7 @@ pub fn build_ship(grid: &mut Grid) {
 #[cfg(test)]
 mod tests {
     use glam::DVec3;
-    use roxlap_scene::collide::{box_overlaps_solid, Solidity};
+    use roxlap_scene::collide::{Solidity, box_overlaps_solid};
     use roxlap_scene::{GridTransform, Scene};
 
     /// The demo's ground + ship composition — the fixture behind two

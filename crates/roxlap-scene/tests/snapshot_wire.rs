@@ -21,8 +21,8 @@
 //! emits v5).
 
 use glam::{DVec3, IVec3};
-use roxlap_scene::snapshot::SnapshotLoadError;
 use roxlap_scene::VoxColor;
+use roxlap_scene::snapshot::SnapshotLoadError;
 use roxlap_scene::{GridTransform, LodThresholds, Scene, StreamRadius, WaterVolume};
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/snapshot_v1.rxs");

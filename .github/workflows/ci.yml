@@ -21,20 +21,22 @@ jobs:
     name: cargo fmt --check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
         with:
-          components: rustfmt
+          toolchain: nightly-2026-12-23
+          components: rust-src, rustfmt
       - run: cargo fmt --all -- --check
 
   clippy:
     name: cargo clippy (workspace)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
         with:
-          components: clippy
+          toolchain: nightly-2026-12-23
+          components: rust-src, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -42,12 +44,12 @@ jobs:
     name: cargo clippy (wasm32 web crates)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      # The channel matches crates/roxlap-web/rust-toolchain.toml —
-      # bump both together.
+      - uses: actions/checkout@v7
+      # The channel matches rust-toolchain.toml — bump both together
+      # (every job below pins the same one).
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-04-15
+          toolchain: nightly-2026-12-23
           targets: wasm32-unknown-unknown
           # nightly cargo honours the [unstable] build-std table in
           # .cargo/config.toml, which rebuilds std from rust-src.
@@ -60,7 +62,7 @@ jobs:
       # migration missed both, and nothing noticed). This wasm32
       # job is the type + lint gate (PW.2 upgraded check → clippy:
       # two wasm-only pedantic lints had accumulated unseen). It must
-      # run on the SAME pinned nightly as the web crates'
+      # run on the pinned nightly from
       # rust-toolchain.toml: stable rustc applies unstable target
       # features to codegen but does NOT reflect them in
       # cfg(target_feature = ...), so wasm-bindgen-rayon's atomics
@@ -92,15 +94,18 @@ jobs:
     name: cargo test (workspace)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-23
+          components: rust-src
       - uses: Swatinem/rust-cache@v2
-      # `roxlap-sdl-demo` links system SDL2 (`-lSDL2`), which isn't on
+      # `roxlap-sdl-demo` links system SDL3 (`-lSDL3`), which isn't on
       # the runner, and has no tests anyway — exclude it from the test
       # link. It's still compile-checked by the clippy job
       # (`--all-targets`), so API breakage against `roxlap-render` is
-      # caught. (To link it in CI instead, `apt-get install libsdl2-dev`
-      # here, or add the sdl2 `bundled` feature for a self-contained build.)
+      # caught. (To link it in CI instead, install SDL3 here where the
+      # runner packages it, or add the sdl3 `build-from-source` feature.)
       - run: cargo test --workspace --release --exclude roxlap-sdl-demo
 
   # PW.2 — architecture matrix: Apple Silicon and Linux aarch64 run
@@ -115,38 +120,48 @@ jobs:
     name: cargo test (macOS aarch64)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-23
+          components: rust-src
       - uses: Swatinem/rust-cache@v2
       # Same exclusion rationale as `test`: roxlap-sdl-demo links
-      # system SDL2, absent on the runners.
+      # system SDL3, absent on the runners.
       - run: cargo test --workspace --release --exclude roxlap-sdl-demo
 
   test-linux-arm:
     name: cargo test (Linux aarch64)
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-23
+          components: rust-src
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --release --exclude roxlap-sdl-demo
 
   msrv:
-    name: cargo check (MSRV 1.92)
+    name: cargo check (MSRV 1.95)
     runs-on: ubuntu-latest
+    env:
+      # rust-toolchain.toml would otherwise override the toolchain
+      # installed below and silently check on nightly.
+      RUSTUP_TOOLCHAIN: "1.95"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # QE — nothing validated the declared `rust-version` until now:
       # a dep bump or new syntax could silently break downstream users
       # pinned to the MSRV (the long-declared 1.77 turned out to be
-      # exactly that — egui 0.34 needs 1.92). Keep the toolchain here
+      # exactly that — egui 0.34 needed 1.92). Keep the toolchain here
       # in lockstep with [workspace.package] rust-version and
       # flake.nix's msrvToolchain; `msrv-check` in the dev shell runs
       # this same command locally. `check` doesn't link, so the
-      # SDL2-linking demo passes too.
+      # SDL3-linking demo passes too.
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.92"
+          toolchain: "1.95"
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets
 
@@ -154,8 +169,11 @@ jobs:
     name: cargo doc (workspace)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-23
+          components: rust-src
       - uses: Swatinem/rust-cache@v2
       # QE — docs.rs builds these crates on every publish; gate broken
       # intra-doc links / bad code fences here instead of finding out
@@ -169,7 +187,7 @@ jobs:
     name: fuzz (roxlap-formats, 30 s/target)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # QE — the 8 roxlap-formats fuzz targets only ran locally before;
       # 30 s per target is no soak, but it replays the committed corpus
       # + a short random walk, catching parser regressions (panics /
@@ -177,8 +195,9 @@ jobs:
       # flags); the fuzz crate is its own workspace so its profile
       # doesn't leak into the engine build.
       # rust-src: belt-and-braces for cargo-fuzz's build-std path.
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: nightly-2026-12-23
           components: rust-src
       - uses: Swatinem/rust-cache@v2
         with:
@@ -204,7 +223,7 @@ jobs:
     name: book (anchors + mdbook build)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # BK.0: the book pulls code via `{{#include ...:anchor}}` from
       # CI-compiled crate examples / README anchors. mdbook itself does
       # NOT fail on a broken include (missing file → logged ERROR +
@@ -218,7 +237,7 @@ jobs:
       - name: Install mdbook
         run: |
           mkdir -p "$HOME/.local/bin"
-          curl -sSfL https://github.com/rust-lang/mdBook/releases/download/v0.5.2/mdbook-v0.5.2-x86_64-unknown-linux-gnu.tar.gz \
+          curl -sSfL https://github.com/rust-lang/mdBook/releases/download/v0.5.4/mdbook-v0.5.4-x86_64-unknown-linux-gnu.tar.gz \
             | tar -xz -C "$HOME/.local/bin"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Build book (fail on warnings)
@@ -228,7 +247,7 @@ jobs:
       # BK.7 — the built book is the Pages artifact; the deploy job
       # below publishes it on master pushes only (PRs still build +
       # gate, they just don't deploy).
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         if: github.ref == 'refs/heads/master' && github.event_name == 'push'
         with:
           path: docs/book/book
@@ -249,4 +268,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

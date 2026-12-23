@@ -33,9 +33,9 @@
 use core::fmt;
 use std::collections::HashMap;
 
+use crate::Rgb6;
 use crate::bytes::{Cursor, OutOfBounds};
 use crate::color::VoxColor;
-use crate::Rgb6;
 
 // Voxlap kv6 `vis` face bits. These must match the `mask` the CPU
 // sprite rasteriser ANDs `vis` with (`roxlap_core::sprite::kv6_iterate`
@@ -703,10 +703,11 @@ mod tests {
         // Surface-only: a solid 4³ has 64 voxels, minus the 2³ interior
         // shell core (all six neighbours occupied) = 56 emitted.
         assert_eq!(cube.voxels.len(), 64 - 8);
-        assert!(cube
-            .voxels
-            .iter()
-            .all(|v| v.vis == 63 && v.col == 0x8012_3456));
+        assert!(
+            cube.voxels
+                .iter()
+                .all(|v| v.vis == 63 && v.col == 0x8012_3456)
+        );
 
         // Run tables match the format contract.
         assert_eq!(cube.xlen.len(), 4);
@@ -1010,8 +1011,8 @@ mod tests {
                 // recover (x,y) for voxel i
                 let mut acc = 0usize;
                 for x in 0..kv.xsiz as usize {
-                    for y in 0..kv.ysiz as usize {
-                        let len = kv.ylen[x][y] as usize;
+                    for (y, &len) in kv.ylen[x].iter().enumerate().take(kv.ysiz as usize) {
+                        let len = len as usize;
                         if i < acc + len {
                             return (x == 4 && y == 4 && v.z == 2).then_some(*v);
                         }

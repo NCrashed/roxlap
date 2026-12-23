@@ -98,6 +98,9 @@ feature on `roxlap-render`, run egui in your host (e.g. `egui` +
 let ppp = egui_ctx.pixels_per_point();
 let jobs = egui_ctx.tessellate(full.shapes, ppp);
 renderer.paint_egui(&jobs, &full.textures_delta, ppp);
+// `full` must be `mut`: egui asserts in debug builds if a texture
+// delta is dropped without being cleared.
+full.textures_delta.clear();
 ```
 
 The GPU backend paints via `egui-wgpu`; the CPU backend

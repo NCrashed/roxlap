@@ -10,7 +10,7 @@ use roxlap_scene::Scene;
 use winit::event::MouseButton;
 
 use crate::scene_api::{
-    frame_params, opticast_settings, CameraPose, DemoScene, SceneCtx, SceneInput,
+    CameraPose, DemoScene, SceneCtx, SceneInput, frame_params, opticast_settings,
 };
 use crate::{debug_overlay_lines, demo_image_sprite, make_reference_image};
 

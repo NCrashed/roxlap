@@ -43,8 +43,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use glam::{DVec3, IVec3};
-use roxlap_cavegen::{BlueCaveGenerator, CaveParams, Generator, MagCaveGenerator, MAXZDIM};
-use roxlap_core::{Camera, Engine, OpticastSettings, ESTNORMRAD};
+use roxlap_cavegen::{BlueCaveGenerator, CaveParams, Generator, MAXZDIM, MagCaveGenerator};
+use roxlap_core::{Camera, ESTNORMRAD, Engine, OpticastSettings};
 use roxlap_formats::edit::Vspan;
 use roxlap_formats::kv6::Kv6;
 use roxlap_formats::vxl;
@@ -54,7 +54,7 @@ use roxlap_render::{
     SpriteModelId, Tint,
 };
 use roxlap_scene::cavegen::CrystalParams;
-use roxlap_scene::islands::{detect_islands, FracturePattern, DEFAULT_ISLAND_BUDGET};
+use roxlap_scene::islands::{DEFAULT_ISLAND_BUDGET, FracturePattern, detect_islands};
 use roxlap_scene::{
     BakeMode, CharacterBody, CharacterDef, GridId, GridTransform, MoveMode, Rgb, Scene, Solidity,
     SpanOp, VoxColor, WalkInput,
@@ -831,10 +831,10 @@ fn tick_crumble(state: &mut State, dt: f64) {
         st.shatters_since_compact = 0;
     }
     #[cfg(feature = "audio")]
-    if !booms.is_empty() {
-        if let Some(a) = st.audio.as_mut() {
-            a.impacts(&booms, &st.scene, DVec3::from(st.cam_pos));
-        }
+    if !booms.is_empty()
+        && let Some(a) = st.audio.as_mut()
+    {
+        a.impacts(&booms, &st.scene, DVec3::from(st.cam_pos));
     }
     #[cfg(not(feature = "audio"))]
     let _ = booms;
@@ -1241,10 +1241,10 @@ fn install_input_handlers(
 
     let key_state = state.clone();
     let on_keyup = Closure::<dyn FnMut(KeyboardEvent)>::new(move |ev: KeyboardEvent| {
-        if let Ok(mut s) = key_state.try_borrow_mut() {
-            if set_key(&mut s.input, &ev.code(), false) {
-                ev.prevent_default();
-            }
+        if let Ok(mut s) = key_state.try_borrow_mut()
+            && set_key(&mut s.input, &ev.code(), false)
+        {
+            ev.prevent_default();
         }
     });
     document.add_event_listener_with_callback("keyup", on_keyup.as_ref().unchecked_ref())?;
@@ -1406,15 +1406,15 @@ fn install_touch_handlers(
             let id = t.identifier();
             // Tap-to-fire: a Look-zone touch that ended quickly
             // and didn't drag far is a tap.
-            if let Some(active) = s.touches.iter().find(|a| a.id == id).copied() {
-                if active.zone == TouchZone::Look {
-                    let duration = now_ms - active.started_ms;
-                    let (lx, ly) = active.last;
-                    let (ox, oy) = active.origin;
-                    let drag = ((lx - ox).powi(2) + (ly - oy).powi(2)).sqrt();
-                    if duration <= TAP_MAX_DURATION_MS && drag <= TAP_MAX_DRAG_PX {
-                        s.input.tap_fire = true;
-                    }
+            if let Some(active) = s.touches.iter().find(|a| a.id == id).copied()
+                && active.zone == TouchZone::Look
+            {
+                let duration = now_ms - active.started_ms;
+                let (lx, ly) = active.last;
+                let (ox, oy) = active.origin;
+                let drag = ((lx - ox).powi(2) + (ly - oy).powi(2)).sqrt();
+                if duration <= TAP_MAX_DURATION_MS && drag <= TAP_MAX_DRAG_PX {
+                    s.input.tap_fire = true;
                 }
             }
             s.touches.retain(|a| a.id != id);

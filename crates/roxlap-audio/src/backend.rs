@@ -10,7 +10,7 @@
 
 use glam::{DQuat, DVec3};
 
-use crate::{synth::SoundBuffer, ListenerAcoustics, SourceAcoustics};
+use crate::{ListenerAcoustics, SourceAcoustics, synth::SoundBuffer};
 
 /// A registered sound asset (backend-owned decoded buffer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -304,10 +304,10 @@ mod tests {
             p.allocate(true, |_| false).map(|(_, id)| id)
         }
         fn stop(&mut self, id: SourceId) {
-            if let Some(p) = self.pool.as_mut() {
-                if p.release(id).is_some() {
-                    self.stopped.push(id);
-                }
+            if let Some(p) = self.pool.as_mut()
+                && p.release(id).is_some()
+            {
+                self.stopped.push(id);
             }
         }
         fn set_source_position(&mut self, _id: SourceId, _pos: glam::DVec3) {}

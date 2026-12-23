@@ -13,9 +13,9 @@ use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
 use crate::scene_api::{
-    frame_params, opticast_settings, CameraPose, DemoScene, SceneCtx, SceneInput,
+    CameraPose, DemoScene, SceneCtx, SceneInput, frame_params, opticast_settings,
 };
-use crate::{build_sprites, CarveTarget, Spinner, TARGET_WORLD};
+use crate::{CarveTarget, Spinner, TARGET_WORLD, build_sprites};
 
 pub struct SpritesScene {
     /// Empty world — the sprites are drawn by the renderer's sprite pass.

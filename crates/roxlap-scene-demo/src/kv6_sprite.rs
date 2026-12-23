@@ -6,7 +6,7 @@
 
 #![allow(dead_code)]
 
-use roxlap_formats::kv6::{parse, Kv6, ParseError};
+use roxlap_formats::kv6::{Kv6, ParseError, parse};
 
 /// `assets/coco.kv6` baked into the binary at build time.
 pub const COCO_KV6_BYTES: &[u8] = include_bytes!("../../../assets/coco.kv6");

@@ -39,7 +39,7 @@
 
 use glam::{DVec3, IVec3, UVec3, Vec3};
 
-use crate::{GridTransform, CHUNK_SIZE_XY, CHUNK_SIZE_Z};
+use crate::{CHUNK_SIZE_XY, CHUNK_SIZE_Z, GridTransform};
 
 /// Decomposition of a grid-local position into discrete chunk +
 /// voxel + sub-voxel coordinates.
@@ -549,8 +549,7 @@ mod tests {
         assert_ne!(
             p_rotated.voxel, p_identity.voxel,
             "rotated voxel ({:?}) coincidentally equals identity voxel ({:?}) — rotation may have been dropped",
-            p_rotated.voxel,
-            p_identity.voxel,
+            p_rotated.voxel, p_identity.voxel,
         );
         assert_eq!(p_rotated.voxel, UVec3::new(5, 0, 0));
         assert_eq!(p_identity.voxel, UVec3::new(0, 5, 0));

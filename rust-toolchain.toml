@@ -1,0 +1,13 @@
+# Pinned nightly for the whole workspace: native builds, the wasm32 web
+# crates, CI and the Nix dev shell (flake.nix reads this file).
+#
+# The web crates need nightly because `wasm-bindgen-rayon` rebuilds std
+# with `+atomics` via `-Z build-std`, which also needs `rust-src`.
+#
+# Bump the date here and in .github/workflows/ci.yml together. The
+# declared MSRV (`rust-version` in Cargo.toml) is separate.
+[toolchain]
+channel = "nightly-2026-12-23"
+components = ["rustc", "cargo", "rust-src", "rustfmt", "clippy", "rust-analyzer"]
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"

@@ -26,7 +26,7 @@
 use bytemuck::Zeroable;
 use wgpu::util::DeviceExt;
 
-use crate::decompress::{gpu_mip_count, occ_words_per_column_for_mip, ChunkUpload};
+use crate::decompress::{ChunkUpload, gpu_mip_count, occ_words_per_column_for_mip};
 use crate::grid::GridUpload;
 
 /// GPU.11 — max mip levels the per-slot layout reserves room for in

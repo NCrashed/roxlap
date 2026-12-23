@@ -33,15 +33,15 @@ use glam::{DVec3, IVec3};
 use roxlap_core::Camera;
 use roxlap_render::VoxColor;
 use roxlap_render::{
-    gif_import::{voxel_clip_from_gif, GifImportOpts},
     ActorState, BillboardActorDef, BillboardActorId, BillboardLighting, BillboardMode, BillboardUp,
     DirectionalLight, LightRig, ShadowFlags, SpriteInstanceId, VoxelClipId,
+    gif_import::{GifImportOpts, voxel_clip_from_gif},
 };
 use roxlap_scene::{GridTransform, Scene};
 use winit::keyboard::KeyCode;
 
 use crate::scene_api::{
-    frame_params, opticast_settings, CameraPose, DemoScene, SceneCtx, SceneInput,
+    CameraPose, DemoScene, SceneCtx, SceneInput, frame_params, opticast_settings,
 };
 
 const GRASS: VoxColor = VoxColor(0x80_4d_8a_3a);

@@ -136,10 +136,10 @@ pub fn voxel_clip_from_gif(
     }
 
     let dims = [w, thickness, h];
-    if let Some(max) = opts.max_dims {
-        if dims[0] > max[0] || dims[1] > max[1] || dims[2] > max[2] {
-            return Err(GifImportError::TooLarge { dims, max });
-        }
+    if let Some(max) = opts.max_dims
+        && (dims[0] > max[0] || dims[1] > max[1] || dims[2] > max[2])
+    {
+        return Err(GifImportError::TooLarge { dims, max });
     }
 
     // Composite each GIF frame onto a persistent RGBA canvas honouring the

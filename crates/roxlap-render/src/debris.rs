@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use glam::{DVec3, IVec3};
 use roxlap_formats::material::material_for_color;
 use roxlap_scene::islands::{FracturePattern, Island};
-use roxlap_scene::{box_overlaps_solid, BakeMode, GridId, Rgb, Scene, Solidity, VoxColor};
+use roxlap_scene::{BakeMode, GridId, Rgb, Scene, Solidity, VoxColor, box_overlaps_solid};
 
 use crate::{DynSpriteTransform, SceneRenderer, SpriteInstanceId, SpriteModelId};
 
@@ -365,7 +365,7 @@ impl DebrisSystem {
             // (within the anti-flush epsilon the AABB is shrunk by).
             let (mut lo, mut hi) = (b.pos.z, target);
             for _ in 0..16 {
-                let mid = 0.5 * (lo + hi);
+                let mid = f64::midpoint(lo, hi);
                 if aabb_hits_ground(scene, b, mid, self.solidity) {
                     hi = mid;
                 } else {
@@ -814,7 +814,7 @@ mod tests {
             self.spawns.push((model, xf));
             let id = SpriteInstanceId {
                 slot: self.next,
-                gen: 0,
+                generation: 0,
             };
             self.next += 1;
             Some(id)

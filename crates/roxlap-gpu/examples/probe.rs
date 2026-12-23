@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Vec3, camera};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -177,6 +177,7 @@ impl Renderer {
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: Some(&surface),
+                apply_limit_buckets: false,
                 force_fallback_adapter: false,
             })
             .await
@@ -211,6 +212,7 @@ impl Renderer {
             .unwrap_or(caps.formats[0]);
         let physical = window.inner_size();
         let surface_config = wgpu::SurfaceConfiguration {
+            color_space: wgpu::SurfaceColorSpace::Auto,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: surface_format,
             width: physical.width.max(1),
@@ -421,9 +423,9 @@ impl Renderer {
             centre.y + radius * t.sin(),
             centre.z + height,
         );
-        let view = Mat4::look_at_rh(cam, centre, Vec3::Z);
+        let view = camera::rh::view::look_at_mat4(cam, centre, Vec3::Z);
         let aspect = self.probe_res.w as f32 / self.probe_res.h as f32;
-        let proj = Mat4::perspective_rh(60_f32.to_radians(), aspect, 0.5, 5000.0);
+        let proj = camera::rh::proj::directx::perspective(60_f32.to_radians(), aspect, 0.5, 5000.0);
         let inv_vp = (proj * view).inverse();
 
         let uniforms = CameraUniform {
@@ -488,7 +490,7 @@ impl Renderer {
             rpass.draw(0..3, 0..1);
         }
         self.queue.submit(std::iter::once(encoder.finish()));
-        surf_tex.present();
+        self.queue.present(surf_tex);
 
         // FPS rolling-window — update title every ~500 ms.
         self.frames += 1;

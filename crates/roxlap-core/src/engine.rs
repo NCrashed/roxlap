@@ -2,8 +2,8 @@
 //! the API surface with a sky-fill stub; R4 wires in the real
 //! opticast + grouscan rasterizer behind the same call signatures.
 
-use crate::sky::Sky;
 use crate::Camera;
+use crate::sky::Sky;
 
 /// Voxlap's `vx5.kv6col` default — mid-grey, equal R/G/B so the
 /// sprite `update_reflects` nolighta optimisation kicks in.
@@ -238,7 +238,7 @@ impl Engine {
     ///
     /// `pixels` is a row-major u32 buffer; `pitch_pixels` is the row
     /// stride in u32 elements (which equals `width` for a tightly-
-    /// packed buffer, but may be larger when the host is e.g. an SDL2
+    /// packed buffer, but may be larger when the host is e.g. an SDL
     /// streaming texture with per-row padding).
     ///
     /// R3 is a stub that fills the visible region with [`sky_color`].

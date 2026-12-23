@@ -369,12 +369,12 @@ mod native {
 pub(crate) mod tests {
     use super::*;
     use crate::chunks::tests::voxel_is_solid;
-    use crate::{Grid, GridTransform, Scene, CHUNK_SIZE_XY, CHUNK_SIZE_Z};
+    use crate::{CHUNK_SIZE_XY, CHUNK_SIZE_Z, Grid, GridTransform, Scene};
     use glam::DQuat;
     use roxlap_formats::color::VoxColor;
-    use roxlap_formats::edit::{set_spans, Vspan};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use roxlap_formats::edit::{Vspan, set_spans};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Test-only generator that stamps a chunk-idx-derived solid pad
     /// (one voxel at local origin) into an otherwise air chunk, and
@@ -432,22 +432,22 @@ pub(crate) mod tests {
         // Direct sanity check on the generator before we test the
         // helper. Two different chunk indices must produce
         // distinguishable voxel content.
-        let gen = StubGenerator::new();
-        let a = gen.generate(IVec3::new(0, 0, 0));
-        let b = gen.generate(IVec3::new(7, 0, 0));
+        let generator = StubGenerator::new();
+        let a = generator.generate(IVec3::new(0, 0, 0));
+        let b = generator.generate(IVec3::new(7, 0, 0));
         assert_eq!(a.vsid, CHUNK_SIZE_XY);
         assert_eq!(b.vsid, CHUNK_SIZE_XY);
         assert!(voxel_is_solid(&a, 0, 0, 0), "chunk_idx.x=0 marks z=0");
         assert!(voxel_is_solid(&b, 0, 0, 7), "chunk_idx.x=7 marks z=7");
-        assert_eq!(gen.call_count.load(Ordering::Relaxed), 2);
+        assert_eq!(generator.call_count.load(Ordering::Relaxed), 2);
     }
 
     #[test]
     fn ensure_chunk_generated_populates_via_generator() {
         let mut g = Grid::new(GridTransform::identity());
-        let gen = StubGenerator::new();
-        let counter = Arc::clone(&gen.call_count);
-        g.set_generator(Some(Arc::new(gen)));
+        let generator = StubGenerator::new();
+        let counter = Arc::clone(&generator.call_count);
+        g.set_generator(Some(Arc::new(generator)));
 
         assert_eq!(g.chunk_count(), 0);
         let idx = IVec3::new(3, 0, 0);
@@ -471,9 +471,9 @@ pub(crate) mod tests {
         // the generator again — the chunk's existing content stays,
         // and the call count stays at 1.
         let mut g = Grid::new(GridTransform::identity());
-        let gen = StubGenerator::new();
-        let counter = Arc::clone(&gen.call_count);
-        g.set_generator(Some(Arc::new(gen)));
+        let generator = StubGenerator::new();
+        let counter = Arc::clone(&generator.call_count);
+        g.set_generator(Some(Arc::new(generator)));
 
         let idx = IVec3::new(5, -2, 0);
         assert!(g.ensure_chunk_generated(idx));
@@ -510,9 +510,9 @@ pub(crate) mod tests {
         g.set_voxel(IVec3::new(10, 10, 10), Some(VoxColor(0x80_11_22_33)));
         assert_eq!(g.chunk_count(), 1);
 
-        let gen = StubGenerator::new();
-        let counter = Arc::clone(&gen.call_count);
-        g.set_generator(Some(Arc::new(gen)));
+        let generator = StubGenerator::new();
+        let counter = Arc::clone(&generator.call_count);
+        g.set_generator(Some(Arc::new(generator)));
 
         let produced = g.ensure_chunk_generated(idx);
         assert!(!produced, "existing chunk not regenerated");
@@ -589,12 +589,12 @@ pub(crate) mod tests {
         // the byte-stability guarantee for any pre-S7.1 caller.
         let mut scene = Scene::new();
         let id = scene.add_grid(GridTransform::identity());
-        let gen = StubGenerator::new();
-        let counter = Arc::clone(&gen.call_count);
+        let generator = StubGenerator::new();
+        let counter = Arc::clone(&generator.call_count);
         scene
             .grid_mut(id)
             .unwrap()
-            .set_generator(Some(Arc::new(gen)));
+            .set_generator(Some(Arc::new(generator)));
         // Stamp a far-away chunk that would be evicted under any
         // finite r_evict.
         scene
@@ -615,10 +615,10 @@ pub(crate) mod tests {
         // at chx ±2 are 256 voxels away (just outside).
         let mut scene = Scene::new();
         let id = scene.add_grid(GridTransform::identity());
-        let gen = StubGenerator::new();
-        let counter = Arc::clone(&gen.call_count);
+        let generator = StubGenerator::new();
+        let counter = Arc::clone(&generator.call_count);
         let g = scene.grid_mut(id).unwrap();
-        g.set_generator(Some(Arc::new(gen)));
+        g.set_generator(Some(Arc::new(generator)));
         g.stream_radius = StreamRadius::new(200.0, 400.0);
         scene.pump_streaming_sync(DVec3::ZERO);
 
@@ -661,10 +661,10 @@ pub(crate) mod tests {
         // value.
         let mut scene = Scene::new();
         let id = scene.add_grid(GridTransform::identity());
-        let gen = StubGenerator::new();
-        let counter = Arc::clone(&gen.call_count);
+        let generator = StubGenerator::new();
+        let counter = Arc::clone(&generator.call_count);
         let g = scene.grid_mut(id).unwrap();
-        g.set_generator(Some(Arc::new(gen)));
+        g.set_generator(Some(Arc::new(generator)));
         g.stream_radius = StreamRadius::new(180.0, 400.0);
 
         scene.pump_streaming_sync(DVec3::ZERO);
@@ -680,9 +680,9 @@ pub(crate) mod tests {
         // away and verify r_evict trims the now-distant set.
         let mut scene = Scene::new();
         let id = scene.add_grid(GridTransform::identity());
-        let gen = StubGenerator::new();
+        let generator = StubGenerator::new();
         let g = scene.grid_mut(id).unwrap();
-        g.set_generator(Some(Arc::new(gen)));
+        g.set_generator(Some(Arc::new(generator)));
         g.stream_radius = StreamRadius::new(200.0, 400.0);
         scene.pump_streaming_sync(DVec3::ZERO);
         let initial = scene.grid(id).unwrap().chunk_count();
@@ -717,9 +717,9 @@ pub(crate) mod tests {
         // were inside the now-shrunk active set stay loaded.
         let mut scene = Scene::new();
         let id = scene.add_grid(GridTransform::identity());
-        let gen = StubGenerator::new();
+        let generator = StubGenerator::new();
         let g = scene.grid_mut(id).unwrap();
-        g.set_generator(Some(Arc::new(gen)));
+        g.set_generator(Some(Arc::new(generator)));
         g.stream_radius = StreamRadius::new(200.0, 600.0);
         scene.pump_streaming_sync(DVec3::ZERO);
         let g = scene.grid(id).unwrap();
@@ -782,9 +782,9 @@ pub(crate) mod tests {
         };
         let mut scene = Scene::new();
         let id = scene.add_grid(transform);
-        let gen = StubGenerator::new();
+        let generator = StubGenerator::new();
         let g = scene.grid_mut(id).unwrap();
-        g.set_generator(Some(Arc::new(gen)));
+        g.set_generator(Some(Arc::new(generator)));
         g.stream_radius = StreamRadius::new(50.0, 200.0);
 
         // World camera at (+10, 0, 0). After inverse 180°-Z, grid-local
@@ -809,8 +809,8 @@ pub(crate) mod tests {
     fn ensure_chunk_generated_does_not_bump_version() {
         // A freshly-generated chunk has no user edits → version 0.
         let mut g = Grid::new(GridTransform::identity());
-        let gen = StubGenerator::new();
-        g.set_generator(Some(Arc::new(gen)));
+        let generator = StubGenerator::new();
+        g.set_generator(Some(Arc::new(generator)));
         let idx = IVec3::new(2, 3, 0);
         assert!(g.ensure_chunk_generated(idx));
         assert_eq!(g.chunk_version(idx), 0);
@@ -822,8 +822,8 @@ pub(crate) mod tests {
     fn ensure_chunk_generated_then_edit_starts_at_version_one() {
         // Generator install + a single edit → version 1 (not 2).
         let mut g = Grid::new(GridTransform::identity());
-        let gen = StubGenerator::new();
-        g.set_generator(Some(Arc::new(gen)));
+        let generator = StubGenerator::new();
+        g.set_generator(Some(Arc::new(generator)));
         let idx = IVec3::ZERO;
         g.ensure_chunk_generated(idx);
         g.set_voxel(IVec3::new(10, 10, 10), Some(VoxColor(0x80_aa_bb_cc)));
@@ -926,8 +926,8 @@ pub(crate) mod tests {
         // a generator installs a new chunk — the bounding sphere
         // may have grown.
         let mut g = Grid::new(GridTransform::identity());
-        let gen = StubGenerator::new();
-        g.set_generator(Some(Arc::new(gen)));
+        let generator = StubGenerator::new();
+        g.set_generator(Some(Arc::new(generator)));
         g.billboards = Some(crate::BillboardCache::new_empty(32));
 
         let installed = g.ensure_chunk_generated(IVec3::new(2, 0, 0));
@@ -970,9 +970,9 @@ pub(crate) mod tests {
         // rebuilds with the new chunk set.
         let mut scene = Scene::new();
         let id = scene.add_grid(GridTransform::identity());
-        let gen = StubGenerator::new();
+        let generator = StubGenerator::new();
         let g = scene.grid_mut(id).unwrap();
-        g.set_generator(Some(Arc::new(gen)));
+        g.set_generator(Some(Arc::new(generator)));
         g.stream_radius = StreamRadius::new(10.0, 200.0);
         // Stamp a sentinel cache before pumping.
         g.billboards = Some(crate::BillboardCache::new_empty(32));
@@ -998,8 +998,8 @@ pub(crate) mod tests {
         let mut scene = Scene::new();
         let id = scene.add_grid(GridTransform::identity());
         let g = scene.grid_mut(id).unwrap();
-        let gen = StubGenerator::new();
-        g.set_generator(Some(Arc::new(gen)));
+        let generator = StubGenerator::new();
+        g.set_generator(Some(Arc::new(generator)));
         g.stream_radius = StreamRadius::new(10.0, 200.0);
         let cam = DVec3::new(64.0, 64.0, 128.0);
         // First pump: streams in chunk(s).
@@ -1023,10 +1023,10 @@ pub(crate) mod tests {
         // idle, verify chunks installed.
         let mut scene = Scene::new();
         let id = scene.add_grid(GridTransform::identity());
-        let gen = StubGenerator::new();
-        let counter = Arc::clone(&gen.call_count);
+        let generator = StubGenerator::new();
+        let counter = Arc::clone(&generator.call_count);
         let g = scene.grid_mut(id).unwrap();
-        g.set_generator(Some(Arc::new(gen)));
+        g.set_generator(Some(Arc::new(generator)));
         // Camera inside chunk (0,0,0) far from edges so only one
         // chunk hits the r_active=10 ball.
         g.stream_radius = StreamRadius::new(10.0, 200.0);
@@ -1049,7 +1049,7 @@ pub(crate) mod tests {
         let (arrival_tx, arrival_rx) = crossbeam_channel::unbounded();
         let (release_tx, release_rx) = crossbeam_channel::unbounded();
         let counter = Arc::new(AtomicUsize::new(0));
-        let gen = BlockingGenerator {
+        let generator = BlockingGenerator {
             arrival_tx,
             release_rx,
             call_count: Arc::clone(&counter),
@@ -1058,7 +1058,7 @@ pub(crate) mod tests {
         let mut scene = Scene::new();
         let id = scene.add_grid(GridTransform::identity());
         let g = scene.grid_mut(id).unwrap();
-        g.set_generator(Some(Arc::new(gen)));
+        g.set_generator(Some(Arc::new(generator)));
         g.stream_radius = StreamRadius::new(10.0, 200.0);
         let cam = DVec3::new(64.0, 64.0, 128.0);
 
@@ -1094,7 +1094,7 @@ pub(crate) mod tests {
         let (arrival_tx, arrival_rx) = crossbeam_channel::unbounded();
         let (release_tx, release_rx) = crossbeam_channel::unbounded();
         let counter = Arc::new(AtomicUsize::new(0));
-        let gen = BlockingGenerator {
+        let generator = BlockingGenerator {
             arrival_tx,
             release_rx,
             call_count: Arc::clone(&counter),
@@ -1103,7 +1103,7 @@ pub(crate) mod tests {
         let mut scene = Scene::new();
         let id = scene.add_grid(GridTransform::identity());
         let g = scene.grid_mut(id).unwrap();
-        g.set_generator(Some(Arc::new(gen)));
+        g.set_generator(Some(Arc::new(generator)));
         g.stream_radius = StreamRadius::new(10.0, 200.0);
         let cam = DVec3::new(64.0, 64.0, 128.0);
 
@@ -1140,7 +1140,7 @@ pub(crate) mod tests {
         let (arrival_tx, arrival_rx) = crossbeam_channel::unbounded();
         let (release_tx, release_rx) = crossbeam_channel::unbounded();
         let counter = Arc::new(AtomicUsize::new(0));
-        let gen = BlockingGenerator {
+        let generator = BlockingGenerator {
             arrival_tx,
             release_rx,
             call_count: Arc::clone(&counter),
@@ -1149,7 +1149,7 @@ pub(crate) mod tests {
         let mut scene = Scene::new();
         let id = scene.add_grid(GridTransform::identity());
         let g = scene.grid_mut(id).unwrap();
-        g.set_generator(Some(Arc::new(gen)));
+        g.set_generator(Some(Arc::new(generator)));
         g.stream_radius = StreamRadius::new(10.0, 200.0);
         let cam = DVec3::new(64.0, 64.0, 128.0);
 
@@ -1197,7 +1197,7 @@ pub(crate) mod tests {
         let (arrival_tx, arrival_rx) = crossbeam_channel::unbounded();
         let (release_tx, release_rx) = crossbeam_channel::unbounded();
         let counter = Arc::new(AtomicUsize::new(0));
-        let gen = BlockingGenerator {
+        let generator = BlockingGenerator {
             arrival_tx,
             release_rx,
             call_count: Arc::clone(&counter),
@@ -1206,7 +1206,7 @@ pub(crate) mod tests {
         let mut scene = Scene::new();
         let id = scene.add_grid(GridTransform::identity());
         let g = scene.grid_mut(id).unwrap();
-        g.set_generator(Some(Arc::new(gen)));
+        g.set_generator(Some(Arc::new(generator)));
         g.stream_radius = StreamRadius::new(10.0, 50.0);
         let near_cam = DVec3::new(64.0, 64.0, 128.0);
         scene.pump_streaming(near_cam);
@@ -1246,12 +1246,12 @@ pub(crate) mod tests {
         // panic.
         let mut scene = Scene::new();
         let id = scene.add_grid(GridTransform::identity());
-        let gen = StubGenerator::new();
-        let counter = Arc::clone(&gen.call_count);
+        let generator = StubGenerator::new();
+        let counter = Arc::clone(&generator.call_count);
         scene
             .grid_mut(id)
             .unwrap()
-            .set_generator(Some(Arc::new(gen)));
+            .set_generator(Some(Arc::new(generator)));
         // stream_radius defaults to DISABLED.
         scene.pump_streaming(DVec3::ZERO);
         let g = scene.grid(id).unwrap();
@@ -1279,9 +1279,9 @@ pub(crate) mod tests {
         let mut scene = Scene::new();
         scene.set_streaming_threads(1);
         let id = scene.add_grid(GridTransform::identity());
-        let gen = StubGenerator::new();
+        let generator = StubGenerator::new();
         let g = scene.grid_mut(id).unwrap();
-        g.set_generator(Some(Arc::new(gen)));
+        g.set_generator(Some(Arc::new(generator)));
         g.stream_radius = StreamRadius::new(10.0, 200.0);
         let cam = DVec3::new(64.0, 64.0, 128.0);
         pump_until_idle(&mut scene, cam, id, None);

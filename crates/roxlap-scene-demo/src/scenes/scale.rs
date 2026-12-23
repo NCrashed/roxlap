@@ -22,7 +22,7 @@ use roxlap_scene::{Grid, GridId, GridTransform, Scene};
 use winit::keyboard::KeyCode;
 
 use crate::scene_api::{
-    frame_params, opticast_settings, CameraPose, DemoScene, SceneCtx, SceneInput,
+    CameraPose, DemoScene, SceneCtx, SceneInput, frame_params, opticast_settings,
 };
 
 // Planet (coarse) palette — voxlap-packed `0x80_RR_GG_BB`.

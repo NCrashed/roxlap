@@ -28,15 +28,14 @@ use glam::{DVec3, IVec3};
 /// a grid-local cell origin.
 #[allow(clippy::cast_possible_wrap)]
 const CS_XY_I: i32 = roxlap_scene::CHUNK_SIZE_XY as i32;
-use roxlap_core::kfa_draw::solve_kfa_limbs;
 use roxlap_core::Camera;
+use roxlap_core::kfa_draw::solve_kfa_limbs;
 
 use roxlap_formats::voxel_clip::{DecodedClip, VoxelFrame};
 use roxlap_gpu::{
-    build_sprite_model, build_sprite_model_with_materials,
-    sprite_model_from_clip_frame_with_materials, sprite_model_from_voxel_frame_with_materials,
     GpuInitError, GpuRenderer, GpuSceneResident, SpriteInstance, SpriteInstanceTransform,
-    SpriteModelRegistry,
+    SpriteModelRegistry, build_sprite_model, build_sprite_model_with_materials,
+    sprite_model_from_clip_frame_with_materials, sprite_model_from_voxel_frame_with_materials,
 };
 use roxlap_scene::{GridId, Scene};
 
@@ -188,11 +187,7 @@ struct GridSync {
 /// mapped to `u32::MAX` so the per-frame counters can compare plainly.
 /// Env-vs-option resolution happened upstream (`env_config`, QE-C6).
 fn budget_value(raw: u32) -> u32 {
-    if raw == 0 {
-        u32::MAX
-    } else {
-        raw
-    }
+    if raw == 0 { u32::MAX } else { raw }
 }
 
 impl GpuBackend {
@@ -1676,8 +1671,7 @@ impl GpuBackend {
                 // covers every column the re-mip may have rewritten.
                 if let (Some(roxlap_scene::DirtyExtent::Bbox(lo, hi)), true) =
                     (extent, tracker.contains_key(chunk_ivec3))
-                {
-                    if resident.refresh_chunk_partial(
+                    && resident.refresh_chunk_partial(
                         queue,
                         scene_idx,
                         idx3,
@@ -1686,11 +1680,11 @@ impl GpuBackend {
                         lo.y - 1,
                         hi.x + 1,
                         hi.y + 1,
-                    ) {
-                        tracker.insert(*chunk_ivec3, *cur);
-                        decompressed += 1;
-                        continue;
-                    }
+                    )
+                {
+                    tracker.insert(*chunk_ivec3, *cur);
+                    decompressed += 1;
+                    continue;
                 }
                 let upload = roxlap_gpu::decompress_chunk(vxl);
                 let outcome = resident.refresh_chunk(queue, scene_idx, idx3, &upload);
@@ -1722,10 +1716,8 @@ impl GpuBackend {
             // (PF.12.c — dirty extents were consumed in the candidate phase.)
             // PF.13 (H9) — grid fully synced at counter `mutations`:
             // arm the quiet-frame skip.
-            if complete {
-                if let Some(s) = self.sync.get_mut(scene_idx) {
-                    s.complete_at = mutations;
-                }
+            if complete && let Some(s) = self.sync.get_mut(scene_idx) {
+                s.complete_at = mutations;
             }
         }
         if decompressed > 8 || evicted > 0 {

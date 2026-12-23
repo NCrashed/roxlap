@@ -7,7 +7,7 @@
 
 use glam::{DQuat, DVec3, IVec3};
 use roxlap_core::Camera;
-use roxlap_scene::{Grid, GridId, GridTransform, Scene, CHUNK_SIZE_XY, CHUNK_SIZE_Z};
+use roxlap_scene::{CHUNK_SIZE_XY, CHUNK_SIZE_Z, Grid, GridId, GridTransform, Scene};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -57,6 +57,12 @@ pub fn camera_for_yaw_pitch(pos: [f64; 3], yaw: f64, pitch: f64) -> Camera {
 /// floating ahead and slightly above the horizon with the centred
 /// terrain stretching to the horizon.
 pub fn build_demo() -> SceneAndCamera {
+    build_demo_with(std::env::var("ROXLAP_STACKED_GROUND").is_ok())
+}
+
+/// [`build_demo`] with the stacked-ground switch passed in, so tests can
+/// pick it without changing the process environment.
+pub fn build_demo_with(stacked_ground: bool) -> SceneAndCamera {
     let mut scene = Scene::new();
 
     let ground_id = scene.add_grid(GridTransform::at(DVec3::new(0.0, 0.0, 0.0)));
@@ -67,7 +73,6 @@ pub fn build_demo() -> SceneAndCamera {
     // Static path (unset = default for the legacy regression tests
     // via `ROXLAP_STATIC=1`); S7.6 path replaces it with streaming
     // hills below.
-    let stacked_ground = std::env::var("ROXLAP_STACKED_GROUND").is_ok();
     // S7.6: streaming hills by default. `ROXLAP_STATIC=1` falls
     // back to the historical statically-built 32×32 ground
     // (needed for repro tests + visual A/B against the streaming
@@ -755,7 +760,7 @@ mod tests_s7_6 {
         for chunk_idx in grid.chunks.keys() {
             *chz_counts.entry(chunk_idx.z).or_default() += 1;
         }
-        let chz_neg = chz_counts.iter().filter(|(&z, _)| z < 0).count();
+        let chz_neg = chz_counts.iter().filter(|&(&z, _)| z < 0).count();
         let chz_zero = chz_counts.get(&0).copied().unwrap_or(0);
         assert!(
             chz_neg > 0,

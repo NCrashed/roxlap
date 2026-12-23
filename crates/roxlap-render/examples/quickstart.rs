@@ -27,8 +27,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use glam::{DVec3, IVec3};
-use roxlap_core::opticast::OpticastSettings;
 use roxlap_core::Camera;
+use roxlap_core::opticast::OpticastSettings;
 use roxlap_render::{BackendPreference, FrameParams, RenderOptions, Rgb, SceneRenderer, VoxColor};
 use roxlap_scene::{GridTransform, Scene};
 use winit::application::ApplicationHandler;

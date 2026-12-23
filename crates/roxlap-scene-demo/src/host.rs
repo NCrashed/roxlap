@@ -27,8 +27,8 @@ use crate::scenes::{
     world::WorldScene,
 };
 use crate::{
-    load_png_sky, load_png_sky_rgba, SCAN_DIST_INITIAL, SCAN_DIST_MAX, SCAN_DIST_MIN,
-    SCAN_DIST_STEP, SKY_PNG,
+    SCAN_DIST_INITIAL, SCAN_DIST_MAX, SCAN_DIST_MIN, SCAN_DIST_STEP, SKY_PNG, load_png_sky,
+    load_png_sky_rgba,
 };
 
 const WIDTH: u32 = 800;
@@ -56,17 +56,17 @@ fn parse_render_res() -> RenderResolution {
     if s.eq_ignore_ascii_case("native") {
         return RenderResolution::Native;
     }
-    if let Some((w, h)) = s.split_once(['x', 'X']) {
-        if let (Ok(w), Ok(h)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>()) {
-            if w > 0 && h > 0 {
-                return RenderResolution::Fixed { w, h };
-            }
-        }
+    if let Some((w, h)) = s.split_once(['x', 'X'])
+        && let (Ok(w), Ok(h)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>())
+        && w > 0
+        && h > 0
+    {
+        return RenderResolution::Fixed { w, h };
     }
-    if let Ok(f) = s.parse::<f32>() {
-        if f > 0.0 {
-            return RenderResolution::Scale(f);
-        }
+    if let Ok(f) = s.parse::<f32>()
+        && f > 0.0
+    {
+        return RenderResolution::Scale(f);
     }
     eprintln!("roxlap-scene-demo: unparseable ROXLAP_RENDER_RES={s:?}; using default");
     default
@@ -571,14 +571,14 @@ impl Host {
             renderer.logical_dims(),
             renderer.render_dims(),
         );
-        if self.menu_open {
-            if let Some(pick) = scene_menu(&self.egui_ctx, &names, self.active) {
-                self.pending_switch = Some(pick);
-                self.menu_open = false;
-            }
+        if self.menu_open
+            && let Some(pick) = scene_menu(&self.egui_ctx, &names, self.active)
+        {
+            self.pending_switch = Some(pick);
+            self.menu_open = false;
         }
 
-        let full = self.egui_ctx.end_pass();
+        let mut full = self.egui_ctx.end_pass();
         state.handle_platform_output(window, full.platform_output);
         if pipe != self.pipe {
             pipe.apply(renderer);
@@ -587,6 +587,8 @@ impl Host {
         let ppp = self.egui_ctx.pixels_per_point();
         let jobs = self.egui_ctx.tessellate(full.shapes, ppp);
         renderer.paint_egui(&jobs, &full.textures_delta, ppp);
+        // egui asserts (debug builds) if a delta is dropped uncleared.
+        full.textures_delta.clear();
     }
 }
 
@@ -824,7 +826,7 @@ fn hud_panel(
     scene_controls: &str,
     scene_lines: &[String],
 ) {
-    egui::Area::new(egui::Id::new("roxlap-hud"))
+    egui::Area::new(egui::Id::unique("roxlap-hud"))
         .fixed_pos(egui::pos2(8.0, 8.0))
         .show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {

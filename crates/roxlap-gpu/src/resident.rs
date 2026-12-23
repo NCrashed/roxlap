@@ -14,7 +14,7 @@ use std::num::NonZeroU64;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use crate::decompress::{ChunkUpload, CHUNK_Z};
+use crate::decompress::{CHUNK_Z, ChunkUpload};
 
 /// Uniform handed to `debug_read.wgsl` — the voxel coordinate to
 /// probe plus the chunk extents the shader needs to index occupancy.
@@ -235,16 +235,12 @@ impl GpuChunkResident {
             .expect("recv map result")
             .expect("map_async returned an error");
 
-        let bytes = slice.get_mapped_range();
+        let bytes = slice.get_mapped_range().expect("buffer is mapped");
         let value = u32::from_le_bytes(bytes[..4].try_into().expect("4 bytes"));
         drop(bytes);
         self.probe_readback.unmap();
 
-        if value == 0 {
-            None
-        } else {
-            Some(value)
-        }
+        if value == 0 { None } else { Some(value) }
     }
 }
 

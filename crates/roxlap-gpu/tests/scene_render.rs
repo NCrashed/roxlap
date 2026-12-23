@@ -25,9 +25,9 @@ use std::sync::Mutex;
 
 use roxlap_formats::vxl::Vxl;
 use roxlap_gpu::{
-    decompress_chunk, Camera, GpuInitError, GpuLight, GpuRendererSettings, GpuSceneResident,
-    GpuViewCutout, GridUpload, GridWorldTransform, HeadlessGpu, HeadlessSceneRenderer, SceneLights,
-    SceneUpload,
+    Camera, GpuInitError, GpuLight, GpuRendererSettings, GpuSceneResident, GpuViewCutout,
+    GridUpload, GridWorldTransform, HeadlessGpu, HeadlessSceneRenderer, SceneLights, SceneUpload,
+    decompress_chunk,
 };
 
 static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -1030,7 +1030,7 @@ fn scene_dda_spot_cone_matches_point_on_axis_and_masks_off_axis() {
     };
 
     let baked = render(&mut renderer); // no lights set yet ⇒ ambient/baked only
-                                       // A pure point light (cone disabled, cos_outer = -1).
+    // A pure point light (cone disabled, cos_outer = -1).
     renderer.set_scene_lights(light([0.0, 0.0, 1.0], -1.0, -1.0));
     let point = render(&mut renderer);
     // A real cone aimed straight down (+z) at the floor ⇒ centre on-axis.
@@ -2007,8 +2007,8 @@ fn hierarchical_skip_hits_far_chunk_and_tracks_evict() {
 /// baseline (the fast path stays byte-exact).
 #[test]
 fn scene_dda_emissive_ignores_lighting() {
-    use roxlap_formats::material::{Material, MaterialTable};
     use roxlap_formats::Rgb;
+    use roxlap_formats::material::{Material, MaterialTable};
 
     let Some((gpu, _lock)) = try_init() else {
         return;

@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use glam::{DQuat, DVec3};
 use kira::{
+    AudioManager, AudioManagerSettings, Decibels, DefaultBackend, Easing, Frame, Mix, Tween,
     effect::{
         filter::{FilterBuilder, FilterHandle, FilterMode},
         reverb::{ReverbBuilder, ReverbHandle},
@@ -25,7 +26,6 @@ use kira::{
         SendTrackBuilder, SendTrackHandle, SpatialTrackBuilder, SpatialTrackDistances,
         SpatialTrackHandle,
     },
-    AudioManager, AudioManagerSettings, Decibels, DefaultBackend, Easing, Frame, Mix, Tween,
 };
 
 use crate::backend::{AudioOut, SourceId, SourcePool};

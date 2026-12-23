@@ -19,21 +19,21 @@
 //! the packed colour) via `crate::dda::shade` — the clean-room
 //! brightness model, not voxlap's `dir`-LUT reflection shading.
 
+use roxlap_formats::Rgb;
 use roxlap_formats::kv6::Kv6;
-use roxlap_formats::material::{material_for_color, BlendMode, MaterialTable};
+use roxlap_formats::material::{BlendMode, MaterialTable, material_for_color};
 use roxlap_formats::sprite::{
-    Sprite, SPRITE_FLAG_INVISIBLE, SPRITE_FLAG_LIGHT_AMBIENT_ONLY, SPRITE_FLAG_LIGHT_WORLD_UP,
-    SPRITE_FLAG_NO_Z,
+    SPRITE_FLAG_INVISIBLE, SPRITE_FLAG_LIGHT_AMBIENT_ONLY, SPRITE_FLAG_LIGHT_WORLD_UP,
+    SPRITE_FLAG_NO_Z, Sprite,
 };
 use roxlap_formats::voxel_clip::{DecodedClip, VoxelFrame};
-use roxlap_formats::Rgb;
 
 use std::sync::Arc;
 
 use crate::camera_math::CameraState;
 use crate::dda::{
-    dda_setup, emissive_shade, intersect_aabb, min_axis, pixel_ray, shade, shade_dynamic,
-    CpuLights, ShadowTester, WorldOccluder, WorldShadow, WorldShadowCtx,
+    CpuLights, ShadowTester, WorldOccluder, WorldShadow, WorldShadowCtx, dda_setup, emissive_shade,
+    intersect_aabb, min_axis, pixel_ray, shade, shade_dynamic,
 };
 use crate::opticast::OpticastSettings;
 use crate::raster_target::RasterTarget;
@@ -1445,11 +1445,11 @@ impl ClipFlipbook {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::camera_math;
     use crate::Camera;
+    use crate::camera_math;
+    use roxlap_formats::VoxColor;
     use roxlap_formats::kv6::Kv6;
     use roxlap_formats::material::{Material, MaterialTable};
-    use roxlap_formats::VoxColor;
 
     /// BB.2b — `WorldUp` lights a side-facing billboard as if it faced world
     /// up (the sun directly overhead); `AmbientOnly` drops the sun term.
@@ -1687,7 +1687,9 @@ mod tests {
         let mut fb = vec![0u32; n];
         let mut zb = vec![f32::INFINITY; n];
         assert_eq!(
-            book.draw_frame(&mut fb, &mut zb, w as usize, w, h, &cs, &cfg, 9, pose, s, hh, f, 0),
+            book.draw_frame(
+                &mut fb, &mut zb, w as usize, w, h, &cs, &cfg, 9, pose, s, hh, f, 0
+            ),
             0
         );
     }

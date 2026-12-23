@@ -21,17 +21,17 @@ use std::time::Instant;
 use glam::DVec3;
 use glam::IVec3;
 use roxlap_audio::{
-    doppler_factor, source_acoustics, AcousticsConfig, CavityConfig, CavityEstimator,
-    ListenerAcoustics, SourceAcoustics, DEFAULT_SPEED_OF_SOUND,
+    AcousticsConfig, CavityConfig, CavityEstimator, DEFAULT_SPEED_OF_SOUND, ListenerAcoustics,
+    SourceAcoustics, doppler_factor, source_acoustics,
 };
 #[cfg(feature = "audio")]
-use roxlap_audio::{synth, AudioOut, KiraAudio, SourceId};
+use roxlap_audio::{AudioOut, KiraAudio, SourceId, synth};
 use roxlap_render::{Material, VoxColor};
 use roxlap_scene::{
     CharacterBody, CharacterDef, GridTransform, MoveMode, Scene, Solidity, WalkInput,
 };
 
-use crate::scene_api::{frame_params, opticast_settings, CameraPose, DemoScene, SceneCtx};
+use crate::scene_api::{CameraPose, DemoScene, SceneCtx, frame_params, opticast_settings};
 
 const STONE: VoxColor = VoxColor(0x80_6a_60_52);
 const GLASS: VoxColor = VoxColor(0x80_46_c4_e2);
@@ -297,11 +297,7 @@ impl DemoScene for AudioScene {
         let vel = match self.prev_eye.replace(listener) {
             Some(p) if dt > 1e-4 => {
                 let v = (listener - p) / dt;
-                if v.length() > 200.0 {
-                    DVec3::ZERO
-                } else {
-                    v
-                }
+                if v.length() > 200.0 { DVec3::ZERO } else { v }
             }
             _ => DVec3::ZERO,
         };

@@ -15,10 +15,10 @@ use roxlap_render::{
 use roxlap_scene::{CharacterBody, CharacterDef, MoveMode, WalkInput};
 use winit::keyboard::KeyCode;
 
-use crate::scene::{build_demo, SceneAndCamera, StreamingBakeTracker};
+use crate::scene::{SceneAndCamera, StreamingBakeTracker, build_demo};
 use crate::scene_api::{
-    frame_params, opticast_settings, CameraPose, DemoScene, SceneCtx, SceneInput, FAST_MULT,
-    MOVE_SPEED,
+    CameraPose, DemoScene, FAST_MULT, MOVE_SPEED, SceneCtx, SceneInput, frame_params,
+    opticast_settings,
 };
 
 /// Spawn pose `build_demo` places the camera at (looking +y).

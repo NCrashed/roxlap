@@ -6,13 +6,13 @@
 
 #![allow(clippy::cast_possible_truncation)]
 
+use roxlap_formats::VoxColor;
 use roxlap_formats::kv6::Kv6;
 use roxlap_formats::sprite::Sprite;
-use roxlap_formats::VoxColor;
 use roxlap_gpu::sprite_model::ViewFrustum;
 use roxlap_gpu::{
-    build_sprite_model, GpuRendererSettings, HeadlessGpu, SpriteInstance, SpriteInstanceTransform,
-    SpriteModelRegistry, SpriteRegistryResident,
+    GpuRendererSettings, HeadlessGpu, SpriteInstance, SpriteInstanceTransform, SpriteModelRegistry,
+    SpriteRegistryResident, build_sprite_model,
 };
 
 fn read_u32(gpu: &HeadlessGpu, buf: &wgpu::Buffer, words: u64) -> Vec<u32> {
@@ -34,7 +34,7 @@ fn read_u32(gpu: &HeadlessGpu, buf: &wgpu::Buffer, words: u64) -> Vec<u32> {
     });
     gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
     rx.recv().unwrap().unwrap();
-    let data = slice.get_mapped_range();
+    let data = slice.get_mapped_range().expect("buffer is mapped");
     bytemuck::cast_slice(&data).to_vec()
 }
 

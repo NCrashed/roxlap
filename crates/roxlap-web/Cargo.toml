@@ -35,7 +35,7 @@ glam = { workspace = true }
 # the `wasm-bindgen-cli` shipped by nixpkgs — a schema mismatch between
 # the macro-generated glue and the CLI fails the build. When nixpkgs
 # bumps the CLI, lift these in lockstep.
-wasm-bindgen = "=0.2.117"
+wasm-bindgen = "=0.2.130"
 console_error_panic_hook = "0.1"
 # R10.X.2: spin a Web-Worker-backed rayon thread pool. The
 # crate exposes an `init_thread_pool` JS export that we re-

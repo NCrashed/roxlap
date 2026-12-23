@@ -6,11 +6,11 @@
 
 #![allow(clippy::cast_possible_truncation)]
 
-use roxlap_formats::edit::{set_spans, Vspan};
-use roxlap_formats::vxl::Vxl;
 use roxlap_formats::VoxColor;
+use roxlap_formats::edit::{Vspan, set_spans};
+use roxlap_formats::vxl::Vxl;
 use roxlap_gpu::{
-    decompress_chunk, GpuRendererSettings, GpuSceneResident, GridUpload, HeadlessGpu, SceneUpload,
+    GpuRendererSettings, GpuSceneResident, GridUpload, HeadlessGpu, SceneUpload, decompress_chunk,
 };
 
 /// One textured floor voxel per column at z = 100 (scene_render.rs's
@@ -73,7 +73,7 @@ fn read_u32(gpu: &HeadlessGpu, buf: &wgpu::Buffer, words: u64) -> Vec<u32> {
     });
     gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
     rx.recv().unwrap().unwrap();
-    let data = slice.get_mapped_range();
+    let data = slice.get_mapped_range().expect("buffer is mapped");
     bytemuck::cast_slice(&data).to_vec()
 }
 

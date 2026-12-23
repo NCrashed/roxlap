@@ -27,14 +27,14 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use flate2::read::GzDecoder;
-use roxlap_core::camera_math;
-use roxlap_core::dda::{render_dda_parallel, BrickCache, DdaEnv};
-use roxlap_core::dda_sprite::draw_sprite_dda;
-use roxlap_core::kfa_draw::solve_kfa_limbs;
-use roxlap_core::world_query::{getcube, Cube};
 use roxlap_core::Camera;
 use roxlap_core::Engine;
 use roxlap_core::OpticastSettings;
+use roxlap_core::camera_math;
+use roxlap_core::dda::{BrickCache, DdaEnv, render_dda_parallel};
+use roxlap_core::dda_sprite::draw_sprite_dda;
+use roxlap_core::kfa_draw::solve_kfa_limbs;
+use roxlap_core::world_query::{Cube, getcube};
 use roxlap_formats::kfa::{Hinge, KfaSprite, Point3};
 use roxlap_formats::sprite::Sprite;
 use roxlap_formats::{kv6, vxl};
@@ -124,7 +124,7 @@ const SKY_PNG: &[u8] = include_bytes!("../../../assets/sky.png");
 /// [`roxlap_core::sky::Sky::blue_gradient`] so the demo always
 /// renders something — the error message lands on stderr.
 fn load_png_sky(png_bytes: &[u8]) -> Result<roxlap_core::sky::Sky, String> {
-    let decoder = png::Decoder::new(png_bytes);
+    let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
     let mut reader = decoder
         .read_info()
         .map_err(|e| format!("png header: {e}"))?;
@@ -143,7 +143,8 @@ fn load_png_sky(png_bytes: &[u8]) -> Result<roxlap_core::sky::Sky, String> {
         ));
     }
 
-    let mut pixel_bytes = vec![0u8; reader.output_buffer_size()];
+    let size = reader.output_buffer_size().ok_or("png frame too large")?;
+    let mut pixel_bytes = vec![0u8; size];
     reader
         .next_frame(&mut pixel_bytes)
         .map_err(|e| format!("png frame: {e}"))?;
@@ -709,7 +710,13 @@ impl App {
             } else {
                 eprintln!(
                     "capture: roxlap-capture.txt + .ppm (pos=[{:.4}, {:.4}, {:.4}], yaw={:.6}, pitch={:.6}, size={}x{})",
-                    self.cam_pos[0], self.cam_pos[1], self.cam_pos[2], self.yaw, self.pitch, size.width, size.height,
+                    self.cam_pos[0],
+                    self.cam_pos[1],
+                    self.cam_pos[2],
+                    self.yaw,
+                    self.pitch,
+                    size.width,
+                    size.height,
                 );
             }
         }
@@ -809,11 +816,7 @@ impl ApplicationHandler for App {
                             && self.cam_pos[1] < f64::from(vsid);
                         eprintln!(
                             "F: vsid={vsid}  pos=({:.2}, {:.2}, {:.2})  yaw={:.4}  pitch={:.4}  in_xy={in_xy}",
-                            self.cam_pos[0],
-                            self.cam_pos[1],
-                            self.cam_pos[2],
-                            self.yaw,
-                            self.pitch,
+                            self.cam_pos[0], self.cam_pos[1], self.cam_pos[2], self.yaw, self.pitch,
                         );
                     }
                     KeyCode::KeyL if pressed => {
@@ -860,11 +863,11 @@ impl ApplicationHandler for App {
         _device_id: DeviceId,
         event: DeviceEvent,
     ) {
-        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
-            if self.grabbed {
-                self.yaw += dx * MOUSE_SENS;
-                self.pitch = (self.pitch + dy * MOUSE_SENS).clamp(-PITCH_LIMIT, PITCH_LIMIT);
-            }
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
+            && self.grabbed
+        {
+            self.yaw += dx * MOUSE_SENS;
+            self.pitch = (self.pitch + dy * MOUSE_SENS).clamp(-PITCH_LIMIT, PITCH_LIMIT);
         }
     }
 
@@ -973,7 +976,7 @@ fn load_oracle_vxl() -> vxl::Vxl {
     clippy::cast_precision_loss
 )]
 fn build_small_test_scene() -> vxl::Vxl {
-    use roxlap_cavegen::{pack_dense_grid_to_vxl, MAXZDIM};
+    use roxlap_cavegen::{MAXZDIM, pack_dense_grid_to_vxl};
 
     /// Top of the ground plane. Anything at z ≥ this is solid
     /// ground; anything above is air.

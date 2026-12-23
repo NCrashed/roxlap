@@ -41,7 +41,7 @@
 //! raw. **v1** (no `flags` byte, every payload raw) still parses.
 
 use crate::bytes::{Cursor, OutOfBounds};
-use crate::kv6::{compute_vis_dir, Kv6, Voxel};
+use crate::kv6::{Kv6, Voxel, compute_vis_dir};
 
 const MAGIC: [u8; 4] = *b"RVCL";
 /// Current on-disk version. v2 adds a per-chunk `flags` byte (deflate).
@@ -61,11 +61,10 @@ const CHUNK_FLAG_DEFLATED: u8 = 0x01;
 /// rejected before it can drive a giant allocation.
 const MAX_CHUNK_INFLATE: usize = 64 << 20; // 64 MiB
 
-/// QE.6b - per-axis clip dimension cap. Bounds every dims-derived
-/// allocation (`cols * occ_words_per_col` peaks at ~512 MiB of u32s at
-/// 4096 cubed - large but finite; real clips are orders of magnitude
-/// smaller) and keeps `cols * owpc` far from usize overflow on 32-bit
-/// targets (wasm).
+/// QE.6b - per-axis clip dimension cap. Keeps `cols * owpc` far from usize
+/// overflow on 32-bit targets (wasm). The occupancy of one frame can still
+/// reach about 8 GiB at 4096 cubed, so it is only allocated once a keyframe
+/// of that size is present.
 const MAX_CLIP_DIM: u32 = 4096;
 /// miniz_oxide deflate level for `.rvc` writes (clips are written once,
 /// read often — favour ratio over encode speed, but level 10 is overkill).
@@ -265,9 +264,13 @@ impl VoxelFrame {
     /// prefix-sum bounds/monotonicity, or a column whose occupancy
     /// popcount disagrees with its colour-run length).
     pub fn validate(&self, dims: [u32; 3]) -> Result<(), FrameError> {
-        let cols = (dims[0] as usize) * (dims[1] as usize);
         let owpc = occ_words_per_col(dims) as usize;
-        if self.occupancy.len() != cols * owpc {
+        // `dims` can be hand-built past the parser's cap, so the sizes may
+        // not fit a 32-bit `usize`.
+        let cols = (dims[0] as usize)
+            .checked_mul(dims[1] as usize)
+            .ok_or(FrameError::OccupancyLen)?;
+        if cols.checked_mul(owpc) != Some(self.occupancy.len()) {
             return Err(FrameError::OccupancyLen);
         }
         if self.color_offsets.len() != cols + 1 {
@@ -507,11 +510,7 @@ pub fn frame_at_prefix(prefix: &[u64], loop_mode: LoopMode, elapsed_ms: u32) -> 
         LoopMode::Once => elapsed.min(total - 1),
         LoopMode::PingPong => {
             let p = elapsed % (2 * total);
-            if p < total {
-                p
-            } else {
-                2 * total - 1 - p
-            }
+            if p < total { p } else { 2 * total - 1 - p }
         }
     };
     // First frame whose (inclusive) end time exceeds `t` — the same
@@ -682,7 +681,6 @@ impl StreamingClip {
             return Err(DecodeError::DeltaBeforeKey);
         }
         let owpc = occ_words_per_col(clip.dims) as usize;
-        let cols = (clip.dims[0] as usize) * (clip.dims[1] as usize);
         let keyframes = clip
             .frames
             .iter()
@@ -694,6 +692,9 @@ impl StreamingClip {
         } else {
             clip.durations.clone()
         };
+        let (work_occ, work_cols) = working_set(&clip.frames, clip.dims)?;
+        // One entry per column, sized after `dims` passed validation.
+        let cols = work_cols.len();
         let mut s = Self {
             dims: clip.dims,
             pivot: clip.pivot,
@@ -704,8 +705,8 @@ impl StreamingClip {
             frames: clip.frames.clone(),
             durations,
             keyframes,
-            work_occ: vec![0u32; cols * owpc],
-            work_cols: vec![Vec::new(); cols],
+            work_occ,
+            work_cols,
             current: 0,
             cur_frame: VoxelFrame {
                 occupancy: Vec::new(),
@@ -1116,12 +1117,12 @@ impl VoxelClip {
     /// frame fails validation.
     pub fn decode(&self) -> Result<DecodedClip, DecodeError> {
         let owpc = occ_words_per_col(self.dims) as usize;
-        let cols = (self.dims[0] as usize) * (self.dims[1] as usize);
 
         // Reconstruct incrementally via a per-column working set so a
         // delta is an O(changed columns) overwrite, not a flat-array splice.
-        let mut work_occ = vec![0u32; cols * owpc];
-        let mut work_cols: Vec<Vec<u32>> = vec![Vec::new(); cols];
+        let (mut work_occ, mut work_cols) = working_set(&self.frames, self.dims)?;
+        // One entry per column, sized after `dims` passed validation.
+        let cols = work_cols.len();
         let mut frames: Vec<VoxelFrame> = Vec::with_capacity(self.frames.len());
         let mut started = false;
 
@@ -1294,6 +1295,28 @@ impl VoxelClip {
 }
 
 // ---- decode helpers ------------------------------------------------------
+
+/// Allocate the zeroed occupancy and per-column colour working set.
+///
+/// `dims` alone can ask for about 8 GiB, so the first keyframe is validated
+/// first: the allocation then tracks data that is actually present. A stream
+/// with no frames gets an empty set.
+#[allow(clippy::type_complexity)]
+fn working_set(
+    frames: &[EncodedFrame],
+    dims: [u32; 3],
+) -> Result<(Vec<u32>, Vec<Vec<u32>>), DecodeError> {
+    match frames.first() {
+        None => Ok((Vec::new(), Vec::new())),
+        Some(EncodedFrame::Delta(_)) => Err(DecodeError::DeltaBeforeKey),
+        Some(EncodedFrame::Key(frame)) => {
+            frame.validate(dims).map_err(DecodeError::Frame)?;
+            let cols = (dims[0] as usize) * (dims[1] as usize);
+            let owpc = occ_words_per_col(dims) as usize;
+            Ok((vec![0u32; cols * owpc], vec![Vec::new(); cols]))
+        }
+    }
+}
 
 /// Apply one I/P frame to the per-column working set (`work_occ` +
 /// `work_cols`): a keyframe overwrites the whole set, a delta rewrites only
@@ -1483,7 +1506,9 @@ fn parse_frms(
 ) -> Result<Vec<EncodedFrame>, ParseError> {
     let owpc = occ_words_per_col(dims) as usize;
     let mut cur = Cursor::new(payload);
-    let mut frames = Vec::with_capacity(frame_count as usize);
+    // The counts are untrusted, so reserve no more than the bytes left could
+    // encode. The smallest frame is an empty delta: kind byte + `u32` count.
+    let mut frames = Vec::with_capacity(cur.clamped_capacity(frame_count as usize, 5));
     for _ in 0..frame_count {
         let kind = cur.read_u8()?;
         match kind {
@@ -1499,7 +1524,9 @@ fn parse_frms(
             }
             FRAME_KIND_DELTA => {
                 let n = cur.read_u32()? as usize;
-                let mut changed = Vec::with_capacity(n);
+                // Each entry is at least a column, `owpc` words and a
+                // colour count.
+                let mut changed = Vec::with_capacity(cur.clamped_capacity(n, 8 + 4 * owpc));
                 for _ in 0..n {
                     let col = cur.read_u32()?;
                     let mut occ = Vec::with_capacity(owpc);
@@ -1800,6 +1827,33 @@ mod tests {
         assert_eq!(parsed.durations, vec![10, 20, 30]);
         assert_eq!(parsed.decode().unwrap().durations, vec![10, 20, 30]);
         assert_eq!(parsed.loop_mode, LoopMode::Once);
+    }
+
+    /// A corrupt count must fail as `Truncated`, not drive a reservation
+    /// of hundreds of gigabytes (which aborts the process).
+    #[test]
+    fn huge_declared_counts_do_not_preallocate() {
+        let parse = |frame_count: u32, frms: &[u8]| {
+            let mut bytes = MAGIC.to_vec();
+            bytes.extend_from_slice(&VERSION.to_le_bytes());
+            write_chunk(&mut bytes, TAG_META, |b| {
+                for dim in [4u32, 4, 8] {
+                    b.extend_from_slice(&dim.to_le_bytes());
+                }
+                b.extend_from_slice(&[0; 16]); // pivot, voxel_world_size
+                b.push(LoopMode::Once.to_u8());
+                b.extend_from_slice(&33u32.to_le_bytes());
+                b.extend_from_slice(&frame_count.to_le_bytes());
+            });
+            write_chunk(&mut bytes, TAG_FRMS, |b| b.extend_from_slice(frms));
+            VoxelClip::parse(&bytes)
+        };
+
+        assert_eq!(parse(u32::MAX, &[]), Err(ParseError::Truncated));
+
+        let mut delta = vec![FRAME_KIND_DELTA];
+        delta.extend_from_slice(&u32::MAX.to_le_bytes()); // changed columns
+        assert_eq!(parse(1, &delta), Err(ParseError::Truncated));
     }
 
     #[test]
@@ -2411,8 +2465,8 @@ mod tests {
             palette: None,
         };
         let f = VoxelFrame::from_kv6(&bad); // must not panic
-                                            // The result is still a consistent frame (only the one real voxel,
-                                            // mapped into column 0).
+        // The result is still a consistent frame (only the one real voxel,
+        // mapped into column 0).
         f.validate([2, 2, 4]).expect("frame is well-formed");
         assert_eq!(f.colors, vec![0x80FF_FFFF]);
     }
@@ -2473,5 +2527,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The working set must not be allocated until a keyframe has proven
+    /// that the file holds data for `dims`. These dims need about 128 TiB,
+    /// so allocating up front aborts instead of passing by lazy zeroing.
+    #[test]
+    fn oversized_dims_do_not_allocate_without_matching_keyframe() {
+        let mut clip = VoxelClip {
+            dims: [1 << 20, 1 << 20, 1024],
+            pivot: [0.0; 3],
+            voxel_world_size: 1.0,
+            loop_mode: LoopMode::Loop,
+            default_frame_ms: 1,
+            frames: Vec::new(),
+            durations: Vec::new(),
+            extra_chunks: Vec::new(),
+        };
+        assert!(clip.decode().expect("no frames").frames.is_empty());
+        assert_eq!(
+            StreamingClip::new(&clip).err(),
+            Some(DecodeError::DeltaBeforeKey)
+        );
+
+        clip.frames.push(EncodedFrame::Key(VoxelFrame {
+            occupancy: Vec::new(),
+            colors: Vec::new(),
+            color_offsets: Vec::new(),
+        }));
+        let short = Some(DecodeError::Frame(FrameError::OccupancyLen));
+        assert_eq!(clip.decode().err(), short);
+        assert_eq!(StreamingClip::new(&clip).err(), short);
     }
 }

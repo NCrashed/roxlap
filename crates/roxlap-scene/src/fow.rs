@@ -39,7 +39,7 @@ use glam::{DVec3, IVec2, IVec3, UVec3, Vec2};
 use roxlap_formats::color::Rgb;
 use roxlap_formats::vxl::Vxl;
 
-use crate::{DirtyExtent, Grid, GridId, GridTransform, LodThresholds, Scene, CHUNK_SIZE_XY};
+use crate::{CHUNK_SIZE_XY, DirtyExtent, Grid, GridId, GridTransform, LodThresholds, Scene};
 
 /// Maximum cell intensity (6 bits of the mask byte).
 pub const INTENSITY_MAX: u8 = 63;
@@ -1720,11 +1720,7 @@ impl roxlap_core::dda::FowStyler for FowRender<'_> {
 
 fn normalize_facing(f: Vec2) -> Option<Vec2> {
     let len = f.length();
-    if len < 1e-6 {
-        None
-    } else {
-        Some(f / len)
-    }
+    if len < 1e-6 { None } else { Some(f / len) }
 }
 
 /// Facing quantised to one of 2048 buckets `[0, 2048)`, or `i32::MIN`
@@ -1873,16 +1869,17 @@ impl LosScan<'_> {
         if d <= self.reach.peripheral {
             vis = ((self.reach.peripheral - d) / taper).clamp(0.0, 1.0);
         }
-        if let Some(f) = self.facing {
-            if d <= self.reach.range && d > 0.0 {
-                let dir = Vec2::new(dx as f32, dy as f32) / d;
-                let ang = dir.dot(f).clamp(-1.0, 1.0).acos();
-                if ang <= self.cfg.cone_half_angle {
-                    let ang_t = ((self.cfg.cone_half_angle - ang) / self.cfg.cone_taper.max(1e-3))
-                        .clamp(0.0, 1.0);
-                    let rad_t = ((self.cfg.range - d) / taper).clamp(0.0, 1.0);
-                    vis = vis.max(ang_t.min(rad_t));
-                }
+        if let Some(f) = self.facing
+            && d <= self.reach.range
+            && d > 0.0
+        {
+            let dir = Vec2::new(dx as f32, dy as f32) / d;
+            let ang = dir.dot(f).clamp(-1.0, 1.0).acos();
+            if ang <= self.cfg.cone_half_angle {
+                let ang_t = ((self.cfg.cone_half_angle - ang) / self.cfg.cone_taper.max(1e-3))
+                    .clamp(0.0, 1.0);
+                let rad_t = ((self.cfg.range - d) / taper).clamp(0.0, 1.0);
+                vis = vis.max(ang_t.min(rad_t));
             }
         }
         if vis <= 0.0 {
@@ -2009,10 +2006,10 @@ fn sample_cell(
         }
         if let Some(g) = gate {
             let color = vxl.voxel_color(ix, iy, iz);
-            if let Some(c) = color {
-                if g.emissive_colors.contains(&c.rgb_part()) {
-                    lit_override = true;
-                }
+            if let Some(c) = color
+                && g.emissive_colors.contains(&c.rgb_part())
+            {
+                lit_override = true;
             }
             // Floor surface = first solid at or below eye level; skip
             // the ceiling region above the eye.
@@ -2588,8 +2585,8 @@ mod tests {
     #[test]
     fn light_gate_reads_floor_not_ceiling() {
         let mut g = open_room(); // lit floor at z=100 (brightness 0x80)
-                                 // Dark ceiling plate above the eye band (z=85 < eye_top=92)
-                                 // over the far half of the room.
+        // Dark ceiling plate above the eye band (z=85 < eye_top=92)
+        // over the far half of the room.
         g.set_rect(
             IVec3::new(10, -32, 85),
             IVec3::new(40, 32, 85),
@@ -2691,8 +2688,8 @@ mod tests {
         let g = open_room();
         let mut fow = FogOfWar::new(cfg());
         let cell = IVec2::new(30, 0); // in cone (range 40), past peripheral (12)
-                                      // Facing ≈ -0.003 rad: its old bucket was -1, colliding with the
-                                      // sentinel.
+        // Facing ≈ -0.003 rad: its old bucket was -1, colliding with the
+        // sentinel.
         fow.update(
             &g,
             &observer(IVec2::new(0, 0), Vec2::new(1.0, -0.003)),
@@ -2824,11 +2821,13 @@ mod tests {
             SETTLE,
         );
         assert!(twin.sync(&mut scene, &fow));
-        assert!(scene
-            .grid(twin.twin())
-            .unwrap()
-            .chunk(IVec3::new(1, 0, 0))
-            .is_none());
+        assert!(
+            scene
+                .grid(twin.twin())
+                .unwrap()
+                .chunk(IVec3::new(1, 0, 0))
+                .is_none()
+        );
 
         // Edit the far (unseen) chunk. Still not in view → twin unchanged.
         scene.grid_mut(real).unwrap().set_voxel(
@@ -3027,10 +3026,12 @@ mod tests {
             SETTLE,
         );
         assert!(twin.sync(&mut scene, &fow));
-        assert!(scene
-            .grid(twin.twin())
-            .unwrap()
-            .voxel_solid(IVec3::new(20, 0, FLOOR_Z)));
+        assert!(
+            scene
+                .grid(twin.twin())
+                .unwrap()
+                .voxel_solid(IVec3::new(20, 0, FLOOR_Z))
+        );
 
         // Evict the real chunk (streaming does exactly this: remove +
         // bump the mutation counter) while it's still in view.
@@ -3471,7 +3472,7 @@ mod tests {
         };
         let memory_dim = fow.config().memory_dim;
         assert!(
-            dim_memory > 0.5 * (1.0 + memory_dim),
+            dim_memory > f32::midpoint(1.0, memory_dim),
             "seam pop: dim dropped to {dim_memory} (memory_dim {memory_dim})"
         );
     }
@@ -3482,7 +3483,7 @@ mod tests {
     /// identical `fow = None` renders and could never fail.)
     #[test]
     fn composed_render_fow_some_hides_unseen_shows_seen() {
-        use crate::render::{render_scene_composed_frame, ComposedFrameParams, SceneRenderScratch};
+        use crate::render::{ComposedFrameParams, SceneRenderScratch, render_scene_composed_frame};
         use roxlap_core::{Camera, OpticastSettings};
 
         // Real room + twin; sync so the twin actually holds the floor.

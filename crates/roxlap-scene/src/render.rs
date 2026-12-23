@@ -37,10 +37,10 @@
 #![allow(clippy::similar_names)]
 
 use glam::DVec3;
-use roxlap_core::dda::{render_dda_parallel, CpuLights, CpuPointLight, DdaEnv};
+use roxlap_core::Camera;
+use roxlap_core::dda::{CpuLights, CpuPointLight, DdaEnv, render_dda_parallel};
 use roxlap_core::opticast::OpticastSettings;
 use roxlap_core::sky::Sky;
-use roxlap_core::Camera;
 use roxlap_formats::color::Rgb;
 use roxlap_formats::material::MaterialTable;
 
@@ -48,7 +48,7 @@ use crate::billboard::{self, BillboardCache, DEFAULT_RESOLUTION as BILLBOARD_RES
 use crate::chunks;
 use crate::lod::Lod;
 use crate::occluder::SceneOccluder;
-use crate::{GridId, GridTransform, Scene, CHUNK_SIZE_XY};
+use crate::{CHUNK_SIZE_XY, GridId, GridTransform, Scene};
 use roxlap_core::{CompositeOccluder, WorldOccluder, WorldShadowCtx};
 use std::collections::HashMap;
 
@@ -1468,7 +1468,7 @@ fn render_scene_composed_scissored(
 #[allow(clippy::float_cmp)]
 mod tests {
     use super::*;
-    use crate::{GridTransform, Scene, CHUNK_SIZE_XY};
+    use crate::{CHUNK_SIZE_XY, GridTransform, Scene};
     use glam::{DVec3, IVec3};
     use roxlap_core::opticast::OpticastSettings;
     use roxlap_core::{Camera, Engine};
