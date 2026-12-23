@@ -54,6 +54,10 @@ const TILE_WORDS: usize = TILE_CELLS / 64;
 /// ticking.
 const SETTLE_EPS: f32 = 0.25;
 
+/// Largest radius of one heard blob, in mask cells. A blob is stamped cell
+/// by cell, so without a cap a huge loudness would never return.
+const MAX_HEARD_RADIUS: f32 = 256.0;
+
 /// What the observer knows about a cell. Packed into the top 2 bits
 /// of the mask byte (intensity in the low 6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -763,16 +767,17 @@ impl FogOfWar {
     /// `heard_radius × loudness` for `heard_duration` seconds.
     /// Hearing goes through walls by design — no LOS test. Returns
     /// whether a blob was actually stamped (a sub-cell radius — a
-    /// too-faint source — stamps nothing).
+    /// too-faint source — stamps nothing). The radius is capped at 256
+    /// mask cells, and a NaN loudness stamps nothing.
     pub fn hear(&mut self, deck: usize, cell: IVec2, loudness: f32) -> bool {
-        if deck >= self.config.decks.len() || loudness <= 0.0 {
+        if deck >= self.config.decks.len() || loudness.is_nan() || loudness <= 0.0 {
             return false;
         }
         // In mask cells, like everything the blob is later compared
         // against -- the radius and the taper are declared in columns.
         let span = self.cell_span() as f32;
         let centre = self.mask_of(cell);
-        let r = self.config.heard_radius * loudness / span;
+        let r = (self.config.heard_radius * loudness / span).clamp(0.0, MAX_HEARD_RADIUS);
         let ri = r.ceil() as i32;
         let taper = (self.config.edge_taper / span).max(1.0);
         let mut cells = Vec::new();
@@ -1720,7 +1725,11 @@ impl roxlap_core::dda::FowStyler for FowRender<'_> {
 
 fn normalize_facing(f: Vec2) -> Option<Vec2> {
     let len = f.length();
-    if len < 1e-6 { None } else { Some(f / len) }
+    if len.is_finite() && len >= 1e-6 {
+        Some(f / len)
+    } else {
+        None
+    }
 }
 
 /// Facing quantised to one of 2048 buckets `[0, 2048)`, or `i32::MIN`
@@ -3337,6 +3346,27 @@ mod tests {
         assert_eq!(fow.state(0, IVec2::new(20, 0)).0, CellState::Heard);
         // A source OUTSIDE the footprint (a passing ship) stamps nothing.
         assert!(!fow.hear_world(&t, fp, DVec3::new(500.5, 500.5, 99.5), 1.0));
+    }
+
+    /// A huge or infinite loudness stamps a capped blob and returns; a
+    /// NaN one stamps nothing.
+    #[test]
+    fn huge_loudness_is_capped() {
+        for loudness in [1e30, f32::INFINITY] {
+            let mut fow = seeing_fow();
+            assert!(fow.hear(0, IVec2::ZERO, loudness));
+            fow.update(&open_room(), &observer(IVec2::new(0, 0), -Vec2::X), 0.1);
+            assert_eq!(fow.state(0, IVec2::new(0, 200)).0, CellState::Heard);
+            assert_eq!(fow.state(0, IVec2::new(0, 300)).0, CellState::Unseen);
+        }
+        assert!(!seeing_fow().hear(0, IVec2::ZERO, f32::NAN));
+    }
+
+    #[test]
+    fn non_finite_facing_means_no_facing() {
+        for f in [Vec2::new(f32::NAN, 0.0), Vec2::new(f32::INFINITY, 0.0)] {
+            assert_eq!(normalize_facing(f), None, "{f}");
+        }
     }
 
     /// FW.3 — `gpu_mask` flattens the sparse per-deck tiles into a dense

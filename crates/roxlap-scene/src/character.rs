@@ -399,10 +399,16 @@ impl CharacterBody {
     /// the player, a bake reclassified a column — the whole frame
     /// moves without collision so the player can escape rather than
     /// jam.
-    pub fn walk(&mut self, scene: &Scene, dt: f64, input: WalkInput) {
+    ///
+    /// A `dt` that is not finite and positive does nothing, and a
+    /// non-finite `wish` counts as no input.
+    pub fn walk(&mut self, scene: &Scene, dt: f64, mut input: WalkInput) {
         self.hit_head = false;
-        if dt <= 0.0 {
+        if !dt.is_finite() || dt <= 0.0 {
             return;
+        }
+        if !input.wish.is_finite() {
+            input.wish = DVec3::ZERO;
         }
         match self.mode {
             MoveMode::Walk => self.walk_grounded(scene, dt, input),
@@ -1451,6 +1457,35 @@ mod tests {
     /// A deep pool: solid basin floor at z = 120, water surface plane
     /// at z = 100 (20 voxels of water above the floor). Physics water
     /// only — no visual voxels needed.
+    /// A non-finite wish or `dt` must not get into the body's state.
+    #[test]
+    fn non_finite_input_does_not_stick() {
+        let scene = ground_scene();
+        for mode in [MoveMode::Walk, MoveMode::Fly, MoveMode::Noclip] {
+            for (wish, dt) in [
+                (DVec3::new(f64::NAN, 0.0, 0.0), DT),
+                (DVec3::new(0.0, f64::INFINITY, 0.0), DT),
+                (DVec3::X, f64::NAN),
+                (DVec3::X, f64::INFINITY),
+            ] {
+                let mut body = body_on_ground(&scene);
+                body.set_mode(mode);
+                let input = WalkInput {
+                    wish,
+                    ..WalkInput::default()
+                };
+                body.walk(&scene, dt, input);
+                body.walk(&scene, DT, WalkInput::default());
+                assert!(
+                    body.pos().is_finite() && body.vel().is_finite(),
+                    "{mode:?} wish={wish} dt={dt}: pos={} vel={}",
+                    body.pos(),
+                    body.vel()
+                );
+            }
+        }
+    }
+
     fn pool_scene() -> Scene {
         let mut scene = Scene::new();
         let id = scene.add_grid(GridTransform::identity());
