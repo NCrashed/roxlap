@@ -1479,7 +1479,9 @@ fn parse_frms(
 ) -> Result<Vec<EncodedFrame>, ParseError> {
     let owpc = occ_words_per_col(dims) as usize;
     let mut cur = Cursor::new(payload);
-    let mut frames = Vec::with_capacity(frame_count as usize);
+    // The counts are untrusted, so reserve no more than the bytes left could
+    // encode. The smallest frame is an empty delta: kind byte + `u32` count.
+    let mut frames = Vec::with_capacity(cur.clamped_capacity(frame_count as usize, 5));
     for _ in 0..frame_count {
         let kind = cur.read_u8()?;
         match kind {
@@ -1495,7 +1497,9 @@ fn parse_frms(
             }
             FRAME_KIND_DELTA => {
                 let n = cur.read_u32()? as usize;
-                let mut changed = Vec::with_capacity(n);
+                // Each entry is at least a column, `owpc` words and a
+                // colour count.
+                let mut changed = Vec::with_capacity(cur.clamped_capacity(n, 8 + 4 * owpc));
                 for _ in 0..n {
                     let col = cur.read_u32()?;
                     let mut occ = Vec::with_capacity(owpc);
@@ -1796,6 +1800,33 @@ mod tests {
         assert_eq!(parsed.durations, vec![10, 20, 30]);
         assert_eq!(parsed.decode().unwrap().durations, vec![10, 20, 30]);
         assert_eq!(parsed.loop_mode, LoopMode::Once);
+    }
+
+    /// A corrupt count must fail as `Truncated`, not drive a reservation
+    /// of hundreds of gigabytes (which aborts the process).
+    #[test]
+    fn huge_declared_counts_do_not_preallocate() {
+        let parse = |frame_count: u32, frms: &[u8]| {
+            let mut bytes = MAGIC.to_vec();
+            bytes.extend_from_slice(&VERSION.to_le_bytes());
+            write_chunk(&mut bytes, TAG_META, |b| {
+                for dim in [4u32, 4, 8] {
+                    b.extend_from_slice(&dim.to_le_bytes());
+                }
+                b.extend_from_slice(&[0; 16]); // pivot, voxel_world_size
+                b.push(LoopMode::Once.to_u8());
+                b.extend_from_slice(&33u32.to_le_bytes());
+                b.extend_from_slice(&frame_count.to_le_bytes());
+            });
+            write_chunk(&mut bytes, TAG_FRMS, |b| b.extend_from_slice(frms));
+            VoxelClip::parse(&bytes)
+        };
+
+        assert_eq!(parse(u32::MAX, &[]), Err(ParseError::Truncated));
+
+        let mut delta = vec![FRAME_KIND_DELTA];
+        delta.extend_from_slice(&u32::MAX.to_le_bytes()); // changed columns
+        assert_eq!(parse(1, &delta), Err(ParseError::Truncated));
     }
 
     #[test]
