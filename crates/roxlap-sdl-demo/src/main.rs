@@ -1,14 +1,14 @@
-//! SDL2 host demo for the roxlap scene-graph engine.
+//! SDL3 host demo for the roxlap scene-graph engine.
 //!
 //! Its whole reason to exist: prove that [`roxlap_render::SceneRenderer`]
 //! is decoupled from any one windowing library. The renderer binds to
 //! whatever [`HasWindowHandle`] / [`HasDisplayHandle`] provider the host
-//! passes — winit (`roxlap-scene-demo`), SDL2 (this crate), GLFW, a
+//! passes — winit (`roxlap-scene-demo`), SDL3 (this crate), GLFW, a
 //! custom surface, … The engine sees only the two `raw-window-handle`
 //! traits plus an explicit pixel size.
 //!
 //! What this binary does:
-//!   * stands up an SDL2 window (no SDL renderer — softbuffer/wgpu own
+//!   * stands up an SDL3 window (no SDL renderer — softbuffer/wgpu own
 //!     presentation),
 //!   * wraps its raw handles in a tiny `Send + Sync` adapter (SDL
 //!     windows are `!Send`/`!Sync`; wgpu's `Surface<'static>` needs
@@ -25,7 +25,7 @@ use roxlap_render::VoxColor;
 use std::sync::Arc;
 use std::time::Instant;
 
-use glam::DVec3;
+use glam::{DVec3, Vec2};
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
     RawWindowHandle, WindowHandle,
@@ -35,8 +35,8 @@ use roxlap_core::opticast::OpticastSettings;
 use roxlap_render::{BackendPreference, FrameParams, RenderOptions, SceneRenderer};
 use roxlap_scene::{GridTransform, Scene};
 
-use sdl2::event::{Event, WindowEvent};
-use sdl2::keyboard::Scancode;
+use sdl3::event::{Event, WindowEvent};
+use sdl3::keyboard::{KeyboardState, Scancode};
 
 const WIDTH: u32 = 960;
 const HEIGHT: u32 = 600;
@@ -59,7 +59,7 @@ const LOOK_SENS: f64 = 0.0025;
 /// Fly speed in voxels per second.
 const MOVE_SPEED: f64 = 90.0;
 
-/// `Send + Sync` raw-handle adapter around an SDL2 window.
+/// `Send + Sync` raw-handle adapter around an SDL3 window.
 ///
 /// SDL's `Window` implements `HasWindowHandle`/`HasDisplayHandle`, but
 /// it is `!Send`/`!Sync` (an SDL window is bound to the thread that
@@ -67,8 +67,8 @@ const MOVE_SPEED: f64 = 90.0;
 /// backend stores — requires `Send + Sync`, so we cannot hand it the
 /// SDL window directly.
 ///
-/// Instead we snapshot the two raw handles (plain pointers / X11 IDs,
-/// `Copy` and `'static`) once at startup and re-lend them through the
+/// Instead we snapshot the two raw handles (Wayland or Win32 pointers,
+/// X11 IDs, …; all `Copy` and `'static`) once at startup and re-lend them through the
 /// `Has*Handle` traits. The adapter owns no SDL state, so making it
 /// `Send + Sync` is sound **as long as the backing SDL window outlives
 /// it** — which `main` guarantees by keeping the `Window` alive for the
@@ -112,30 +112,34 @@ fn camera_for_yaw_pitch(pos: [f64; 3], yaw: f64, pitch: f64) -> Camera {
 
 /// Fly-camera pose advanced from input each frame.
 struct FlyCam {
-    pos: [f64; 3],
+    pos: DVec3,
     yaw: f64,
     pitch: f64,
 }
 
 impl FlyCam {
     fn camera(&self) -> Camera {
-        camera_for_yaw_pitch(self.pos, self.yaw, self.pitch)
+        camera_for_yaw_pitch(self.pos.to_array(), self.yaw, self.pitch)
     }
 
     /// Apply mouse-look deltas (relative-mouse motion, in pixels).
-    fn look(&mut self, dx: i32, dy: i32) {
-        self.yaw += f64::from(dx) * LOOK_SENS;
+    fn look(&mut self, motion: Vec2) {
+        let turn = motion.as_dvec2() * LOOK_SENS;
+        self.yaw += turn.x;
         // +z is down, so mouse-up (negative dy) pitches the view up.
-        self.pitch = (self.pitch + f64::from(dy) * LOOK_SENS).clamp(-1.45, 1.45);
+        self.pitch = (self.pitch + turn.y).clamp(-1.45, 1.45);
     }
 
     /// Integrate WASD + Space/Shift movement from the live keyboard
     /// state. Horizontal motion follows the camera's yaw; Space/Shift
     /// fly straight up/down (-z is up).
-    fn fly(&mut self, ks: &sdl2::keyboard::KeyboardState, dt: f64) {
+    fn fly(&mut self, ks: &KeyboardState, dt: f64) {
         let cam = self.camera();
-        let fwd = DVec3::new(cam.forward[0], cam.forward[1], 0.0).normalize_or_zero();
-        let right = DVec3::new(cam.right[0], cam.right[1], 0.0).normalize_or_zero();
+        // Flatten to the horizontal plane so looking down doesn't slow or
+        // sink the camera.
+        let level = |v| DVec3::from_array(v).with_z(0.0).normalize_or_zero();
+        let fwd = level(cam.forward);
+        let right = level(cam.right);
         let mut step = DVec3::ZERO;
         if ks.is_scancode_pressed(Scancode::W) {
             step += fwd;
@@ -155,10 +159,7 @@ impl FlyCam {
         if ks.is_scancode_pressed(Scancode::LShift) {
             step += DVec3::Z;
         }
-        let step = step.normalize_or_zero() * MOVE_SPEED * dt;
-        self.pos[0] += step.x;
-        self.pos[1] += step.y;
-        self.pos[2] += step.z;
+        self.pos += step.normalize_or_zero() * MOVE_SPEED * dt;
     }
 }
 
@@ -217,8 +218,8 @@ fn main() -> Result<(), String> {
     // QE.2b - surface the facade's log-facade warnings (GPU-init
     // fallback) on stderr; RUST_LOG overrides.
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    let sdl = sdl2::init()?;
-    let video = sdl.video()?;
+    let sdl = sdl3::init().map_err(|e| e.to_string())?;
+    let video = sdl.video().map_err(|e| e.to_string())?;
 
     // A plain window — no SDL renderer. softbuffer (CPU) or wgpu (GPU)
     // owns the surface via the raw handle.
@@ -226,6 +227,9 @@ fn main() -> Result<(), String> {
         .window("roxlap-sdl-demo", WIDTH, HEIGHT)
         .position_centered()
         .resizable()
+        // The renderer works in physical pixels. Without this, a scaled
+        // display would stretch a smaller surface and blur the image.
+        .high_pixel_density()
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -248,7 +252,7 @@ fn main() -> Result<(), String> {
         clear_sky: SKY,
         ..RenderOptions::default()
     };
-    let (init_w, init_h) = window.size();
+    let (init_w, init_h) = window.size_in_pixels();
     let mut renderer = SceneRenderer::new(handle, (init_w, init_h), &opts);
     eprintln!(
         "roxlap-sdl-demo: backend = {:?}{}",
@@ -264,15 +268,15 @@ fn main() -> Result<(), String> {
     // Fly-camera pose: above the plain (smaller z = higher), looking +y
     // and pitched down so the ground fills the view.
     let mut cam = FlyCam {
-        pos: [0.0, -160.0, 120.0],
+        pos: DVec3::new(0.0, -160.0, 120.0),
         yaw: std::f64::consts::FRAC_PI_2, // +y
         pitch: 0.28,                      // look down
     };
 
     // Relative mouse mode = FPS-style look (cursor hidden + locked).
-    sdl.mouse().set_relative_mouse_mode(true);
+    sdl.mouse().set_relative_mouse_mode(&window, true);
 
-    let mut event_pump = sdl.event_pump()?;
+    let mut event_pump = sdl.event_pump().map_err(|e| e.to_string())?;
     let mut last = Instant::now();
 
     'run: loop {
@@ -284,13 +288,13 @@ fn main() -> Result<(), String> {
                     ..
                 } => break 'run,
                 Event::Window {
-                    win_event: WindowEvent::Resized(w, h),
+                    win_event: WindowEvent::PixelSizeChanged(w, h),
                     ..
                 } => {
                     #[allow(clippy::cast_sign_loss)]
                     renderer.resize(w.max(1) as u32, h.max(1) as u32);
                 }
-                Event::MouseMotion { xrel, yrel, .. } => cam.look(xrel, yrel),
+                Event::MouseMotion { xrel, yrel, .. } => cam.look(Vec2::new(xrel, yrel)),
                 _ => {}
             }
         }
@@ -300,7 +304,7 @@ fn main() -> Result<(), String> {
         last = now;
         cam.fly(&event_pump.keyboard_state(), dt);
 
-        let (w, h) = window.size();
+        let (w, h) = window.size_in_pixels();
         if w == 0 || h == 0 {
             continue;
         }

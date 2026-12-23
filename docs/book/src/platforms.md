@@ -15,7 +15,7 @@ HasDisplayHandle + Send + Sync` — the
 specific windowing crate. The facade re-exports the bounds, so:
 
 - **winit** — what the quickstart and every book example use.
-- **SDL2** — the `roxlap-sdl-demo` crate is the worked example
+- **SDL3** — the `roxlap-sdl-demo` crate is the worked example
   (including the wrapper that makes SDL's handle `Send + Sync`).
 - **Anything else** (GLFW, a custom engine shell) — implement the two
   traits, pass the size explicitly, report changes via `resize`.
@@ -141,9 +141,9 @@ Symptoms first — each of these has burned somebody:
   misbehaves (driver/compositor sync bugs present exactly this way),
   `ROXLAP_GPU_POWER=low` steers wgpu to the integrated adapter
   without a rebuild; `high` forces discrete.
-- **`cargo build` fails on `-lSDL2`** — only `roxlap-sdl-demo` links
-  system SDL2, and it is excluded from the workspace's
-  `default-members` for exactly this reason. Install the SDL2 dev
+- **`cargo build` fails on `-lSDL3`** — only `roxlap-sdl-demo` links
+  system SDL3, and it is excluded from the workspace's
+  `default-members` for exactly this reason. Install the SDL3 dev
   package or just don't build `-p roxlap-sdl-demo`.
 - **Web crates fail on stable Rust** — the workspace pins a nightly
   via `rust-toolchain.toml` (`-Z build-std` + atomics for the worker

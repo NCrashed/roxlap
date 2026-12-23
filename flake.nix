@@ -46,10 +46,10 @@
             # findable on LD_LIBRARY_PATH for non-NixOS-managed
             # binaries (i.e. ours).
             vulkan-loader
-            # `roxlap-sdl-demo` links libSDL2 (the `sdl2` crate finds
+            # `roxlap-sdl-demo` links libSDL3 (the `sdl3` crate finds
             # it via pkg-config — see `buildInputs` below — and the
             # runtime loader needs it on LD_LIBRARY_PATH too).
-            SDL2
+            sdl3
             # AU.2: `roxlap-audio`'s optional `kira` feature uses cpal,
             # whose `alsa-sys` links libasound on Linux (pkg-config at
             # build via `buildInputs`, `libasound.so` at runtime here).
@@ -125,12 +125,12 @@
               msrvCheck
             ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux linuxRuntimeLibs;
 
-            # `sdl2` (roxlap-sdl-demo) links libSDL2 at build time via
+            # `sdl3` (roxlap-sdl-demo) links libSDL3 at build time via
             # pkg-config; mkShell exposes `buildInputs` on
-            # PKG_CONFIG_PATH so `sdl2.pc` is discoverable. macOS uses
-            # the SDL2 framework / Homebrew copy on the default path.
+            # PKG_CONFIG_PATH so `sdl3.pc` is discoverable. macOS uses
+            # the Homebrew copy on the default path.
             buildInputs =
-              pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.SDL2 pkgs.alsa-lib ];
+              pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.sdl3 pkgs.alsa-lib ];
 
             # winit + softbuffer link these via dlopen at runtime;
             # nix mkShell only sets PATH / PKG_CONFIG_PATH, so we add
