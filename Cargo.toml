@@ -34,14 +34,14 @@ default-members = [
     "crates/roxlap-scene-demo",
     "crates/roxlap-web",
 ]
-resolver = "2"
+resolver = "3"
 # The fuzz crate is its own workspace (sanitizer flags + fuzz
 # profiles must not leak into the engine build).
 exclude = ["crates/roxlap-formats/fuzz"]
 
 [workspace.package]
 version = "0.33.0"
-edition = "2021"
+edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/NCrashed/roxlap"
 authors = ["Anton Gushcha <ncrashed@gmail.com>"]

@@ -56,18 +56,15 @@ fn parse_render_res() -> RenderResolution {
     if s.eq_ignore_ascii_case("native") {
         return RenderResolution::Native;
     }
-    if let Some((w, h)) = s.split_once(['x', 'X']) {
-        if let (Ok(w), Ok(h)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>()) {
-            if w > 0 && h > 0 {
+    if let Some((w, h)) = s.split_once(['x', 'X'])
+        && let (Ok(w), Ok(h)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>())
+            && w > 0 && h > 0 {
                 return RenderResolution::Fixed { w, h };
             }
-        }
-    }
-    if let Ok(f) = s.parse::<f32>() {
-        if f > 0.0 {
+    if let Ok(f) = s.parse::<f32>()
+        && f > 0.0 {
             return RenderResolution::Scale(f);
         }
-    }
     eprintln!("roxlap-scene-demo: unparseable ROXLAP_RENDER_RES={s:?}; using default");
     default
 }
@@ -571,12 +568,11 @@ impl Host {
             renderer.logical_dims(),
             renderer.render_dims(),
         );
-        if self.menu_open {
-            if let Some(pick) = scene_menu(&self.egui_ctx, &names, self.active) {
+        if self.menu_open
+            && let Some(pick) = scene_menu(&self.egui_ctx, &names, self.active) {
                 self.pending_switch = Some(pick);
                 self.menu_open = false;
             }
-        }
 
         let full = self.egui_ctx.end_pass();
         state.handle_platform_output(window, full.platform_output);

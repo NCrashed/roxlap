@@ -122,11 +122,9 @@ impl DemoScene for PickingScene {
         if let Some(ray) = ctx
             .renderer
             .view_ray(&cam, self.mouse_px.0, self.mouse_px.1)
-        {
-            if let Some(w) = plane_hit(ray.origin.to_array(), ray.dir.to_array(), PICK_GROUND_Z) {
+            && let Some(w) = plane_hit(ray.origin.to_array(), ray.dir.to_array(), PICK_GROUND_Z) {
                 self.cursor_world = w;
             }
-        }
         // PF.13 (S5) — the cursor follows the mouse via one incremental
         // pose write; markers were already added on click.
         if let Some(inst) = self.cursor_inst {

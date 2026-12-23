@@ -814,7 +814,7 @@ mod tests {
             self.spawns.push((model, xf));
             let id = SpriteInstanceId {
                 slot: self.next,
-                gen: 0,
+                generation: 0,
             };
             self.next += 1;
             Some(id)

@@ -209,11 +209,10 @@ pub fn plant_crystals(grid: &mut crate::Grid, seed: u64, params: &CrystalParams)
         false
     };
     let mut planted = 0;
-    if let Some(spawn) = params.guaranteed {
-        if plant_at(grid, spawn, IVec3::new(0, 0, 1)) {
+    if let Some(spawn) = params.guaranteed
+        && plant_at(grid, spawn, IVec3::new(0, 0, 1)) {
             planted += 1;
         }
-    }
 
     let mut attempts = 0;
     while planted < params.count && attempts < 800 {
@@ -280,14 +279,14 @@ mod tests {
 
     #[test]
     fn adapter_returns_chunk_sized_vxl() {
-        let gen = CaveChunkGenerator::new(
+        let generator = CaveChunkGenerator::new(
             BlueCaveGenerator,
             CaveParams {
                 seed_count: 16,
                 ..BlueCaveGenerator::default_params()
             },
         );
-        let vxl = gen.generate(IVec3::ZERO);
+        let vxl = generator.generate(IVec3::ZERO);
         assert_eq!(vxl.vsid, CXY, "adapter must return chunk-VSID output");
     }
 
@@ -314,15 +313,15 @@ mod tests {
 
     #[test]
     fn adapter_different_chunks_yield_different_output() {
-        let gen = CaveChunkGenerator::new(
+        let generator = CaveChunkGenerator::new(
             BlueCaveGenerator,
             CaveParams {
                 seed_count: 16,
                 ..BlueCaveGenerator::default_params()
             },
         );
-        let a = gen.generate(IVec3::new(0, 0, 0));
-        let b = gen.generate(IVec3::new(1, 0, 0));
+        let a = generator.generate(IVec3::new(0, 0, 0));
+        let b = generator.generate(IVec3::new(1, 0, 0));
         // Different chunk seed → at least some columns differ.
         let mut differing = 0;
         for col in 0..(CXY * CXY) {
@@ -341,8 +340,8 @@ mod tests {
         // chz != 0 → an all-air chunk (the standard scene empty-chunk
         // shape). CT.2 — that shape is the empty sentinel now: air
         // everywhere INCLUDING z=255 (no bedrock placeholder).
-        let gen = CaveChunkGenerator::new(BlueCaveGenerator, BlueCaveGenerator::default_params());
-        let vxl = gen.generate(IVec3::new(0, 0, 1));
+        let generator = CaveChunkGenerator::new(BlueCaveGenerator, BlueCaveGenerator::default_params());
+        let vxl = generator.generate(IVec3::new(0, 0, 1));
         for &(x, y, z) in &[
             (0u32, 0u32, 0u32),
             (50, 60, 100),
@@ -356,7 +355,7 @@ mod tests {
         }
 
         // Negative chz also implicit-air.
-        let vxl_neg = gen.generate(IVec3::new(0, 0, -3));
+        let vxl_neg = generator.generate(IVec3::new(0, 0, -3));
         assert!(!voxel_is_solid(&vxl_neg, 50, 60, 100));
     }
 
@@ -364,14 +363,14 @@ mod tests {
     fn adapter_chunks_have_mixed_air_and_solid_in_cave_layer() {
         // chz=0 must produce real cave content — both air and
         // solid voxels, not pathological all-one-or-the-other.
-        let gen = CaveChunkGenerator::new(
+        let generator = CaveChunkGenerator::new(
             BlueCaveGenerator,
             CaveParams {
                 seed_count: 32,
                 ..BlueCaveGenerator::default_params()
             },
         );
-        let vxl = gen.generate(IVec3::ZERO);
+        let vxl = generator.generate(IVec3::ZERO);
         let mut any_air = false;
         let mut any_solid_above_bedrock = false;
         for y in (0..CXY).step_by(16) {
@@ -396,15 +395,15 @@ mod tests {
     fn adapter_works_with_mag_preset() {
         // Sanity that the generic wrapper accepts MagCaveGenerator
         // identically — type-level check + a deterministic round-trip.
-        let gen = CaveChunkGenerator::new(
+        let generator = CaveChunkGenerator::new(
             MagCaveGenerator,
             CaveParams {
                 seed_count: 16,
                 ..MagCaveGenerator::default_params()
             },
         );
-        let a = gen.generate(IVec3::ZERO);
-        let b = gen.generate(IVec3::ZERO);
+        let a = generator.generate(IVec3::ZERO);
+        let b = generator.generate(IVec3::ZERO);
         assert_eq!(a.column_offset.as_ref(), b.column_offset.as_ref());
         assert_eq!(a.data.as_ref(), b.data.as_ref());
     }

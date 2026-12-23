@@ -304,11 +304,10 @@ mod tests {
             p.allocate(true, |_| false).map(|(_, id)| id)
         }
         fn stop(&mut self, id: SourceId) {
-            if let Some(p) = self.pool.as_mut() {
-                if p.release(id).is_some() {
+            if let Some(p) = self.pool.as_mut()
+                && p.release(id).is_some() {
                     self.stopped.push(id);
                 }
-            }
         }
         fn set_source_position(&mut self, _id: SourceId, _pos: glam::DVec3) {}
         fn apply_source(&mut self, id: SourceId, _a: &SourceAcoustics) {

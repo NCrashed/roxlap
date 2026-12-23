@@ -63,15 +63,14 @@ fn cpu_gpu_hit_verdicts_agree_at_carve_sites() {
                 // Textured-colour parity: where the GPU has a usable
                 // (non-zero-RGB) record, the CPU must hit with the
                 // same colour.
-                if let Some(c) = up.voxel_at(x, y, z) {
-                    if c & 0x00ff_ffff != 0 {
+                if let Some(c) = up.voxel_at(x, y, z)
+                    && c & 0x00ff_ffff != 0 {
                         assert_eq!(
                             cpu_hit.map(|v| v.0),
                             Some(c),
                             "textured colour diverges at ({x},{y},{z})"
                         );
                     }
-                }
             }
         }
     }

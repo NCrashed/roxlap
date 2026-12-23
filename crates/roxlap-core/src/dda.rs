@@ -2741,11 +2741,10 @@ mod tests {
             let row = &mask[y * w..(y + 1) * w];
             let first = row.iter().position(|&b| b);
             let last = row.iter().rposition(|&b| b);
-            if let (Some(f), Some(l)) = (first, last) {
-                if row[f..=l].iter().any(|&b| !b) {
+            if let (Some(f), Some(l)) = (first, last)
+                && row[f..=l].iter().any(|&b| !b) {
                     return false;
                 }
-            }
         }
         true
     }
@@ -2758,11 +2757,10 @@ mod tests {
             let col: Vec<bool> = (0..h).map(|y| mask[y * w + x]).collect();
             let first = col.iter().position(|&b| b);
             let last = col.iter().rposition(|&b| b);
-            if let (Some(f), Some(l)) = (first, last) {
-                if col[f..=l].iter().any(|&b| !b) {
+            if let (Some(f), Some(l)) = (first, last)
+                && col[f..=l].iter().any(|&b| !b) {
                     return false;
                 }
-            }
         }
         true
     }

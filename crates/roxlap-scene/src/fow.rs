@@ -1873,8 +1873,8 @@ impl LosScan<'_> {
         if d <= self.reach.peripheral {
             vis = ((self.reach.peripheral - d) / taper).clamp(0.0, 1.0);
         }
-        if let Some(f) = self.facing {
-            if d <= self.reach.range && d > 0.0 {
+        if let Some(f) = self.facing
+            && d <= self.reach.range && d > 0.0 {
                 let dir = Vec2::new(dx as f32, dy as f32) / d;
                 let ang = dir.dot(f).clamp(-1.0, 1.0).acos();
                 if ang <= self.cfg.cone_half_angle {
@@ -1884,7 +1884,6 @@ impl LosScan<'_> {
                     vis = vis.max(ang_t.min(rad_t));
                 }
             }
-        }
         if vis <= 0.0 {
             return;
         }
@@ -2009,11 +2008,10 @@ fn sample_cell(
         }
         if let Some(g) = gate {
             let color = vxl.voxel_color(ix, iy, iz);
-            if let Some(c) = color {
-                if g.emissive_colors.contains(&c.rgb_part()) {
+            if let Some(c) = color
+                && g.emissive_colors.contains(&c.rgb_part()) {
                     lit_override = true;
                 }
-            }
             // Floor surface = first solid at or below eye level; skip
             // the ceiling region above the eye.
             if surface.is_none() && z >= eye_lo {

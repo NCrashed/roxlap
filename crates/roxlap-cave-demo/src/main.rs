@@ -1125,11 +1125,10 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(new_size) => {
-                if let Some(renderer) = self.renderer.as_mut() {
-                    if new_size.width > 0 && new_size.height > 0 {
+                if let Some(renderer) = self.renderer.as_mut()
+                    && new_size.width > 0 && new_size.height > 0 {
                         renderer.resize(new_size.width, new_size.height);
                     }
-                }
             }
             WindowEvent::RedrawRequested => {
                 self.redraw();

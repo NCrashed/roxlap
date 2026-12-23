@@ -37,17 +37,17 @@ use crate::{
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct EmitterId {
     slot: u32,
-    gen: u32,
+    generation: u32,
 }
 
 // `impl_slot_handle!` is textually scoped to lib.rs; the trait is
 // crate-visible, so the two-method impl is written out here.
 impl SlotHandle for EmitterId {
-    fn mint(slot: u32, gen: u32) -> Self {
-        Self { slot, gen }
+    fn mint(slot: u32, generation: u32) -> Self {
+        Self { slot, generation }
     }
     fn parts(self) -> (u32, u32) {
-        (self.slot, self.gen)
+        (self.slot, self.generation)
     }
 }
 
@@ -545,8 +545,8 @@ impl ParticleSystem {
             }
             // PS.3 — voxel collision at the post-step position (see
             // `CollisionMode` for the sampling caveats).
-            if let Some(scene) = scene {
-                if !matches!(def.collision, CollisionMode::None)
+            if let Some(scene) = scene
+                && !matches!(def.collision, CollisionMode::None)
                     && scene_solid_ahead(scene, p.pos, p.vel)
                 {
                     match def.collision {
@@ -578,7 +578,6 @@ impl ParticleSystem {
                         CollisionMode::None => unreachable!("guarded above"),
                     }
                 }
-            }
             p.yaw += p.spin_rate * dtf;
             // Over-life curves (PS.2), all keyed on the life fraction.
             let frac = p.age / p.lifetime;
@@ -1529,7 +1528,7 @@ mod tests {
             self.spawns.push((model, xf));
             let id = SpriteInstanceId {
                 slot: self.next_slot,
-                gen: 0,
+                generation: 0,
             };
             self.next_slot += 1;
             Some(id)

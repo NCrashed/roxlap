@@ -181,11 +181,10 @@ pub fn voxel_clip_from_png_frames(
         match size {
             None => {
                 let dims = [w, thickness, h];
-                if let Some(max) = opts.max_dims {
-                    if dims[0] > max[0] || dims[1] > max[1] || dims[2] > max[2] {
+                if let Some(max) = opts.max_dims
+                    && (dims[0] > max[0] || dims[1] > max[1] || dims[2] > max[2]) {
                         return Err(PngImportError::TooLarge { dims, max });
                     }
-                }
                 size = Some((w, h));
             }
             Some((ew, eh)) if (w, h) != (ew, eh) => {
@@ -240,11 +239,10 @@ pub fn voxel_clip_from_apng(
         return Err(PngImportError::Empty);
     }
     let dims = [cw as u32, thickness, ch as u32];
-    if let Some(max) = opts.max_dims {
-        if dims[0] > max[0] || dims[1] > max[1] || dims[2] > max[2] {
+    if let Some(max) = opts.max_dims
+        && (dims[0] > max[0] || dims[1] > max[1] || dims[2] > max[2]) {
             return Err(PngImportError::TooLarge { dims, max });
         }
-    }
     let num_frames = reader
         .info()
         .animation_control()

@@ -356,11 +356,10 @@ impl BoardingScene {
     fn set_fow(&mut self, on: bool) {
         if on && self.twin.is_none() {
             self.twin = Some(FowTwin::attach(&mut self.scene, self.ship));
-        } else if !on {
-            if let Some(t) = self.twin.take() {
+        } else if !on
+            && let Some(t) = self.twin.take() {
                 t.detach(&mut self.scene);
             }
-        }
         eprintln!("boarding: fog of war = {}", if on { "ON" } else { "off" });
     }
 

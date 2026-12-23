@@ -1676,8 +1676,7 @@ impl GpuBackend {
                 // covers every column the re-mip may have rewritten.
                 if let (Some(roxlap_scene::DirtyExtent::Bbox(lo, hi)), true) =
                     (extent, tracker.contains_key(chunk_ivec3))
-                {
-                    if resident.refresh_chunk_partial(
+                    && resident.refresh_chunk_partial(
                         queue,
                         scene_idx,
                         idx3,
@@ -1691,7 +1690,6 @@ impl GpuBackend {
                         decompressed += 1;
                         continue;
                     }
-                }
                 let upload = roxlap_gpu::decompress_chunk(vxl);
                 let outcome = resident.refresh_chunk(queue, scene_idx, idx3, &upload);
                 if outcome == roxlap_gpu::RefreshOutcome::ColorsTruncated {
@@ -1722,11 +1720,10 @@ impl GpuBackend {
             // (PF.12.c — dirty extents were consumed in the candidate phase.)
             // PF.13 (H9) — grid fully synced at counter `mutations`:
             // arm the quiet-frame skip.
-            if complete {
-                if let Some(s) = self.sync.get_mut(scene_idx) {
+            if complete
+                && let Some(s) = self.sync.get_mut(scene_idx) {
                     s.complete_at = mutations;
                 }
-            }
         }
         if decompressed > 8 || evicted > 0 {
             log::debug!("refreshed {decompressed} chunks, evicted {evicted}");

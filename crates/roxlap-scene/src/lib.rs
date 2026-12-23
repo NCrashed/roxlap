@@ -746,11 +746,10 @@ impl Grid {
         // chunks + versions are read.
         // PF.13 (H9) — quiet frame at the same requested mip ⇒ nothing
         // in the cache can be stale: skip the whole O(chunks) sweep.
-        if let Some((counter, req, eff)) = self.last_bricks {
-            if counter == self.mutations && req == requested_mip {
+        if let Some((counter, req, eff)) = self.last_bricks
+            && counter == self.mutations && req == requested_mip {
                 return eff;
             }
-        }
         let mutations = self.mutations;
         let Self {
             chunks,
@@ -1612,11 +1611,10 @@ fn evict_grid_chunks_with_cam(grid: &mut Grid, cam_local: DVec3) {
         // regenerable and skips the store.
         if let Some(store) = grid.store.as_ref() {
             let version = grid.chunk_version(*idx);
-            if version != 0 {
-                if let Some(vxl) = grid.chunks.get(idx) {
+            if version != 0
+                && let Some(vxl) = grid.chunks.get(idx) {
                     store.store(*idx, vxl, version);
                 }
-            }
         }
         grid.chunks.remove(idx);
         grid.note_chunk_set_changed();

@@ -831,11 +831,10 @@ fn tick_crumble(state: &mut State, dt: f64) {
         st.shatters_since_compact = 0;
     }
     #[cfg(feature = "audio")]
-    if !booms.is_empty() {
-        if let Some(a) = st.audio.as_mut() {
+    if !booms.is_empty()
+        && let Some(a) = st.audio.as_mut() {
             a.impacts(&booms, &st.scene, DVec3::from(st.cam_pos));
         }
-    }
     #[cfg(not(feature = "audio"))]
     let _ = booms;
 }
@@ -1241,11 +1240,10 @@ fn install_input_handlers(
 
     let key_state = state.clone();
     let on_keyup = Closure::<dyn FnMut(KeyboardEvent)>::new(move |ev: KeyboardEvent| {
-        if let Ok(mut s) = key_state.try_borrow_mut() {
-            if set_key(&mut s.input, &ev.code(), false) {
+        if let Ok(mut s) = key_state.try_borrow_mut()
+            && set_key(&mut s.input, &ev.code(), false) {
                 ev.prevent_default();
             }
-        }
     });
     document.add_event_listener_with_callback("keyup", on_keyup.as_ref().unchecked_ref())?;
     on_keyup.forget();
@@ -1406,8 +1404,8 @@ fn install_touch_handlers(
             let id = t.identifier();
             // Tap-to-fire: a Look-zone touch that ended quickly
             // and didn't drag far is a tap.
-            if let Some(active) = s.touches.iter().find(|a| a.id == id).copied() {
-                if active.zone == TouchZone::Look {
+            if let Some(active) = s.touches.iter().find(|a| a.id == id).copied()
+                && active.zone == TouchZone::Look {
                     let duration = now_ms - active.started_ms;
                     let (lx, ly) = active.last;
                     let (ox, oy) = active.origin;
@@ -1416,7 +1414,6 @@ fn install_touch_handlers(
                         s.input.tap_fire = true;
                     }
                 }
-            }
             s.touches.retain(|a| a.id != id);
         }
         if !s.touches.iter().any(|a| a.zone == TouchZone::Joy) {

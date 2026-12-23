@@ -209,9 +209,7 @@ fn full_demo_scene_renders_without_panic() {
 #[test]
 #[ignore = "expensive: builds the full 32x32 ground (~3 s on dev hardware)"]
 fn stacked_demo_scene_renders_terrain_from_chz0() {
-    std::env::set_var("ROXLAP_STACKED_GROUND", "1");
-    let mut scene_and_camera = crate::scene::build_demo();
-    std::env::remove_var("ROXLAP_STACKED_GROUND");
+    let mut scene_and_camera = crate::scene::build_demo_with(true);
     let engine = Engine::new();
     let fog = CpuFog {
         color: engine.fog_color(),
@@ -279,9 +277,7 @@ fn stacked_demo_scene_renders_terrain_from_chz0() {
 #[test]
 #[ignore = "expensive: builds the full 32x32 stacked ground (~3 s on dev hardware)"]
 fn stacked_demo_renders_full_mountain_at_user_capture_pose() {
-    std::env::set_var("ROXLAP_STACKED_GROUND", "1");
-    let mut scene_and_camera = crate::scene::build_demo();
-    std::env::remove_var("ROXLAP_STACKED_GROUND");
+    let mut scene_and_camera = crate::scene::build_demo_with(true);
 
     // The exact pose captured by the F key in the demo.
     scene_and_camera.cam_pos = [
@@ -382,9 +378,7 @@ fn stacked_demo_renders_full_mountain_at_user_capture_pose() {
 #[test]
 #[ignore = "expensive diagnostic: ~3s scene build + 3 renders"]
 fn stacked_demo_diagnostic_three_capture_poses() {
-    std::env::set_var("ROXLAP_STACKED_GROUND", "1");
-    let mut scene_and_camera = crate::scene::build_demo();
-    std::env::remove_var("ROXLAP_STACKED_GROUND");
+    let mut scene_and_camera = crate::scene::build_demo_with(true);
     let engine = Engine::new();
     let fog = CpuFog {
         color: engine.fog_color(),
@@ -492,9 +486,7 @@ fn stacked_demo_diagnostic_three_capture_poses() {
 #[test]
 #[ignore = "expensive diagnostic: builds full stacked demo + 4 renders (~10 s)"]
 fn pose_d_mip_ablation() {
-    std::env::set_var("ROXLAP_STACKED_GROUND", "1");
-    let mut scene_and_cam = crate::scene::build_demo();
-    std::env::remove_var("ROXLAP_STACKED_GROUND");
+    let mut scene_and_cam = crate::scene::build_demo_with(true);
     scene_and_cam.cam_pos = [0.43, -4.61, 225.73];
     scene_and_cam.yaw = 1.2258;
     scene_and_cam.pitch = 1.3259;

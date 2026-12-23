@@ -2147,11 +2147,10 @@ impl SpriteRegistryResident {
         // state, same view, same screen): the four buffers already hold
         // exactly this frame's data — skip the whole cull/bin/upload.
         let key = CullKey::new(f, screen_w, screen_h, tile_size, lod_px, clips, fog_version);
-        if let Some((k, res)) = self.last_cull {
-            if k == key {
+        if let Some((k, res)) = self.last_cull
+            && k == key {
                 return res;
             }
-        }
 
         let nw = (1.0 + f.half_w * f.half_w).sqrt();
         let nh = (1.0 + f.half_h * f.half_h).sqrt();

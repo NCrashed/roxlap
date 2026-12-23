@@ -464,15 +464,13 @@ impl<'a> Flood<'a> {
             chunk_column_runs(vxl, lx, ly, |top, bot, is_final| {
                 let (top_g, bot_g) = (base + top, base + bot);
                 let anchored = is_final;
-                if runs.len() > start {
-                    if let Some(last) = runs.last_mut() {
-                        if last.bot == top_g {
+                if runs.len() > start
+                    && let Some(last) = runs.last_mut()
+                        && last.bot == top_g {
                             last.bot = bot_g;
                             last.anchored |= anchored;
                             return;
                         }
-                    }
-                }
                 runs.push(Run {
                     top: top_g,
                     bot: bot_g,

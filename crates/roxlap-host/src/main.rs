@@ -861,12 +861,11 @@ impl ApplicationHandler for App {
         _device_id: DeviceId,
         event: DeviceEvent,
     ) {
-        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
-            if self.grabbed {
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
+            && self.grabbed {
                 self.yaw += dx * MOUSE_SENS;
                 self.pitch = (self.pitch + dy * MOUSE_SENS).clamp(-PITCH_LIMIT, PITCH_LIMIT);
             }
-        }
     }
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {

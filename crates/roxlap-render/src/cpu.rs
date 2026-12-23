@@ -421,11 +421,10 @@ fn dense_or_decode(
     m: usize,
     sprite: &Sprite,
 ) -> std::sync::Arc<SpriteDense> {
-    if let Some(Some(e)) = cache.get(m) {
-        if e.key == kv6_key(&sprite.kv6) {
+    if let Some(Some(e)) = cache.get(m)
+        && e.key == kv6_key(&sprite.kv6) {
             return e.dense.clone();
         }
-    }
     std::sync::Arc::new(decode_dense(sprite))
 }
 

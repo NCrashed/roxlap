@@ -326,8 +326,8 @@ fn occluded_in_grid(g: &GridOcc<'_>, ow: DVec3, dw: DVec3, max_t: f32) -> bool {
         // decompressor drops placeholders — correctly didn't).
         // `vxl_voxel_solid` stays as the cheap first gate; the colour
         // walk runs only on solid cells (at most a handful per ray).
-        if let Some(vxl) = vxl {
-            if crate::chunks::vxl_voxel_solid(vxl, in_chunk.x, in_chunk.y, in_chunk.z)
+        if let Some(vxl) = vxl
+            && crate::chunks::vxl_voxel_solid(vxl, in_chunk.x, in_chunk.y, in_chunk.z)
                 && roxlap_core::GridView::from_single_vxl(vxl)
                     .surface_color_mip(in_chunk.x, in_chunk.y, in_chunk.z, 0)
                     .is_some()
@@ -343,7 +343,6 @@ fn occluded_in_grid(g: &GridOcc<'_>, ow: DVec3, dw: DVec3, max_t: f32) -> bool {
             {
                 return true;
             }
-        }
         let a = min_axis(t_max);
         t_curr = t_max[a];
         cell[a] += step[a];
@@ -467,15 +466,14 @@ mod tests {
             // Render-solid, like the production march (the zero-RGB
             // bedrock placeholder must not occlude — see there).
             let (chunk_idx, in_chunk) = crate::voxel_split(IVec3::new(cell[0], cell[1], cell[2]));
-            if let Some(vxl) = g.grid.chunks.get(&chunk_idx) {
-                if crate::chunks::vxl_voxel_solid(vxl, in_chunk.x, in_chunk.y, in_chunk.z)
+            if let Some(vxl) = g.grid.chunks.get(&chunk_idx)
+                && crate::chunks::vxl_voxel_solid(vxl, in_chunk.x, in_chunk.y, in_chunk.z)
                     && roxlap_core::GridView::from_single_vxl(vxl)
                         .surface_color_mip(in_chunk.x, in_chunk.y, in_chunk.z, 0)
                         .is_some()
                 {
                     return true;
                 }
-            }
             let a = min_axis(t_max);
             t_curr = t_max[a];
             cell[a] += step[a];

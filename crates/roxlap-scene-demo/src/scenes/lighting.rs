@@ -235,8 +235,8 @@ impl DemoScene for LightingScene {
                 })
             })
             .collect();
-        if let Ok(clip) = VoxelClip::from_kv6_frames(&frames, 1.0, LoopMode::Loop, &[], 150, 1) {
-            if let Ok(decoded) = clip.decode() {
+        if let Ok(clip) = VoxelClip::from_kv6_frames(&frames, 1.0, LoopMode::Loop, &[], 150, 1)
+            && let Ok(decoded) = clip.decode() {
                 let id = ctx.renderer.add_voxel_clip(&decoded);
                 ctx.renderer.add_clip_instance_playing(
                     id,
@@ -245,7 +245,6 @@ impl DemoScene for LightingScene {
                     0,
                 );
             }
-        }
     }
 
     fn update(&mut self, ctx: &mut SceneCtx, dt: f64) {
