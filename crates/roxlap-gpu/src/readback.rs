@@ -209,7 +209,9 @@ impl GpuRenderer {
             let data = slice.get_mapped_range();
             // The shaders store `pack4x8unorm(r, g, b, a)` — r in the
             // low byte. Repack to the facade's `0x00RRGGBB`.
-            data.chunks_exact(4)
+            data.as_chunks::<4>()
+                .0
+                .iter()
                 .map(|px| {
                     let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
                     let (r, g, b) = (v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff);

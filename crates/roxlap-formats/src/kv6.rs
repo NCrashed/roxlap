@@ -1010,8 +1010,8 @@ mod tests {
                 // recover (x,y) for voxel i
                 let mut acc = 0usize;
                 for x in 0..kv.xsiz as usize {
-                    for y in 0..kv.ysiz as usize {
-                        let len = kv.ylen[x][y] as usize;
+                    for (y, &len) in kv.ylen[x].iter().enumerate().take(kv.ysiz as usize) {
+                        let len = len as usize;
                         if i < acc + len {
                             return (x == 4 && y == 4 && v.z == 2).then_some(*v);
                         }

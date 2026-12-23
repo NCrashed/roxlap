@@ -1,19 +1,19 @@
 //! Import PNG sequences and animated PNG (APNG) into a
-//! [`VoxelClip`](crate::voxel_clip::VoxelClip) of flat,
+//! [`VoxelClip`] of flat,
 //! camera-facing voxel **slabs** — the truecolor counterpart of
 //! [`crate::gif_import`] for Doom/Build-style billboard sprites (stage BB).
 //! Feature-gated behind the `png` feature.
 //!
 //! Two entry points:
-//! - [`voxel_clip_from_png_frames`](crate::png_import::voxel_clip_from_png_frames) —
+//! - [`voxel_clip_from_png_frames`] —
 //!   N independent PNG files, each a full
 //!   frame (a "frame_000.png … frame_023.png" export), all the same size.
-//! - [`voxel_clip_from_apng`](crate::png_import::voxel_clip_from_apng) — a
+//! - [`voxel_clip_from_apng`] — a
 //!   single animated PNG (frames + per-frame
 //!   delays + APNG dispose/blend compositing). A plain (non-animated) PNG is a
 //!   1-frame clip.
 //!
-//! PNG carries real 8-bit alpha, but a [`VoxelClip`](crate::voxel_clip::VoxelClip) is RGB-only, so alpha is
+//! PNG carries real 8-bit alpha, but a [`VoxelClip`] is RGB-only, so alpha is
 //! resolved as a **cutout** at
 //! [`PngImportOpts::alpha_cutoff`](crate::png_import::PngImportOpts::alpha_cutoff) (a pixel becomes
 //! a voxel iff `alpha >= cutoff`). Per-pixel translucency is not preserved; for
@@ -129,15 +129,21 @@ fn widen_to_rgba(src: &[u8], ct: png::ColorType) -> Result<Vec<u8>, String> {
     let rgba = match ct {
         png::ColorType::Rgba => src.to_vec(),
         png::ColorType::Rgb => src
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .flat_map(|c| [c[0], c[1], c[2], 255])
             .collect(),
         png::ColorType::GrayscaleAlpha => src
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .flat_map(|c| [c[0], c[0], c[0], c[1]])
             .collect(),
         png::ColorType::Grayscale => src
-            .chunks_exact(1)
+            .as_chunks::<1>()
+            .0
+            .iter()
             .flat_map(|c| [c[0], c[0], c[0], 255])
             .collect(),
         png::ColorType::Indexed => {

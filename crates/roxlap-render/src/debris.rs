@@ -365,7 +365,7 @@ impl DebrisSystem {
             // (within the anti-flush epsilon the AABB is shrunk by).
             let (mut lo, mut hi) = (b.pos.z, target);
             for _ in 0..16 {
-                let mid = 0.5 * (lo + hi);
+                let mid = f64::midpoint(lo, hi);
                 if aabb_hits_ground(scene, b, mid, self.solidity) {
                     hi = mid;
                 } else {

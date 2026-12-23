@@ -22,9 +22,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
-          components: rustfmt
+          toolchain: nightly-2026-12-23
+          components: rust-src, rustfmt
       - run: cargo fmt --all -- --check
 
   clippy:
@@ -32,9 +33,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
-          components: clippy
+          toolchain: nightly-2026-12-23
+          components: rust-src, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -43,11 +45,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # The channel matches crates/roxlap-web/rust-toolchain.toml —
-      # bump both together.
+      # The channel matches rust-toolchain.toml — bump both together
+      # (every job below pins the same one).
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-04-15
+          toolchain: nightly-2026-12-23
           targets: wasm32-unknown-unknown
           # nightly cargo honours the [unstable] build-std table in
           # .cargo/config.toml, which rebuilds std from rust-src.
@@ -60,7 +62,7 @@ jobs:
       # migration missed both, and nothing noticed). This wasm32
       # job is the type + lint gate (PW.2 upgraded check → clippy:
       # two wasm-only pedantic lints had accumulated unseen). It must
-      # run on the SAME pinned nightly as the web crates'
+      # run on the pinned nightly from
       # rust-toolchain.toml: stable rustc applies unstable target
       # features to codegen but does NOT reflect them in
       # cfg(target_feature = ...), so wasm-bindgen-rayon's atomics
@@ -93,7 +95,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-23
+          components: rust-src
       - uses: Swatinem/rust-cache@v2
       # `roxlap-sdl-demo` links system SDL2 (`-lSDL2`), which isn't on
       # the runner, and has no tests anyway — exclude it from the test
@@ -116,7 +121,10 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-23
+          components: rust-src
       - uses: Swatinem/rust-cache@v2
       # Same exclusion rationale as `test`: roxlap-sdl-demo links
       # system SDL2, absent on the runners.
@@ -127,13 +135,20 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-23
+          components: rust-src
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --release --exclude roxlap-sdl-demo
 
   msrv:
     name: cargo check (MSRV 1.92)
     runs-on: ubuntu-latest
+    env:
+      # rust-toolchain.toml would otherwise override the toolchain
+      # installed below and silently check on nightly.
+      RUSTUP_TOOLCHAIN: "1.92"
     steps:
       - uses: actions/checkout@v4
       # QE — nothing validated the declared `rust-version` until now:
@@ -155,7 +170,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-23
+          components: rust-src
       - uses: Swatinem/rust-cache@v2
       # QE — docs.rs builds these crates on every publish; gate broken
       # intra-doc links / bad code fences here instead of finding out
@@ -177,8 +195,9 @@ jobs:
       # flags); the fuzz crate is its own workspace so its profile
       # doesn't leak into the engine build.
       # rust-src: belt-and-braces for cargo-fuzz's build-std path.
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: nightly-2026-12-23
           components: rust-src
       - uses: Swatinem/rust-cache@v2
         with:

@@ -3629,7 +3629,6 @@ impl HeadlessSceneRenderer {
     /// every grid (cross-grid shadows). Empty `grid_world` ⇒ identity.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub fn render_with_transforms(
         &self,
         device: &wgpu::Device,
@@ -3941,7 +3940,9 @@ impl HeadlessSceneRenderer {
         // `pack4x8unorm(vec4(r,g,b,a))` already yields `0xAABBGGRR`
         // little-endian, so a straight u32 read reconstructs each pixel.
         let out: Vec<u32> = data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|px| u32::from_le_bytes([px[0], px[1], px[2], px[3]]))
             .collect();
         drop(data);
@@ -3958,7 +3959,9 @@ impl HeadlessSceneRenderer {
             drx.recv().expect("depth channel").expect("depth map");
             let dd = ds.get_mapped_range();
             let v: Vec<f32> = dd
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|b| f32::from_bits(u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
                 .collect();
             drop(dd);

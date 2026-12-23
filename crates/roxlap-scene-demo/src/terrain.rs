@@ -452,7 +452,7 @@ fn terrain_height(world_x: i32, world_y: i32) -> i32 {
     let fx = world_x as f32;
     let fy = world_y as f32;
     let h = AMPLITUDE
-        * (0.5 * ((fx * 0.07).sin() + (fy * 0.06).sin())
+        * (f32::midpoint((fx * 0.07).sin(), (fy * 0.06).sin())
             + 0.3 * ((fx * 0.15 + fy * 0.11).sin())
             + 0.2 * (((fx + fy) * 0.05).cos()));
     // Smaller z = higher peak; subtract h so hills rise toward z=0.

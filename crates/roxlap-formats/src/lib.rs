@@ -32,7 +32,7 @@ pub mod edit;
 /// without a circular dependency; roxlap-core re-exports it.
 pub mod equivec;
 /// CT.3 — shared driver for the `edit` fuzz target; also exercised by
-/// the stable-CI seed tests. Not part of the public API surface.
+/// the CI seed tests. Not part of the public API surface.
 #[doc(hidden)]
 pub mod fuzz_driver;
 /// Animated-GIF → [`voxel_clip::VoxelClip`] importer for Doom-style

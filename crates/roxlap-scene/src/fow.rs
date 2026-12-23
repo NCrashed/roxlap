@@ -3471,7 +3471,7 @@ mod tests {
         };
         let memory_dim = fow.config().memory_dim;
         assert!(
-            dim_memory > 0.5 * (1.0 + memory_dim),
+            dim_memory > f32::midpoint(1.0, memory_dim),
             "seam pop: dim dropped to {dim_memory} (memory_dim {memory_dim})"
         );
     }

@@ -141,5 +141,7 @@ wildcard_imports = "allow"
 #    are stylistic wash-vs-the-alternative
 needless_for_each = "allow"
 manual_assert = "allow"
+#  - `assert!(v.is_empty())` reads fine in tests
+assert_is_empty = "allow"
 items_after_statements = "allow"
 single_match_else = "allow"

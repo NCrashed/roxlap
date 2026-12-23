@@ -63,12 +63,11 @@
           # The toolchain bundles `rust-src` (required by
           # `-Z build-std`) and the wasm32-unknown-unknown target so
           # cargo can rebuild std with `+atomics` for wasm threads.
-          # QE.0 scoped the pin to the web crates (plain rustup clones
-          # build on stable, matching CI); the devShell keeps reading
-          # the same file so one source-of-truth controls both.
+          # Plain rustup clones and CI use the same file, so one
+          # source-of-truth controls them all.
           rustToolchain =
             pkgs.rust-bin.fromRustupToolchainFile
-            ./crates/roxlap-web/rust-toolchain.toml;
+            ./rust-toolchain.toml;
 
           # QE — the workspace's declared MSRV (keep in lockstep with
           # `rust-version` in Cargo.toml AND the CI `msrv` job). The

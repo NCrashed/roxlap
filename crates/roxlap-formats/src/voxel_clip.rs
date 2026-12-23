@@ -1,6 +1,6 @@
 //! Animated voxel-sprite clips (`.rvc`) — a "GIF/MP4 for voxel models".
 //!
-//! A [`VoxelClip`](crate::voxel_clip::VoxelClip) is a fixed-bounding-box sequence of voxel frames,
+//! A [`VoxelClip`] is a fixed-bounding-box sequence of voxel frames,
 //! encoded as **keyframes + inter-frame diffs** (like video I/P frames),
 //! for effects such as flame, spells, and muzzle flashes. See
 //! `PORTING-VOXEL-CLIP.md` for the full design (stage VCL).
