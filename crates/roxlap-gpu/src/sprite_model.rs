@@ -737,6 +737,41 @@ pub struct ViewFrustum {
     pub far: f32,
 }
 
+/// Inclusive tile bounds of a camera-space sphere. Projecting a disc
+/// at the centre depth can miss the near corners of even a flat sprite.
+/// Use the tangent rays along each screen axis instead.
+fn sphere_tiles(
+    [x, y, z]: [f32; 3],
+    radius: f32,
+    [cx, cy]: [f32; 2],
+    focal: f32,
+    tile_size: f32,
+    [last_x, last_y]: [i32; 2],
+) -> [i32; 4] {
+    if z <= radius {
+        // The sphere crosses the eye plane. Its projection can be unbounded.
+        return [0, last_x, 0, last_y];
+    }
+    // A tangent of slope m satisfies (offset - m*z)^2 = r^2*(1 + m^2).
+    // Solve in f64 to keep the smaller root accurate when z is close to r.
+    let z = f64::from(z);
+    let r = f64::from(radius);
+    let denom = z * z - r * r;
+    let scale = f64::from(focal) / denom;
+    let axis = |offset: f32, mid: f32, last: i32| {
+        let a = f64::from(offset);
+        let extent = r * (a * a + denom).sqrt();
+        let tile = |n: f64| {
+            let pixel = f64::from(mid) + n * scale;
+            ((pixel / f64::from(tile_size)).floor() as i32).clamp(0, last)
+        };
+        (tile(a * z - extent), tile(a * z + extent))
+    };
+    let (left, right) = axis(x, cx, last_x);
+    let (top, bottom) = axis(y, cy, last_y);
+    [left, right, top, bottom]
+}
+
 /// CPU cull record: the GPU instance + its world bounding sphere.
 /// Not `Copy` — carries a boxed 256-entry `kv6colmul` table.
 #[derive(Clone)]
@@ -932,6 +967,111 @@ struct CullScratch {
     tile_ranges: Vec<u32>,
     tile_instances: Vec<u32>,
     cursor: Vec<u32>,
+}
+
+impl CullInstance {
+    /// Camera-space centre, unless the sphere is wholly beyond a frustum plane.
+    fn visible_center(&self, f: &ViewFrustum, nw: f32, nh: f32) -> Option<[f32; 3]> {
+        let rel = [
+            self.center[0] - f.pos[0],
+            self.center[1] - f.pos[1],
+            self.center[2] - f.pos[2],
+        ];
+        let z = dot3(rel, f.forward);
+        let r = self.radius;
+        if z + r < 0.0 || z - r > f.far {
+            return None; // behind / beyond far
+        }
+        let x = dot3(rel, f.right);
+        if x.abs() - f.half_w * z > r * nw {
+            return None; // right / left
+        }
+        let y = dot3(rel, f.down);
+        if y.abs() - f.half_h * z > r * nh {
+            return None; // bottom / top
+        }
+        Some([x, y, z])
+    }
+
+    fn at_lod(&self, chain: &[u32], z: f32, px_per_world: f32, lod_px: f32) -> SpriteInstanceGpu {
+        // GPU.10.4 — pick the LOD level by projected voxel size:
+        // choose the coarsest level whose voxel still covers at
+        // least `lod_px` screen pixels, i.e. step up once a mip-0
+        // voxel would be smaller than that. `lod_px = 1` is the
+        // natural "don't go sub-pixel" threshold; larger values
+        // force LOD in closer (tuning/inspection).
+        let level = if z > 1e-3 && chain.len() > 1 {
+            // Mip-0 voxel screen size; a scaled instance's voxels
+            // are `max_scale`× larger in world, so it holds the
+            // fine mip proportionally longer (PS.1).
+            let voxel_px = px_per_world * self.max_scale / z;
+            ((lod_px / voxel_px).log2().ceil().max(0.0) as usize).min(chain.len() - 1)
+        } else {
+            0
+        };
+        let mut g = self.gpu;
+        g.model_id = chain[level];
+        g
+    }
+}
+
+impl CullScratch {
+    fn push(
+        &mut self,
+        instance: SpriteInstanceGpu,
+        bounds: [i32; 4],
+        tiles_x: u32,
+        colmul: Option<&[u64; 256]>,
+    ) {
+        let [tx0, tx1, ty0, ty1] = bounds;
+        self.visible.push(instance);
+        self.boxes.push(bounds);
+        // Flatten each dir into two words in visible order. With only
+        // identity tables the persistent GPU fill saves 2 KiB per instance.
+        if let Some(table) = colmul {
+            for &w in table {
+                self.colmul.push((w & 0xffff_ffff) as u32);
+                self.colmul.push((w >> 32) as u32);
+            }
+        }
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                self.counts[(ty * tiles_x as i32 + tx) as usize] += 1;
+            }
+        }
+    }
+
+    fn group_by_tile(&mut self, tiles_x: u32) {
+        let counts = &self.counts;
+        let n_tiles = counts.len();
+        // Prefix-sum counts → per-tile offsets; build the flat grouped
+        // index list.
+        let tile_ranges = &mut self.tile_ranges;
+        tile_ranges.clear();
+        tile_ranges.resize(n_tiles * 2, 0u32);
+        let mut running = 0u32;
+        for t in 0..n_tiles {
+            tile_ranges[2 * t] = running; // offset
+            tile_ranges[2 * t + 1] = counts[t]; // count
+            running += counts[t];
+        }
+        let total = running as usize;
+        let tile_instances = &mut self.tile_instances;
+        tile_instances.clear();
+        tile_instances.resize(total.max(1), 0u32);
+        let cursor = &mut self.cursor;
+        cursor.clear();
+        cursor.extend((0..n_tiles).map(|t| tile_ranges[2 * t]));
+        for (vis_idx, b) in self.boxes.iter().enumerate() {
+            for ty in b[2]..=b[3] {
+                for tx in b[0]..=b[1] {
+                    let t = (ty * tiles_x as i32 + tx) as usize;
+                    tile_instances[cursor[t] as usize] = vis_idx as u32;
+                    cursor[t] += 1;
+                }
+            }
+        }
+    }
 }
 
 /// Build one CPU cull record from a user [`SpriteInstance`]: pack the
@@ -2024,29 +2164,18 @@ impl SpriteRegistryResident {
 
         // PF.10 — reused workspace (was 6+ fresh Vecs per frame).
         let scratch = &mut self.scratch;
-        let visible = &mut scratch.visible;
-        visible.clear();
-        // Per-visible tile AABB (tx0, tx1, ty0, ty1) for the bin pass.
-        let boxes = &mut scratch.boxes;
-        boxes.clear();
-        // Per-visible kv6colmul tables, flattened to two u32 per u64
-        // entry (lanes 0|1, then 2|3), packed in visible order so the
-        // shader indexes `colmul[inst_idx*512 + dir*2 + {0,1}]`. PF.10 —
-        // built ONLY once a non-identity table exists (`any_colmul`);
-        // until then the buffer holds a lazily-written identity fill and
-        // the ~2 KiB-per-visible-instance rebuild + upload is skipped.
-        let visible_colmul = &mut scratch.colmul;
-        visible_colmul.clear();
-        let counts = &mut scratch.counts;
-        counts.clear();
-        counts.resize(n_tiles, 0u32);
-        let pack_colmul = self.any_colmul;
+        scratch.visible.clear();
+        scratch.boxes.clear();
+        scratch.colmul.clear();
+        scratch.counts.clear();
+        scratch.counts.resize(n_tiles, 0u32);
 
         for ci in self.cull.iter().filter(|ci| ci.max_scale > 0.0) {
             // Skip instances of a removed model (tombstoned chain) — they
             // linger in `cull` until the caller drops them, but draw as
             // nothing.
-            if self.chains[ci.chain_id as usize].is_empty() {
+            let chain = &self.chains[ci.chain_id as usize];
+            if chain.is_empty() {
                 continue;
             }
             // CA.4 — cutaway footprint rule: hidden instances drop out
@@ -2060,106 +2189,40 @@ impl SpriteRegistryResident {
             if fog_hidden.is_some_and(|f| f(ci.center)) {
                 continue;
             }
-            let rel = [
-                ci.center[0] - f.pos[0],
-                ci.center[1] - f.pos[1],
-                ci.center[2] - f.pos[2],
-            ];
-            let z = dot3(rel, f.forward);
-            let r = ci.radius;
-            if z + r < 0.0 || z - r > f.far {
-                continue; // behind / beyond far
-            }
-            let x = dot3(rel, f.right);
-            if (x - f.half_w * z) > r * nw || (-x - f.half_w * z) > r * nw {
-                continue; // right / left
-            }
-            let y = dot3(rel, f.down);
-            if (y - f.half_h * z) > r * nh || (-y - f.half_h * z) > r * nh {
-                continue; // bottom / top
-            }
-
-            // Visible: project the sphere to a screen AABB → tile range.
-            let (tx0, tx1, ty0, ty1) = if z > 1e-3 {
-                let sx = cx + (x / z) * px_per_world;
-                let sy = cy + (y / z) * px_per_world;
-                let sr = (r / z) * px_per_world;
-                (
-                    (((sx - sr) / ts).floor() as i32).clamp(0, tx_max),
-                    (((sx + sr) / ts).floor() as i32).clamp(0, tx_max),
-                    (((sy - sr) / ts).floor() as i32).clamp(0, ty_max),
-                    (((sy + sr) / ts).floor() as i32).clamp(0, ty_max),
-                )
-            } else {
-                (0, tx_max, 0, ty_max)
+            let Some(center) = ci.visible_center(f, nw, nh) else {
+                continue;
             };
-            // GPU.10.4 — pick the LOD level by projected voxel size:
-            // choose the coarsest level whose voxel still covers at
-            // least `lod_px` screen pixels, i.e. step up once a mip-0
-            // voxel would be smaller than that. `lod_px = 1` is the
-            // natural "don't go sub-pixel" threshold; larger values
-            // force LOD in closer (tuning/inspection).
-            let chain = &self.chains[ci.chain_id as usize];
-            let level = if z > 1e-3 && chain.len() > 1 {
-                // Mip-0 voxel screen size; a scaled instance's voxels
-                // are `max_scale`× larger in world, so it holds the
-                // fine mip proportionally longer (PS.1).
-                let voxel_px = px_per_world * ci.max_scale / z;
-                ((lod_px / voxel_px).log2().ceil().max(0.0) as usize).min(chain.len() - 1)
-            } else {
-                0
-            };
-            let mut g = ci.gpu;
-            g.model_id = chain[level];
-            visible.push(g);
-            boxes.push([tx0, tx1, ty0, ty1]);
-            if pack_colmul {
-                for &w in ci.colmul.iter() {
-                    visible_colmul.push((w & 0xffff_ffff) as u32);
-                    visible_colmul.push((w >> 32) as u32);
-                }
-            }
-            for ty in ty0..=ty1 {
-                for tx in tx0..=tx1 {
-                    counts[(ty * tiles_x as i32 + tx) as usize] += 1;
-                }
-            }
+            let bounds = sphere_tiles(
+                center,
+                ci.radius,
+                [cx, cy],
+                px_per_world,
+                ts,
+                [tx_max, ty_max],
+            );
+            let instance = ci.at_lod(chain, center[2], px_per_world, lod_px);
+            scratch.push(
+                instance,
+                bounds,
+                tiles_x,
+                self.any_colmul.then_some(ci.colmul.as_ref()),
+            );
         }
 
-        if visible.is_empty() {
-            let res = (0, tiles_x, tiles_y);
-            self.last_cull = Some((key, res));
-            return res;
+        let res = (scratch.visible.len() as u32, tiles_x, tiles_y);
+        if !scratch.visible.is_empty() {
+            scratch.group_by_tile(tiles_x);
+            self.upload_visible(device, queue);
         }
+        self.last_cull = Some((key, res));
+        res
+    }
 
-        // Prefix-sum counts → per-tile offsets; build the flat grouped
-        // index list.
-        let tile_ranges = &mut scratch.tile_ranges;
-        tile_ranges.clear();
-        tile_ranges.resize(n_tiles * 2, 0u32);
-        let mut running = 0u32;
-        for t in 0..n_tiles {
-            tile_ranges[2 * t] = running; // offset
-            tile_ranges[2 * t + 1] = counts[t]; // count
-            running += counts[t];
-        }
-        let total = running as usize;
-        let tile_instances = &mut scratch.tile_instances;
-        tile_instances.clear();
-        tile_instances.resize(total.max(1), 0u32);
-        let cursor = &mut scratch.cursor;
-        cursor.clear();
-        cursor.extend((0..n_tiles).map(|t| tile_ranges[2 * t]));
-        for (vis_idx, b) in boxes.iter().enumerate() {
-            for ty in b[2]..=b[3] {
-                for tx in b[0]..=b[1] {
-                    let t = (ty * tiles_x as i32 + tx) as usize;
-                    tile_instances[cursor[t] as usize] = vis_idx as u32;
-                    cursor[t] += 1;
-                }
-            }
-        }
-
+    fn upload_visible(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let visible = &self.scratch.visible;
+        let tile_ranges = &self.scratch.tile_ranges;
+        let tile_instances = &self.scratch.tile_instances;
+        let visible_colmul = &self.scratch.colmul;
         // Upload: instances + (grown) tile buffers. Grow a tile buffer
         // only when this frame needs more than its capacity (wgpu has
         // no Clone on Buffer, so we replace the field in place).
@@ -2188,7 +2251,7 @@ impl SpriteRegistryResident {
             0,
             bytemuck::cast_slice(tile_instances),
         );
-        if pack_colmul {
+        if self.any_colmul {
             let need_colmul = visible_colmul.len() as u32;
             if need_colmul > self.colmul_cap {
                 self.colmul_cap = need_colmul.next_power_of_two();
@@ -2218,10 +2281,6 @@ impl SpriteRegistryResident {
                 self.colmul_identity = true;
             }
         }
-
-        let res = (visible.len() as u32, tiles_x, tiles_y);
-        self.last_cull = Some((key, res));
-        res
     }
 }
 
@@ -3442,6 +3501,55 @@ mod tests {
         let xf = SpriteInstanceTransform::from_sprite(&sprite);
         assert_eq!(xf.max_scale, 1.0);
         assert_eq!(xf.inv_rot[0][0], -1e12);
+    }
+
+    #[test]
+    fn sphere_tiles_follow_off_axis_tangents_and_clip_to_the_screen() {
+        let bounds = |center| sphere_tiles(center, 3., [256., 192.], 120., 16., [31, 23]);
+        // In the xz plane the circle at (3, 6) touches x=0 and x=4z/3.
+        // Mirroring it on the other axis exercises both signed roots.
+        assert_eq!(bounds([3., -3., 6.]), [16, 26, 2, 12]);
+        assert_eq!(bounds([-3., 3., 6.]), [6, 16, 12, 22]);
+        assert_eq!(bounds([0., 0., 5.]), [10, 21, 6, 17]);
+        assert_eq!(bounds([6., -6., 6.]), [19, 31, 0, 8]);
+        // A sphere on or across the eye plane has no finite screen bounds.
+        for z in [3., 2., 0., -1.] {
+            assert_eq!(bounds([-1., 1., z]), [0, 31, 0, 23]);
+        }
+    }
+
+    #[test]
+    fn tilted_grate_keeps_both_near_corners_in_the_tile_list() {
+        let Some(h) = headless() else { return };
+        let grate = Kv6::from_fn(35, 13, 3, |_, _, _| {
+            Some(roxlap_formats::VoxColor(0x80_ff_80_40))
+        });
+        let mut reg = SpriteModelRegistry::new();
+        let model = reg.add(build_sprite_model(&grate));
+        let mut res =
+            SpriteRegistryResident::upload(&h.device, &reg, &[inst(model, [0., 24., 18.])]);
+        let f = ViewFrustum {
+            right: [-1., 0., 0.],
+            down: [0., -0.6, 0.8],
+            forward: [0., 0.8, 0.6],
+            half_h: 0.5625,
+            ..test_frustum()
+        };
+        res.cull_bin_upload(&h.device, &h.queue, &f, 768, 432, 16, 1.0, &[], None, 0);
+        // Project samples just inside the near corners. Each tile must
+        // actually dispatch this instance, even at grazing angles.
+        for x in [-17.4, 17.4] {
+            let p = [x, 17.6, 16.6];
+            let pixel = |axis, mid| mid + 384. * dot3(p, axis) / dot3(p, f.forward);
+            let tx = pixel(f.right, 384.) as usize / 16;
+            let ty = pixel(f.down, 216.) as usize / 16;
+            let tile = ty * 48 + tx;
+            assert_eq!(
+                res.scratch.tile_ranges[2 * tile + 1],
+                1,
+                "missing tile ({tx}, {ty})"
+            );
+        }
     }
 
     #[test]
