@@ -21,7 +21,7 @@ jobs:
     name: cargo fmt --check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-12-23
@@ -32,7 +32,7 @@ jobs:
     name: cargo clippy (workspace)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-12-23
@@ -44,7 +44,7 @@ jobs:
     name: cargo clippy (wasm32 web crates)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # The channel matches rust-toolchain.toml — bump both together
       # (every job below pins the same one).
       - uses: dtolnay/rust-toolchain@master
@@ -94,7 +94,7 @@ jobs:
     name: cargo test (workspace)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-12-23
@@ -120,7 +120,7 @@ jobs:
     name: cargo test (macOS aarch64)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-12-23
@@ -134,7 +134,7 @@ jobs:
     name: cargo test (Linux aarch64)
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-12-23
@@ -150,7 +150,7 @@ jobs:
       # installed below and silently check on nightly.
       RUSTUP_TOOLCHAIN: "1.95"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # QE — nothing validated the declared `rust-version` until now:
       # a dep bump or new syntax could silently break downstream users
       # pinned to the MSRV (the long-declared 1.77 turned out to be
@@ -169,7 +169,7 @@ jobs:
     name: cargo doc (workspace)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-12-23
@@ -187,7 +187,7 @@ jobs:
     name: fuzz (roxlap-formats, 30 s/target)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # QE — the 8 roxlap-formats fuzz targets only ran locally before;
       # 30 s per target is no soak, but it replays the committed corpus
       # + a short random walk, catching parser regressions (panics /
@@ -223,7 +223,7 @@ jobs:
     name: book (anchors + mdbook build)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # BK.0: the book pulls code via `{{#include ...:anchor}}` from
       # CI-compiled crate examples / README anchors. mdbook itself does
       # NOT fail on a broken include (missing file → logged ERROR +
@@ -247,7 +247,7 @@ jobs:
       # BK.7 — the built book is the Pages artifact; the deploy job
       # below publishes it on master pushes only (PRs still build +
       # gate, they just don't deploy).
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         if: github.ref == 'refs/heads/master' && github.event_name == 'push'
         with:
           path: docs/book/book
@@ -268,4 +268,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
