@@ -4,12 +4,16 @@
 //! (e.g. the 2026-07 nixos mesa update that deadlocked nouveau↔i915
 //! PRIME explicit-sync fences: this probe showed a healthy ~10 ms march
 //! while windowed frames took ~2.5 s and the drm scheduler killed the
-//! channel). Prints only — never asserts a rate (CI adapters vary). Run:
+//! channel). Checks colour and depth parity. Timing is informational.
 //! `cargo test -p roxlap-gpu --release --test perf_probe -- --nocapture`
 
 #![allow(clippy::cast_precision_loss)]
 
-use roxlap_formats::vxl::Vxl;
+use roxlap_formats::{
+    material::{Material, MaterialTable},
+    vxl::Vxl,
+    Rgb,
+};
 use roxlap_gpu::{
     decompress_chunk, Camera, GpuRendererSettings, GpuSceneResident, GridUpload, HeadlessGpu,
     HeadlessSceneRenderer, SceneUpload,
@@ -66,7 +70,7 @@ fn headless_march_timing() {
     let scene = GpuSceneResident::upload(&gpu.device, &SceneUpload { grids: vec![grid] });
 
     let (w, h) = (860u32, 520u32);
-    let renderer = HeadlessSceneRenderer::new(&gpu.device, &gpu.queue, w, h);
+    let mut renderer = HeadlessSceneRenderer::new(&gpu.device, &gpu.queue, w, h);
     let cam = Camera {
         position: [128.0, 128.0, 60.0],
         right: [1.0, 0.0, 0.0],
@@ -74,33 +78,52 @@ fn headless_march_timing() {
         forward: [0.0, 1.0, 0.0],
         fov_y_rad: 60f32.to_radians(),
     };
-    // Warm-up (pipeline compile) then a timed loop.
-    let _ = renderer.render(
-        &gpu.device,
-        &gpu.queue,
-        &scene,
-        &[cam],
-        cam.fov_y_rad,
-        64,
-        64.0,
-    );
-    let n = 20u32;
-    let t0 = std::time::Instant::now();
-    for _ in 0..n {
-        let _ = renderer.render(
+    let measure = |label: &str, r: &HeadlessSceneRenderer| {
+        let draw = || {
+            r.render(
+                &gpu.device,
+                &gpu.queue,
+                &scene,
+                &[cam],
+                cam.fov_y_rad,
+                64,
+                64.0,
+            )
+        };
+        let pixels = draw();
+        let mut times = [0.0; 40];
+        for ms in &mut times {
+            let start = std::time::Instant::now();
+            let _ = draw();
+            *ms = start.elapsed().as_secs_f64() * 1e3;
+        }
+        times.sort_by(f64::total_cmp);
+        eprintln!(
+            "perf_probe: {label} 860x520 incl. readback, median {:.2} ms, p95 {:.2} ms",
+            f64::midpoint(times[19], times[20]),
+            times[37]
+        );
+        let depth = r.render_depth_with_transforms(
             &gpu.device,
             &gpu.queue,
             &scene,
             &[cam],
+            &[],
             cam.fov_y_rad,
             64,
             64.0,
         );
-    }
-    let dt = t0.elapsed();
-    eprintln!(
-        "perf_probe: {n} x 860x520 marches in {:.1} ms ({:.2} ms/frame)",
-        dt.as_secs_f64() * 1e3,
-        dt.as_secs_f64() * 1e3 / f64::from(n),
-    );
+        (pixels, depth)
+    };
+    let simple = measure("opaque", &renderer);
+    // Map an absent colour to force the general shader on the same floor.
+    // Its extra material lookup is included in the timing.
+    let mut table = MaterialTable::new();
+    table.set(1, Material::OPAQUE.with_emissive(255));
+    renderer.set_terrain_materials(&table, &[(Rgb(0x0000_ff00), 1)]);
+    let full = measure("material map", &renderer);
+    assert!(simple.1.iter().any(|&d| d < 1.0e29));
+    assert!(simple.1.iter().any(|&d| d >= 1.0e29));
+    assert!(simple.0 == full.0, "colour differs between scene pipelines");
+    assert!(simple.1 == full.1, "depth differs between scene pipelines");
 }

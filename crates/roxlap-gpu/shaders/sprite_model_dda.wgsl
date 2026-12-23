@@ -261,7 +261,7 @@ fn shade_sprite_lit(m: ModelMeta, vidx: u32, p: vec3<i32>, inst: Instance, ray_d
     // (bit5). The shadow ray is world-space (sprites are world-space); biased
     // off the surface to avoid acne. `shadow_occluded_world` is the real
     // terrain march on capable devices, else the stub (always unshadowed).
-    let recv = (inst.flags & 32u) == 0u;
+    let recv = !SIMPLE_MARCH && (inst.flags & 32u) == 0u;
     let shadow_origin_w = sample + n_world * u.shadow_bias;
     let in_shadow = 1.0 - u.shadow_strength;
 

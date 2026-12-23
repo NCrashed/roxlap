@@ -45,10 +45,12 @@ pub mod scene;
 pub mod sprite_model;
 
 mod lights;
+mod march;
 mod overlay;
 mod pending_pick;
 mod readback;
 mod shader_src;
+mod sky;
 
 pub use camera::Camera;
 pub use decompress::{decompress_chunk, ChunkUpload, BEDROCK_RGB, CHUNK_Z};
@@ -77,8 +79,10 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use roxlap_formats::color::Rgb;
 
 use lights::{inject_grid_sun_dirs, pack_scene_lights, upload_grid_point_lights, GpuPointLight};
+use march::MarchPipelines;
 use overlay::{ImageResident, ImageResources, LineResources, LINE_NEAR_Z};
-use shader_src::{scene_shader_source, sprite_shader_source};
+use shader_src::sprite_shader_source;
+use sky::SkyPanorama;
 
 /// Caller-controllable knobs for [`GpuRenderer::new`]. Defaults
 /// target "highest-performance GPU, prefer Mailbox/Immediate over
@@ -278,9 +282,12 @@ pub struct GpuRenderer {
     /// The facade forwards its derived `FrameParams::view_cutout` on
     /// every render, like the tint.
     view_cutout: Option<GpuViewCutout>,
-    /// Lazy-built on first [`Self::render_scene`] call. Holds the
-    /// multi-grid pipeline + per-grid camera uniforms.
+    /// Framebuffers, uniforms and resolve/blit resources for the current
+    /// dimensions, built on first use and replaced on resize.
     scene_dda: Option<SceneDdaResources>,
+    /// Independent of framebuffer dimensions. Keep compiled marchers
+    /// and their shared layout across resolution changes.
+    scene_march: Option<MarchPipelines>,
     /// FW.3 — bumped each time `scene_dda` (and its `fog_mask` buffer) is
     /// rebuilt (resize/SSAA), so the facade's fog-mask version gate
     /// re-uploads instead of trusting a stale key. See
@@ -301,13 +308,8 @@ pub struct GpuRenderer {
     /// QE.8c - the cross-frame validity/dirty flags, grouped with
     /// their lifecycle rules in one place (see [`FrameDirty`]).
     dirty: FrameDirty,
-    /// GPU.8 — panoramic sky texture + sampler. Created at
-    /// `new` as a 1×1 mid-grey default; [`Self::set_sky_panorama`]
-    /// replaces it. The scene-DDA bind group references this each
-    /// frame.
-    sky_texture: wgpu::Texture,
-    sky_view: wgpu::TextureView,
-    sky_sampler: wgpu::Sampler,
+    /// GPU.8 — sampled by the scene pass. Starts as a 1×1 mid-grey sky.
+    sky: SkyPanorama,
     /// GPU.8 fog state. `color` is BGRA-style premultiplied (each
     /// channel in [0, 1]); `near` is the world-t distance at which
     /// fog starts kicking in; `far` is the distance at which it's
@@ -438,8 +440,6 @@ struct SceneDdaResources {
     /// 128×256-tiled image); linear + explicit stride is portable.
     framebuffer: wgpu::Buffer,
     uniform_buf: wgpu::Buffer,
-    bgl_dda: wgpu::BindGroupLayout,
-    pipeline_dda: wgpu::ComputePipeline,
     /// RP.1/RP.2 — box-downfilter + posterize compute pass
     /// (`scene_resolve.wgsl`): framebuffer(march) → resolve_buf(logical). The
     /// bind group retains the resolve buffer (not stored separately).
@@ -671,7 +671,7 @@ impl FramePackBuffers {
 /// `views` (identity compare), else build + cache a fresh one.
 /// `samplers` are bound but NOT part of the key: every sampler we bind
 /// (`sky_sampler`) is created once at init and never replaced
-/// (`set_sky_panorama` swaps the texture + view only).
+/// (resizing the panorama swaps only the texture and view).
 fn cached_bind_group<'a>(
     slot: &'a mut Option<CachedBindGroup>,
     device: &wgpu::Device,
@@ -715,8 +715,7 @@ fn cached_bind_group<'a>(
 /// marches the model voxel volume and composites against the scene
 /// depth buffer.
 struct SpriteModelDdaResources {
-    bgl: wgpu::BindGroupLayout,
-    pipeline: wgpu::ComputePipeline,
+    pipeline: MarchPipelines,
     uniform_buf: wgpu::Buffer,
     /// TV — global voxel-material palette (256 `MaterialGpu`, binding 12),
     /// seeded from the renderer's `sprite_materials` and rewritten by
@@ -1386,40 +1385,7 @@ impl GpuRenderer {
         // it via `set_sky_panorama` with a real equirectangular
         // panorama; the default stops the shader sampling
         // uninitialised memory before that happens.
-        let default_sky_pixel = [0x80u8, 0x80, 0x80, 0xff];
-        let (sky_texture, sky_view) = create_sky_texture(&device, 1, 1, &default_sky_pixel);
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &sky_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &default_sky_pixel,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
-        let sky_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("roxlap-gpu sky_sampler"),
-            // Voxlap-convention panorama: u = elevation [0, 1]
-            // (Repeat is a no-op since values don't go outside),
-            // v = azimuth (wraps 360° — Repeat is required).
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
+        let sky = SkyPanorama::new(&device, &queue, [0x80, 0x80, 0x80, 0xff]);
 
         // XS.4 — did the device grant enough storage buffers per stage for the
         // GPU sprite-shadow cross-pass bindings? If not, sprites render
@@ -1442,6 +1408,7 @@ impl GpuRenderer {
             view_cutout: None,
             posterize: None,
             scene_dda: None,
+            scene_march: None,
             scene_dda_gen: 0,
             async_pick: std::sync::Mutex::new(pending_pick::AsyncPickState::default()),
             tint: None,
@@ -1456,9 +1423,7 @@ impl GpuRenderer {
             scene_terrain_map: Vec::new(),
             scene_terrain_translucent: false,
             dirty: FrameDirty::default(),
-            sky_texture,
-            sky_view,
-            sky_sampler,
+            sky,
             // Fog disabled by default — voxlap's CPU rasterizer
             // also runs without fog in the scene-demo, so matching
             // it means no GPU fog out of the box. Hosts can opt in
@@ -1559,53 +1524,21 @@ impl GpuRenderer {
         &self.queue
     }
 
-    /// GPU.8 — upload an equirectangular panorama as the scene's
-    /// sky texture. `rgba` is row-major, `width × height` pixels,
-    /// 4 bytes per pixel (R, G, B, A). The shader samples it with
-    /// `u = atan2(dir.x, dir.y) / (2π) + 0.5` (azimuth) and
-    /// `v = acos(-dir.z) / π` (elevation), matching standard
-    /// equirectangular layout (top of image = zenith for voxlap's
-    /// `+z = down` basis).
     /// Mirror the marched scene (and its line/image overlays) horizontally
     /// on present, leaving the egui overlay upright. See `Self::flip_x`.
     pub fn set_flip_x(&mut self, flip: bool) {
         self.flip_x = flip;
     }
 
+    /// Upload a row-major RGBA8 panorama. Voxlap stores elevation
+    /// along the width and azimuth along the height. Updating at the
+    /// same dimensions reuses the texture and its bindings.
     ///
     /// # Panics
     /// If `rgba.len() != (width * height * 4) as usize`.
     pub fn set_sky_panorama(&mut self, rgba: &[u8], width: u32, height: u32) {
-        assert_eq!(
-            rgba.len(),
-            (width as usize) * (height as usize) * 4,
-            "set_sky_panorama: expected w*h*4 bytes, got {}",
-            rgba.len(),
-        );
-        let (tex, view) = create_sky_texture(&self.device, width, height, rgba);
-        // Upload pixel data via `queue.write_texture` so we don't
-        // have to map the buffer manually.
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.sky_texture = tex;
-        self.sky_view = view;
+        self.sky
+            .upload(&self.device, &self.queue, rgba, width, height);
     }
 
     /// GPU.8 — set the fog blend. `color` is per-channel [0, 1];
@@ -1939,6 +1872,9 @@ impl GpuRenderer {
         } else {
             None
         };
+        let march = self.scene_march.get_or_insert_with(|| {
+            MarchPipelines::scene(&self.device, self.sprite_shadows_capable)
+        });
         let dda = self.scene_dda.as_ref().expect("just built");
 
         // Refresh the blit's flip flag each frame (offset 16, after the
@@ -2142,10 +2078,10 @@ impl GpuRenderer {
             &mut fp.dda_bg,
             &self.device,
             "roxlap-gpu scene_dda.bg",
-            &dda.bgl_dda,
+            &march.bgl,
             dda_bufs,
-            vec![(9, self.sky_view.clone())],
-            &[(10, &self.sky_sampler)],
+            vec![(9, self.sky.view.clone())],
+            &[(10, &self.sky.sampler)],
         )
         .clone();
 
@@ -2298,7 +2234,7 @@ impl GpuRenderer {
                         &mut fp.sprite_bg,
                         &self.device,
                         "roxlap-gpu sprite_model_dda.bg",
-                        &smd.bgl,
+                        &smd.pipeline.bgl,
                         sprite_bufs,
                         Vec::new(),
                         &[],
@@ -2309,6 +2245,7 @@ impl GpuRenderer {
             _ => None,
         };
 
+        let shadows = lights.needs_shadows();
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2319,7 +2256,7 @@ impl GpuRenderer {
                 label: Some("roxlap-gpu scene_dda compute"),
                 timestamp_writes: None,
             });
-            cpass.set_pipeline(&dda.pipeline_dda);
+            cpass.set_pipeline(march.select(shadows, self.scene_terrain_translucent));
             cpass.set_bind_group(0, &dda_bg, &[]);
             cpass.dispatch_workgroups(render_w.div_ceil(8), render_h.div_ceil(8), 1);
         }
@@ -2331,7 +2268,7 @@ impl GpuRenderer {
                 label: Some("roxlap-gpu sprite_model_dda"),
                 timestamp_writes: None,
             });
-            cpass.set_pipeline(&smd.pipeline);
+            cpass.set_pipeline(smd.pipeline.select(shadows, false));
             cpass.set_bind_group(0, bg, &[]);
             cpass.dispatch_workgroups(render_w.div_ceil(8), render_h.div_ceil(8), 1);
         }
@@ -2596,95 +2533,6 @@ impl GpuRenderer {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        // XS.4.3 — on sprite-shadow-capable devices, splice the sprite-cast
-        // snippet over the `sprites_occlude` stub (binds the sprite registry at
-        // 19..21 so terrain shadow rays test sprite volumes).
-        let capable = self.sprite_shadows_capable;
-        let dda_shader = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("scene_dda.wgsl"),
-                source: wgpu::ShaderSource::Wgsl(scene_shader_source(capable).into()),
-            });
-        let mut dda_entries = vec![
-            bgl_uniform_entry(0),
-            bgl_storage_entry(1, true),
-            bgl_storage_entry(2, true),
-            bgl_storage_entry(3, true),
-            bgl_storage_entry(4, true),
-            bgl_storage_entry(5, true),
-            bgl_storage_entry(6, true),
-            bgl_storage_entry(7, true),
-            // Framebuffer storage buffer (read-write; the scene +
-            // sprite passes write packed pixels into it).
-            bgl_storage_entry(8, false),
-            // GPU.8 sky panorama + sampler.
-            wgpu::BindGroupLayoutEntry {
-                binding: 9,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 10,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-            // GPU.9 — read-write per-pixel depth buffer.
-            bgl_storage_entry(11, false),
-            // Occupancy pages 1..MAX_OCC_PAGES (page 0 is
-            // binding 1). Unused pages bind a dummy buffer.
-            bgl_storage_entry(12, true),
-            bgl_storage_entry(13, true),
-            bgl_storage_entry(14, true),
-            // Per-grid cameras (runtime-sized; one per grid).
-            bgl_storage_entry(15, true),
-            // TV.6 — material palette + terrain colour→material map.
-            bgl_storage_entry(16, true),
-            bgl_storage_entry(17, true),
-            // DL — per-grid point lights (18). Sun dir rides in
-            // PerGridCamera (binding 15) to stay within the 16
-            // storage-buffer limit.
-            bgl_storage_entry(18, true),
-        ];
-        if capable {
-            // XS.4.3 — sprite registry for the sprite-cast shadow march.
-            dda_entries.push(bgl_storage_entry(19, true)); // sprite_instances
-            dda_entries.push(bgl_storage_entry(20, true)); // sprite_models
-            dda_entries.push(bgl_storage_entry(21, true)); // sprite_occupancy
-        }
-        // FW.3 — fog-of-war mask (22, always present; clears the
-        // conditional sprite-cast slots).
-        dda_entries.push(bgl_storage_entry(22, true));
-        let bgl_dda = self
-            .device
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("roxlap-gpu scene_dda.bgl"),
-                entries: &dda_entries,
-            });
-        let dda_pl = self
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("roxlap-gpu scene_dda.layout"),
-                bind_group_layouts: &[Some(&bgl_dda)],
-                immediate_size: 0,
-            });
-        let pipeline_dda = self
-            .device
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("roxlap-gpu scene_dda.pipeline"),
-                layout: Some(&dda_pl),
-                module: &dda_shader,
-                entry_point: Some("render_scene"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
-            });
-
         // RP.1 — box-downfilter resolve pass (framebuffer march → resolve_buf
         // logical). `ssaa == 1` is a 1×1 copy; the blit always reads resolve_buf.
         let resolve_shader = self
@@ -2878,8 +2726,6 @@ impl GpuRenderer {
             framebuffer,
             resolve_buf,
             uniform_buf,
-            bgl_dda,
-            pipeline_dda,
             pipeline_resolve,
             resolve_bg,
             resolve_dims,
@@ -2893,7 +2739,7 @@ impl GpuRenderer {
             terrain_map_buf,
             // XS.4.3 — 80-byte dummy (≥ one Instance) for the sprite-cast
             // bindings when capable but no sprite registry is bound this frame.
-            sprite_cast_dummy: capable.then(|| {
+            sprite_cast_dummy: self.sprite_shadows_capable.then(|| {
                 self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("roxlap-gpu scene_dda.sprite_cast_dummy"),
                     size: 80,
@@ -3207,23 +3053,8 @@ impl GpuRenderer {
                 label: Some("roxlap-gpu sprite_model_dda.bgl"),
                 entries: &entries,
             });
-        let pl = self
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("roxlap-gpu sprite_model_dda.layout"),
-                bind_group_layouts: &[Some(&bgl)],
-                immediate_size: 0,
-            });
-        let pipeline = self
-            .device
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("roxlap-gpu sprite_model_dda.pipeline"),
-                layout: Some(&pl),
-                module: &shader,
-                entry_point: Some("march"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
-            });
+        let pipeline = MarchPipelines::new(&self.device, bgl, &shader, "march", capable);
+
         let uniform_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("roxlap-gpu sprite_model_dda.uniform"),
             size: std::mem::size_of::<SpriteModelUniform>() as u64,
@@ -3242,7 +3073,6 @@ impl GpuRenderer {
                 })
         };
         SpriteModelDdaResources {
-            bgl,
             pipeline,
             uniform_buf,
             materials_buf,
@@ -3323,11 +3153,8 @@ pub struct HeadlessSceneRenderer {
     framebuffer: wgpu::Buffer,
     depth_buffer: wgpu::Buffer,
     uniform_buf: wgpu::Buffer,
-    _sky_texture: wgpu::Texture,
-    sky_view: wgpu::TextureView,
-    sky_sampler: wgpu::Sampler,
-    bgl: wgpu::BindGroupLayout,
-    pipeline: wgpu::ComputePipeline,
+    sky: SkyPanorama,
+    pipeline: MarchPipelines,
     readback: wgpu::Buffer,
     /// Staging copy of `depth_buffer` for the depth-readback path.
     depth_readback: wgpu::Buffer,
@@ -3391,103 +3218,8 @@ impl HeadlessSceneRenderer {
             mapped_at_creation: false,
         });
 
-        let default_sky_pixel = [120u8, 150, 220, 255];
-        let (sky_texture, sky_view) = create_sky_texture(device, 1, 1, &default_sky_pixel);
-        // Upload the default sky texel (create_sky_texture only allocates
-        // — the texel must be written or the shader samples black, which
-        // is why a grid-less headless render came back black).
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &sky_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &default_sky_pixel,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
-        let sky_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("roxlap-gpu headless.sky_sampler"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("scene_dda.wgsl (headless)"),
-            // QE.8 — assembled source (common snippet + stub variant);
-            // the raw file is no longer standalone-valid WGSL.
-            source: wgpu::ShaderSource::Wgsl(crate::shader_src::scene_shader_source(false).into()),
-        });
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("roxlap-gpu headless.bgl"),
-            entries: &[
-                bgl_uniform_entry(0),
-                bgl_storage_entry(1, true),
-                bgl_storage_entry(2, true),
-                bgl_storage_entry(3, true),
-                bgl_storage_entry(4, true),
-                bgl_storage_entry(5, true),
-                bgl_storage_entry(6, true),
-                bgl_storage_entry(7, true),
-                // Framebuffer storage buffer (read-write).
-                bgl_storage_entry(8, false),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 9,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 10,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                bgl_storage_entry(11, false),
-                bgl_storage_entry(12, true),
-                bgl_storage_entry(13, true),
-                bgl_storage_entry(14, true),
-                // Per-grid cameras (runtime-sized; one per grid).
-                bgl_storage_entry(15, true),
-                // TV.6 — material palette + terrain map (opaque dummies here).
-                bgl_storage_entry(16, true),
-                bgl_storage_entry(17, true),
-                // DL — per-grid point lights (18). Sun dir rides in
-                // PerGridCamera (binding 15).
-                bgl_storage_entry(18, true),
-                // FW.3 — fog-of-war mask (22).
-                bgl_storage_entry(22, true),
-            ],
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("roxlap-gpu headless.layout"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("roxlap-gpu headless.pipeline"),
-            layout: Some(&pl),
-            module: &shader,
-            entry_point: Some("render_scene"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
+        let sky = SkyPanorama::new(device, queue, [120, 150, 220, 255]);
+        let pipeline = MarchPipelines::scene(device, false);
 
         // Readback is a tight buffer-to-buffer copy (no 256-byte row
         // padding, unlike the old texture-to-buffer path).
@@ -3510,10 +3242,7 @@ impl HeadlessSceneRenderer {
             framebuffer,
             depth_buffer,
             uniform_buf,
-            _sky_texture: sky_texture,
-            sky_view,
-            sky_sampler,
-            bgl,
+            sky,
             pipeline,
             readback,
             depth_readback,
@@ -3657,7 +3386,7 @@ impl HeadlessSceneRenderer {
 
     /// Like [`Self::render_with_transforms`] but also reads back the depth
     /// buffer (`best_t` per pixel, WORLD units) — the vws≠1 CPU-vs-GPU depth
-    /// parity check. `f32::INFINITY` where a ray hit nothing.
+    /// parity check. The shader writes `1e30` where a ray hit nothing.
     #[allow(clippy::too_many_arguments)]
     pub fn render_depth_with_transforms(
         &self,
@@ -3822,7 +3551,7 @@ impl HeadlessSceneRenderer {
 
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("roxlap-gpu headless.bg"),
-            layout: &self.bgl,
+            layout: &self.pipeline.bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -3862,11 +3591,11 @@ impl HeadlessSceneRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 9,
-                    resource: wgpu::BindingResource::TextureView(&self.sky_view),
+                    resource: wgpu::BindingResource::TextureView(&self.sky.view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 10,
-                    resource: wgpu::BindingResource::Sampler(&self.sky_sampler),
+                    resource: wgpu::BindingResource::Sampler(&self.sky.sampler),
                 },
                 wgpu::BindGroupEntry {
                     binding: 11,
@@ -3917,7 +3646,10 @@ impl HeadlessSceneRenderer {
                 label: Some("roxlap-gpu headless.pass"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(
+                self.pipeline
+                    .select(dl.needs_shadows(), self.terrain_translucent),
+            );
             pass.set_bind_group(0, &bg, &[]);
             pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
         }
@@ -3995,34 +3727,6 @@ fn bgl_storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntr
         },
         count: None,
     }
-}
-
-/// Create a fresh sky panorama texture sized `width × height` with
-/// the initial pixel data uploaded via `write_texture`. Used by
-/// `GpuRenderer::new` (1×1 default) and `set_sky_panorama` (host-
-/// supplied panorama).
-fn create_sky_texture(
-    device: &wgpu::Device,
-    width: u32,
-    height: u32,
-    _initial_pixels: &[u8],
-) -> (wgpu::Texture, wgpu::TextureView) {
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("roxlap-gpu sky_texture"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-    (tex, view)
 }
 
 /// GPU.4 needs to upload a whole grid (~hundreds of MiB) as a few

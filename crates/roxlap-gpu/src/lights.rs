@@ -117,6 +117,20 @@ pub struct SceneLights {
     pub shadow_tint: [f32; 3],
 }
 
+impl SceneLights {
+    /// The scene packer grants shadow slots from the first grid's row.
+    /// Sprites use a separate world-space list, even in a gridless scene.
+    pub(super) fn needs_shadows(&self) -> bool {
+        let mut points = self
+            .grid_point_lights
+            .first()
+            .into_iter()
+            .flatten()
+            .chain(&self.world_points);
+        self.enabled && (self.sun_casts_shadow || points.any(|p| p.casts_shadow))
+    }
+}
+
 /// One point light packed for the GPU (binding 18, std430, 64 bytes —
 /// four `vec4<f32>`). Mirrors `PointLight` in `scene_dda.wgsl` and
 /// `sprite_model_dda.wgsl`. SL grew this 48→64 for the spot (cone) fields;
@@ -272,5 +286,43 @@ impl HeadlessSceneRenderer {
     /// (sun N·L, point lights). Default = none (baked-only).
     pub fn set_scene_lights(&mut self, lights: SceneLights) {
         self.lights = lights;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shadow_march_follows_the_rig_in_both_coordinate_systems() {
+        let point = GpuLight {
+            position: [1.0; 3],
+            radius: 5.0,
+            color: [1.0; 3],
+            intensity: 1.0,
+            casts_shadow: false,
+            spot_dir: [0.0; 3],
+            cos_inner: 1.0,
+            cos_outer: -1.0,
+        };
+        let mut rig = SceneLights {
+            enabled: true,
+            grid_sun_dirs: vec![[0.0, 0.0, -1.0]],
+            grid_point_lights: vec![vec![point, point]],
+            world_points: vec![point, point],
+            ..Default::default()
+        };
+        assert!(!rig.needs_shadows());
+        rig.sun_casts_shadow = true;
+        assert!(rig.needs_shadows());
+        rig.sun_casts_shadow = false;
+        rig.grid_point_lights[0][1].casts_shadow = true;
+        assert!(rig.needs_shadows());
+        rig.grid_point_lights.clear();
+        assert!(!rig.needs_shadows());
+        rig.world_points[1].casts_shadow = true;
+        assert!(rig.needs_shadows());
+        rig.enabled = false;
+        assert!(!rig.needs_shadows());
     }
 }

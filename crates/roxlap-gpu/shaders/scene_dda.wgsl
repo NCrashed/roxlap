@@ -1041,7 +1041,7 @@ fn shade_lit(
         let ndl = max(0.0, dot(n, l));
         if (ndl > 0.0) {
             var sh = 1.0;
-            if ((u.sun_flags & 2u) != 0u) {
+            if (!SIMPLE_MARCH && (u.sun_flags & 2u) != 0u) {
                 if (!sow_ready) {
                     shadow_origin_w = grid_local_to_world(g, shadow_origin);
                     sow_ready = true;
@@ -1089,7 +1089,7 @@ fn shade_lit(
             if (ndl > 0.0 && cone > 0.0) {
                 let atten = point_falloff(dist, lrad);
                 var sh = 1.0;
-                if (pl.casts_shadow != 0u) {
+                if (!SIMPLE_MARCH && pl.casts_shadow != 0u) {
                     // PF.3 — the ray origin is biased off the surface, but the
                     // parameterisation `origin + t·(to_light/dist)` still lands
                     // exactly on the light at `t == dist`, so `dist` replaces
@@ -1550,7 +1550,7 @@ fn march_grid(
                     // skipped and everything is bit-identical to pre-EV.
                     var mat_id = 0u;
                     var mm = Mat(1.0, 0u, 0.0, 0u);
-                    if (u.terrain_has_translucent != 0u) {
+                    if (!SIMPLE_MARCH && u.terrain_has_translucent != 0u) {
                         mat_id = terrain_material_id(packed);
                         mm = materials_pal[mat_id];
                     }
@@ -1588,7 +1588,7 @@ fn march_grid(
                     // before distance fog (identity for a full-visible cell).
                     base_color = fow_apply_style(base_color, fow.dim, fow.desat);
                     let lit = apply_fog(base_color, t_hit);
-                    if (u.terrain_has_translucent == 0u) {
+                    if (SIMPLE_MARCH || u.terrain_has_translucent == 0u) {
                         // Opaque fast-path: unchanged first hit.
                         out.hit = true;
                         out.t = t_hit;
