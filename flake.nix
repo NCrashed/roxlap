@@ -81,6 +81,28 @@
             exec cargo check --workspace --all-targets "$@"
           '';
         in {
+          # Cross-compile native games from Linux without adding the Windows
+          # SDK or another target to the normal desktop and web toolchain.
+          windows = pkgs.mkShell {
+            packages = with pkgs; [
+              (rustToolchain.override { targets = [ "x86_64-pc-windows-msvc" ]; })
+              cargo-xwin
+              llvmPackages.clang-unwrapped
+              lld
+              llvmPackages.llvm
+              jq
+              zip
+              unzip
+            ];
+            CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "-C target-feature=+crt-static";
+            # wgpu discovers DXC beside the executable. This release needs
+            # only system DLLs, whereas v1.9.2607 imports the VC++ runtime.
+            ROXLAP_DXC_ARCHIVE = pkgs.fetchurl {
+              url = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2602.24/dxc_2026_05_27.zip";
+              hash = "sha256-z2WKrPBw0wReMbjx+KaWwpRfN8EJUBlIHvfFEzaNs7Q=";
+            };
+          };
+
           default = pkgs.mkShell {
             packages = with pkgs; [
               # R10.X.2: nightly Rust toolchain replaces the previous
