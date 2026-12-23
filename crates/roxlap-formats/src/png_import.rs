@@ -109,10 +109,11 @@ impl std::error::Error for PngImportError {}
 /// palette / sub-8-bit grayscale / `tRNS` so we only have to widen the four
 /// 8-bit colour types to RGBA. 16-bit inputs are rejected (rare for sprites).
 fn decode_rgba(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
-    let mut dec = png::Decoder::new(bytes);
+    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
     dec.set_transformations(png::Transformations::EXPAND);
     let mut reader = dec.read_info().map_err(|e| e.to_string())?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let size = reader.output_buffer_size().ok_or("image too large")?;
+    let mut buf = vec![0u8; size];
     let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
     if info.bit_depth != png::BitDepth::Eight {
         return Err(format!(
@@ -228,7 +229,7 @@ pub fn voxel_clip_from_apng(
     opts: &PngImportOpts,
 ) -> Result<VoxelClip, PngImportError> {
     let thickness = opts.thickness.max(1);
-    let mut dec = png::Decoder::new(bytes);
+    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
     dec.set_transformations(png::Transformations::EXPAND);
     let mut reader = dec
         .read_info()
@@ -255,7 +256,10 @@ pub fn voxel_clip_from_apng(
     let mut durations = Vec::with_capacity(num_frames);
 
     for _ in 0..num_frames {
-        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let size = reader
+            .output_buffer_size()
+            .ok_or_else(|| PngImportError::Decode("image too large".into()))?;
+        let mut buf = vec![0u8; size];
         let info = reader
             .next_frame(&mut buf)
             .map_err(|e| PngImportError::Decode(e.to_string()))?;

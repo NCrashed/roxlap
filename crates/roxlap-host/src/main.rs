@@ -124,7 +124,7 @@ const SKY_PNG: &[u8] = include_bytes!("../../../assets/sky.png");
 /// [`roxlap_core::sky::Sky::blue_gradient`] so the demo always
 /// renders something — the error message lands on stderr.
 fn load_png_sky(png_bytes: &[u8]) -> Result<roxlap_core::sky::Sky, String> {
-    let decoder = png::Decoder::new(png_bytes);
+    let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
     let mut reader = decoder
         .read_info()
         .map_err(|e| format!("png header: {e}"))?;
@@ -143,7 +143,8 @@ fn load_png_sky(png_bytes: &[u8]) -> Result<roxlap_core::sky::Sky, String> {
         ));
     }
 
-    let mut pixel_bytes = vec![0u8; reader.output_buffer_size()];
+    let size = reader.output_buffer_size().ok_or("png frame too large")?;
+    let mut pixel_bytes = vec![0u8; size];
     reader
         .next_frame(&mut pixel_bytes)
         .map_err(|e| format!("png frame: {e}"))?;

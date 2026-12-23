@@ -80,7 +80,7 @@ pub(crate) const SKY_PNG_BYTES: &[u8] = SKY_PNG;
 /// is; the host of `load_png_sky` re-interprets the CPU side but
 /// the GPU samples the original bytes directly.
 pub(crate) fn load_png_sky_rgba(png_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
-    let decoder = png::Decoder::new(png_bytes);
+    let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
     let mut reader = decoder
         .read_info()
         .map_err(|e| format!("png header: {e}"))?;
@@ -98,7 +98,8 @@ pub(crate) fn load_png_sky_rgba(png_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32),
             info.bit_depth
         ));
     }
-    let mut src = vec![0u8; reader.output_buffer_size()];
+    let size = reader.output_buffer_size().ok_or("png frame too large")?;
+    let mut src = vec![0u8; size];
     reader
         .next_frame(&mut src)
         .map_err(|e| format!("png frame: {e}"))?;
@@ -113,7 +114,7 @@ pub(crate) fn load_png_sky_rgba(png_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32),
 }
 
 pub(crate) fn load_png_sky(png_bytes: &[u8]) -> Result<roxlap_core::sky::Sky, String> {
-    let decoder = png::Decoder::new(png_bytes);
+    let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
     let mut reader = decoder
         .read_info()
         .map_err(|e| format!("png header: {e}"))?;
@@ -131,7 +132,8 @@ pub(crate) fn load_png_sky(png_bytes: &[u8]) -> Result<roxlap_core::sky::Sky, St
             info.bit_depth
         ));
     }
-    let mut pixel_bytes = vec![0u8; reader.output_buffer_size()];
+    let size = reader.output_buffer_size().ok_or("png frame too large")?;
+    let mut pixel_bytes = vec![0u8; size];
     reader
         .next_frame(&mut pixel_bytes)
         .map_err(|e| format!("png frame: {e}"))?;

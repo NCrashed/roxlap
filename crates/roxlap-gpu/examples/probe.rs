@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{camera, Vec3};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -421,9 +421,9 @@ impl Renderer {
             centre.y + radius * t.sin(),
             centre.z + height,
         );
-        let view = Mat4::look_at_rh(cam, centre, Vec3::Z);
+        let view = camera::rh::view::look_at_mat4(cam, centre, Vec3::Z);
         let aspect = self.probe_res.w as f32 / self.probe_res.h as f32;
-        let proj = Mat4::perspective_rh(60_f32.to_radians(), aspect, 0.5, 5000.0);
+        let proj = camera::rh::proj::directx::perspective(60_f32.to_radians(), aspect, 0.5, 5000.0);
         let inv_vp = (proj * view).inverse();
 
         let uniforms = CameraUniform {

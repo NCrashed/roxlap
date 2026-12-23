@@ -39,7 +39,7 @@ egui = { version = "0.34", optional = true }
 # helpers; on wasm the host awaits the async `new_from_canvas` through
 # the browser event loop instead, so pollster isn't pulled in.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-pollster = "0.3"
+pollster = "1"
 
 # wasm/WebGPU surface entry: `new_from_canvas` takes an
 # `HtmlCanvasElement` and binds the wgpu surface via
