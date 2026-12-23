@@ -15,8 +15,8 @@ members = [
     "crates/roxlap-sdl-demo",
     "crates/roxlap-web",
 ]
-# QE.0 — everything except `roxlap-sdl-demo`, which links system SDL2
-# (`-lSDL2`) and breaks a plain `cargo build` on machines without the
+# QE.0 — everything except `roxlap-sdl-demo`, which links system SDL3
+# (`-lSDL3`) and breaks a plain `cargo build` on machines without the
 # SDL dev headers. Build it explicitly with `-p roxlap-sdl-demo` (or
 # `--workspace`, as CI's clippy job does).
 default-members = [

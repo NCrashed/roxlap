@@ -100,12 +100,12 @@ jobs:
           toolchain: nightly-2026-12-23
           components: rust-src
       - uses: Swatinem/rust-cache@v2
-      # `roxlap-sdl-demo` links system SDL2 (`-lSDL2`), which isn't on
+      # `roxlap-sdl-demo` links system SDL3 (`-lSDL3`), which isn't on
       # the runner, and has no tests anyway — exclude it from the test
       # link. It's still compile-checked by the clippy job
       # (`--all-targets`), so API breakage against `roxlap-render` is
-      # caught. (To link it in CI instead, `apt-get install libsdl2-dev`
-      # here, or add the sdl2 `bundled` feature for a self-contained build.)
+      # caught. (To link it in CI instead, install SDL3 here where the
+      # runner packages it, or add the sdl3 `build-from-source` feature.)
       - run: cargo test --workspace --release --exclude roxlap-sdl-demo
 
   # PW.2 — architecture matrix: Apple Silicon and Linux aarch64 run
@@ -127,7 +127,7 @@ jobs:
           components: rust-src
       - uses: Swatinem/rust-cache@v2
       # Same exclusion rationale as `test`: roxlap-sdl-demo links
-      # system SDL2, absent on the runners.
+      # system SDL3, absent on the runners.
       - run: cargo test --workspace --release --exclude roxlap-sdl-demo
 
   test-linux-arm:
@@ -158,7 +158,7 @@ jobs:
       # in lockstep with [workspace.package] rust-version and
       # flake.nix's msrvToolchain; `msrv-check` in the dev shell runs
       # this same command locally. `check` doesn't link, so the
-      # SDL2-linking demo passes too.
+      # SDL3-linking demo passes too.
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95"

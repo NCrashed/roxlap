@@ -25,7 +25,7 @@ use glam::IVec3;
 use roxlap_formats::vxl::{self, ParseError, Vxl};
 use serde::{Deserialize, Serialize};
 
-use crate::{Grid, GridId, GridTransform, LodThresholds, Scene, StreamRadius};
+use crate::{CHUNK_SIZE_XY, Grid, GridId, GridTransform, LodThresholds, Scene, StreamRadius};
 
 /// Re-encode a [`Vxl`]'s mip-0 columns into a contiguous bytes
 /// blob that round-trips through [`vxl::parse`].
@@ -372,6 +372,16 @@ pub enum FromSnapshotError {
         /// The underlying `.vxl` parse failure.
         source: ParseError,
     },
+    /// A chunk parsed, but its side length is not [`CHUNK_SIZE_XY`], so
+    /// querying it would index out of bounds.
+    ChunkSize {
+        /// The grid that holds the chunk.
+        grid: GridId,
+        /// The chunk's index within `grid`.
+        chunk: IVec3,
+        /// The side length the chunk declared.
+        vsid: u32,
+    },
 }
 
 impl std::fmt::Display for FromSnapshotError {
@@ -388,6 +398,11 @@ impl std::fmt::Display for FromSnapshotError {
                     grid.raw()
                 )
             }
+            Self::ChunkSize { grid, chunk, vsid } => write!(
+                f,
+                "scene snapshot: grid {} chunk {chunk:?} has vsid {vsid}, expected {CHUNK_SIZE_XY}",
+                grid.raw()
+            ),
         }
     }
 }
@@ -480,6 +495,9 @@ impl Scene {
     /// owning grid + chunk index if any chunk's bytes fail to
     /// parse. The partial scene is dropped — restoration is
     /// all-or-nothing.
+    ///
+    /// [`FromSnapshotError::ChunkSize`] if a chunk parses but its side
+    /// length is not [`CHUNK_SIZE_XY`].
     pub fn from_snapshot(snap: &SceneSnapshot) -> Result<Self, FromSnapshotError> {
         let mut scene = Self::new();
         scene.next_grid_id = snap.next_grid_id;
@@ -503,6 +521,23 @@ impl Scene {
                 );
                 1.0
             };
+            // World↔grid conversions invert the rotation as a unit
+            // quaternion. A valid one is left untouched, bit for bit.
+            // `is_normalized` allows 2e-4, enough to move a far voxel.
+            let q = transform.rotation;
+            if !(1.0 - 1e-12..=1.0 + 1e-12).contains(&q.length_squared()) {
+                let len = q.length();
+                transform.rotation = if len.is_finite() && len > 1e-6 {
+                    q.normalize()
+                } else {
+                    glam::DQuat::IDENTITY
+                };
+                log::warn!(
+                    "load_snapshot: grid {id:?} rotation {q:?} is not a unit \
+                     quaternion — restoring as {:?}",
+                    transform.rotation
+                );
+            }
             let mut grid = Grid::new(transform);
             for (addr, bytes) in &gsnap.chunks {
                 let mut vxl =
@@ -511,6 +546,15 @@ impl Scene {
                         chunk: *addr,
                         source,
                     })?;
+                // Chunk queries index columns by `CHUNK_SIZE_XY`, and the
+                // edit reservation below is sized from `vsid²`.
+                if vxl.vsid != CHUNK_SIZE_XY {
+                    return Err(FromSnapshotError::ChunkSize {
+                        grid: *id,
+                        chunk: *addr,
+                        vsid: vxl.vsid,
+                    });
+                }
                 let n_cols = (vxl.vsid as usize) * (vxl.vsid as usize);
                 vxl.reserve_edit_capacity(n_cols * RESTORE_EDIT_HEADROOM_PER_COLUMN);
                 grid.chunks.insert(*addr, vxl);
@@ -996,5 +1040,58 @@ mod tests {
         let s1 = bincode::serialize(&scene.to_snapshot()).unwrap();
         let s2 = bincode::serialize(&scene.to_snapshot()).unwrap();
         assert_eq!(s1, s2, "snapshot bytes should be deterministic");
+    }
+
+    fn one_voxel_snapshot() -> SceneSnapshot {
+        let mut scene = Scene::new();
+        let id = scene.add_grid(GridTransform::identity());
+        scene
+            .grid_mut(id)
+            .unwrap()
+            .set_voxel(IVec3::new(5, 5, 5), Some(crate::VoxColor(0x80ff_0000)));
+        scene.to_snapshot()
+    }
+
+    #[test]
+    fn wrong_chunk_size_is_rejected() {
+        let mut snap = one_voxel_snapshot();
+        snap.grids[0].1.chunks[0].1 = vxl::serialize(&Vxl::empty(8));
+        assert!(matches!(
+            Scene::from_snapshot(&snap),
+            Err(FromSnapshotError::ChunkSize { vsid: 8, .. })
+        ));
+    }
+
+    #[test]
+    fn unusable_rotations_are_repaired_and_valid_ones_kept() {
+        use glam::DQuat;
+        let restore = |q: DQuat| {
+            let mut snap = one_voxel_snapshot();
+            snap.grids[0].1.transform.rotation = q;
+            let scene = Scene::from_snapshot(&snap).expect("restore");
+            scene.grids().next().unwrap().1.transform.rotation
+        };
+        let q = DQuat::from_axis_angle(glam::DVec3::new(0.3, 0.8, 0.5).normalize(), 0.7);
+        assert_eq!(restore(q).to_array(), q.to_array());
+        assert_eq!(
+            restore(DQuat::from_xyzw(0.0, 0.0, 2.0, 0.0)).to_array(),
+            [0.0, 0.0, 1.0, 0.0]
+        );
+        // Within `is_normalized`'s tolerance, but it scales positions.
+        assert_eq!(
+            restore(DQuat::from_xyzw(0.0, 0.0, 0.0, 1.000_09)).to_array(),
+            DQuat::IDENTITY.to_array()
+        );
+        for bad in [
+            DQuat::from_xyzw(0.0, 0.0, 0.0, 0.0),
+            DQuat::from_xyzw(f64::NAN, 0.0, 0.0, 1.0),
+            DQuat::from_xyzw(1e300, 0.0, 0.0, 1e300),
+        ] {
+            assert_eq!(
+                restore(bad).to_array(),
+                DQuat::IDENTITY.to_array(),
+                "{bad:?}"
+            );
+        }
     }
 }
