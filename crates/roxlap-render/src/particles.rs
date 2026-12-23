@@ -868,8 +868,8 @@ impl ParticleSystem {
         //    the spawn sequence is byte-identical to the unfactored
         //    original.
         let to_world = |v: glam::IVec3| -> [f32; 3] {
-            let w =
-                transform.origin + transform.rotation * (v.as_dvec3() + glam::DVec3::splat(0.5));
+            let local = (v.as_dvec3() + glam::DVec3::splat(0.5)) * transform.voxel_world_size;
+            let w = transform.origin + transform.rotation * local;
             #[allow(clippy::cast_possible_truncation)]
             [w.x as f32, w.y as f32, w.z as f32]
         };
@@ -1813,6 +1813,35 @@ mod tests {
         sys.update(200.0);
         assert_eq!(sys.particle_count(), 0);
         assert!(sys.emitters.iter().all(Option::is_none));
+    }
+
+    /// Debris of a scaled grid spawns where its voxels were in the
+    /// world: `origin + rotation * (voxel centre * voxel_world_size)`.
+    #[test]
+    fn carve_debris_respects_grid_scale() {
+        use glam::{DQuat, DVec3, IVec3};
+        let transform = roxlap_scene::GridTransform {
+            origin: DVec3::new(100.0, -50.0, 20.0),
+            rotation: DQuat::from_rotation_z(std::f64::consts::FRAC_PI_2),
+            voxel_world_size: 0.25,
+        };
+        let mut scene = roxlap_scene::Scene::new();
+        let grid = scene.add_grid(transform);
+        // One solid voxel, so there is exactly one spawn site.
+        let voxel = IVec3::new(10, 4, 40);
+        scene
+            .grid_mut(grid)
+            .expect("grid")
+            .set_voxel(voxel, Some(roxlap_formats::VoxColor(0x80_12_34_56)));
+        let mut sys = ParticleSystem::new(4);
+        let spawned = sys.carve_debris(&mut scene, grid, voxel, 0, 1.0..1.0, &base_def());
+        assert_eq!(spawned, 1);
+        // Voxel centre (10.5, 4.5, 40.5), scaled, turned 90° about z, offset.
+        let want = [100.0 - 1.125, -50.0 + 2.625, 20.0 + 10.125];
+        let got = sys.particles()[0].pos;
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 1e-4, "debris at {got:?}, voxel at {want:?}");
+        }
     }
 
     /// DT.3 — `carve_debris` is byte-compatible with its factored
