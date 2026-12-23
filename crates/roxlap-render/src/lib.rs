@@ -143,7 +143,7 @@ pub struct SpriteInstanceDesc {
 /// incrementally registered model, and accepted by
 /// [`remove_sprite_model`](SceneRenderer::remove_sprite_model). A handle
 /// to a removed model is **stale**: it resolves to nothing, so passing
-/// it anywhere is a safe no-op. The `gen` (generation) field guards a
+/// it anywhere is a safe no-op. The `generation` field guards a
 /// future compacting registry; it stays `0` today because model slots
 /// are tombstoned in place and never reused (GPU chain ids are
 /// append-only).
