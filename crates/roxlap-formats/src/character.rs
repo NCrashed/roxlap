@@ -9,13 +9,13 @@
 //! local offset — so e.g. a flame can hang off a hand. It is the build
 //! target of the **demiurg** editor and
 //! the load source for **monada** at runtime; both sides go through
-//! [`parse`] / [`serialize`],
+//! [`parse`](crate::character::parse) / [`serialize`](crate::character::serialize),
 //! and [`Character::to_kfa_sprite`](crate::character::Character::to_kfa_sprite) turns a
-//! parsed character into a renderable [`KfaSprite`].
+//! parsed character into a renderable [`KfaSprite`](crate::kfa::KfaSprite).
 //!
 //! # Layout
 //!
-//! Little-endian throughout (matching [`kv6`] /
+//! Little-endian throughout (matching [`kv6`](crate::kv6) /
 //! [`kfa`](crate::kfa)). A fixed header, then a flat list of **chunks**;
 //! a reader indexes by `tag` and skips unknown tags via `len`. This chunk
 //! list is the whole forward-compatibility story — any future content

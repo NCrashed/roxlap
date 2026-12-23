@@ -42,8 +42,8 @@ pub(crate) struct EguiRaster {
 }
 
 impl EguiRaster {
-    /// Apply a frame's texture delta: full uploads, partial patches, and
-    /// frees. Call before [`Self::paint`].
+    /// Apply a frame's texture uploads and partial patches. Call before
+    /// [`Self::paint`], and [`Self::free_textures`] after it.
     pub(crate) fn update_textures(&mut self, textures: &TexturesDelta) {
         // Deltas for one texture are ordered, so apply them in sequence.
         let set = textures
@@ -88,6 +88,11 @@ impl EguiRaster {
                 }
             }
         }
+    }
+
+    /// Drop the textures egui is done with. The frame that frees a
+    /// texture may still draw with it, so this follows [`Self::paint`].
+    pub(crate) fn free_textures(&mut self, textures: &TexturesDelta) {
         for id in &textures.free {
             self.textures.remove(id);
         }
@@ -107,8 +112,14 @@ impl EguiRaster {
         let wf = width as f32;
         let hf = height as f32;
         for cp in jobs {
-            let Primitive::Mesh(mesh) = &cp.primitive else {
-                continue; // Callback primitives are GPU-only; skip.
+            let mesh = match &cp.primitive {
+                Primitive::Mesh(mesh) => mesh,
+                Primitive::Clear(rect) => {
+                    let rect = cp.clip_rect.intersect(*rect);
+                    clear_rect(fb, width, height, rect, pixels_per_point);
+                    continue;
+                }
+                Primitive::Callback(_) => continue, // GPU-only; skip.
             };
             let Some(tex) = self.textures.get(&mesh.texture_id) else {
                 continue;
@@ -130,6 +141,22 @@ impl EguiRaster {
                 raster_tri(fb, width, height, tex, &clip, v0, v1, v2, pixels_per_point);
             }
         }
+    }
+}
+
+/// [`Primitive::Clear`]: overwrite `rect` (logical points) with black,
+/// without blending.
+fn clear_rect(fb: &mut [u32], width: u32, height: u32, rect: egui::Rect, ppp: f32) {
+    // Float-to-int casts saturate, so negative or inverted rects are empty.
+    let x0 = ((rect.min.x * ppp).round() as usize).min(width as usize);
+    let x1 = ((rect.max.x * ppp).round() as usize).min(width as usize);
+    let y0 = ((rect.min.y * ppp).round() as usize).min(height as usize);
+    let y1 = ((rect.max.y * ppp).round() as usize).min(height as usize);
+    if x0 >= x1 {
+        return;
+    }
+    for y in y0..y1 {
+        fb[y * width as usize..][x0..x1].fill(0);
     }
 }
 
@@ -243,6 +270,24 @@ fn raster_tri(
 mod tests {
     /// egui 0.37 stopped bundling fonts by default. Without the
     /// `default_fonts` feature every HUD glyph renders as an empty box.
+    /// `Clear` blanks only the part of its rect inside the clip rect.
+    #[test]
+    fn clear_primitive_blanks_the_clipped_rect() {
+        use egui::epaint::{ClippedPrimitive, Primitive};
+        use egui::{Rect, pos2};
+
+        let job = ClippedPrimitive {
+            clip_rect: Rect::from_min_max(pos2(0.0, 0.0), pos2(2.0, 4.0)),
+            primitive: Primitive::Clear(Rect::from_min_max(pos2(1.0, 1.0), pos2(3.0, 3.0))),
+        };
+        let mut fb = [1_u32; 16];
+        super::EguiRaster::default().paint(&mut fb, 4, 4, &[job], 1.0);
+        for (i, &px) in fb.iter().enumerate() {
+            let cleared = i % 4 == 1 && (1..3).contains(&(i / 4));
+            assert_eq!(px == 0, cleared, "pixel {i}");
+        }
+    }
+
     #[test]
     fn default_fonts_are_bundled() {
         assert!(!egui::FontDefinitions::default().font_data.is_empty());

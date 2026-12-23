@@ -1001,9 +1001,6 @@ impl GpuRenderer {
         textures: &egui::TexturesDelta,
         pixels_per_point: f32,
     ) {
-        let Some((surf_tex, surf_view)) = self.pending_frame.take() else {
-            return;
-        };
         let format = self.surface_config.format;
         let egui_rend = self.egui_renderer.get_or_insert_with(|| {
             egui_wgpu::Renderer::new(
@@ -1018,15 +1015,23 @@ impl GpuRenderer {
             )
         });
 
-        let screen = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [self.surface_config.width, self.surface_config.height],
-            pixels_per_point,
-        };
+        // Apply the uploads even with no frame to paint: the host clears
+        // the delta after this call, so it can't be applied later.
         for (id, deltas) in &textures.set {
             for delta in deltas {
                 egui_rend.update_texture(&self.device, &self.queue, *id, delta);
             }
         }
+        let Some((surf_tex, surf_view)) = self.pending_frame.take() else {
+            for id in &textures.free {
+                egui_rend.free_texture(id);
+            }
+            return;
+        };
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.surface_config.width, self.surface_config.height],
+            pixels_per_point,
+        };
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1057,14 +1062,15 @@ impl GpuRenderer {
                 .forget_lifetime();
             egui_rend.render(&mut pass, jobs, &screen);
         }
-        for id in &textures.free {
-            egui_rend.free_texture(id);
-        }
         self.queue.submit(
             user_bufs
                 .into_iter()
                 .chain(std::iter::once(encoder.finish())),
         );
+        // Only after submit: this frame's draws may use a freed texture.
+        for id in &textures.free {
+            egui_rend.free_texture(id);
+        }
         self.queue.present(surf_tex);
     }
 }

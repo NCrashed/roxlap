@@ -2222,6 +2222,7 @@ impl CpuBackend {
                 _ => &mut framebuffer[..lpc],
             };
             egui_raster.paint(buf, native.0, native.1, jobs, pixels_per_point);
+            egui_raster.free_textures(textures);
             self.blit_and_present_from(logical_src, native);
         } else {
             // Fixed/scaled — upscale the scene first, then rasterise egui into
@@ -2235,6 +2236,7 @@ impl CpuBackend {
                 jobs,
                 pixels_per_point,
             );
+            self.egui_raster.free_textures(textures);
             self.blit_and_present_from(CpuSrc::Output, native);
         }
     }

@@ -2809,6 +2809,10 @@ impl SceneRenderer {
     /// `textures` delta from [`egui::FullOutput`]; `pixels_per_point` is
     /// the UI scale (`ctx.pixels_per_point()`).
     ///
+    /// The delta is only borrowed: call `textures_delta.clear()` on your
+    /// [`egui::FullOutput`] afterwards, or egui asserts in debug builds
+    /// when it is dropped.
+    ///
     /// The GPU backend paints via `egui-wgpu`; the CPU backend
     /// software-rasterises the tessellation into its framebuffer. Use
     /// this **instead of** [`present`](Self::present) — both finish the

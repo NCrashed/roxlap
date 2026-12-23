@@ -66,7 +66,7 @@ transitively):
 roxlap-render = "0.22"   # SceneRenderer — one renderer over CPU + GPU
 roxlap-scene  = "0.22"   # Scene / Grid / edits / streaming
 roxlap-core   = "0.22"   # Camera + per-frame render settings
-glam          = "0.34"
+glam          = "0.30"
 ```
 <!-- ANCHOR_END: deps -->
 

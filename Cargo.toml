@@ -105,6 +105,11 @@ unsafe_op_in_unsafe_fn = "warn"
 # a hard gate for new API).
 missing_docs = "warn"
 
+[workspace.lints.rustdoc]
+# Nightly calls some explicit link targets redundant that the MSRV
+# toolchain needs to resolve them.
+redundant_explicit_links = "allow"
+
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 # Module-name redundancy is fine for small crates that may grow.

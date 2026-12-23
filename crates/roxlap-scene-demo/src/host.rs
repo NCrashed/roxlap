@@ -578,7 +578,7 @@ impl Host {
             self.menu_open = false;
         }
 
-        let full = self.egui_ctx.end_pass();
+        let mut full = self.egui_ctx.end_pass();
         state.handle_platform_output(window, full.platform_output);
         if pipe != self.pipe {
             pipe.apply(renderer);
@@ -587,6 +587,8 @@ impl Host {
         let ppp = self.egui_ctx.pixels_per_point();
         let jobs = self.egui_ctx.tessellate(full.shapes, ppp);
         renderer.paint_egui(&jobs, &full.textures_delta, ppp);
+        // egui asserts (debug builds) if a delta is dropped uncleared.
+        full.textures_delta.clear();
     }
 }
 
