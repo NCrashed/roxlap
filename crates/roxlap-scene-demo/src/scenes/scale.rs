@@ -172,7 +172,7 @@ impl DemoScene for ScaleScene {
         // beside its footprint (voxlap +z is down → a positive z is overhead).
         let d = DVec3::new(0.35, 0.25, 0.9).normalize();
         let sun = DirectionalLight {
-            direction: [d.x as f32, d.y as f32, d.z as f32],
+            direction: d.as_vec3().to_array(),
             color: [1.0, 0.95, 0.85],
             intensity: 1.3,
             casts_shadow: self.sun_shadows,

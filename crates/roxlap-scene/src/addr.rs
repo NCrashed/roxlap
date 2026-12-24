@@ -138,8 +138,7 @@ pub fn world_to_grid_local(world_pos: DVec3, transform: &GridTransform) -> GridL
     // SC — un-rotate, un-translate, then divide by the grid's world
     // units per voxel to land in voxel coordinates (`1.0` = the classic
     // 1:1, byte-identical to the pre-SC path).
-    let local_d = (transform.rotation.inverse() * (world_pos - transform.origin))
-        / transform.voxel_world_size;
+    let local_d = transform.world_to_local(world_pos);
     let voxel_d = local_d.floor();
     // After `.floor()` the components are integer-valued; truncating
     // to i32 is equivalent to flooring. Out-of-range coords saturate,

@@ -4,6 +4,7 @@
 //! picking path shares with the facade.
 
 use crate::GpuRenderer;
+use glam::DVec3;
 
 impl GpuRenderer {
     /// Read back the per-pixel world-t depth at window pixel `(x, y)`
@@ -278,11 +279,8 @@ pub fn pinhole_pixel_ray(
     let ndc_x = (x + 0.5) / w * 2.0 - 1.0;
     let ndc_y_top = 1.0 - (y + 0.5) / h * 2.0;
     let (kx, ky) = (ndc_x * half_w, ndc_y_top * half_h);
-    [
-        forward[0] + kx * right[0] - ky * down[0],
-        forward[1] + kx * right[1] - ky * down[1],
-        forward[2] + kx * right[2] - ky * down[2],
-    ]
+    (DVec3::from_array(forward) + kx * DVec3::from_array(right) - ky * DVec3::from_array(down))
+        .to_array()
 }
 
 #[cfg(test)]

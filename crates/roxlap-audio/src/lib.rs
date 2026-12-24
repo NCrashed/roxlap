@@ -21,7 +21,7 @@
 //! fixed ring, not RNG — so tests pin exact values and hosts can call
 //! it from any thread.
 
-use glam::{DVec3, IVec3};
+use glam::{DMat3, DQuat, DVec3, IVec3};
 use roxlap_formats::material::material_for_color;
 use roxlap_scene::{FogOfWar, GridId, Rgb, Scene, VoxColor};
 
@@ -38,6 +38,19 @@ pub use backend::{
 };
 pub use cavity::{CavityConfig, CavityEstimator, CavityProbe, ListenerAcoustics, probe_cavity};
 pub use synth::SoundBuffer;
+
+/// The listener orientation for [`AudioOut::set_listener`], from a
+/// camera's `right` / `down` / `forward` basis. The listener looks along
+/// its local `-z` with `+y` up.
+///
+/// The basis must be orthonormal and right-handed (`right × down =
+/// forward`), as built by `Camera::from_yaw_pitch`, `orbit` or
+/// `look_at`. `Camera::default()` is left-handed and gives a quaternion
+/// that isn't unit length.
+#[must_use]
+pub fn listener_orientation(right: DVec3, down: DVec3, forward: DVec3) -> DQuat {
+    DQuat::from_mat3(&DMat3::from_cols(right, -down, -forward))
+}
 
 #[cfg(feature = "kira")]
 pub use kira_out::{DEFAULT_POOL, KiraAudio};
@@ -316,9 +329,8 @@ fn path_thickness_impl(scene: &Scene, a: DVec3, b: DVec3, weights: Option<&Weigh
         // thicker). Mirrors `Scene::raycast`'s t-invariant. vws == 1 is
         // unchanged.
         let vws = grid.transform.voxel_world_size;
-        let inv = grid.transform.rotation.inverse();
-        let la = (inv * (a - grid.transform.origin)) / vws;
-        let lb = (inv * (b - grid.transform.origin)) / vws;
+        let la = grid.transform.world_to_local(a);
+        let lb = grid.transform.world_to_local(b);
         total += grid_thickness(grid, la, lb, weights) * vws;
     }
     total

@@ -9,6 +9,7 @@
 //! The trait + context are defined here; the host and the concrete scenes
 //! consume them.
 
+use glam::DVec3;
 use std::f64::consts::PI;
 
 use roxlap_core::opticast::OpticastSettings;
@@ -111,36 +112,30 @@ impl CameraRig {
     #[must_use]
     pub fn wish_dir(&self, input: InputState) -> [f64; 3] {
         let cam = self.camera();
-        let mut d = [0.0f64; 3];
-        let mut add = |v: [f64; 3], s: f64| {
-            d[0] += v[0] * s;
-            d[1] += v[1] * s;
-            d[2] += v[2] * s;
-        };
+        let (forward, right) = (DVec3::from(cam.forward), DVec3::from(cam.right));
+        let mut d = DVec3::ZERO;
         if input.forward {
-            add(cam.forward, 1.0);
+            d += forward;
         }
         if input.back {
-            add(cam.forward, -1.0);
+            d -= forward;
         }
         if input.right {
-            add(cam.right, 1.0);
+            d += right;
         }
         if input.left {
-            add(cam.right, -1.0);
+            d -= right;
         }
         if input.up {
-            d[2] -= 1.0; // -z is up
+            d.z -= 1.0; // -z is up
         }
         if input.down {
-            d[2] += 1.0;
+            d.z += 1.0;
         }
-        let mag2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-        if mag2 <= 1e-9 {
+        if d.length_squared() <= 1e-9 {
             return [0.0; 3];
         }
-        let k = 1.0 / mag2.sqrt();
-        [d[0] * k, d[1] * k, d[2] * k]
+        d.normalize().to_array()
     }
 
     /// The world-space movement delta this frame from the held keys —
@@ -149,17 +144,15 @@ impl CameraRig {
     /// collision slide).
     #[must_use]
     pub fn fly_delta(&self, input: InputState, dt: f64) -> [f64; 3] {
-        let d = self.wish_dir(input);
         let speed = MOVE_SPEED * if input.fast { FAST_MULT } else { 1.0 };
-        let k = speed * dt;
-        [d[0] * k, d[1] * k, d[2] * k]
+        (DVec3::from(self.wish_dir(input)) * (speed * dt)).to_array()
     }
 
     /// `pos + fly_delta` — the free-fly convenience for scenes that don't
     /// collision-check.
     pub fn fly_free(&mut self, input: InputState, dt: f64) {
-        let d = self.fly_delta(input, dt);
-        self.pos = [self.pos[0] + d[0], self.pos[1] + d[1], self.pos[2] + d[2]];
+        let d = DVec3::from(self.fly_delta(input, dt));
+        self.pos = (DVec3::from(self.pos) + d).to_array();
     }
 
     /// CA.5 — the **tele-iso** orbit preset: place the rig `dist` back
@@ -173,11 +166,7 @@ impl CameraRig {
     pub fn tele_iso(focus: [f64; 3], yaw: f64, pitch: f64, dist: f64) -> Self {
         let f = crate::scene::camera_for_yaw_pitch([0.0; 3], yaw, pitch).forward;
         Self {
-            pos: [
-                focus[0] - f[0] * dist,
-                focus[1] - f[1] * dist,
-                focus[2] - f[2] * dist,
-            ],
+            pos: (DVec3::from(focus) - DVec3::from(f) * dist).to_array(),
             yaw,
             pitch,
         }

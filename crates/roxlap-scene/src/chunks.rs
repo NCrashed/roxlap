@@ -238,24 +238,21 @@ impl BakeLight {
     /// influence sphere misses the chunk's voxel box entirely.
     #[allow(clippy::cast_possible_wrap, clippy::cast_precision_loss)]
     fn chunk_local(&self, chunk_idx: IVec3) -> Option<roxlap_core::LightSrc> {
-        let base = glam::Vec3::new(
-            (chunk_idx.x * CHUNK_SIZE_XY as i32) as f32,
-            (chunk_idx.y * CHUNK_SIZE_XY as i32) as f32,
-            (chunk_idx.z * CHUNK_SIZE_Z as i32) as f32,
+        let size = IVec3::new(
+            CHUNK_SIZE_XY as i32,
+            CHUNK_SIZE_XY as i32,
+            CHUNK_SIZE_Z as i32,
         );
+        let base = (chunk_idx * size).as_vec3();
         let local = self.pos - base;
         // Sphere-vs-chunk-AABB cull: nearest box point to the light.
-        let ext = glam::Vec3::new(
-            CHUNK_SIZE_XY as f32,
-            CHUNK_SIZE_XY as f32,
-            CHUNK_SIZE_Z as f32,
-        );
+        let ext = size.as_vec3();
         let nearest = local.clamp(glam::Vec3::ZERO, ext);
         if (nearest - local).length_squared() > self.radius * self.radius {
             return None;
         }
         Some(roxlap_core::LightSrc {
-            pos: [local.x, local.y, local.z],
+            pos: local.to_array(),
             r2: self.radius * self.radius,
             sc: self.strength,
         })

@@ -1337,8 +1337,8 @@ impl GpuBackend {
                 let g = ((l.color.0 >> 8) & 0xff) as f32 / 255.0;
                 let b = (l.color.0 & 0xff) as f32 / 255.0;
                 roxlap_gpu::GpuLine {
-                    a: [l.a[0] as f32, l.a[1] as f32, l.a[2] as f32],
-                    b: [l.b[0] as f32, l.b[1] as f32, l.b[2] as f32],
+                    a: DVec3::from_array(l.a).as_vec3().to_array(),
+                    b: DVec3::from_array(l.b).as_vec3().to_array(),
                     color: [r, g, b, a],
                     width_px: l.width_px,
                     depth_test: l.depth_test,
@@ -1516,7 +1516,7 @@ impl GpuBackend {
             if grid.chunks.is_empty() && !is_dynamic {
                 continue;
             }
-            let chunk_idxs: Vec<[i32; 3]> = grid.chunks.keys().map(|i| [i.x, i.y, i.z]).collect();
+            let chunk_idxs: Vec<[i32; 3]> = grid.chunks.keys().map(glam::IVec3::to_array).collect();
             // FW.1 — a hinted grid (twin) sizes its chunk-space region +
             // pool from the REAL grid's FULL bbox, not its own currently-
             // seen subset: a later-explored chunk outside the initial box
@@ -1531,7 +1531,7 @@ impl GpuBackend {
             let chunks: Vec<([i32; 3], roxlap_gpu::ChunkUpload)> = grid
                 .chunks
                 .iter()
-                .map(|(idx, vxl)| ([idx.x, idx.y, idx.z], roxlap_gpu::decompress_chunk(vxl)))
+                .map(|(idx, vxl)| (idx.to_array(), roxlap_gpu::decompress_chunk(vxl)))
                 .collect();
             total_chunks += chunks.len();
             // A hinted twin's pool covers its full (real-grid) region so
@@ -1663,7 +1663,7 @@ impl GpuBackend {
                     complete = false;
                     continue;
                 };
-                let idx3 = [chunk_ivec3.x, chunk_ivec3.y, chunk_ivec3.z];
+                let idx3 = chunk_ivec3.to_array();
                 // Partial path: known bounded extent + previously-synced
                 // chunk (the slot already holds this chunk's data). The
                 // extent is already ±1-padded by the producers; pad once
@@ -1709,7 +1709,7 @@ impl GpuBackend {
                 .copied()
                 .collect();
             for c in stale {
-                resident.evict_chunk(queue, scene_idx, [c.x, c.y, c.z]);
+                resident.evict_chunk(queue, scene_idx, c.to_array());
                 tracker.remove(&c);
                 evicted += 1;
             }
@@ -1893,14 +1893,7 @@ impl GpuBackend {
                     &grid.transform,
                 );
                 let vws = grid.transform.voxel_world_size;
-                (
-                    [
-                        (local.x * vws) as f32,
-                        (local.y * vws) as f32,
-                        (local.z * vws) as f32,
-                    ],
-                    plane,
-                )
+                ((local * vws).as_vec3().to_array(), plane)
             });
             out.push(roxlap_gpu::GridWorldTransform {
                 origin: o.as_vec3().to_array(),
@@ -1915,7 +1908,8 @@ impl GpuBackend {
                 z_clip: grid.z_clip,
                 cutaway_footprint: grid.cutaway_volume().map(|v| {
                     let (lo, hi) = v.footprint_xy();
-                    ([lo[0] as f32, lo[1] as f32], [hi[0] as f32, hi[1] as f32])
+                    let narrow = |v| glam::DVec2::from_array(v).as_vec2().to_array();
+                    (narrow(lo), narrow(hi))
                 }),
                 // `i32::MIN` = no cutout (the kernel's first-gate
                 // sentinel).

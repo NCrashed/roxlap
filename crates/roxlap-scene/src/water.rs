@@ -71,8 +71,7 @@ impl WaterVolume {
     pub fn depth_local(&self, p: DVec3) -> Option<f64> {
         let lo = self.lo.min(self.hi).as_dvec3();
         let hi = self.lo.max(self.hi).as_dvec3() + DVec3::ONE; // inclusive → half-open
-        let inside =
-            p.x >= lo.x && p.x < hi.x && p.y >= lo.y && p.y < hi.y && p.z >= lo.z && p.z < hi.z;
+        let inside = p.cmpge(lo).all() && p.cmplt(hi).all();
         inside.then_some(p.z - lo.z)
     }
 }
@@ -122,7 +121,7 @@ impl Scene {
         self.query_grids()
             .filter(|(_, grid)| !grid.water_volumes.is_empty())
             .filter_map(|(id, grid)| {
-                let local = crate::streaming::world_to_grid_local_pos(world, &grid.transform);
+                let local = grid.transform.world_to_local(world);
                 let d_local = grid.water_depth_local(local)?;
                 Some((id, d_local * grid.transform.voxel_world_size))
             })
@@ -138,7 +137,7 @@ impl Scene {
         self.query_grids()
             .filter(|(_, grid)| !grid.water_volumes.is_empty())
             .any(|(_, grid)| {
-                let local = crate::streaming::world_to_grid_local_pos(world, &grid.transform);
+                let local = grid.transform.world_to_local(world);
                 grid.water_depth_local(local).is_some()
             })
     }

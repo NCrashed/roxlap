@@ -25,10 +25,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use glam::{DMat3, DQuat, DVec3, IVec3};
+use glam::{DVec3, IVec3};
 use roxlap_audio::{
     AcousticsConfig, AudioOut, CavityConfig, CavityEstimator, DEFAULT_SPEED_OF_SOUND, KiraAudio,
-    SoundKey, SourceId, doppler_factor, source_acoustics, synth,
+    SoundKey, SourceId, doppler_factor, listener_orientation, source_acoustics, synth,
 };
 use roxlap_core::Camera;
 use roxlap_scene::{GridId, Scene};
@@ -134,7 +134,7 @@ impl WebAudio {
     /// at spawn for the rock between it and the listener.
     pub fn impacts(&mut self, hits: &[IVec3], scene: &Scene, listener: DVec3) {
         for hit in hits.iter().take(MAX_BOOMS_PER_FRAME) {
-            let at = voxel_centre(*hit);
+            let at = hit.as_dvec3() + DVec3::splat(0.5);
             let a = source_acoustics(scene, at, listener, &self.acfg);
             self.audio.play(self.impact, at, Some(&a));
         }
@@ -176,7 +176,9 @@ impl WebAudio {
     /// assumption as the native demo).
     pub fn tick(&mut self, dt: f64, scene: &Scene, grid_id: GridId, cam: &Camera) {
         let listener = DVec3::from(cam.pos);
-        self.audio.set_listener(listener, listener_orientation(cam));
+        let orientation =
+            listener_orientation(cam.right.into(), cam.down.into(), cam.forward.into());
+        self.audio.set_listener(listener, orientation);
 
         let Some(grid) = scene.grid(grid_id) else {
             return;
@@ -185,7 +187,7 @@ impl WebAudio {
         self.cavity_timer += dt;
         if self.cavity_timer >= 1.0 / CAVITY_HZ {
             self.cavity_timer = 0.0;
-            if !grid.voxel_solid(floor_ivec(listener)) {
+            if !grid.voxel_solid(listener.floor().as_ivec3()) {
                 let env = self.cavity.update(scene, listener);
                 self.audio.apply_listener(&env);
             }
@@ -281,27 +283,4 @@ fn select_near(positions: &[DVec3], listener: DVec3, active: &HashSet<usize>) ->
     cands.sort_by(|a, b| a.1.total_cmp(&b.1));
     cands.truncate(MAX_HUMS);
     cands.into_iter().map(|(i, _)| i).collect()
-}
-
-/// kira wants the listener as a quaternion; build it from the camera
-/// basis (right, up = −down, back = −forward) — the native demo's
-/// convention.
-fn listener_orientation(cam: &Camera) -> DQuat {
-    let right = DVec3::from(cam.right);
-    let down = DVec3::from(cam.down);
-    let forward = DVec3::from(cam.forward);
-    DQuat::from_mat3(&DMat3::from_cols(right, -down, -forward))
-}
-
-fn voxel_centre(v: IVec3) -> DVec3 {
-    DVec3::new(
-        f64::from(v.x) + 0.5,
-        f64::from(v.y) + 0.5,
-        f64::from(v.z) + 0.5,
-    )
-}
-
-#[allow(clippy::cast_possible_truncation)]
-fn floor_ivec(p: DVec3) -> IVec3 {
-    IVec3::new(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32)
 }

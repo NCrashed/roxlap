@@ -120,7 +120,6 @@ pub fn grid_box_overlaps_solid(grid: &Grid, min: DVec3, max: DVec3, solidity: So
     } else {
         // Rotated: local AABB of the 8 transformed corners —
         // conservative (a fat OBB approximation), never leaky.
-        let inv = grid.transform.rotation.inverse();
         let mut lmin = DVec3::INFINITY;
         let mut lmax = DVec3::NEG_INFINITY;
         for corner in 0..8 {
@@ -129,7 +128,7 @@ pub fn grid_box_overlaps_solid(grid: &Grid, min: DVec3, max: DVec3, solidity: So
                 if corner & 2 == 0 { min.y } else { max.y },
                 if corner & 4 == 0 { min.z } else { max.z },
             );
-            let local = inv * (world - grid.transform.origin) / vws;
+            let local = grid.transform.world_to_local(world);
             lmin = lmin.min(local);
             lmax = lmax.max(local);
         }

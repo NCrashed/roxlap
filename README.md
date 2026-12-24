@@ -63,9 +63,9 @@ transitively):
 <!-- ANCHOR: deps -->
 ```toml
 [dependencies]
-roxlap-render = "0.22"   # SceneRenderer — one renderer over CPU + GPU
-roxlap-scene  = "0.22"   # Scene / Grid / edits / streaming
-roxlap-core   = "0.22"   # Camera + per-frame render settings
+roxlap-render = "0.33"   # SceneRenderer — one renderer over CPU + GPU
+roxlap-scene  = "0.33"   # Scene / Grid / edits / streaming
+roxlap-core   = "0.33"   # Camera + per-frame render settings
 glam          = "0.30"
 ```
 <!-- ANCHOR_END: deps -->

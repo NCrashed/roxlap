@@ -514,7 +514,7 @@ impl StreamingBakeTracker {
         for &idx in &newly_installed {
             queue.push_back(idx);
             for delta in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0)] {
-                let n = IVec3::new(idx.x + delta.0, idx.y + delta.1, idx.z + delta.2);
+                let n = idx + IVec3::from(delta);
                 if current.contains(&n) && !queue.contains(&n) {
                     queue.push_back(n);
                 }

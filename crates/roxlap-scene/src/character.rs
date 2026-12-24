@@ -24,7 +24,7 @@
 //! rule — so trajectories are unit-testable: same scene + same input
 //! sequence = identical path.
 
-use glam::{DVec2, DVec3};
+use glam::DVec3;
 
 use crate::Scene;
 use crate::collide::{Solidity, box_overlaps_solid};
@@ -573,13 +573,12 @@ impl CharacterBody {
     /// length, approach `wish · speed` at `accel` (also the friction
     /// rate — zero wish brakes).
     fn steer_horizontal(&mut self, wish: DVec3, speed: f64, accel: f64, dt: f64) {
-        let wish = wish.truncate();
-        let wish = if wish.length_squared() > 1.0 {
-            wish.normalize()
-        } else {
-            wish
-        };
-        let horizontal = move_toward(self.vel.truncate(), wish * speed, accel * dt);
+        let wish = wish.truncate().clamp_length_max(1.0);
+        let horizontal = move_toward(
+            self.vel.truncate().extend(0.0),
+            (wish * speed).extend(0.0),
+            accel * dt,
+        );
         self.vel.x = horizontal.x;
         self.vel.y = horizontal.y;
     }
@@ -590,20 +589,8 @@ impl CharacterBody {
         // WT.1 — the fly modes ignore water entirely.
         self.swimming = false;
         self.breach_latched = false;
-        let wish = if input.wish.length_squared() > 1.0 {
-            input.wish.normalize()
-        } else {
-            input.wish
-        };
-        let target = wish * self.def.fly_speed;
-        let max_delta = self.def.fly_accel * dt;
-        let delta = target - self.vel;
-        let len = delta.length();
-        self.vel = if len <= max_delta || len < 1e-12 {
-            target
-        } else {
-            self.vel + delta * (max_delta / len)
-        };
+        let wish = input.wish.clamp_length_max(1.0);
+        self.vel = move_toward(self.vel, wish * self.def.fly_speed, self.def.fly_accel * dt);
 
         if collide {
             if !self.slide_move(scene, dt, false) {
@@ -770,9 +757,10 @@ impl CharacterBody {
     }
 }
 
-/// Move `from` toward `to` by at most `max_delta` (a deterministic
-/// approach — no overshoot, exact arrival).
-fn move_toward(from: DVec2, to: DVec2, max_delta: f64) -> DVec2 {
+/// Move `from` toward `to` by at most `max_delta` (no overshoot, exact
+/// arrival). Not glam's `move_towards`, which also jumps to `to` from
+/// within `1e-4`, whatever `max_delta` is.
+fn move_toward(from: DVec3, to: DVec3, max_delta: f64) -> DVec3 {
     let delta = to - from;
     let len = delta.length();
     if len <= max_delta || len < 1e-12 {
@@ -1311,6 +1299,27 @@ mod tests {
             body.pos().x
         );
         assert!(body.pos().z < 95.0, "the -z wish component climbed");
+    }
+
+    #[test]
+    fn zero_accel_never_changes_velocity() {
+        // A target closer than 1e-4 must not be snapped to.
+        let scene = ground_scene();
+        let input = WalkInput {
+            wish: DVec3::new(1.0, 0.0, 0.0),
+            jump: false,
+            sink: false,
+        };
+        for mode in [MoveMode::Walk, MoveMode::Fly] {
+            let mut body = body_on_ground(&scene);
+            body.def.walk_speed = 5e-5;
+            body.def.fly_speed = 5e-5;
+            body.def.accel_ground = 0.0;
+            body.def.fly_accel = 0.0;
+            body.set_mode(mode);
+            body.walk(&scene, DT, input);
+            assert_eq!(body.vel().x, 0.0, "{mode:?}");
+        }
     }
 
     #[test]
