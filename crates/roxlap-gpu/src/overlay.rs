@@ -5,6 +5,7 @@
 //! over the pending frame, between `render_scene` and `present`.
 
 use bytemuck::{Pod, Zeroable};
+use glam::Vec3;
 
 use crate::GpuRenderer;
 
@@ -128,21 +129,15 @@ fn build_line_vertices(
     let half_w = half_h * aspect;
     let (wf, hf) = (w as f32, h as f32);
 
-    let cam_coords = |p: [f32; 3]| -> [f32; 3] {
-        let d = [p[0] - cam.pos[0], p[1] - cam.pos[1], p[2] - cam.pos[2]];
-        [
-            cam.right[0] * d[0] + cam.right[1] * d[1] + cam.right[2] * d[2],
-            cam.down[0] * d[0] + cam.down[1] * d[1] + cam.down[2] * d[2],
-            cam.forward[0] * d[0] + cam.forward[1] * d[1] + cam.forward[2] * d[2],
-        ]
-    };
+    let cam_coords =
+        |p: [f32; 3]| crate::camera_coords(cam.pos, cam.right, cam.down, cam.forward, p);
     // Camera-space point → (NDC xy, euclidean depth). NDC y is up (+1 top),
     // matching WebGPU clip space; depth is the marcher's world-t metric.
     let project = |q: [f32; 3]| -> ([f32; 2], f32) {
         let inv = 1.0 / q[2];
         let nx = q[0] * inv / half_w;
         let ny = -q[1] * inv / half_h;
-        let depth = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]).sqrt();
+        let depth = Vec3::from_array(q).length();
         ([nx, ny], depth)
     };
 
@@ -333,14 +328,8 @@ fn build_image_vertices(
     let half_w = half_h * aspect;
     let dt = if quad.depth_test { 1.0 } else { 0.0 };
 
-    let cam_coords = |p: [f32; 3]| -> [f32; 3] {
-        let d = [p[0] - cam.pos[0], p[1] - cam.pos[1], p[2] - cam.pos[2]];
-        [
-            cam.right[0] * d[0] + cam.right[1] * d[1] + cam.right[2] * d[2],
-            cam.down[0] * d[0] + cam.down[1] * d[1] + cam.down[2] * d[2],
-            cam.forward[0] * d[0] + cam.forward[1] * d[1] + cam.forward[2] * d[2],
-        ]
-    };
+    let cam_coords =
+        |p: [f32; 3]| crate::camera_coords(cam.pos, cam.right, cam.down, cam.forward, p);
     let project = |v: ImgClipV| -> ImageVertex {
         let (cx, cy, cz) = (v.cam[0], v.cam[1], v.cam[2]);
         let nx = cx / (cz * half_w);
@@ -348,7 +337,7 @@ fn build_image_vertices(
             // Mirror NDC x to match the flipped scene blit.
             ndc: [if flip_x { -nx } else { nx }, -cy / (cz * half_h)],
             w: cz,
-            depth: (cx * cx + cy * cy + cz * cz).sqrt(),
+            depth: Vec3::new(cx, cy, cz).length(),
             depth_test: dt,
             cutoff: quad.alpha_cutoff,
             uv: v.uv,

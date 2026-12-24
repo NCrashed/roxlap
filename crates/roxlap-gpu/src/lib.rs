@@ -80,6 +80,19 @@ use lights::{GpuPointLight, inject_grid_sun_dirs, pack_scene_lights, upload_grid
 use overlay::{ImageResident, ImageResources, LINE_NEAR_Z, LineResources};
 use shader_src::{scene_shader_source, sprite_shader_source};
 
+/// `p` in camera space: its `(right, down, forward)` coordinates
+/// relative to `pos`.
+pub(crate) fn camera_coords(
+    pos: [f32; 3],
+    right: [f32; 3],
+    down: [f32; 3],
+    forward: [f32; 3],
+    p: [f32; 3],
+) -> [f32; 3] {
+    let d = glam::Vec3::from_array(p) - glam::Vec3::from_array(pos);
+    [right, down, forward].map(|axis| glam::Vec3::from_array(axis).dot(d))
+}
+
 /// Caller-controllable knobs for [`GpuRenderer::new`]. Defaults
 /// target "highest-performance GPU, prefer Mailbox/Immediate over
 /// vsync" — i.e. the same configuration the GPU.0 probe used to
@@ -2482,17 +2495,10 @@ impl GpuRenderer {
         if w == 0 || h == 0 || self.last_fov_y_rad <= 0.0 {
             return None;
         }
-        let d = [
-            world[0] - cam_pos[0],
-            world[1] - cam_pos[1],
-            world[2] - cam_pos[2],
-        ];
-        let cz = forward[0] * d[0] + forward[1] * d[1] + forward[2] * d[2];
+        let [cx, cy, cz] = camera_coords(cam_pos, right, down, forward, world);
         if cz < LINE_NEAR_Z {
             return None;
         }
-        let cx = right[0] * d[0] + right[1] * d[1] + right[2] * d[2];
-        let cy = down[0] * d[0] + down[1] * d[1] + down[2] * d[2];
         let half_h = (self.last_fov_y_rad * 0.5).tan();
         let half_w = half_h * (w as f32 / h as f32);
         let ndc_x = (cx / cz) / half_w;

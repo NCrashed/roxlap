@@ -23,6 +23,7 @@
 )]
 
 use bytemuck::{Pod, Zeroable};
+use glam::{Mat3, Vec3};
 use roxlap_formats::color::Rgb;
 use roxlap_formats::kv6::Kv6;
 use roxlap_formats::material::material_for_color;
@@ -288,7 +289,7 @@ impl SpriteInstanceTransform {
                 ..Self::zeroed()
             };
         };
-        let len = |c: [f32; 3]| (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+        let len = |c: [f32; 3]| Vec3::from_array(c).length();
         Self {
             inv_rot: [
                 [inv[0][0], inv[0][1], inv[0][2], 0.0],
@@ -588,8 +589,8 @@ impl SpriteModel {
         for &cx in &[0.0, self.dims[0] as f32] {
             for &cy in &[0.0, self.dims[1] as f32] {
                 for &cz in &[0.0, self.dims[2] as f32] {
-                    let d = [cx - self.pivot[0], cy - self.pivot[1], cz - self.pivot[2]];
-                    r2 = r2.max(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                    let d = Vec3::new(cx, cy, cz) - Vec3::from_array(self.pivot);
+                    r2 = r2.max(d.length_squared());
                 }
             }
         }
@@ -809,10 +810,6 @@ fn identity_colmul() -> Box<[u64; 256]> {
     Box::new([w; 256])
 }
 
-fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
 /// CA.4 — one clipped grid's cutaway volume for the sprite cull: the
 /// **footprint rule**. An instance whose origin, mapped into the grid's
 /// local voxel frame, lands inside the grid's XY chunk footprint with
@@ -841,20 +838,17 @@ pub struct SpriteCutawayClip {
 impl SpriteCutawayClip {
     /// Whether the footprint rule hides a world-space point.
     fn hides(&self, p: [f32; 3]) -> bool {
-        let rel = [
-            p[0] - self.origin[0],
-            p[1] - self.origin[1],
-            p[2] - self.origin[2],
-        ];
-        let x = dot3(self.inv_rows[0], rel) * self.inv_vws;
+        let rel = Vec3::from_array(p) - Vec3::from_array(self.origin);
+        let row = |i: usize| Vec3::from_array(self.inv_rows[i]).dot(rel) * self.inv_vws;
+        let x = row(0);
         if x < self.xy_lo[0] || x >= self.xy_hi[0] {
             return false;
         }
-        let y = dot3(self.inv_rows[1], rel) * self.inv_vws;
+        let y = row(1);
         if y < self.xy_lo[1] || y >= self.xy_hi[1] {
             return false;
         }
-        dot3(self.inv_rows[2], rel) * self.inv_vws < self.z_clip
+        row(2) < self.z_clip
     }
 
     /// Bitwise field dump feeding the [`CullKey`] clip fingerprint.
@@ -972,21 +966,17 @@ struct CullScratch {
 impl CullInstance {
     /// Camera-space centre, unless the sphere is wholly beyond a frustum plane.
     fn visible_center(&self, f: &ViewFrustum, nw: f32, nh: f32) -> Option<[f32; 3]> {
-        let rel = [
-            self.center[0] - f.pos[0],
-            self.center[1] - f.pos[1],
-            self.center[2] - f.pos[2],
-        ];
-        let z = dot3(rel, f.forward);
+        let rel = Vec3::from_array(self.center) - Vec3::from_array(f.pos);
+        let z = rel.dot(f.forward.into());
         let r = self.radius;
         if z + r < 0.0 || z - r > f.far {
             return None; // behind / beyond far
         }
-        let x = dot3(rel, f.right);
+        let x = rel.dot(f.right.into());
         if x.abs() - f.half_w * z > r * nw {
             return None; // right / left
         }
-        let y = dot3(rel, f.down);
+        let y = rel.dot(f.down.into());
         if y.abs() - f.half_h * z > r * nh {
             return None; // bottom / top
         }
@@ -1203,30 +1193,21 @@ struct SpriteInstanceGpu {
 /// the transpose; the general path covers rotation + non-unit scale.
 #[must_use]
 fn mat3_inverse(cols: [[f32; 3]; 3]) -> Option<[[f32; 3]; 3]> {
-    let [a, b, c] = cols; // columns
+    let [a, b, c] = cols.map(Vec3::from_array); // columns
+    let (bc, ca, ab) = (b.cross(c), c.cross(a), a.cross(b));
     // Determinant via scalar triple product a · (b × c).
-    let cross = |u: [f32; 3], v: [f32; 3]| {
-        [
-            u[1] * v[2] - u[2] * v[1],
-            u[2] * v[0] - u[0] * v[2],
-            u[0] * v[1] - u[1] * v[0],
-        ]
-    };
-    let bc = cross(b, c);
-    let ca = cross(c, a);
-    let ab = cross(a, b);
-    let det = a[0] * bc[0] + a[1] * bc[1] + a[2] * bc[2];
+    let det = a.dot(bc);
     if !det.is_finite() || det.abs() < 1e-12 {
         return None;
     }
     let inv_det = 1.0 / det;
     // Inverse rows are (b×c, c×a, a×b)/det; return as columns of the
     // inverse, i.e. transpose of those rows.
-    Some([
-        [bc[0] * inv_det, ca[0] * inv_det, ab[0] * inv_det],
-        [bc[1] * inv_det, ca[1] * inv_det, ab[1] * inv_det],
-        [bc[2] * inv_det, ca[2] * inv_det, ab[2] * inv_det],
-    ])
+    Some(
+        Mat3::from_cols(bc * inv_det, ca * inv_det, ab * inv_det)
+            .transpose()
+            .to_cols_array_2d(),
+    )
 }
 
 /// GPU-resident registry + instances: every model's occupancy /
@@ -3545,7 +3526,10 @@ mod tests {
         // actually dispatch this instance, even at grazing angles.
         for x in [-17.4, 17.4] {
             let p = [x, 17.6, 16.6];
-            let pixel = |axis, mid| mid + 384. * dot3(p, axis) / dot3(p, f.forward);
+            let pixel = |axis: [f32; 3], mid| {
+                let p = Vec3::from_array(p);
+                mid + 384. * p.dot(axis.into()) / p.dot(f.forward.into())
+            };
             let tx = pixel(f.right, 384.) as usize / 16;
             let ty = pixel(f.down, 216.) as usize / 16;
             let tile = ty * 48 + tx;
