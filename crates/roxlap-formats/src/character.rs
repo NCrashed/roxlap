@@ -758,14 +758,27 @@ fn read_point3(cur: &mut Cursor<'_>) -> Result<Point3, OutOfBounds> {
 /// (x, y, z, w), scale (3) — ten little-endian `f32`s, 40 bytes.
 fn read_bonexform(cur: &mut Cursor<'_>) -> Result<BoneXform, OutOfBounds> {
     let t = [cur.read_f32()?, cur.read_f32()?, cur.read_f32()?];
-    let r = Quat {
-        x: cur.read_f32()?,
-        y: cur.read_f32()?,
-        z: cur.read_f32()?,
-        w: cur.read_f32()?,
-    };
+    let r = unit_or_identity(Quat::from_xyzw(
+        cur.read_f32()?,
+        cur.read_f32()?,
+        cur.read_f32()?,
+        cur.read_f32()?,
+    ));
     let s = [cur.read_f32()?, cur.read_f32()?, cur.read_f32()?];
     Ok(BoneXform { t, r, s })
+}
+
+/// glam's `Quat` expects unit length, which a file need not give. A unit
+/// one is kept bit for bit; zero or non-finite becomes the identity.
+fn unit_or_identity(q: Quat) -> Quat {
+    let len2 = q.length_squared();
+    if (len2 - 1.0).abs() <= 1e-6 {
+        q
+    } else if len2.is_finite() && len2 > 1e-24 {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    }
 }
 
 fn write_bonexform(out: &mut Vec<u8>, x: &BoneXform) {
@@ -1369,5 +1382,17 @@ mod tests {
             parse(&serialize(&c)),
             Err(ParseError::BadSkeleton { .. })
         ));
+    }
+
+    #[test]
+    fn file_rotations_are_made_unit() {
+        let unit = Quat::from_xyzw(0.0, 0.6, 0.0, 0.8);
+        assert_eq!(unit_or_identity(unit), unit);
+        let scaled = Quat::from_xyzw(0.0, 0.0, 0.0, 2.0);
+        assert_eq!(unit_or_identity(scaled), Quat::IDENTITY);
+        for bad in [0.0, f32::NAN, f32::INFINITY] {
+            let q = Quat::from_xyzw(bad, 0.0, 0.0, 0.0);
+            assert_eq!(unit_or_identity(q), Quat::IDENTITY);
+        }
     }
 }

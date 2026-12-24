@@ -15,8 +15,10 @@ categories = ["parser-implementations", "game-development", "graphics"]
 [dependencies]
 # VCL — `.rvc` per-chunk deflate (occupancy bitmasks + colour runs
 # compress well). Pure-Rust deflate, already in the tree transitively
-# (flate2 / png). The crate's only runtime dependency.
+# (flate2 / png).
 miniz_oxide = { workspace = true }
+# `Quat` for skeletal bone rotations.
+glam = { version = "0.34", default-features = false, features = ["std"] }
 # BB — optional GIF decoder for the billboard-sprite importer
 # (`gif_import`). Pure-Rust (weezl LZW); behind the `gif` feature so the
 # core format crate stays dependency-light when unused.

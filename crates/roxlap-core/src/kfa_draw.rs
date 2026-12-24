@@ -201,9 +201,9 @@ fn limb_xform(
     // and spins `(qh, qf)` in their plane — the legacy single-axis hinge
     // case (see `BoneXform::from_hinge_angle`); a free quaternion gives
     // full 3-DOF.
-    let qs = xform.r.rotate(qs0);
-    let qh = xform.r.rotate(qh0);
-    let qf = xform.r.rotate(qf0);
+    let qs = xform.r.mul_vec3(qs0.into()).to_array();
+    let qh = xform.r.mul_vec3(qh0.into()).to_array();
+    let qf = xform.r.mul_vec3(qf0.into()).to_array();
 
     // Step 3: parent-side anchor frame.
     let pp = pt(hinge.p[1]);
@@ -305,9 +305,9 @@ pub fn compose_attachment(
         ]
     };
     // Attachment local basis = rotation · scale, in the bone frame.
-    let lx = off.r.rotate([off.s[0], 0.0, 0.0]);
-    let ly = off.r.rotate([0.0, off.s[1], 0.0]);
-    let lz = off.r.rotate([0.0, 0.0, off.s[2]]);
+    let lx = off.r.mul_vec3([off.s[0], 0.0, 0.0].into()).to_array();
+    let ly = off.r.mul_vec3([0.0, off.s[1], 0.0].into()).to_array();
+    let lz = off.r.mul_vec3([0.0, 0.0, off.s[2]].into()).to_array();
     let s = mbone(lx);
     let h = mbone(ly);
     let f = mbone(lz);

@@ -211,6 +211,7 @@ dependencies = [
 name = "roxlap-formats"
 version = "0.33.0"
 dependencies = [
+ "glam",
  "miniz_oxide",
 ]
 
