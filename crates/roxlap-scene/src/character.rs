@@ -403,10 +403,10 @@ impl CharacterBody {
     /// A `dt` that is not finite and positive does nothing, and a
     /// non-finite `wish` counts as no input.
     pub fn walk(&mut self, scene: &Scene, dt: f64, mut input: WalkInput) {
-        self.hit_head = false;
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
+        self.hit_head = false;
         if !input.wish.is_finite() {
             input.wish = DVec3::ZERO;
         }
@@ -974,6 +974,28 @@ mod tests {
         }
         assert!(bumped, "must bump the ceiling");
         assert!(body.on_ground(), "falls back to the floor");
+
+        // A rejected `dt` leaves the last frame's head bump in place.
+        body.walk(
+            &scene,
+            DT,
+            WalkInput {
+                wish: DVec3::ZERO,
+                jump: true,
+                sink: false,
+            },
+        );
+        for _ in 0..120 {
+            if body.hit_head() {
+                break;
+            }
+            body.walk(&scene, DT, WalkInput::default());
+        }
+        assert!(body.hit_head(), "second bump");
+        for dt in [f64::NAN, f64::INFINITY, 0.0, -DT] {
+            body.walk(&scene, dt, WalkInput::default());
+            assert!(body.hit_head(), "dt = {dt} must do nothing");
+        }
     }
 
     #[test]

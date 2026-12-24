@@ -266,12 +266,14 @@ pub fn path_thickness_weighted(
 /// - `base_loudness` — the source's intrinsic loudness: the heard-blob
 ///   radius a FULLY-audible source (`transmission == 1`) reveals, in the
 ///   [`FogOfWar`]'s `heard_radius` units.
-/// - Returns the loudness ACTUALLY stamped: `0.0` when the source is
+/// - Returns the transmitted loudness (`base_loudness × transmission`),
+///   before [`FogOfWar::hear`] caps the blob radius, so a very loud
+///   source can reveal less than this. `0.0` when the source is
 ///   inaudible (buried), OUTSIDE the grid footprint (a passing ship's
 ///   noise doesn't reveal this grid — review #2), or too faint to cover
 ///   a cell (a barely-audible source reveals nothing rather than a
-///   crisp live actor — review #5). The return is now truthful, so a
-///   host can gate UI/logic on "a reveal happened" (review #8).
+///   crisp live actor — review #5). A non-zero return means a reveal
+///   happened, so a host can gate UI/logic on it (review #8).
 ///
 /// A muffled source (thick wall between) reveals a smaller pocket; a
 /// buried one reveals nothing. Distance attenuation is the host's job
