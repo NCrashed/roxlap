@@ -3035,3 +3035,77 @@ fn compact_payloads_match_full_render_after_relocation_and_reuse() {
     assert_ne!(second, third);
     assert_eq!(third, render(&compact, 0.));
 }
+
+#[test]
+fn streamed_detail_reuses_one_slot_without_losing_the_distant_grid() {
+    use roxlap_gpu::{
+        decompress::{decompress_backdrop, decompress_detail},
+        scene::GridAllocation,
+    };
+    let Some((gpu, _lock)) = try_init() else {
+        return;
+    };
+    let side = 32;
+    let mut a = block_chunk_bgra(side, 1, 21, [0, 0, 250, 128]);
+    let mut b = block_chunk_bgra(side, 2, 24, [240, 0, 0, 128]);
+    for block in [&mut a, &mut b] {
+        for x in (0..side as usize).step_by(2) {
+            let off = block.column_offset[x] as usize;
+            for z in 0..21 {
+                block.data[off + 4 + 4 * z + 1] = 230;
+            }
+        }
+    }
+    let grid = |v: &Vxl, decode: fn(&Vxl) -> roxlap_gpu::ChunkUpload| GridUpload {
+        vsid: side,
+        origin_chunk: [0; 3],
+        chunks_dims: [1; 3],
+        pool_dims: [1; 3],
+        chunks: vec![([0; 3], decode(v))],
+    };
+    let info = |decode| SceneUpload {
+        grids: vec![grid(&a, decode), grid(&b, decode)],
+    };
+    let full = GpuSceneResident::upload(&gpu.device, &info(decompress_chunk));
+    let mut scene = GpuSceneResident::upload_with_allocation(
+        &gpu.device,
+        &info(decompress_backdrop),
+        |_| GridAllocation::Streamed {
+            slots: 1,
+            color_words: 32 * 32 * 24,
+        },
+        |_| {},
+    );
+    let renderer = HeadlessSceneRenderer::new(&gpu.device, &gpu.queue, 32, 32);
+    let cam = Camera {
+        position: [16., -28., 12.],
+        right: [1., 0., 0.],
+        down: [0., 0., 1.],
+        forward: [0., 1., 0.],
+        fov_y_rad: 46f32.to_radians(),
+    };
+    let mut far = cam;
+    far.position[0] = 3000.;
+    let view = |s: &GpuSceneResident, first: bool, dist: f32| {
+        let cams = if first { [cam, far] } else { [far, cam] };
+        renderer.render(&gpu.device, &gpu.queue, s, &cams, cam.fov_y_rad, 64, dist)
+    };
+    assert_eq!(scene.detail_capacity(), 1);
+    assert_eq!(
+        scene.refresh_chunk(&gpu.queue, 0, [0; 3], &decompress_chunk(&a)),
+        roxlap_gpu::RefreshOutcome::ChunkOutOfBbox
+    );
+    let coarse = view(&scene, true, 0.);
+    let fine = view(&full, true, 0.);
+    assert_ne!(coarse, fine);
+    assert_eq!(view(&scene, true, 14.), view(&full, true, 14.));
+    assert!(scene.install_detail(&gpu.queue, 0, 0, [0; 3], &decompress_detail(&a)));
+    assert_eq!(view(&scene, true, 0.), fine);
+    assert!(!scene.install_detail(&gpu.queue, 0, 1, [1, 0, 0], &decompress_detail(&b)));
+    assert_eq!(view(&scene, true, 0.), fine);
+    assert!(scene.install_detail(&gpu.queue, 0, 1, [0; 3], &decompress_detail(&b)));
+    assert_eq!(view(&scene, false, 0.), view(&full, false, 0.));
+    assert_eq!(view(&scene, true, 0.), coarse);
+    scene.release_detail(&gpu.queue, 0);
+    assert_ne!(view(&scene, false, 0.), view(&full, false, 0.));
+}

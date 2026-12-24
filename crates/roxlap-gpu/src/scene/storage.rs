@@ -8,6 +8,15 @@ pub enum GridAllocation {
     /// Back every logical slot, including unseen chunks. Suitable for
     /// rolling generator pools, fog-of-war twins and residency hints.
     Full,
+    /// Permanent mip 1+ data from `decompress_backdrop`. All participating
+    /// grids have the same chunk side and share one cache (the maximum
+    /// requested slot count and colour stride, capped by device limits).
+    Streamed {
+        /// Maximum live mip-zero chunks across the whole scene.
+        slots: usize,
+        /// Capacity of each page in packed colour words.
+        color_words: usize,
+    },
     /// Back the uploaded chunks plus up to this many spare payloads.
     /// Eviction recycles a payload. If a new chunk cannot fit,
     /// [`refresh_chunk`](super::GpuSceneResident::refresh_chunk) reports
@@ -50,31 +59,32 @@ impl Storage {
             offsets: vec![0],
             free: None,
         };
-        match allocation {
+        let (spare, minimum) = match allocation {
             GridAllocation::Full => {
                 for (id, slot) in slots.iter_mut().enumerate() {
                     slot[3] = id as i32;
                     storage.push(stride);
                 }
+                return (storage, slots);
             }
-            GridAllocation::Compact { spare } => {
-                for (id, (at, chunk)) in grid.chunks.iter().enumerate() {
-                    let slot = &mut slots[modular_slot_idx(*at, grid.pool_dims)];
-                    assert_eq!(slot[3], -1, "compact grid has a modular collision");
-                    slot[3] = id as i32;
-                    // Keep a quarter of headroom for carving. Even a bare
-                    // surface can gain a small patch of colour in place.
-                    let used = words(chunk);
-                    storage.push((used + used / super::COLORS_HEADROOM_DIV).max(4096));
-                }
-                let start = grid.chunks.len();
-                let end = start.saturating_add(spare).min(logical);
-                for _ in start..end {
-                    storage.push(stride);
-                }
-                storage.free = Some((start..end).rev().collect());
-            }
+            GridAllocation::Streamed { .. } => (0, 1024),
+            GridAllocation::Compact { spare } => (spare, 4096),
+        };
+        for (id, (at, chunk)) in grid.chunks.iter().enumerate() {
+            let slot = &mut slots[modular_slot_idx(*at, grid.pool_dims)];
+            assert_eq!(slot[3], -1, "compact grid has a modular collision");
+            slot[3] = id as i32;
+            // Keep a quarter of headroom for carving. Even a bare
+            // surface can gain a small patch of colour in place.
+            let used = words(chunk);
+            storage.push((used + used / super::COLORS_HEADROOM_DIV).max(minimum));
         }
+        let start = grid.chunks.len();
+        let end = start.saturating_add(spare).min(logical);
+        for _ in start..end {
+            storage.push(stride);
+        }
+        storage.free = Some((start..end).rev().collect());
         (storage, slots)
     }
 

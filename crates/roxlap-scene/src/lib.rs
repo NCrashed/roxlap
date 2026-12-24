@@ -666,6 +666,11 @@ pub struct Grid {
     /// grid's own chunks, the pre-FW behaviour. Not serialised
     /// (transient render state).
     pub gpu_residency_hint: Option<([i32; 3], [u32; 3])>,
+    /// Opt static terrain into the GPU renderer's shared mip-zero cache.
+    /// All opted-in grids share the largest requested number of slots.
+    /// Zero keeps the whole grid resident. Set before the initial upload.
+    /// This runtime policy is independent of CPU physics and snapshot data.
+    pub gpu_detail_slots: u16,
 }
 
 /// PF.12 — how much of a chunk changed since a consumer last synced it.
@@ -679,6 +684,28 @@ pub enum DirtyExtent {
 }
 
 impl Grid {
+    /// Find populated chunks near the eye, reporting squared distance
+    /// to their bounds in local voxel units. Large maps only visit the
+    /// neighbourhood, even when the camera is inside a moving grid.
+    pub fn nearby_chunks(&self, eye: DVec3, radius: f64, mut visit: impl FnMut(IVec3, f64)) {
+        let local = streaming::world_to_grid_local_pos(eye, &self.transform);
+        let distance = |idx| streaming::chunk_aabb_dist_sq(local, idx);
+        if self.chunks.len() < 1024 {
+            for &idx in self.chunks.keys() {
+                let d = distance(idx);
+                if d <= radius * radius {
+                    visit(idx, d);
+                }
+            }
+        } else {
+            for_each_chunk_in_radius(local, radius, |idx| {
+                if self.chunks.contains_key(&idx) {
+                    visit(idx, distance(idx));
+                }
+            });
+        }
+    }
+
     /// New empty grid at the given transform — no chunks populated,
     /// `render_sky = true`, LOD thresholds default to
     /// [`LodThresholds::always_near`], no billboard cache.
@@ -707,6 +734,7 @@ impl Grid {
             render_excluded: false,
             presentation_only: false,
             gpu_residency_hint: None,
+            gpu_detail_slots: 0,
         }
     }
 

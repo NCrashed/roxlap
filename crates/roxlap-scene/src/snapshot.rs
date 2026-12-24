@@ -43,6 +43,20 @@ use crate::{CHUNK_SIZE_XY, Grid, GridId, GridTransform, LodThresholds, Scene, St
 /// demand). Snapshots are pre-mip; the receiver calls
 /// [`Vxl::generate_mips`] if it wants them.
 fn compact_serialize_chunk(vxl: &Vxl) -> Vec<u8> {
+    vxl::serialize(&compact_chunk(vxl))
+}
+
+impl Grid {
+    /// Release edit arenas after building static geometry. Like a snapshot
+    /// round trip, this drops derived mips. Call before the first render.
+    pub fn compact_chunks(&mut self) {
+        for vxl in self.chunks.values_mut().filter(|v| !v.vbit.is_empty()) {
+            *vxl = compact_chunk(vxl);
+        }
+    }
+}
+
+fn compact_chunk(vxl: &Vxl) -> Vxl {
     let n_cols = (vxl.vsid as usize) * (vxl.vsid as usize);
     let mut data: Vec<u8> = Vec::new();
     let mut column_offset: Vec<u32> = Vec::with_capacity(n_cols + 1);
@@ -52,7 +66,7 @@ fn compact_serialize_chunk(vxl: &Vxl) -> Vec<u8> {
     }
     column_offset.push(u32::try_from(data.len()).expect("offset fits in u32"));
 
-    let compact = Vxl {
+    Vxl {
         vsid: vxl.vsid,
         ipo: vxl.ipo,
         ist: vxl.ist,
@@ -63,15 +77,8 @@ fn compact_serialize_chunk(vxl: &Vxl) -> Vec<u8> {
         mip_base_offsets: Box::new([0, n_cols + 1]),
         vbit: Box::new([]),
         vbiti: 0,
-    };
-    vxl::serialize(&compact)
+    }
 }
-
-/// Bytes of edit-pool headroom re-applied per chunk during
-/// [`Scene::from_snapshot`]. Matches the value chunk creation uses
-/// in [`crate::chunks`] so a snapshot round-trip leaves chunks
-/// equally edit-ready as freshly-created ones.
-const RESTORE_EDIT_HEADROOM_PER_COLUMN: usize = 256;
 
 /// Top-level scene snapshot — full state needed to reconstruct a
 /// [`Scene`] via [`Scene::from_snapshot`].
@@ -499,46 +506,14 @@ impl Scene {
     /// [`FromSnapshotError::ChunkSize`] if a chunk parses but its side
     /// length is not [`CHUNK_SIZE_XY`].
     pub fn from_snapshot(snap: &SceneSnapshot) -> Result<Self, FromSnapshotError> {
+        Self::restore(snap, true)
+    }
+
+    fn restore(snap: &SceneSnapshot, reserve: bool) -> Result<Self, FromSnapshotError> {
         let mut scene = Self::new();
         scene.next_grid_id = snap.next_grid_id;
         for (id, gsnap) in &snap.grids {
-            // SC.snap — `transform`'s wire form omits `voxel_world_size`
-            // (`#[serde(skip)]`); the persisted value rides in the sibling
-            // `gsnap.voxel_world_size`. Fold it back into the transform.
-            // Guard untrusted bytes to a sane range: not just ≤0 / non-finite
-            // (which break the marcher — GPU `chunk_dim = 0` → NaN) but also
-            // subnormal-near-zero (1e-300 > 0 yet `vsid · 1e-300 ≈ 0`) and
-            // absurdly-huge finite values. `[1e-6, 1e6]` spans any sane
-            // planet↔grain ratio with margin; out-of-range → fall back to 1.0.
-            let mut transform = gsnap.transform;
-            let vws = gsnap.voxel_world_size;
-            transform.voxel_world_size = if vws.is_finite() && (1e-6..=1e6).contains(&vws) {
-                vws
-            } else {
-                log::warn!(
-                    "load_snapshot: grid {id:?} has out-of-range \
-                         voxel_world_size {vws} — restoring at 1.0"
-                );
-                1.0
-            };
-            // World↔grid conversions invert the rotation as a unit
-            // quaternion. A valid one is left untouched, bit for bit.
-            // `is_normalized` allows 2e-4, enough to move a far voxel.
-            let q = transform.rotation;
-            if !(1.0 - 1e-12..=1.0 + 1e-12).contains(&q.length_squared()) {
-                let len = q.length();
-                transform.rotation = if len.is_finite() && len > 1e-6 {
-                    q.normalize()
-                } else {
-                    glam::DQuat::IDENTITY
-                };
-                log::warn!(
-                    "load_snapshot: grid {id:?} rotation {q:?} is not a unit \
-                     quaternion — restoring as {:?}",
-                    transform.rotation
-                );
-            }
-            let mut grid = Grid::new(transform);
+            let mut grid = Grid::new(gsnap.validated_transform(*id));
             for (addr, bytes) in &gsnap.chunks {
                 let mut vxl =
                     vxl::parse(bytes).map_err(|source| FromSnapshotError::ChunkParse {
@@ -555,8 +530,9 @@ impl Scene {
                         vsid: vxl.vsid,
                     });
                 }
-                let n_cols = (vxl.vsid as usize) * (vxl.vsid as usize);
-                vxl.reserve_edit_capacity(n_cols * RESTORE_EDIT_HEADROOM_PER_COLUMN);
+                if reserve {
+                    crate::chunks::prepare_edit(&mut vxl);
+                }
                 grid.chunks.insert(*addr, vxl);
                 grid.note_chunk_set_changed();
             }
@@ -586,6 +562,48 @@ impl Scene {
             scene.grids.insert(*id, grid);
         }
         Ok(scene)
+    }
+}
+
+impl GridSnapshot {
+    fn validated_transform(&self, id: GridId) -> GridTransform {
+        // SC.snap — `transform`'s wire form omits `voxel_world_size`
+        // (`#[serde(skip)]`); the persisted value rides in the sibling
+        // `self.voxel_world_size`. Fold it back into the transform.
+        // Guard untrusted bytes to a sane range: not just ≤0 / non-finite
+        // (which break the marcher — GPU `chunk_dim = 0` → NaN) but also
+        // subnormal-near-zero (1e-300 > 0 yet `vsid · 1e-300 ≈ 0`) and
+        // absurdly-huge finite values. `[1e-6, 1e6]` spans any sane
+        // planet↔grain ratio with margin; out-of-range → fall back to 1.0.
+        let mut transform = self.transform;
+        let vws = self.voxel_world_size;
+        transform.voxel_world_size = if vws.is_finite() && (1e-6..=1e6).contains(&vws) {
+            vws
+        } else {
+            log::warn!(
+                "load_snapshot: grid {id:?} has out-of-range \
+                         voxel_world_size {vws} — restoring at 1.0"
+            );
+            1.0
+        };
+        // World↔grid conversions invert the rotation as a unit
+        // quaternion. A valid one is left untouched, bit for bit.
+        // `is_normalized` allows 2e-4, enough to move a far voxel.
+        let q = transform.rotation;
+        if !(1.0 - 1e-12..=1.0 + 1e-12).contains(&q.length_squared()) {
+            let len = q.length();
+            transform.rotation = if len.is_finite() && len > 1e-6 {
+                q.normalize()
+            } else {
+                glam::DQuat::IDENTITY
+            };
+            log::warn!(
+                "load_snapshot: grid {id:?} rotation {q:?} is not a unit \
+                     quaternion — restoring as {:?}",
+                transform.rotation
+            );
+        }
+        transform
     }
 }
 
@@ -701,6 +719,20 @@ impl Scene {
     /// [`SnapshotLoadError`] — bad magic, unknown version, corrupted
     /// payload, or a failing chunk restore.
     pub fn load_snapshot(bytes: &[u8]) -> Result<Self, SnapshotLoadError> {
+        Self::decode_snapshot(bytes, true)
+    }
+
+    /// Restore static scenery without a 4 MiB edit arena per chunk.
+    /// Grid edits, `chunk_mut` and `ensure_chunk` reserve it on first write.
+    /// Hosts using raw VXL edits should obtain the chunk through those methods.
+    ///
+    /// # Errors
+    /// The same format and validation errors as [`Self::load_snapshot`].
+    pub fn load_snapshot_compact(bytes: &[u8]) -> Result<Self, SnapshotLoadError> {
+        Self::decode_snapshot(bytes, false)
+    }
+
+    fn decode_snapshot(bytes: &[u8], reserve: bool) -> Result<Self, SnapshotLoadError> {
         let (Some(magic), Some(version)) = (bytes.get(..4), bytes.get(4..8)) else {
             return Err(SnapshotLoadError::BadMagic);
         };
@@ -716,20 +748,14 @@ impl Scene {
         // (identical shape, sentinel-capable chunk bytes; see
         // [`SNAPSHOT_VERSION`]). All funnel through `from_snapshot`.
         let snap: SceneSnapshot = match version {
-            1 => bincode::deserialize::<SceneSnapshotV1>(payload)
-                .map_err(|e| SnapshotLoadError::Decode(e.to_string()))?
-                .into(),
-            2 => bincode::deserialize::<SceneSnapshotV2>(payload)
-                .map_err(|e| SnapshotLoadError::Decode(e.to_string()))?
-                .into(),
-            3 => bincode::deserialize::<SceneSnapshotV3>(payload)
-                .map_err(|e| SnapshotLoadError::Decode(e.to_string()))?
-                .into(),
-            4 | 5 => bincode::deserialize(payload)
-                .map_err(|e| SnapshotLoadError::Decode(e.to_string()))?,
+            1 => bincode::deserialize::<SceneSnapshotV1>(payload).map(Into::into),
+            2 => bincode::deserialize::<SceneSnapshotV2>(payload).map(Into::into),
+            3 => bincode::deserialize::<SceneSnapshotV3>(payload).map(Into::into),
+            4 | 5 => bincode::deserialize(payload),
             v => return Err(SnapshotLoadError::UnsupportedVersion(v)),
-        };
-        Self::from_snapshot(&snap).map_err(SnapshotLoadError::Restore)
+        }
+        .map_err(|e| SnapshotLoadError::Decode(e.to_string()))?;
+        Self::restore(&snap, reserve).map_err(SnapshotLoadError::Restore)
     }
 }
 
@@ -986,6 +1012,33 @@ mod tests {
             .chunk(IVec3::ZERO)
             .expect("chunk created");
         assert!(voxel_is_solid(chunk, 50, 51, 52));
+    }
+
+    #[test]
+    fn compact_restore_defers_allocation_until_carve_or_insert() {
+        let mut scene = Scene::new();
+        let id = scene.add_grid(GridTransform::identity());
+        let positions = [IVec3::splat(5), IVec3::new(141, 5, 5)];
+        for at in positions {
+            scene
+                .grid_mut(id)
+                .unwrap()
+                .set_voxel(at, Some(VoxColor(0x8012_3456)));
+        }
+        let bytes = scene.save_snapshot();
+        let mut restored = Scene::load_snapshot_compact(&bytes).unwrap();
+        let g = restored.grid_mut(id).unwrap();
+        assert!(g.chunks.values().all(|v| v.vbit.is_empty()));
+        assert!(g.voxel_solid(positions[0]));
+        g.set_rect(positions[0], positions[0], None);
+        assert!(!g.voxel_solid(positions[0]));
+        assert!(g.chunks[&IVec3::X].vbit.is_empty());
+        g.set_voxel(positions[1] + IVec3::Z, Some(VoxColor(0x8076_5432)));
+        assert!(g.voxel_solid(positions[1] + IVec3::Z));
+        assert!(g.chunks.values().all(|v| !v.vbit.is_empty()));
+        let size = g.chunks[&IVec3::X].data.len();
+        assert_eq!(g.ensure_chunk(IVec3::X).data.len(), size);
+        assert_eq!(g.chunk_mut(IVec3::X).unwrap().data.len(), size);
     }
 
     // ---- S7.2: chunk_versions round-trip ----

@@ -64,26 +64,21 @@ pub const BEDROCK_RGB: u32 = 0x0040_4040;
 /// also serve the read-back validator.
 #[derive(Debug, Clone)]
 pub struct ChunkUpload {
+    /// Exact mip-zero bounds, even if the fine level is streamed.
+    pub source_z: Option<(u32, u32)>,
     /// XY extent of the chunk in voxels — typically `roxlap-scene`'s
     /// `CHUNK_SIZE_XY = 128`. Same as `Vxl::vsid`.
     pub vsid: u32,
-    /// 1 bit per voxel, packed little-endian within each u32.
-    /// `bit(x, y, z) = (occupancy[i >> 5] >> (i & 31)) & 1`
-    /// where `i = x + y*vsid + z*vsid*vsid`.
+    /// Textured occupancy of the first supplied level, packed by column.
     pub occupancy: Vec<u32>,
-    /// `vsid*vsid + 1` entries. Column `(x, y)`'s colours live at
-    /// `colors[offsets[x + y*vsid] .. offsets[x + y*vsid + 1]]`,
-    /// in ascending-z order across all solid voxels of that column.
+    /// Colour prefix table of the first supplied level.
     pub color_offsets: Vec<u32>,
-    /// Packed BGRA u32 per solid voxel (textured + bedrock).
+    /// Packed BGRA words of the first supplied level.
     pub colors: Vec<u32>,
-    /// GPU.11 — the full mip ladder, finest (mip-0) first. `mips[0]`
-    /// is identical to the [`Self::occupancy`] / [`Self::color_offsets`]
-    /// / [`Self::colors`] fields above (which the older single-chunk
-    /// and single-grid GPU paths still read directly). The scene
-    /// path concatenates every mip per slot; the shader marches the
-    /// mip its LOD picker selects. Always at least one entry; count
-    /// is [`gpu_mip_count`]`(vsid)`.
+    /// Mips in finest-first order. The first entry mirrors the three
+    /// fields above. Full uploads start at mip zero and work with the
+    /// legacy single-chunk paths. Streamed backdrops start at mip one
+    /// and are only for scenes using a shared detail cache.
     pub mips: Vec<MipUpload>,
 }
 
@@ -193,7 +188,7 @@ impl ChunkUpload {
     /// computes.
     #[must_use]
     pub fn voxel_at(&self, x: u32, y: u32, z: u32) -> Option<u32> {
-        if x >= self.vsid || y >= self.vsid || z >= CHUNK_Z {
+        if self.mips[0].vsid != self.vsid || x >= self.vsid || y >= self.vsid || z >= CHUNK_Z {
             return None;
         }
         let col_idx = (x + y * self.vsid) as usize;
@@ -235,6 +230,23 @@ impl ChunkUpload {
 /// single-grid paths.
 #[must_use]
 pub fn decompress_chunk(vxl: &Vxl) -> ChunkUpload {
+    decode_levels(vxl, 0)
+}
+
+/// Decode only mip zero. No mip generation, no copy of the edit arena.
+#[must_use]
+pub fn decompress_detail(vxl: &Vxl) -> MipUpload {
+    decompress_mip(vxl, 0, 0)
+}
+
+/// Build the permanent part of a streamed chunk. Its first stored level
+/// is mip one. Use exclusively with `GridAllocation::Streamed`.
+#[must_use]
+pub fn decompress_backdrop(vxl: &Vxl) -> ChunkUpload {
+    decode_levels(vxl, 1)
+}
+
+fn decode_levels(vxl: &Vxl, first: u32) -> ChunkUpload {
     let vsid = vxl.vsid;
     let target = gpu_mip_count(vsid);
 
@@ -253,7 +265,7 @@ pub fn decompress_chunk(vxl: &Vxl) -> ChunkUpload {
 
     let mut mips: Vec<MipUpload> = Vec::with_capacity(target as usize);
     let mut color_base = 0u32;
-    for m in 0..target {
+    for m in first..target {
         let mip = decompress_mip(src, m, color_base);
         color_base = *mip.color_offsets.last().expect("offsets non-empty");
         mips.push(mip);
@@ -261,12 +273,52 @@ pub fn decompress_chunk(vxl: &Vxl) -> ChunkUpload {
 
     let m0 = &mips[0];
     ChunkUpload {
+        source_z: if first == 0 {
+            solid_z_extent(m0)
+        } else {
+            backdrop_bounds(vxl)
+        },
         vsid,
         occupancy: m0.occupancy.clone(),
         color_offsets: m0.color_offsets.clone(),
         colors: m0.colors.clone(),
         mips,
     }
+}
+
+// A rounded mip-one bound can leak an extra row of pixels at the skyline.
+// Once the bottom is known, skip all columns that cannot lower the top.
+fn backdrop_bounds(vxl: &Vxl) -> Option<(u32, u32)> {
+    let mut lo = u32::MAX;
+    let mut hi = 0;
+    let mut colors = Vec::new();
+    for column in 0..(vxl.vsid * vxl.vsid) as usize {
+        let slab = vxl.column_data(column);
+        if roxlap_formats::vxl::slab_is_empty_column(slab)
+            || (hi == CHUNK_Z - 1 && u32::from(slab[1]) >= lo)
+        {
+            continue;
+        }
+        let mut solid = [0; 8];
+        colors.clear();
+        decompress_column(
+            slab,
+            0,
+            0,
+            1,
+            CHUNK_Z,
+            8,
+            &mut [0; 8],
+            &mut solid,
+            &mut colors,
+        );
+        for (i, bits) in solid.into_iter().enumerate().filter(|(_, bits)| *bits != 0) {
+            let z = i as u32 * 32;
+            lo = lo.min(z + bits.trailing_zeros());
+            hi = hi.max(z + 31 - bits.leading_zeros());
+        }
+    }
+    (lo <= hi).then_some((lo, hi))
 }
 
 /// Decompress a single mip level `mip` of `src` into a [`MipUpload`].

@@ -15,6 +15,7 @@
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 
 use std::collections::HashMap;
+pub(crate) mod detail;
 pub(crate) mod upload;
 use upload::{PreparedScene, SceneLoader, rendered_ids};
 
@@ -87,6 +88,7 @@ pub(crate) struct GpuBackend {
     /// two parallel vectors whose update rules lived only in comments).
     /// Parallel to [`grid_ids`](Self::grid_ids).
     sync: Vec<GridSync>,
+    detail: detail::Cache,
     /// Instanced sprite registry + the uploaded instance list; `None`
     /// until [`set_sprites`](Self::set_sprites).
     sprite_registry: Option<SpriteModelRegistry>,
@@ -245,6 +247,7 @@ impl GpuBackend {
             resident_scene_grids: Vec::new(),
             resident_scene: None,
             sync: Vec::new(),
+            detail: detail::Cache::default(),
             sprite_registry: None,
             sprite_instances: Vec::new(),
             sprite_basis: Vec::new(),
@@ -1219,12 +1222,10 @@ impl GpuBackend {
             // Repack with the new chunk bounds and colour capacities.
             self.resident = None;
         }
-        if self.resident.is_none() {
-            self.upload_scene(scene);
-        }
+        self.stream_detail(scene, camera.pos.into());
 
         // FW.3 — upload the fog-of-war mask for the twin grid (or clear
-        // it). AFTER `upload_scene` so `self.grid_ids` is current — the
+        // it). AFTER `stream_detail` so `self.grid_ids` is current — the
         // header bakes the twin's per-grid SLOT index, which shifts on a
         // scene switch / grid add-remove.
         self.sync_fog_mask(scene, frame);
@@ -1510,7 +1511,11 @@ impl GpuBackend {
     }
 
     pub(crate) fn scene_loader(&self) -> SceneLoader {
-        SceneLoader(self.gpu.device().clone())
+        SceneLoader {
+            device: self.gpu.device().clone(),
+            queue: self.gpu.queue().clone(),
+            scan: self.mip_scan_dist,
+        }
     }
 
     pub(crate) fn install_prepared(&mut self, scene: &Scene, prepared: PreparedScene) -> bool {
@@ -1521,9 +1526,24 @@ impl GpuBackend {
         true
     }
 
-    fn upload_scene(&mut self, scene: &Scene) {
-        let prepared = self.scene_loader().prepare(scene, |_| {});
-        self.install(prepared);
+    fn stream_detail(&mut self, scene: &Scene, eye: DVec3) {
+        if let Some(resident) = self.resident.as_mut() {
+            self.detail.advance(
+                scene,
+                eye,
+                self.mip_scan_dist,
+                self.gpu.queue(),
+                resident,
+                &self.sync,
+            );
+        } else {
+            let prepared = self.scene_loader().prepare_at(scene, eye, |_| {});
+            self.install(prepared);
+        }
+    }
+
+    pub(crate) fn detail_stats(&self) -> detail::DetailStats {
+        self.detail.stats
     }
 
     fn install(&mut self, prepared: PreparedScene) {
@@ -1532,6 +1552,7 @@ impl GpuBackend {
         self.resident = prepared.resident;
         self.grid_ids = prepared.grid_ids;
         self.sync = prepared.sync;
+        self.detail = prepared.detail;
         self.last_fog = None;
     }
 
@@ -1559,17 +1580,16 @@ impl GpuBackend {
             let (batch, complete) = sync.pending(grid, remaining);
             for (at, version) in batch {
                 let rect = sync.dirty_rect(at, grid.take_chunk_dirty(at));
-                let vxl = &grid.chunks[&at];
-                let partial = rect.is_some_and(|[x0, y0, x1, y1]| {
-                    resident.refresh_chunk_partial(queue, index, at.to_array(), vxl, x0, y0, x1, y1)
-                });
-                if !partial {
-                    let chunk = roxlap_gpu::decompress_chunk(vxl);
-                    let outcome = resident.refresh_chunk(queue, index, at.to_array(), &chunk);
-                    if outcome != roxlap_gpu::RefreshOutcome::Ok {
-                        log::info!("chunk {at} no longer fits ({outcome:?}), rebuilding scene");
-                        return false;
-                    }
+                if !upload::refresh(
+                    resident,
+                    queue,
+                    index,
+                    at.to_array(),
+                    &grid.chunks[&at],
+                    rect,
+                ) {
+                    log::info!("chunk {at} no longer fits, rebuilding scene");
+                    return false;
                 }
                 sync.chunk_versions.insert(at, version);
                 uploaded += 1;

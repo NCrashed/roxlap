@@ -73,14 +73,14 @@ struct GridStaticMeta {
     vsid: u32,
     total_slots: u32,
     pool_dims: vec3<u32>,
-    _pad0: u32,
+    detail_colors: u32,
     // GPU.11 — per-slot strides spanning the whole mip ladder, plus
     // per-mip within-slot relative offsets. mip_*_rel[0] == 0 so
     // mip-0 reads index exactly as the pre-mip layout did.
     occ_words_per_slot: u32,
     offsets_words_per_slot: u32,
     mip_count: u32,
-    _pad1: u32,
+    detail_stride: u32,
     mip_occ_rel: array<u32, MAX_GPU_MIPS>,
     mip_coff_rel: array<u32, MAX_GPU_MIPS>,
     // GPU.13.0 — occupied chunk-AABB (inclusive) in chunk-index space.
@@ -417,12 +417,27 @@ fn occ_words_per_col_for_mip(mip: u32) -> u32 {
 // indexing of an array member once the struct is copied into a value
 // `let`. `mip_occ_rel[mip]` is the within-slot start of that mip's
 // sub-block (0 for mip-0).
+// slot.w holds a permanent backdrop id and a one-based shared detail page.
+// A missing page raises the finest permitted level for both ray types.
+fn available_mip(g: u32, payload: u32, wanted: u32) -> u32 {
+    let cold = grid_static_meta[g].detail_stride != 0u && (payload >> 20u) == 0u;
+    return max(wanted, u32(cold));
+}
+
+fn mask_base(g: u32, payload: u32, mip: u32) -> u32 {
+    if (mip == 0u && grid_static_meta[g].detail_stride != 0u) {
+        let side = grid_static_meta[g].vsid;
+        return grid_static_meta[g].mip_occ_rel[0] + ((payload >> 20u) - 1u) * side * side * 16u;
+    }
+    return grid_static_meta[g].occupancy_offset
+        + (payload & 0xfffffu) * grid_static_meta[g].occ_words_per_slot
+        + grid_static_meta[g].mip_occ_rel[mip];
+}
+
 fn col_word_base_mip(g: u32, meta_id: u32, mip: u32, p_voxel: vec3<i32>) -> u32 {
     let vsid_mip = grid_static_meta[g].vsid >> mip;
     let col_idx = u32(p_voxel.x) + u32(p_voxel.y) * vsid_mip;
-    let occ_base = grid_static_meta[g].occupancy_offset
-        + meta_id * grid_static_meta[g].occ_words_per_slot
-        + grid_static_meta[g].mip_occ_rel[mip];
+    let occ_base = mask_base(g, meta_id, mip);
     return occ_base + col_idx * occ_words_per_col_for_mip(mip);
 }
 
@@ -473,12 +488,18 @@ fn voxel_packed_in(g: u32, meta_id: u32, mip: u32, p_voxel: vec3<i32>) -> u32 {
     if (!is_textured && rank > 0u) {
         color_index = rank - 1u;
     }
+    if (mip == 0u && grid_static_meta[g].detail_stride != 0u) {
+        let page = (meta_id >> 20u) - 1u;
+        let offsets = grid_static_meta[g].mip_coff_rel[0] + page * (vsid_mip * vsid_mip + 1u);
+        let colors = grid_static_meta[g].detail_colors + page * grid_static_meta[g].detail_stride;
+        return all_colors[colors + all_color_offsets[offsets + col_idx] + color_index];
+    }
     let offsets_base = grid_static_meta[g].color_offsets_offset
-        + meta_id * grid_static_meta[g].offsets_words_per_slot
+        + (meta_id & 0xfffffu) * grid_static_meta[g].offsets_words_per_slot
         + grid_static_meta[g].mip_coff_rel[mip];
     let chunk_local_offset = all_color_offsets[offsets_base + col_idx];
     let chunk_colors_base =
-        all_chunk_colors_base[grid_static_meta[g].chunk_colors_base_offset + meta_id];
+        all_chunk_colors_base[grid_static_meta[g].chunk_colors_base_offset + (meta_id & 0xfffffu)];
     return all_colors[grid_static_meta[g].colors_offset + chunk_colors_base
         + chunk_local_offset + color_index];
 }
@@ -703,10 +724,10 @@ fn shadow_occluded(g: u32, origin: vec3<f32>, dir: vec3<f32>, max_t: f32, t_base
         let logical = slot_idx_of(pool_dims, p_chunk);
         let payload = chunk_payload(slot_base, chunk_occ_off, logical, p_chunk);
         if (payload >= 0) {
-            let slot_id = u32(payload);
+            let slot_id = u32(payload) & 0xfffffu;
             // PF.2 — mip for this chunk from the receiver's screen distance
             // plus the travel along the shadow ray (mirrors march_grid).
-            let mip = pick_mip(t_base + t_enter, mip_count);
+            let mip = available_mip(g, u32(payload), pick_mip(t_base + t_enter, mip_count));
             let vsize = f32(1u << mip) * vws; // SC.4 — world-unit voxel size
             let vsid_mip_u = vsid >> mip;
             let vsid_mip = i32(vsid_mip_u);
@@ -754,9 +775,7 @@ fn shadow_occluded(g: u32, origin: vec3<f32>, dir: vec3<f32>, max_t: f32, t_base
             // PF.1 — solid word base for this (slot, mip), hoisted out of
             // the inner loop, plus a last-word cache.
             let wpc = occ_words_per_col_for_mip(mip);
-            let solid_col_base = occ_off
-                + slot_id * occ_words_slot
-                + grid_static_meta[g].mip_occ_rel[mip]
+            let solid_col_base = mask_base(g, u32(payload), mip)
                 + vsid_mip_u * vsid_mip_u * wpc;
             var occ_idx_cached: u32 = 0xffffffffu;
             var occ_word_cached: u32 = 0u;
@@ -1288,7 +1307,7 @@ fn march_grid(
         prev_solid = false; // fresh chunk: start a new solid run
         let payload = chunk_payload(slot_base, chunk_occ_off, logical, p_chunk);
         if (payload >= 0) {
-            let slot_id = u32(payload);
+            let slot_id = u32(payload) & 0xfffffu;
             // GPU.11.1 — pick the mip for this chunk by entry distance.
             // Voxels are `vsize` world units; the chunk holds
             // `vsid>>mip` × `vsid>>mip` × `CHUNK_Z>>mip` of them.
@@ -1298,7 +1317,7 @@ fn march_grid(
             // longer — matched screen detail. Shadows keep the unscaled
             // distance (coarsening a fine occluder could drop its shadow).
             // vws == 1 ⇒ identity.
-            let mip = pick_mip(t_enter / vws, mip_count);
+            let mip = available_mip(g, u32(payload), pick_mip(t_enter / vws, mip_count));
             let vsize = f32(1u << mip) * vws; // SC.4 — world-unit voxel size
             let vsid_mip_u = vsid >> mip;
             let vsid_mip = i32(vsid_mip_u);
@@ -1352,9 +1371,7 @@ fn march_grid(
             // plus a last-word cache: consecutive z-steps land in the same
             // 32-voxel occupancy word up to 32 times.
             let wpc = occ_words_per_col_for_mip(mip);
-            let solid_col_base = occ_off
-                + slot_id * occ_words_slot
-                + grid_static_meta[g].mip_occ_rel[mip]
+            let solid_col_base = mask_base(g, u32(payload), mip)
                 + vsid_mip_u * vsid_mip_u * wpc;
             var occ_idx_cached: u32 = 0xffffffffu;
             var occ_word_cached: u32 = 0u;
@@ -1542,7 +1559,7 @@ fn march_grid(
                     // PF.3 — ONE voxel fetch per hit (rank scan + 3 dependent
                     // loads), shared by the shade paths and the material
                     // lookup (previously fetched twice on translucent scenes).
-                    let packed = voxel_packed_in(g, slot_id, mip, p_voxel);
+                    let packed = voxel_packed_in(g, u32(payload), mip, p_voxel);
                     // EV.2 — material lookup FIRST (mirrors the CPU hit
                     // order in dda.rs): an emissive material bypasses both
                     // shade paths below. With the gate off the lookup is

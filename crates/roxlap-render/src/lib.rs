@@ -77,6 +77,7 @@ use roxlap_formats::voxel_clip::{duration_prefix_sums, frame_at_prefix};
 use roxlap_scene::Scene;
 
 pub use debris::{DebrisImpact, DebrisSystem};
+pub use gpu::detail::DetailStats;
 pub use gpu::upload::{PreparedScene, SceneLoader};
 pub use light::{DirectionalLight, LightRig, PointLight, SpotLight};
 pub use particles::{
@@ -2172,6 +2173,15 @@ pub struct SceneRenderer {
 }
 
 impl SceneRenderer {
+    /// Current residency and upload counters. Zero on the CPU backend.
+    #[must_use]
+    pub fn detail_stats(&self) -> DetailStats {
+        match &self.inner {
+            BackendImpl::Gpu(g) => g.detail_stats(),
+            BackendImpl::Cpu(_) => DetailStats::default(),
+        }
+    }
+
     /// Obtain a window-independent handle for preparing a GPU scene.
     /// CPU rendering reads the scene directly and returns `None`.
     #[must_use]

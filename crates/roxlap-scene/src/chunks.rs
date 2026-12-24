@@ -23,6 +23,15 @@ use crate::{CHUNK_SIZE_XY, CHUNK_SIZE_Z, Grid};
 /// [`voxalloc`]: roxlap_formats::vxl::Vxl::voxalloc
 const CHUNK_EDIT_HEADROOM_PER_COLUMN: usize = 256;
 
+pub(crate) fn prepare_edit(vxl: &mut Vxl) -> &mut Vxl {
+    if vxl.vbit.is_empty() {
+        vxl.reserve_edit_capacity(
+            CHUNK_SIZE_XY as usize * CHUNK_SIZE_XY as usize * CHUNK_EDIT_HEADROOM_PER_COLUMN,
+        );
+    }
+    vxl
+}
+
 /// Construct a fresh all-air [`Vxl`] sized for one chunk
 /// (`vsid = CHUNK_SIZE_XY`).
 ///
@@ -560,7 +569,7 @@ impl Grid {
     /// implicit-air chunks; use [`Grid::ensure_chunk`] when you
     /// need a `&mut Vxl` for an edit that may write voxels.
     pub fn chunk_mut(&mut self, chunk_idx: IVec3) -> Option<&mut Vxl> {
-        self.chunks.get_mut(&chunk_idx)
+        self.chunks.get_mut(&chunk_idx).map(prepare_edit)
     }
 
     /// Borrow `chunk_idx`'s [`Vxl`], creating an empty all-air
@@ -572,7 +581,7 @@ impl Grid {
         if !self.chunks.contains_key(&chunk_idx) {
             self.note_chunk_set_changed();
         }
-        self.chunks.entry(chunk_idx).or_insert_with(empty_chunk_vxl)
+        prepare_edit(self.chunks.entry(chunk_idx).or_insert_with(empty_chunk_vxl))
     }
 
     /// Number of materialised chunks. Implicit-air chunks don't

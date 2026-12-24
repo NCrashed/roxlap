@@ -42,7 +42,7 @@ struct GridStaticMeta {
     occ_words_per_slot: u32,
     offsets_words_per_slot: u32,
     mip_count: u32,
-    _gm1: u32,
+    detail_stride: u32,
     mip_occ_rel: array<u32, MAX_GPU_MIPS>,
     mip_coff_rel: array<u32, MAX_GPU_MIPS>,
     @size(16) aabb_min: vec3<i32>,
@@ -217,8 +217,18 @@ fn shadow_occluded(g: u32, origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> boo
         let logical = slot_idx_of(pool_dims, p_chunk);
         let payload = chunk_payload(slot_base, chunk_occ_off, logical, p_chunk);
         if (payload >= 0) {
-            let slot_id = u32(payload);
-            let solid_col0 = occ_off + slot_id * occ_words_slot + solid_rel0;
+            let slot_id = u32(payload) & 0xfffffu;
+            let page = u32(payload) >> 20u;
+            let streamed = grid_static_meta[g].detail_stride != 0u;
+            // Keep voxel-sized steps and the exact clip plane. When cold, test
+            // the enclosing mip-one cell, conservatively retaining shadows.
+            let shift = u32(streamed && page == 0u);
+            let side = vsid >> shift;
+            let words = OCC_WORDS_PER_COLUMN_S >> shift;
+            var solid_col0 = occ_off + slot_id * occ_words_slot + side * side * words;
+            if (streamed && page != 0u) {
+                solid_col0 = grid_static_meta[g].mip_occ_rel[0] + (2u * page - 1u) * solid_rel0;
+            }
             var occ_idx_cached: u32 = 0xffffffffu;
             var occ_word_cached: u32 = 0u;
             let entry_world = origin + t_enter * dir;
@@ -290,9 +300,10 @@ fn shadow_occluded(g: u32, origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> boo
                         continue;
                     }
                 }
-                let z_u = u32(p_voxel.z);
+                let cell = vec3<u32>(p_voxel) >> vec3<u32>(shift);
+                let z_u = cell.z;
                 let widx = solid_col0
-                    + (u32(p_voxel.x) + u32(p_voxel.y) * vsid) * OCC_WORDS_PER_COLUMN_S
+                    + (cell.x + cell.y * side) * words
                     + (z_u >> 5u);
                 if (widx != occ_idx_cached) {
                     occ_idx_cached = widx;

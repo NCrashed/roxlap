@@ -69,7 +69,7 @@ pub use sprite_model::{
     sprite_model_from_voxel_frame, sprite_model_from_voxel_frame_with_materials,
 };
 /// Device type used for resident uploads, independent of the window surface.
-pub use wgpu::Device as GpuDevice;
+pub use wgpu::{Device as GpuDevice, Queue as GpuQueue};
 
 pub use lights::{GpuLight, MAX_POINT_LIGHTS, MAX_SHADOW_CASTERS, SceneLights};
 pub use overlay::{GpuImageQuad, GpuLine, GpuLineCamera};

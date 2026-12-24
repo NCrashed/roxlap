@@ -94,7 +94,7 @@ impl Grid {
             // adjacent columns whose exposed faces the edit rewrites).
             let (lo, hi) = dirty_pad(in_chunk.as_ivec3(), in_chunk.as_ivec3());
             self.bump_chunk_version_bbox(chunk_idx, lo, hi);
-        } else if let Some(vxl) = self.chunks.get_mut(&chunk_idx) {
+        } else if let Some(vxl) = self.chunk_mut(chunk_idx) {
             #[allow(clippy::cast_possible_wrap)]
             set_cube(
                 vxl,
@@ -330,7 +330,7 @@ impl Grid {
                         let vxl = self.ensure_chunk(chunk_idx);
                         set_sphere_with_colfunc(vxl, local_centre.into(), radius, op, &mut shim);
                         wrote = true;
-                    } else if let Some(vxl) = self.chunks.get_mut(&chunk_idx) {
+                    } else if let Some(vxl) = self.chunk_mut(chunk_idx) {
                         set_sphere_with_colfunc(vxl, local_centre.into(), radius, op, &mut shim);
                         wrote = true;
                     }
@@ -377,7 +377,7 @@ impl Grid {
                         let vxl = self.ensure_chunk(chunk_idx);
                         set_rect_with_colfunc(vxl, local_lo.into(), local_hi.into(), op, &mut shim);
                         wrote = true;
-                    } else if let Some(vxl) = self.chunks.get_mut(&chunk_idx) {
+                    } else if let Some(vxl) = self.chunk_mut(chunk_idx) {
                         set_rect_with_colfunc(vxl, local_lo.into(), local_hi.into(), op, &mut shim);
                         wrote = true;
                     }
@@ -402,7 +402,7 @@ fn apply_set_rect(
         let vxl = grid.ensure_chunk(chunk_idx);
         set_rect(vxl, local_lo.into(), local_hi.into(), color);
         wrote = true;
-    } else if let Some(vxl) = grid.chunks.get_mut(&chunk_idx) {
+    } else if let Some(vxl) = grid.chunk_mut(chunk_idx) {
         set_rect(vxl, local_lo.into(), local_hi.into(), None);
         wrote = true;
     }
@@ -426,7 +426,7 @@ fn apply_set_sphere(
         let vxl = grid.ensure_chunk(chunk_idx);
         set_sphere(vxl, local_centre.into(), radius, color);
         wrote = true;
-    } else if let Some(vxl) = grid.chunks.get_mut(&chunk_idx) {
+    } else if let Some(vxl) = grid.chunk_mut(chunk_idx) {
         set_sphere(vxl, local_centre.into(), radius, None);
         wrote = true;
     }
