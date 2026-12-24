@@ -266,12 +266,14 @@ pub fn path_thickness_weighted(
 /// - `base_loudness` — the source's intrinsic loudness: the heard-blob
 ///   radius a FULLY-audible source (`transmission == 1`) reveals, in the
 ///   [`FogOfWar`]'s `heard_radius` units.
-/// - Returns the loudness ACTUALLY stamped: `0.0` when the source is
+/// - Returns the transmitted loudness (`base_loudness × transmission`),
+///   before [`FogOfWar::hear`] caps the blob radius, so a very loud
+///   source can reveal less than this. `0.0` when the source is
 ///   inaudible (buried), OUTSIDE the grid footprint (a passing ship's
 ///   noise doesn't reveal this grid — review #2), or too faint to cover
 ///   a cell (a barely-audible source reveals nothing rather than a
-///   crisp live actor — review #5). The return is now truthful, so a
-///   host can gate UI/logic on "a reveal happened" (review #8).
+///   crisp live actor — review #5). A non-zero return means a reveal
+///   happened, so a host can gate UI/logic on it (review #8).
 ///
 /// A muffled source (thick wall between) reveals a smaller pocket; a
 /// buried one reveals nothing. Distance attenuation is the host's job
@@ -366,8 +368,7 @@ fn grid_thickness(
     // last surface colour crossed in THIS grid (1.0 before the first).
     let mut last_weight = 1.0f64;
 
-    #[allow(clippy::cast_possible_truncation)]
-    let mut cell = IVec3::new(a.x.floor() as i32, a.y.floor() as i32, a.z.floor() as i32);
+    let mut cell = a.floor().as_ivec3();
 
     // Per-axis DDA state: t at the next cell boundary and t per cell.
     let mut t_max = [f64::INFINITY; 3];

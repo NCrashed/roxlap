@@ -37,11 +37,7 @@ impl<'a> FogSpriteCull<'a> {
         self.fow.hides_sprite(
             &self.transform,
             self.footprint,
-            glam::DVec3::new(
-                f64::from(center[0]),
-                f64::from(center[1]),
-                f64::from(center[2]),
-            ),
+            glam::DVec3::from_array(center.map(f64::from)),
         )
     }
 

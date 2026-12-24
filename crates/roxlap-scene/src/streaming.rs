@@ -213,12 +213,9 @@ impl Default for StreamRadius {
 pub(crate) fn chunk_aabb_dist_sq(p_local: DVec3, chunk_idx: IVec3) -> f64 {
     let sxy = f64::from(CHUNK_SIZE_XY);
     let sz = f64::from(CHUNK_SIZE_Z);
-    let lo = DVec3::new(
-        f64::from(chunk_idx.x) * sxy,
-        f64::from(chunk_idx.y) * sxy,
-        f64::from(chunk_idx.z) * sz,
-    );
-    let hi = DVec3::new(lo.x + sxy, lo.y + sxy, lo.z + sz);
+    let size = DVec3::new(sxy, sxy, sz);
+    let lo = chunk_idx.as_dvec3() * size;
+    let hi = lo + size;
     let dx = (lo.x - p_local.x).max(0.0).max(p_local.x - hi.x);
     let dy = (lo.y - p_local.y).max(0.0).max(p_local.y - hi.y);
     let dz = (lo.z - p_local.z).max(0.0).max(p_local.z - hi.z);

@@ -116,7 +116,7 @@ impl roxlap_core::WorldOccluder for SceneOccluder<'_> {
         // SC.2 — `origin` arrives f64 (full world precision); only `dir`
         // (unit-ish) is widened from f32.
         let ow = DVec3::new(origin[0], origin[1], origin[2]);
-        let dw = DVec3::new(f64::from(dir[0]), f64::from(dir[1]), f64::from(dir[2]));
+        let dw = DVec3::from_array(dir.map(f64::from));
         for g in &self.grids {
             if occluded_in_grid(g, ow, dw, max_t) {
                 return true;
@@ -244,7 +244,7 @@ fn occluded_in_grid(g: &GridOcc<'_>, ow: DVec3, dw: DVec3, max_t: f32) -> bool {
             Some((lo, [lo[0] + cs_xy, lo[1] + cs_xy, lo[2] + cs_z]))
         } else {
             let ch = [chunk_idx.x, chunk_idx.y, chunk_idx.z];
-            let in_c = [in_chunk.x as i32, in_chunk.y as i32, in_chunk.z as i32];
+            let in_c = in_chunk.as_ivec3().to_array();
             if cache.super_occupied_at(ch, 0, in_c) == Some(false) {
                 let lo = [
                     (cell[0] >> 6) << 6,

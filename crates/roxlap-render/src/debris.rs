@@ -73,7 +73,7 @@ impl DebrisImpact {
             .map(|&(v, c)| {
                 let off = (v.as_dvec3() + DVec3::splat(0.5) - centre) * self.voxel_world_size;
                 let p = self.pos + off;
-                ([p.x as f32, p.y as f32, p.z as f32], c.rgb_part())
+                (p.as_vec3().to_array(), c.rgb_part())
             })
             .collect()
     }
@@ -187,9 +187,9 @@ impl DebrisSystem {
     /// `bake_bbox`; **mips are the caller's obligation**, same as any
     /// edit), split it per the fracture tables (DT.5 —
     /// [`Self::set_fracture_patterns`]; no tables ⇒ one piece), and
-    /// register each fragment as a falling body at the exact world
-    /// pose of the voxels it replaced, with an outward drift for
-    /// fragments of a split. Sprite models/instances appear on the
+    /// register each fragment as a falling body where the voxels it
+    /// replaced were (axis-aligned: a rotated grid's orientation is not
+    /// carried over), with an outward drift for fragments of a split. Sprite models/instances appear on the
     /// next [`Self::sync`]. Returns `false` (and does nothing) for a
     /// missing grid or an empty island.
     ///
@@ -517,7 +517,7 @@ fn aabb_hits_ground(scene: &Scene, b: &DebrisBody, z: f64, solidity: Solidity) -
 fn debris_xf(pos: DVec3, yaw: f32, k: f32) -> DynSpriteTransform {
     let (c, s) = (yaw.cos() * k, yaw.sin() * k);
     DynSpriteTransform {
-        pos: [pos.x as f32, pos.y as f32, pos.z as f32],
+        pos: pos.as_vec3().to_array(),
         right: [c, s, 0.0],
         up: [-s, c, 0.0],
         forward: [0.0, 0.0, k],

@@ -4722,8 +4722,7 @@ impl SceneRenderer {
             camera.pos[2] + dir[2] * s,
         );
         let (grid, voxel) = scene.resolve_voxel(world, glam::DVec3::from_array(dir))?;
-        #[allow(clippy::cast_possible_truncation)]
-        let world_f32 = [world.x as f32, world.y as f32, world.z as f32];
+        let world_f32 = world.as_vec3().to_array();
         Some(PickHit {
             world: world_f32,
             grid,

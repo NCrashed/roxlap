@@ -1387,8 +1387,7 @@ impl CpuBackend {
             }
             sprites
                 .map(|s| {
-                    let p =
-                        glam::DVec3::new(f64::from(s.p[0]), f64::from(s.p[1]), f64::from(s.p[2]));
+                    let p = glam::DVec3::from_array(s.p.map(f64::from));
                     cutaway_volumes.iter().any(|v| v.hides_point(p))
                         || fow_cull.as_ref().is_some_and(|c| c.hides(s.p))
                 })
@@ -1404,11 +1403,7 @@ impl CpuBackend {
             self.kfa_limb_root
                 .iter()
                 .map(|root| {
-                    let p = glam::DVec3::new(
-                        f64::from(root[0]),
-                        f64::from(root[1]),
-                        f64::from(root[2]),
-                    );
+                    let p = glam::DVec3::from_array(root.map(f64::from));
                     cutaway_volumes.iter().any(|v| v.hides_point(p))
                         || fow_cull.as_ref().is_some_and(|c| c.hides(*root))
                 })

@@ -232,13 +232,8 @@ fn grid_local_lights<'a>(
     let vws = transform.voxel_world_size;
     #[allow(clippy::cast_possible_truncation)]
     let sun_dir = if world.sun {
-        let d = inv
-            * DVec3::new(
-                f64::from(world.sun_dir[0]),
-                f64::from(world.sun_dir[1]),
-                f64::from(world.sun_dir[2]),
-            );
-        [d.x as f32, d.y as f32, d.z as f32]
+        let d = inv * DVec3::from_array(world.sun_dir.map(f64::from));
+        d.as_vec3().to_array()
     } else {
         [0.0; 3]
     };
@@ -248,11 +243,7 @@ fn grid_local_lights<'a>(
     let cull_slack = f64::from(world.shadow_bias) + 1.0;
     for p in world.points {
         if let Some((centre, radius)) = grid_sphere {
-            let lp = DVec3::new(
-                f64::from(p.pos[0]),
-                f64::from(p.pos[1]),
-                f64::from(p.pos[2]),
-            );
+            let lp = DVec3::from_array(p.pos.map(f64::from));
             if (lp - centre).length() > f64::from(p.radius) + radius + cull_slack {
                 continue;
             }
@@ -262,29 +253,18 @@ fn grid_local_lights<'a>(
         // and its RADIUS too (a world distance → voxel distance), so the
         // reach sphere stays the same world size. The cone axis is a
         // direction — scale-invariant (uniform scale), rotate only.
-        let lp = (inv
-            * (DVec3::new(
-                f64::from(p.pos[0]),
-                f64::from(p.pos[1]),
-                f64::from(p.pos[2]),
-            ) - transform.origin))
-            / vws;
+        let lp = (inv * (DVec3::from_array(p.pos.map(f64::from)) - transform.origin)) / vws;
         // SL — the cone axis is a vector: inverse-rotate only (no origin).
-        let sd = inv
-            * DVec3::new(
-                f64::from(p.spot_dir[0]),
-                f64::from(p.spot_dir[1]),
-                f64::from(p.spot_dir[2]),
-            );
+        let sd = inv * DVec3::from_array(p.spot_dir.map(f64::from));
         #[allow(clippy::cast_possible_truncation)]
         scratch.push(CpuPointLight {
-            pos: [lp.x as f32, lp.y as f32, lp.z as f32],
+            pos: lp.as_vec3().to_array(),
             color: p.color,
             intensity: p.intensity,
             #[allow(clippy::cast_possible_truncation)]
             radius: (f64::from(p.radius) / vws) as f32,
             casts_shadow: p.casts_shadow,
-            spot_dir: [sd.x as f32, sd.y as f32, sd.z as f32],
+            spot_dir: sd.as_vec3().to_array(),
             cos_inner: p.cos_inner,
             cos_outer: p.cos_outer,
         });
@@ -1353,7 +1333,7 @@ fn render_scene_composed_scissored(
             let r = grid.transform.rotation;
             let col = |v: DVec3| {
                 let w = r * v;
-                [w.x as f32, w.y as f32, w.z as f32]
+                w.as_vec3().to_array()
             };
             let o = grid.transform.origin;
             #[allow(clippy::cast_possible_truncation)]
@@ -1407,11 +1387,7 @@ fn render_scene_composed_scissored(
                     cutout_grid_local(DVec3::from_array(c.focus_world), c.z_bias, &grid.transform);
                 #[allow(clippy::cast_possible_truncation)]
                 roxlap_core::dda::CpuCutout {
-                    focus_local: [
-                        local_focus.x as f32,
-                        local_focus.y as f32,
-                        local_focus.z as f32,
-                    ],
+                    focus_local: local_focus.as_vec3().to_array(),
                     tan_outer: c.tan_outer,
                     tan_inner: c.tan_inner,
                     margin: (f64::from(c.margin) / vws) as f32,

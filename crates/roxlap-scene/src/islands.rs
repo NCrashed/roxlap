@@ -209,11 +209,7 @@ impl Island {
                 let mut cell_site: HashMap<IVec3, usize> = HashMap::new();
                 let mut sites: Vec<IVec3> = Vec::new();
                 for &(v, _) in &self.voxels {
-                    let cc = IVec3::new(
-                        v.x.div_euclid(cell),
-                        v.y.div_euclid(cell),
-                        v.z.div_euclid(cell),
-                    );
+                    let cc = v.div_euclid(IVec3::splat(cell));
                     if let std::collections::hash_map::Entry::Vacant(e) = cell_site.entry(cc) {
                         let jitter = IVec3::new(
                             rng.below(cell as u32),

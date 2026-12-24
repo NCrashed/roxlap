@@ -287,11 +287,7 @@ fn voxel_dda(grid: &Grid, lo: DVec3, ld: DVec3, max_t: f64, z_clip: i32) -> Opti
     // Start at the AABB entry (t stays measured from the true origin;
     // t_enter == 0 ⇒ the original from-origin start, bit-identical).
     let start = lo + ld * t_enter;
-    let mut p = IVec3::new(
-        start.x.floor() as i32,
-        start.y.floor() as i32,
-        start.z.floor() as i32,
-    );
+    let mut p = start.floor().as_ivec3();
     let mut t_max = seed_t_max(p);
     let mut t_curr = t_enter;
     let mut sampler = grid.solid_sampler();
@@ -332,12 +328,9 @@ fn voxel_dda(grid: &Grid, lo: DVec3, ld: DVec3, max_t: f64, z_clip: i32) -> Opti
             t_curr = t;
         } else {
             // Absent chunk ⇒ guaranteed air: jump to its exit face.
-            let clo = DVec3::new(
-                f64::from(chunk_idx.x) * cs_xy,
-                f64::from(chunk_idx.y) * cs_xy,
-                f64::from(chunk_idx.z) * cs_z,
-            );
-            let chi = clo + DVec3::new(cs_xy, cs_xy, cs_z);
+            let size = DVec3::new(cs_xy, cs_xy, cs_z);
+            let clo = chunk_idx.as_dvec3() * size;
+            let chi = clo + size;
             let exit = match ray_box(lo, ld, clo, chi) {
                 // Nudge past the face so the floor lands in the next chunk.
                 Some((_, t1)) => t1.max(t_curr) + 1e-4,
@@ -347,7 +340,7 @@ fn voxel_dda(grid: &Grid, lo: DVec3, ld: DVec3, max_t: f64, z_clip: i32) -> Opti
                 return None;
             }
             let q = lo + ld * exit;
-            p = IVec3::new(q.x.floor() as i32, q.y.floor() as i32, q.z.floor() as i32);
+            p = q.floor().as_ivec3();
             t_max = seed_t_max(p);
             t_curr = exit;
         }
@@ -1057,16 +1050,9 @@ impl Grid {
         // bound (chunk `idx` covers voxels `[idx*size, (idx+1)*size)`).
         let sx = f64::from(CHUNK_SIZE_XY);
         let sz = f64::from(CHUNK_SIZE_Z);
-        let lo = DVec3::new(
-            f64::from(min.x) * sx,
-            f64::from(min.y) * sx,
-            f64::from(min.z) * sz,
-        );
-        let hi = DVec3::new(
-            f64::from(max.x + 1) * sx,
-            f64::from(max.y + 1) * sx,
-            f64::from(max.z + 1) * sz,
-        );
+        let size = DVec3::new(sx, sx, sz);
+        let lo = min.as_dvec3() * size;
+        let hi = (max + IVec3::ONE).as_dvec3() * size;
         let half_extent = (hi - lo) * 0.5;
         // SC.3 — voxel half-extent → world radius (byte-identical at vws==1).
         half_extent.length() * self.transform.voxel_world_size
