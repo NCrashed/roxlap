@@ -54,6 +54,7 @@ pub mod fow;
 pub mod islands;
 pub mod lod;
 pub mod occluder;
+mod preload;
 pub mod render;
 pub mod snapshot;
 pub mod streaming;
@@ -1132,6 +1133,8 @@ impl Default for SceneInstance {
 pub struct Scene {
     grids: HashMap<GridId, Grid>,
     instance: SceneInstance,
+    // Transient camera intent. Never copied into a saved scene.
+    detail_preload: Option<(DVec3, std::time::Instant)>,
     next_grid_id: u32,
     /// S7.3: per-scene streaming pool + result channel. Stored on
     /// the `Scene` so `pump_streaming` can dispatch background
@@ -1695,9 +1698,11 @@ where
     let cy_chunk = (cam_local.y / sxy).floor() as i32;
     #[allow(clippy::cast_possible_truncation)]
     let cz_chunk = (cam_local.z / sz).floor() as i32;
-    for chz in (cz_chunk - r_chunks_z)..=(cz_chunk + r_chunks_z) {
-        for chy in (cy_chunk - r_chunks_xy)..=(cy_chunk + r_chunks_xy) {
-            for chx in (cx_chunk - r_chunks_xy)..=(cx_chunk + r_chunks_xy) {
+    // A distant destination can saturate the coordinate cast above.
+    let span = |c: i32, r| c.saturating_sub(r)..=c.saturating_add(r);
+    for chz in span(cz_chunk, r_chunks_z) {
+        for chy in span(cy_chunk, r_chunks_xy) {
+            for chx in span(cx_chunk, r_chunks_xy) {
                 let idx = IVec3::new(chx, chy, chz);
                 if streaming::chunk_aabb_dist_sq(cam_local, idx) <= r_sq {
                     f(idx);

@@ -349,11 +349,39 @@ mod tests {
             queue: gpu.queue,
             scan: 140.,
         };
-        let mut prepared = loader.prepare_at(&scene, DVec3::X * -1000., |_| {});
+        let outside = DVec3::X * -1000.;
+        scene.preload_detail(DVec3::ZERO, Duration::from_secs(30));
+        let mut prepared = loader.prepare_at(&scene, outside, |_| {});
         let cache = &mut prepared.detail;
         let resident = prepared.resident.as_mut().unwrap();
         assert_eq!(scene.grid(id).unwrap().archive_resident(), 0);
         assert_eq!(cache.stats.resident, 0);
+        // A pre-existing request must load off-thread while the camera
+        // stays outside. Cancelling on arrival must reuse that upload.
+        let until = Instant::now() + Duration::from_secs(8);
+        loop {
+            assert!(Instant::now() < until);
+            cache.advance(
+                &scene,
+                outside,
+                140.,
+                &loader.queue,
+                resident,
+                &prepared.sync,
+            );
+            cache.trim(&mut scene);
+            assert_eq!(cache.stats.missing, 0);
+            let progress = cache.stats.preload.unwrap();
+            assert_eq!(progress.eye, DVec3::ZERO);
+            assert_eq!(progress.required, 1);
+            if progress.ready() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(cache.stats.disk_resident, 1);
+        assert_eq!(cache.stats.uploaded, 1);
+        scene.cancel_detail_preload();
         for at in [IVec3::ZERO, far, IVec3::ZERO] {
             let until = Instant::now() + Duration::from_secs(8);
             loop {

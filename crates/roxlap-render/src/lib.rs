@@ -79,7 +79,7 @@ use roxlap_formats::voxel_clip::{duration_prefix_sums, frame_at_prefix};
 use roxlap_scene::Scene;
 
 pub use debris::{DebrisImpact, DebrisSystem};
-pub use gpu::detail::DetailStats;
+pub use gpu::detail::{DetailStats, PreloadStats};
 pub use gpu::upload::{PreparedScene, SceneLoader};
 pub use light::{DirectionalLight, LightRig, PointLight, SpotLight};
 pub use particles::{

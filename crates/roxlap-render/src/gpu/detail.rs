@@ -9,7 +9,14 @@ use roxlap_gpu::{
 use roxlap_scene::{GridId, Scene};
 use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 
+mod preload;
+pub use preload::PreloadStats;
+
 const MAX_JOBS: usize = 2;
+
+fn near_radius(scan: f32) -> f64 {
+    (2. * f64::from(scan)).clamp(0., 1024.)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Key {
@@ -36,6 +43,8 @@ pub struct DetailStats {
     pub missing: usize,
     /// Exact read-only VXL chunks held on the CPU for streamed grids.
     pub disk_resident: usize,
+    /// Explicit destination on the last rendered frame, if requested.
+    pub preload: Option<PreloadStats>,
 }
 
 #[derive(Default)]
@@ -45,6 +54,7 @@ pub(super) struct Cache {
     jobs: Vec<(Key, Receiver<MipUpload>)>,
     wanted: Vec<(f64, Key)>,
     near_count: usize,
+    destination: preload::Destination,
     pub(super) stats: DetailStats,
 }
 
@@ -65,35 +75,68 @@ impl Cache {
         self.wanted.iter().any(|&(_, k)| k == key)
     }
 
-    // The projected-size picker first selects mip one at twice scan_dist.
-    // Lead it by 104 local voxels, and hold pages for another chunk width.
-    fn plan(&mut self, scene: &Scene, eye: DVec3, scan: f32) {
-        let near = (2. * f64::from(scan)).clamp(0., 1024.);
-        let load = near + 104.;
-        self.wanted.clear();
-        for &(grid, id) in &self.grids {
+    fn nearby(
+        grids: &[(usize, GridId)],
+        scene: &Scene,
+        eye: DVec3,
+        radius: f64,
+        mut include: impl FnMut(f64, Key) -> bool,
+        out: &mut Vec<(f64, Key)>,
+    ) {
+        out.clear();
+        for &(grid, id) in grids {
             let Some(g) = scene.grid(id) else {
                 continue;
             };
-            g.nearby_chunks(eye, load + 128., |at, d| {
+            g.nearby_chunks(eye, radius, |at, d| {
                 let key = Key {
                     grid,
                     id,
                     at,
                     version: g.chunk_version(at),
                 };
-                if d <= load * load || self.pages.contains(&Some(key)) {
-                    self.wanted.push((d, key));
+                if include(d, key) {
+                    out.push((d, key));
                 }
             });
         }
         // Deterministic tie-breaking keeps coplanar chunks from alternating.
-        self.wanted.sort_unstable_by(|(da, a), (db, b)| {
+        out.sort_unstable_by(|(da, a), (db, b)| {
             da.total_cmp(db)
                 .then_with(|| (a.grid, a.at.to_array()).cmp(&(b.grid, b.at.to_array())))
         });
+    }
+
+    // The projected-size picker first selects mip one at twice scan_dist.
+    // Lead it by 104 local voxels, and hold pages for another chunk width.
+    fn plan_camera(&mut self, scene: &Scene, eye: DVec3, near: f64) {
+        let load = near + 104.;
+        Self::nearby(
+            &self.grids,
+            scene,
+            eye,
+            load + 128.,
+            |d, key| {
+                d <= load * load
+                    || (self.pages.contains(&Some(key)) && !self.destination.remote.contains(&key))
+            },
+            &mut self.wanted,
+        );
         self.near_count = self.wanted.partition_point(|(d, _)| *d < near * near);
         self.wanted.truncate(self.pages.len());
+    }
+
+    fn plan(&mut self, scene: &Scene, eye: DVec3, scan: f32) {
+        let near = near_radius(scan);
+        self.plan_camera(scene, eye, near);
+        self.destination.plan(
+            scene,
+            &self.grids,
+            near,
+            &mut self.wanted,
+            self.near_count,
+            self.pages.len(),
+        );
     }
 
     fn account(&mut self) {
@@ -106,6 +149,7 @@ impl Cache {
             .filter(|(_, key)| self.pages.contains(&Some(*key)))
             .count();
         self.stats.missing = self.near_count - ready;
+        self.stats.preload = self.destination.stats(&self.pages);
     }
 
     fn dispatch(&mut self, scene: &Scene, sync: &[GridSync]) {
@@ -170,7 +214,9 @@ impl Cache {
         queue: &GpuQueue,
         gpu: &mut GpuSceneResident,
     ) {
-        self.plan(scene, eye, scan);
+        // A request made before the first frame must never turn into a
+        // synchronous read of the destination during a scene (re)build.
+        self.plan_camera(scene, eye, near_radius(scan));
         for (page, &(_, key)) in self.wanted.iter().enumerate() {
             let vxl = scene
                 .grid(key.id)
@@ -263,6 +309,116 @@ mod tests {
         }
         grid.compact_chunks();
         (scene, id)
+    }
+
+    #[test]
+    fn teleport_reserves_only_spare_pages_and_counts_overlap_once() {
+        let (mut scene, id) = setup();
+        let mut cache = Cache::new(2, vec![(0, id)]);
+        let from = DVec3::X * 1468.;
+        let to = DVec3::X * 700.;
+        scene.preload_detail(to, Duration::from_secs(30));
+        cache.plan(&scene, from, 140.);
+        cache.account();
+        assert_eq!(cache.wanted.len(), 2);
+        assert_eq!(cache.wanted[0].1.at, IVec3::X * 12);
+        assert_eq!(cache.wanted[1].1.at, IVec3::ZERO);
+        assert_eq!(cache.stats.missing, 1);
+        let status = cache.stats.preload.unwrap();
+        assert_eq!(
+            (status.required, status.resident, status.over_budget),
+            (3, 0, 2)
+        );
+        cache.pages[1] = Some(cache.wanted[1].1);
+        cache.plan(&scene, to, 140.);
+        cache.account();
+        assert_eq!(cache.stats.missing, 2);
+        let status = cache.stats.preload.unwrap();
+        assert_eq!((status.resident, status.over_budget), (1, 1));
+        assert_ne!(cache.wanted[0].1, cache.wanted[1].1);
+    }
+
+    #[test]
+    fn cancelled_destination_cannot_latch_in_camera_retention_band() {
+        let (mut scene, id) = setup();
+        let mut cache = Cache::new(4, vec![(0, id)]);
+        let eye = DVec3::X * 490.;
+        scene.preload_detail(DVec3::X * 700., Duration::from_secs(30));
+        cache.plan(&scene, eye, 140.);
+        let key = cache.wanted[0].1;
+        cache.pages[0] = Some(key);
+        cache.plan(&scene, eye, 140.);
+        assert!(cache.wants(key));
+        scene.cancel_detail_preload();
+        cache.plan(&scene, eye, 140.);
+        cache.account();
+        assert!(!cache.wants(key));
+        assert!(cache.stats.preload.is_none());
+    }
+
+    #[test]
+    fn a_replaced_or_edited_target_rejects_late_results() {
+        let (mut scene, id) = setup();
+        let mut cache = Cache::new(1, vec![(0, id)]);
+        let eye = DVec3::X * 508.;
+        let ttl = Duration::from_secs(30);
+        scene.preload_detail(DVec3::X * 1468., ttl);
+        cache.plan(&scene, eye, 140.);
+        // The destination outranks the optional lead at x=0.
+        let old = cache.wanted[0].1;
+        assert_eq!(old.at, IVec3::X * 12);
+        let (send, receive) = sync_channel(1);
+        cache.jobs.push((old, receive));
+        let data = scene.grid(id).unwrap().chunk(old.at).unwrap();
+        send.send(decompress_detail(data)).unwrap();
+        scene.preload_detail(DVec3::X * 700., ttl);
+        cache.plan(&scene, eye, 140.);
+        assert!(cache.ready().is_none());
+        assert!(cache.jobs.is_empty());
+        let target = cache.wanted[0].1;
+        assert_eq!(target.at, IVec3::ZERO);
+        cache.pages[0] = Some(target);
+        scene.grid_mut(id).unwrap().bump_chunk_version(target.at);
+        cache.plan(&scene, eye, 140.);
+        cache.account();
+        assert!(!cache.wants(target));
+        assert_eq!(cache.stats.preload.unwrap().resident, 0);
+    }
+
+    #[test]
+    fn destination_readiness_uses_the_same_strict_mip_boundary_as_the_camera() {
+        let (mut scene, id) = setup();
+        let mut cache = Cache::new(1, vec![(0, id)]);
+        let ttl = Duration::from_secs(30);
+        let eye = DVec3::splat(-3000.);
+        // A 140-world-unit gap is exactly 280 voxels on this half-scale grid.
+        scene.preload_detail(DVec3::X * 560., ttl);
+        cache.plan(&scene, eye, 140.);
+        cache.account();
+        assert!(cache.wanted.is_empty());
+        assert!(cache.stats.preload.unwrap().ready());
+        scene.preload_detail(DVec3::X * 561., ttl);
+        cache.plan(&scene, eye, 140.);
+        cache.account();
+        assert!(!cache.stats.preload.unwrap().ready());
+        cache.pages[0] = Some(cache.wanted[0].1);
+        cache.account();
+        assert!(cache.stats.preload.unwrap().ready());
+    }
+
+    #[test]
+    fn a_full_camera_never_gives_away_its_near_pages() {
+        let (mut scene, id) = setup();
+        scene.preload_detail(DVec3::X * 1468., Duration::from_secs(30));
+        for capacity in [0, 1, 3] {
+            let mut cache = Cache::new(capacity, vec![(0, id)]);
+            cache.plan(&scene, DVec3::X * 700., 140.);
+            cache.account();
+            assert_eq!(cache.stats.missing, 3);
+            assert_eq!(cache.stats.preload.unwrap().over_budget, 1);
+            assert_eq!(cache.wanted.len(), capacity);
+            assert!(cache.wanted.iter().all(|(_, key)| key.at.x < 3));
+        }
     }
 
     #[test]
