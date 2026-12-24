@@ -337,8 +337,13 @@ impl DemoScene for AudioScene {
         // Audible half (feature `audio`): mirror the numbers into kira.
         #[cfg(feature = "audio")]
         if let Some(p) = self.playback.as_mut() {
-            p.audio
-                .set_listener(listener, listener_orientation(&ctx.cam.camera()));
+            let cam = ctx.cam.camera();
+            let orientation = roxlap_audio::listener_orientation(
+                cam.right.into(),
+                cam.down.into(),
+                cam.forward.into(),
+            );
+            p.audio.set_listener(listener, orientation);
             for (i, &id) in p.hums.iter().enumerate() {
                 if run_sources {
                     p.audio.apply_source(id, &self.src[i]);
@@ -398,17 +403,6 @@ impl DemoScene for AudioScene {
         out.push("silent build — `--features audio` to hear it".to_string());
         out
     }
-}
-
-/// kira wants the listener as a quaternion; build it from the camera
-/// basis (right, up = −down, back = −forward) — the cave demo's
-/// convention.
-#[cfg(feature = "audio")]
-fn listener_orientation(cam: &roxlap_core::Camera) -> glam::DQuat {
-    let right = DVec3::from(cam.right);
-    let down = DVec3::from(cam.down);
-    let forward = DVec3::from(cam.forward);
-    glam::DQuat::from_mat3(&glam::DMat3::from_cols(right, -down, -forward))
 }
 
 #[cfg(feature = "audio")]

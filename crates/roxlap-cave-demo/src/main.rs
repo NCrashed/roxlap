@@ -500,7 +500,12 @@ impl App {
         if self.audio.is_none() {
             return; // silent: skip the per-frame camera/quat build
         }
-        let orientation = audio::listener_orientation(&self.camera());
+        let cam = self.camera();
+        let orientation = roxlap_audio::listener_orientation(
+            cam.right.into(),
+            cam.down.into(),
+            cam.forward.into(),
+        );
         let listener = glam::DVec3::from(self.cam_pos);
         let grid_id = self.grid_id;
         if let Some(audio) = self.audio.as_mut() {

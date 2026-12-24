@@ -461,21 +461,11 @@ fn crosshair_lines(cam: &Camera) -> Vec<Line3> {
     const DIST: f64 = 2.0; // ahead of the camera
     const GAP: f64 = 0.016; // half-gap around the exact centre
     const ARM: f64 = 0.05; // tick length
-    let centre = [
-        cam.pos[0] + cam.forward[0] * DIST,
-        cam.pos[1] + cam.forward[1] * DIST,
-        cam.pos[2] + cam.forward[2] * DIST,
-    ];
+    let centre = DVec3::from(cam.pos) + DVec3::from(cam.forward) * DIST;
     let mut out = Vec::with_capacity(4);
-    for axis in [cam.right, cam.down] {
+    for axis in [cam.right, cam.down].map(DVec3::from) {
         for sign in [-1.0, 1.0] {
-            let at = |k: f64| {
-                [
-                    centre[0] + axis[0] * sign * k,
-                    centre[1] + axis[1] * sign * k,
-                    centre[2] + axis[2] * sign * k,
-                ]
-            };
+            let at = |k: f64| (centre + axis * sign * k).to_array();
             out.push(Line3 {
                 a: at(GAP),
                 b: at(GAP + ARM),

@@ -379,9 +379,10 @@ impl DemoScene for DecksScene {
         let cam = ctx.cam.camera();
         let (mut px, mut py) = (0.0_f64, 0.0_f64);
         // Screen-forward projected to XY; right is already horizontal.
-        let fl = (cam.forward[0] * cam.forward[0] + cam.forward[1] * cam.forward[1]).sqrt();
+        let flat = glam::DVec2::new(cam.forward[0], cam.forward[1]);
+        let fl = flat.length();
         if fl > 1e-6 {
-            let (fx, fy) = (cam.forward[0] / fl, cam.forward[1] / fl);
+            let (fx, fy) = (flat / fl).into();
             if ctx.input.forward {
                 px += fx;
                 py += fy;
