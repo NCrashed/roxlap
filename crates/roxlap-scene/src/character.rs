@@ -574,7 +574,11 @@ impl CharacterBody {
     /// rate — zero wish brakes).
     fn steer_horizontal(&mut self, wish: DVec3, speed: f64, accel: f64, dt: f64) {
         let wish = wish.truncate().clamp_length_max(1.0);
-        let horizontal = self.vel.truncate().move_towards(wish * speed, accel * dt);
+        let horizontal = move_toward(
+            self.vel.truncate().extend(0.0),
+            (wish * speed).extend(0.0),
+            accel * dt,
+        );
         self.vel.x = horizontal.x;
         self.vel.y = horizontal.y;
     }
@@ -586,9 +590,7 @@ impl CharacterBody {
         self.swimming = false;
         self.breach_latched = false;
         let wish = input.wish.clamp_length_max(1.0);
-        self.vel = self
-            .vel
-            .move_towards(wish * self.def.fly_speed, self.def.fly_accel * dt);
+        self.vel = move_toward(self.vel, wish * self.def.fly_speed, self.def.fly_accel * dt);
 
         if collide {
             if !self.slide_move(scene, dt, false) {
@@ -752,6 +754,19 @@ impl CharacterBody {
             self.pos = flush;
         }
         true
+    }
+}
+
+/// Move `from` toward `to` by at most `max_delta` (no overshoot, exact
+/// arrival). Not glam's `move_towards`, which also jumps to `to` from
+/// within `1e-4`, whatever `max_delta` is.
+fn move_toward(from: DVec3, to: DVec3, max_delta: f64) -> DVec3 {
+    let delta = to - from;
+    let len = delta.length();
+    if len <= max_delta || len < 1e-12 {
+        to
+    } else {
+        from + delta * (max_delta / len)
     }
 }
 
@@ -1284,6 +1299,27 @@ mod tests {
             body.pos().x
         );
         assert!(body.pos().z < 95.0, "the -z wish component climbed");
+    }
+
+    #[test]
+    fn zero_accel_never_changes_velocity() {
+        // A target closer than 1e-4 must not be snapped to.
+        let scene = ground_scene();
+        let input = WalkInput {
+            wish: DVec3::new(1.0, 0.0, 0.0),
+            jump: false,
+            sink: false,
+        };
+        for mode in [MoveMode::Walk, MoveMode::Fly] {
+            let mut body = body_on_ground(&scene);
+            body.def.walk_speed = 5e-5;
+            body.def.fly_speed = 5e-5;
+            body.def.accel_ground = 0.0;
+            body.def.fly_accel = 0.0;
+            body.set_mode(mode);
+            body.walk(&scene, DT, input);
+            assert_eq!(body.vel().x, 0.0, "{mode:?}");
+        }
     }
 
     #[test]

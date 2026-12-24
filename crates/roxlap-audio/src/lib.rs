@@ -42,6 +42,11 @@ pub use synth::SoundBuffer;
 /// The listener orientation for [`AudioOut::set_listener`], from a
 /// camera's `right` / `down` / `forward` basis. The listener looks along
 /// its local `-z` with `+y` up.
+///
+/// The basis must be orthonormal and right-handed (`right × down =
+/// forward`), as built by `Camera::from_yaw_pitch`, `orbit` or
+/// `look_at`. `Camera::default()` is left-handed and gives a quaternion
+/// that isn't unit length.
 #[must_use]
 pub fn listener_orientation(right: DVec3, down: DVec3, forward: DVec3) -> DQuat {
     DQuat::from_mat3(&DMat3::from_cols(right, -down, -forward))

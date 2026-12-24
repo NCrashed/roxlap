@@ -12,11 +12,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `GridTransform::world_to_local` and `GridTransform::world_dir_to_local`.
 - `roxlap_audio::listener_orientation`.
 
-### Changed
-
-- `CharacterController` now snaps to its target velocity once it is within
-  0.0001 of it (glam's `move_towards`), instead of 1e-12.
-
 ## [0.33.0] — 2026-12-10
 
 **Strategy-map fog, view-plane billboards, actor previews** — the fog
