@@ -162,7 +162,7 @@ impl WorldScene {
     fn actor_pos(&self) -> [f32; 3] {
         let feet = self.body.pos();
         let half_h = f64::from(FIGURE_H_VOX) * f64::from(FIGURE_SCALE) * 0.5;
-        [feet.x as f32, feet.y as f32, (feet.z - half_h) as f32]
+        (feet - DVec3::new(0.0, 0.0, half_h)).as_vec3().to_array()
     }
 }
 

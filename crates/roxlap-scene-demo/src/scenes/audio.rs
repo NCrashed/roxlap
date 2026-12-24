@@ -148,24 +148,24 @@ fn build_world() -> Scene {
     let (rl, rh) = (IVec3::new(10, 26, 184), IVec3::new(22, 38, 199));
     // Ceiling.
     g.set_rect(
-        IVec3::new(rl.x - 2, rl.y - 2, rl.z - 2),
+        rl - IVec3::new(2, 2, 2),
         IVec3::new(rh.x + 2, rh.y + 2, rl.z - 1),
         Some(STONE),
     );
     // −x / +y / −y walls, full.
     g.set_rect(
-        IVec3::new(rl.x - 2, rl.y - 2, rl.z),
+        rl - IVec3::new(2, 2, 0),
         IVec3::new(rl.x - 1, rh.y + 2, rh.z),
         Some(STONE),
     );
     g.set_rect(
-        IVec3::new(rl.x - 2, rl.y - 2, rl.z),
+        rl - IVec3::new(2, 2, 0),
         IVec3::new(rh.x + 2, rl.y - 1, rh.z),
         Some(STONE),
     );
     g.set_rect(
         IVec3::new(rl.x - 2, rh.y + 1, rl.z),
-        IVec3::new(rh.x + 2, rh.y + 2, rh.z),
+        rh + IVec3::new(2, 2, 0),
         Some(STONE),
     );
     // +x wall with a doorway (y 30..34, floor-height): three segments
@@ -177,7 +177,7 @@ fn build_world() -> Scene {
     );
     g.set_rect(
         IVec3::new(rh.x + 1, 35, rl.z),
-        IVec3::new(rh.x + 2, rh.y + 2, rh.z),
+        rh + IVec3::new(2, 2, 0),
         Some(STONE),
     );
     g.set_rect(
@@ -189,28 +189,28 @@ fn build_world() -> Scene {
     // --- Glass cavern, interior x 62..90, y 14..50, z 172..199 ---
     let (cl, ch) = (IVec3::new(62, 14, 172), IVec3::new(90, 50, 199));
     g.set_rect(
-        IVec3::new(cl.x - 2, cl.y - 2, cl.z - 2),
+        cl - IVec3::new(2, 2, 2),
         IVec3::new(ch.x + 2, ch.y + 2, cl.z - 1),
         Some(GLASS),
     );
     g.set_rect(
         IVec3::new(ch.x + 1, cl.y - 2, cl.z),
-        IVec3::new(ch.x + 2, ch.y + 2, ch.z),
+        ch + IVec3::new(2, 2, 0),
         Some(GLASS),
     );
     g.set_rect(
-        IVec3::new(cl.x - 2, cl.y - 2, cl.z),
+        cl - IVec3::new(2, 2, 0),
         IVec3::new(ch.x + 2, cl.y - 1, ch.z),
         Some(GLASS),
     );
     g.set_rect(
         IVec3::new(cl.x - 2, ch.y + 1, cl.z),
-        IVec3::new(ch.x + 2, ch.y + 2, ch.z),
+        ch + IVec3::new(2, 2, 0),
         Some(GLASS),
     );
     // −x wall with the entrance (y 28..36, floor-height).
     g.set_rect(
-        IVec3::new(cl.x - 2, cl.y - 2, cl.z),
+        cl - IVec3::new(2, 2, 0),
         IVec3::new(cl.x - 1, 27, ch.z),
         Some(GLASS),
     );

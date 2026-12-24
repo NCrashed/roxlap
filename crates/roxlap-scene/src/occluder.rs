@@ -144,16 +144,9 @@ fn grid_voxel_aabb(grid: &Grid) -> Option<([f32; 3], [f32; 3])> {
     let cs_xy = CHUNK_SIZE_XY as i32;
     #[allow(clippy::cast_precision_loss)]
     let cs_z = CHUNK_SIZE_Z as i32;
-    let lo = [
-        (min.x * cs_xy) as f32,
-        (min.y * cs_xy) as f32,
-        (min.z * cs_z) as f32,
-    ];
-    let hi = [
-        ((max.x + 1) * cs_xy) as f32,
-        ((max.y + 1) * cs_xy) as f32,
-        ((max.z + 1) * cs_z) as f32,
-    ];
+    let size = IVec3::new(cs_xy, cs_xy, cs_z);
+    let lo = (min * size).as_vec3().to_array();
+    let hi = ((max + 1) * size).as_vec3().to_array();
     Some((lo, hi))
 }
 
@@ -180,8 +173,9 @@ fn occluded_in_grid(g: &GridOcc<'_>, ow: DVec3, dw: DVec3, max_t: f32) -> bool {
     // `max_t` still clips at the right point. `vws == 1.0` is byte-identical.
     let o: Vec3 = (g.rot_inv * (ow - g.origin)).as_vec3() / g.vws;
     let d: Vec3 = (g.rot_inv * dw).as_vec3() / g.vws;
-    let o = [o.x, o.y, o.z];
-    let d = [d.x, d.y, d.z];
+    let (origin, dir) = (o, d);
+    let o = o.to_array();
+    let d = d.to_array();
 
     // Clip to the grid's voxel AABB — a ray that never enters can't occlude.
     let Some((t0, t1)) = intersect_aabb(o, d, g.lo, g.hi) else {
@@ -194,16 +188,13 @@ fn occluded_in_grid(g: &GridOcc<'_>, ow: DVec3, dw: DVec3, max_t: f32) -> bool {
     }
 
     let start = t_enter + 1e-4;
-    let p = [
-        o[0] + d[0] * start,
-        o[1] + d[1] * start,
-        o[2] + d[2] * start,
-    ];
-    let mut cell = [
-        (p[0].floor() as i32).clamp(g.lo[0] as i32, g.hi[0] as i32 - 1),
-        (p[1].floor() as i32).clamp(g.lo[1] as i32, g.hi[1] as i32 - 1),
-        (p[2].floor() as i32).clamp(g.lo[2] as i32, g.hi[2] as i32 - 1),
-    ];
+    let lo_i = Vec3::from_array(g.lo).as_ivec3();
+    let hi_i = Vec3::from_array(g.hi).as_ivec3();
+    let mut cell = (origin + dir * start)
+        .floor()
+        .as_ivec3()
+        .clamp(lo_i, hi_i - 1)
+        .to_array();
     let (step, mut t_max, t_delta) = dda_setup(o, d, cell);
     // Reciprocal direction: box-boundary `t`s and the post-jump t_max
     // refresh use multiplies (0.0 where step == 0 — those axes stay +∞).
@@ -213,8 +204,7 @@ fn occluded_in_grid(g: &GridOcc<'_>, ow: DVec3, dw: DVec3, max_t: f32) -> bool {
         if step[2] != 0 { 1.0 / d[2] } else { 0.0 },
     ];
     let mut t_curr = t_enter;
-    let lo_i = [g.lo[0] as i32, g.lo[1] as i32, g.lo[2] as i32];
-    let hi_i = [g.hi[0] as i32, g.hi[1] as i32, g.hi[2] as i32];
+    let (lo_i, hi_i) = (lo_i.to_array(), hi_i.to_array());
     let (cs_xy, cs_z) = (CHUNK_SIZE_XY as i32, CHUNK_SIZE_Z as i32);
     // PF.6 — chunk-cached sampler: one HashMap probe per chunk crossing
     // (not per step), and the solid test walks the slab chain in place
@@ -233,32 +223,25 @@ fn occluded_in_grid(g: &GridOcc<'_>, ow: DVec3, dw: DVec3, max_t: f32) -> bool {
         {
             return false;
         }
-        let (chunk_idx, in_chunk) = crate::voxel_split(IVec3::new(cell[0], cell[1], cell[2]));
+        let (chunk_idx, in_chunk) = crate::voxel_split(IVec3::from_array(cell));
         // Empty-box tier: absent chunk → whole chunk box; else the brick
         // cache's super/brick blocks (global 8/64 alignment coincides with
         // the chunk-local maps because chunk dims are multiples of 64,
         // and `>>` floors for negative coords).
         let vxl = sampler.chunk_at(chunk_idx);
         let skip_box: Option<([i32; 3], [i32; 3])> = if vxl.is_none() {
-            let lo = [chunk_idx.x * cs_xy, chunk_idx.y * cs_xy, chunk_idx.z * cs_z];
-            Some((lo, [lo[0] + cs_xy, lo[1] + cs_xy, lo[2] + cs_z]))
+            let size = IVec3::new(cs_xy, cs_xy, cs_z);
+            let lo = chunk_idx * size;
+            Some((lo.to_array(), (lo + size).to_array()))
         } else {
-            let ch = [chunk_idx.x, chunk_idx.y, chunk_idx.z];
+            let ch = chunk_idx.to_array();
             let in_c = in_chunk.as_ivec3().to_array();
             if cache.super_occupied_at(ch, 0, in_c) == Some(false) {
-                let lo = [
-                    (cell[0] >> 6) << 6,
-                    (cell[1] >> 6) << 6,
-                    (cell[2] >> 6) << 6,
-                ];
-                Some((lo, [lo[0] + 64, lo[1] + 64, lo[2] + 64]))
+                let lo: IVec3 = (IVec3::from_array(cell) >> 6) << 6;
+                Some((lo.to_array(), (lo + 64).to_array()))
             } else if cache.brick_occupied_at(ch, 0, in_c) == Some(false) {
-                let lo = [
-                    (cell[0] >> 3) << 3,
-                    (cell[1] >> 3) << 3,
-                    (cell[2] >> 3) << 3,
-                ];
-                Some((lo, [lo[0] + 8, lo[1] + 8, lo[2] + 8]))
+                let lo: IVec3 = (IVec3::from_array(cell) >> 3) << 3;
+                Some((lo.to_array(), (lo + 8).to_array()))
             } else {
                 None
             }
@@ -303,8 +286,7 @@ fn occluded_in_grid(g: &GridOcc<'_>, ow: DVec3, dw: DVec3, max_t: f32) -> bool {
             // Budget: the dense walk would have spent one step per crossed
             // cell; if it runs out inside the empty box it would have
             // returned `false` there (nothing solid inside to find).
-            let crossed =
-                cell[0].abs_diff(nc[0]) + cell[1].abs_diff(nc[1]) + cell[2].abs_diff(nc[2]);
+            let crossed = IVec3::from_array(cell).manhattan_distance(IVec3::from_array(nc));
             if used.saturating_add(crossed) >= SHADOW_MAX_STEPS {
                 return false;
             }
@@ -465,7 +447,7 @@ mod tests {
             }
             // Render-solid, like the production march (the zero-RGB
             // bedrock placeholder must not occlude — see there).
-            let (chunk_idx, in_chunk) = crate::voxel_split(IVec3::new(cell[0], cell[1], cell[2]));
+            let (chunk_idx, in_chunk) = crate::voxel_split(IVec3::from_array(cell));
             if let Some(vxl) = g.grid.chunks.get(&chunk_idx)
                 && crate::chunks::vxl_voxel_solid(vxl, in_chunk.x, in_chunk.y, in_chunk.z)
                 && roxlap_core::GridView::from_single_vxl(vxl)

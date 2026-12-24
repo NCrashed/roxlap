@@ -165,18 +165,9 @@ fn grid_voxel_aabb_f64(grid: &Grid) -> Option<(DVec3, DVec3)> {
     if !any {
         return None;
     }
-    let (cs_xy, cs_z) = (
-        i64::from(CHUNK_SIZE_XY as i32),
-        i64::from(CHUNK_SIZE_Z as i32),
-    );
-    #[allow(clippy::cast_precision_loss)]
-    let v = |i: IVec3, add: i64| {
-        DVec3::new(
-            ((i64::from(i.x) + add) * cs_xy) as f64,
-            ((i64::from(i.y) + add) * cs_xy) as f64,
-            ((i64::from(i.z) + add) * cs_z) as f64,
-        )
-    };
+    let cs_xy = i64::from(CHUNK_SIZE_XY as i32);
+    let size = glam::I64Vec3::new(cs_xy, cs_xy, i64::from(CHUNK_SIZE_Z as i32));
+    let v = |i: IVec3, add: i64| ((i.as_i64vec3() + add) * size).as_dvec3();
     Some((v(min, 0), v(max, 1)))
 }
 
@@ -1018,8 +1009,9 @@ impl Grid {
     pub fn footprint_cells(&self) -> Option<(glam::IVec2, glam::IVec2)> {
         let cs = CHUNK_SIZE_XY as i32;
         if let Some((oc, dims)) = self.gpu_residency_hint {
-            let lo = glam::IVec2::new(oc[0] * cs, oc[1] * cs);
-            let hi = glam::IVec2::new((oc[0] + dims[0] as i32) * cs, (oc[1] + dims[1] as i32) * cs);
+            let oc = glam::IVec2::new(oc[0], oc[1]);
+            let lo = oc * cs;
+            let hi = (oc + glam::IVec2::new(dims[0] as i32, dims[1] as i32)) * cs;
             return Some((lo, hi));
         }
         if self.chunks.is_empty() {

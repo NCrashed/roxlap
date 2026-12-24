@@ -5,7 +5,7 @@
 //! over the pending frame, between `render_scene` and `present`.
 
 use bytemuck::{Pod, Zeroable};
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 
 use crate::GpuRenderer;
 
@@ -163,30 +163,26 @@ fn build_line_vertices(
         if t0 > t1 {
             continue;
         }
-        let lerp3 = |t: f32| {
-            [
-                ca[0] + (cb[0] - ca[0]) * t,
-                ca[1] + (cb[1] - ca[1]) * t,
-                ca[2] + (cb[2] - ca[2]) * t,
-            ]
-        };
+        let (from, to) = (Vec3::from_array(ca), Vec3::from_array(cb));
+        let lerp3 = |t: f32| (from + (to - from) * t).to_array();
         let (n0, d0) = project(lerp3(t0));
         let (n1, d1) = project(lerp3(t1));
 
         // Expand in pixel space for a uniform screen-space thickness.
-        let to_px = |n: [f32; 2]| [(n[0] * 0.5 + 0.5) * wf, (0.5 - n[1] * 0.5) * hf];
-        let to_ndc = |p: [f32; 2]| [p[0] / wf * 2.0 - 1.0, 1.0 - p[1] / hf * 2.0];
+        let size = Vec2::new(wf, hf);
+        let to_px = |n: [f32; 2]| (Vec2::from_array(n) * Vec2::new(0.5, -0.5) + 0.5) * size;
+        let to_ndc = |p: Vec2| (p / size * Vec2::new(2.0, -2.0) + Vec2::new(-1.0, 1.0)).to_array();
         let p0 = to_px(n0);
         let p1 = to_px(n1);
-        let (dx, dy) = (p1[0] - p0[0], p1[1] - p0[1]);
-        let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+        let delta = p1 - p0;
+        let len = delta.length().max(1e-6);
         let half = line.width_px.max(1.0) * 0.5;
-        let (ex, ey) = (-dy / len * half, dx / len * half);
+        let offset = Vec2::new(-delta.y / len * half, delta.x / len * half);
 
-        let c0a = to_ndc([p0[0] + ex, p0[1] + ey]);
-        let c0b = to_ndc([p0[0] - ex, p0[1] - ey]);
-        let c1a = to_ndc([p1[0] + ex, p1[1] + ey]);
-        let c1b = to_ndc([p1[0] - ex, p1[1] - ey]);
+        let c0a = to_ndc(p0 + offset);
+        let c0b = to_ndc(p0 - offset);
+        let c1a = to_ndc(p1 + offset);
+        let c1b = to_ndc(p1 - offset);
         let dt = if line.depth_test { 1.0 } else { 0.0 };
         // Mirror the overlay's NDC x to match the flipped scene blit.
         let vert = |pos: [f32; 2], depth: f32| LineVertex {
@@ -291,16 +287,13 @@ fn clip_near_image(poly: &[ImgClipV]) -> Vec<ImgClipV> {
         let prev_in = prev.cam[2] >= LINE_NEAR_Z;
         if cur_in != prev_in {
             let t = (LINE_NEAR_Z - prev.cam[2]) / (cur.cam[2] - prev.cam[2]);
+            let (from, to) = (Vec3::from_array(prev.cam), Vec3::from_array(cur.cam));
+            let (uv0, uv1) = (Vec2::from_array(prev.uv), Vec2::from_array(cur.uv));
+            let mut cam = from + (to - from) * t;
+            cam.z = LINE_NEAR_Z;
             out.push(ImgClipV {
-                cam: [
-                    prev.cam[0] + (cur.cam[0] - prev.cam[0]) * t,
-                    prev.cam[1] + (cur.cam[1] - prev.cam[1]) * t,
-                    LINE_NEAR_Z,
-                ],
-                uv: [
-                    prev.uv[0] + (cur.uv[0] - prev.uv[0]) * t,
-                    prev.uv[1] + (cur.uv[1] - prev.uv[1]) * t,
-                ],
+                cam: cam.to_array(),
+                uv: (uv0 + (uv1 - uv0) * t).to_array(),
             });
         }
         if cur_in {

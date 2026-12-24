@@ -216,10 +216,11 @@ pub(crate) fn chunk_aabb_dist_sq(p_local: DVec3, chunk_idx: IVec3) -> f64 {
     let size = DVec3::new(sxy, sxy, sz);
     let lo = chunk_idx.as_dvec3() * size;
     let hi = lo + size;
-    let dx = (lo.x - p_local.x).max(0.0).max(p_local.x - hi.x);
-    let dy = (lo.y - p_local.y).max(0.0).max(p_local.y - hi.y);
-    let dz = (lo.z - p_local.z).max(0.0).max(p_local.z - hi.z);
-    dx * dx + dy * dy + dz * dz
+    // Operand order matters for a NaN position: `DVec3::max` keeps its
+    // argument, so this stays 0 like `f64::max`.
+    (p_local - hi)
+        .max((lo - p_local).max(DVec3::ZERO))
+        .length_squared()
 }
 
 // ===========================================================

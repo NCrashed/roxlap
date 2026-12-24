@@ -150,7 +150,7 @@ impl DoomScene {
         let a = self.clock * 0.35;
         // +z is down (voxlap), so a positive z keeps the sun above the horizon.
         let v = DVec3::new(0.65 * a.cos(), 0.65 * a.sin(), 0.6).normalize();
-        [v.x as f32, v.y as f32, v.z as f32]
+        v.as_vec3().to_array()
     }
 
     /// Register an animated GIF (built from RGBA `frames`) as a voxel clip,

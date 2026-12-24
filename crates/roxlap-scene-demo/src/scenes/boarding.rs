@@ -301,7 +301,7 @@ impl BoardingScene {
     fn fog_deck_index(&self) -> usize {
         let feet = self.body.pos();
         #[allow(clippy::cast_possible_truncation)]
-        let (x, y) = (feet.x.floor() as i32, feet.y.floor() as i32);
+        let glam::IVec2 { x, y } = feet.truncate().floor().as_ivec2();
         let inside_xy = x >= HULL_X.0 && x <= HULL_X.1 && y >= HULL_Y.0 && y <= HULL_Y.1;
         let local_center = feet.z - SHIP_ORIGIN_Z - BODY_HEIGHT * 0.5;
         if !inside_xy || local_center < f64::from(ROOF_Z) {
@@ -378,7 +378,7 @@ impl BoardingScene {
         let feet = self.body.pos();
         let local_head = feet.z - SHIP_ORIGIN_Z - BODY_HEIGHT;
         #[allow(clippy::cast_possible_truncation)]
-        let (x, y) = (feet.x.floor() as i32, feet.y.floor() as i32);
+        let glam::IVec2 { x, y } = feet.truncate().floor().as_ivec2();
         let inside_xy = x >= HULL_X.0 && x <= HULL_X.1 && y >= HULL_Y.0 && y <= HULL_Y.1;
         if !inside_xy || local_head < f64::from(ROOF_Z) - 2.0 {
             return 0;
@@ -415,7 +415,7 @@ impl BoardingScene {
     fn actor_pos(&self) -> [f32; 3] {
         let feet = self.body.pos();
         let half_h = f64::from(FIGURE_H_VOX) * f64::from(FIGURE_SCALE) * 0.5;
-        [feet.x as f32, feet.y as f32, (feet.z - half_h) as f32]
+        (feet - DVec3::new(0.0, 0.0, half_h)).as_vec3().to_array()
     }
 
     /// Register the figure's walk/idle states and spawn it at the body
@@ -461,11 +461,7 @@ impl BoardingScene {
     fn boom_camera(&self, ctx: &mut SceneCtx) {
         let f = crate::scene::camera_for_yaw_pitch([0.0; 3], ctx.cam.yaw, ctx.cam.pitch).forward;
         let focus = self.focus();
-        ctx.cam.pos = [
-            focus.x - f[0] * BOOM_DIST,
-            focus.y - f[1] * BOOM_DIST,
-            focus.z - f[2] * BOOM_DIST,
-        ];
+        ctx.cam.pos = (focus - DVec3::from_array(f) * BOOM_DIST).to_array();
     }
 }
 
@@ -482,11 +478,7 @@ impl DemoScene for BoardingScene {
         let f = crate::scene::camera_for_yaw_pitch([0.0; 3], START_YAW, START_PITCH).forward;
         let focus = spawn_feet() - DVec3::new(0.0, 0.0, CHEST);
         CameraPose {
-            pos: [
-                focus.x - f[0] * BOOM_DIST,
-                focus.y - f[1] * BOOM_DIST,
-                focus.z - f[2] * BOOM_DIST,
-            ],
+            pos: (focus - DVec3::from_array(f) * BOOM_DIST).to_array(),
             yaw: START_YAW,
             pitch: START_PITCH,
         }
@@ -768,7 +760,7 @@ impl DemoScene for BoardingScene {
             #[allow(clippy::cast_possible_truncation)]
             let focus = self.focus();
             frame.view_cutout = Some(ViewCutout {
-                focus_world: [focus.x as f32, focus.y as f32, focus.z as f32],
+                focus_world: focus.as_vec3().to_array(),
                 radius_px: self.radius_px,
                 feather_px: FEATHER_PX,
                 margin: MARGIN,

@@ -71,8 +71,7 @@ impl WaterVolume {
     pub fn depth_local(&self, p: DVec3) -> Option<f64> {
         let lo = self.lo.min(self.hi).as_dvec3();
         let hi = self.lo.max(self.hi).as_dvec3() + DVec3::ONE; // inclusive → half-open
-        let inside =
-            p.x >= lo.x && p.x < hi.x && p.y >= lo.y && p.y < hi.y && p.z >= lo.z && p.z < hi.z;
+        let inside = p.cmpge(lo).all() && p.cmplt(hi).all();
         inside.then_some(p.z - lo.z)
     }
 }

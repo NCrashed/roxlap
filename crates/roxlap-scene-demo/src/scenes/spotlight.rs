@@ -133,10 +133,7 @@ impl SpotlightScene {
             // Aim down (+z); when sweeping, rotate a lateral tilt in.
             let a = if self.sweep { self.clock * 0.5 } else { 0.0 };
             let dir = DVec3::new(0.45 * a.cos(), 0.45 * a.sin(), 1.0).normalize();
-            (
-                [pos.x as f32, pos.y as f32, pos.z as f32],
-                [dir.x as f32, dir.y as f32, dir.z as f32],
-            )
+            (pos.as_vec3().to_array(), dir.as_vec3().to_array())
         };
         self.spots.push(SpotLight {
             position,

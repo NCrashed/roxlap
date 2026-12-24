@@ -12,6 +12,7 @@
 #![cfg(target_arch = "wasm32")]
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
+use glam::DVec2;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -214,23 +215,20 @@ fn integrate_input(state: &mut State, dt: f64) {
     // Move along the camera's *horizontal* forward + right axes —
     // ignore pitch so looking up/down doesn't drag you off the
     // ground. Voxlap's z-axis is up, x/y are the floor plane.
-    let mut dx = 0.0;
-    let mut dy = 0.0;
+    let forward = DVec2::new(cy, sy);
+    let right = DVec2::new(-sy, cy);
+    let mut d = DVec2::ZERO;
     if state.input.forward {
-        dx += cy;
-        dy += sy;
+        d += forward;
     }
     if state.input.backward {
-        dx -= cy;
-        dy -= sy;
+        d -= forward;
     }
     if state.input.right {
-        dx += -sy;
-        dy += cy;
+        d += right;
     }
     if state.input.left {
-        dx -= -sy;
-        dy -= cy;
+        d -= right;
     }
     // R10.X.4: virtual-joystick contribution. The touch handler
     // fills `state.input.joy = Some((jx, jy))` with components in
@@ -242,14 +240,13 @@ fn integrate_input(state: &mut State, dt: f64) {
         // jy is +ve when the finger is pulled toward the bottom
         // of the screen; we treat that as "backward". Same as
         // a flight-stick pull.
-        dx += cy * (-jy) + (-sy) * jx;
-        dy += sy * (-jy) + cy * jx;
+        d += forward * (-jy) + right * jx;
     }
-    let mag = (dx * dx + dy * dy).sqrt();
+    let mag = d.length();
     if mag > 0.0 {
-        let scale = MOVE_SPEED * dt / mag.max(1.0);
-        state.cam_pos[0] += dx * scale;
-        state.cam_pos[1] += dy * scale;
+        let step = d * (MOVE_SPEED * dt / mag.max(1.0));
+        state.cam_pos[0] += step.x;
+        state.cam_pos[1] += step.y;
     }
     if state.input.up {
         state.cam_pos[2] -= MOVE_SPEED * dt; // -z is up in voxlap

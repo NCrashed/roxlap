@@ -177,7 +177,7 @@ impl ParticlesScene {
         // Spark flash: a transient burst emitter, lifted half a voxel
         // off the surface so the first collision sample doesn't sit
         // inside the (now carved) floor.
-        let origin = [world[0], world[1], world[2] - 0.5];
+        let origin = (glam::Vec3::from_array(world) - glam::Vec3::new(0.0, 0.0, 0.5)).to_array();
         if let Some(spark) = self.spark {
             let em = self.particles.add_emitter(ParticleEmitterDef {
                 pos: origin,
@@ -202,8 +202,10 @@ impl ParticlesScene {
         // rendered as an extra rig point light). `ROXLAP_NOFLASH`
         // disables it — the probe's A/B for the flash's frame cost.
         if !self.noflash {
-            self.flashes
-                .push(([world[0], world[1], world[2] - 2.0], FLASH_SECS));
+            self.flashes.push((
+                (glam::Vec3::from_array(world) - glam::Vec3::new(0.0, 0.0, 2.0)).to_array(),
+                FLASH_SECS,
+            ));
         }
         self.explosions += 1;
         // Probe: the click's CPU half (carve + sample + spawns) — the

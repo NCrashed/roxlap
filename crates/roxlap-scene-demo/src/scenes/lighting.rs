@@ -158,7 +158,7 @@ impl LightingScene {
         // +z is down (voxlap), so a positive z keeps the sun above the
         // horizon; the xy part rotates the shadow azimuth.
         let v = DVec3::new(0.7 * a.cos(), 0.7 * a.sin(), 0.55).normalize();
-        [v.x as f32, v.y as f32, v.z as f32]
+        v.as_vec3().to_array()
     }
 
     /// Rebuild the three orbiting coloured point lights for the current
@@ -179,7 +179,7 @@ impl LightingScene {
             let a = self.clock * 0.8 + phase;
             let pos = c + DVec3::new(38.0 * a.cos(), 38.0 * a.sin(), 0.0);
             self.points.push(PointLight {
-                position: [pos.x as f32, pos.y as f32, pos.z as f32],
+                position: pos.as_vec3().to_array(),
                 color,
                 intensity: 4.0,
                 radius: 80.0,
@@ -219,7 +219,7 @@ impl DemoScene for LightingScene {
             .add_sprite_model(&Self::sphere_kv6(18, VoxColor(0x80_c8_c8_cc)));
         ctx.renderer.add_sprite_instance_posed(
             ball,
-            Self::pose([(c.x - 22.0) as f32, c.y as f32, (c.z - 6.0) as f32]),
+            Self::pose((c - DVec3::new(22.0, 0.0, 6.0)).as_vec3().to_array()),
         );
         // A pulsing-radius sphere clip (.rvc path) — same shader as sprites,
         // so it gets the stylized lighting too.
@@ -241,7 +241,7 @@ impl DemoScene for LightingScene {
             let id = ctx.renderer.add_voxel_clip(&decoded);
             ctx.renderer.add_clip_instance_playing(
                 id,
-                Self::pose([(c.x + 22.0) as f32, c.y as f32, (c.z - 8.0) as f32]),
+                Self::pose((c + DVec3::new(22.0, 0.0, -8.0)).as_vec3().to_array()),
                 1.0,
                 0,
             );

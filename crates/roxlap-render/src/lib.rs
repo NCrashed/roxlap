@@ -1049,12 +1049,11 @@ fn dir_index(
         // Fast path — a world-aligned floor and a yaw: the BB.4 expression,
         // unchanged (so every pre-BB.6 actor bins bit-for-bit as before).
         ActorFacing::Yaw(yaw) if ground == BILLBOARD_UP => {
-            let dx = cam[0] - f64::from(pos[0]);
-            let dy = cam[1] - f64::from(pos[1]);
-            if dx * dx + dy * dy < 1e-12 {
+            let flat = (DVec3::from_array(cam) - Vec3::from_array(pos).as_dvec3()).truncate();
+            if flat.length_squared() < 1e-12 {
                 return 0; // camera directly above/below → no horizontal bearing
             }
-            (dy.atan2(dx) - yaw).rem_euclid(std::f64::consts::TAU)
+            (flat.y.atan2(flat.x) - yaw).rem_euclid(std::f64::consts::TAU)
         }
         // General frame: the signed angle from the facing to the camera,
         // both flattened into the actor's floor plane. Measured about

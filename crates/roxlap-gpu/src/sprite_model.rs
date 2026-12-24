@@ -697,11 +697,7 @@ impl SpriteModel {
         SpriteModel {
             dims: [nx, ny, nz],
             occ_words_per_col: owpc,
-            pivot: [
-                self.pivot[0] * 0.5,
-                self.pivot[1] * 0.5,
-                self.pivot[2] * 0.5,
-            ],
+            pivot: (Vec3::from_array(self.pivot) * 0.5).to_array(),
             occupancy,
             colors,
             dirs,

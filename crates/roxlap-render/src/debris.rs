@@ -328,8 +328,7 @@ impl DebrisSystem {
             b.yaw += b.yaw_rate * dtf;
             // DT.5 — horizontal fracture drift: integrated without
             // collision (v1 — the collision march is vertical only).
-            b.pos.x += b.vel.x * dt;
-            b.pos.y += b.vel.y * dt;
+            b.pos += (b.vel.truncate() * dt).extend(0.0);
             // Substep stride: half the overlap window of the box vs a
             // one-voxel plate (window = 2·half.z + vws), so consecutive
             // endpoint tests cannot straddle the thinnest obstacle.
@@ -505,7 +504,7 @@ impl DebrisFacade for SceneRenderer {
 /// only real penetration does.
 fn aabb_hits_ground(scene: &Scene, b: &DebrisBody, z: f64, solidity: Solidity) -> bool {
     let eps = DVec3::splat(1.0e-3 * f64::from(b.scale));
-    let c = DVec3::new(b.pos.x, b.pos.y, z);
+    let c = b.pos.truncate().extend(z);
     box_overlaps_solid(scene, c - b.half + eps, c + b.half - eps, solidity)
 }
 

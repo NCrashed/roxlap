@@ -377,31 +377,29 @@ impl DemoScene for DecksScene {
     fn update(&mut self, ctx: &mut SceneCtx, dt: f64) {
         // WASD pans the focus in the ground plane, camera-relative.
         let cam = ctx.cam.camera();
-        let (mut px, mut py) = (0.0_f64, 0.0_f64);
+        let mut pan = glam::DVec2::ZERO;
         // Screen-forward projected to XY; right is already horizontal.
         let flat = glam::DVec2::new(cam.forward[0], cam.forward[1]);
         let fl = flat.length();
         if fl > 1e-6 {
-            let (fx, fy) = (flat / fl).into();
+            let ahead = flat / fl;
             if ctx.input.forward {
-                px += fx;
-                py += fy;
+                pan += ahead;
             }
             if ctx.input.back {
-                px -= fx;
-                py -= fy;
+                pan -= ahead;
             }
         }
+        let right = glam::DVec2::new(cam.right[0], cam.right[1]);
         if ctx.input.right {
-            px += cam.right[0];
-            py += cam.right[1];
+            pan += right;
         }
         if ctx.input.left {
-            px -= cam.right[0];
-            py -= cam.right[1];
+            pan -= right;
         }
-        self.focus[0] += px * PAN_SPEED * dt;
-        self.focus[1] += py * PAN_SPEED * dt;
+        let step = pan * PAN_SPEED * dt;
+        self.focus[0] += step.x;
+        self.focus[1] += step.y;
 
         // Tele-iso orbit: re-derive the position from the CURRENT
         // yaw/pitch (mouse-look) so the camera circles the focus.
