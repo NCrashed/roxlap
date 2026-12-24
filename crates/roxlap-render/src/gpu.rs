@@ -15,6 +15,8 @@
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 
 use std::collections::HashMap;
+pub(crate) mod upload;
+use upload::{PreparedScene, SceneLoader, rendered_ids};
 
 use crate::{
     DynSpriteTransform, FrameParams, KfaSprite, Kv6, Line3, QuadDraw, RenderOptions, Rgb, Sprite,
@@ -1467,126 +1469,35 @@ impl GpuBackend {
         self.gpu.paint_egui(jobs, textures, pixels_per_point);
     }
 
-    /// Decompress every materialised chunk of every grid and upload as
-    /// one [`GpuSceneResident`]; record the grid order + seed the
-    /// dirty-version trackers. Moved verbatim from the scene-demo's
-    /// `upload_first_scene` (minus the streaming pump, which the host
-    /// drives before calling render).
-    /// Whether the cached [`resident`](Self::resident) was built for
-    /// `scene`'s grid set (sorted raw ids). A mismatch ⇒ a scene switch or
-    /// grid add/remove invalidated it.
     fn resident_matches_scene(&self, scene: &Scene) -> bool {
-        // FW.1 — only rendered grids are resident (the real fog-of-war
-        // grid, `render_excluded`, never uploads; its twin does). Must
-        // use the same filter as `upload_scene` or the set never matches.
-        let mut ids: Vec<u32> = scene.render_grids().map(|(g, _)| g.raw()).collect();
-        ids.sort_unstable();
-        ids == self.resident_scene_grids && self.resident_scene == Some(scene.instance())
+        self.resident_scene == Some(scene.instance())
+            && self.resident_scene_grids == rendered_ids(scene)
+    }
+
+    pub(crate) fn scene_loader(&self) -> SceneLoader {
+        SceneLoader(self.gpu.device().clone())
+    }
+
+    pub(crate) fn install_prepared(&mut self, scene: &Scene, prepared: PreparedScene) -> bool {
+        if !prepared.matches(self.gpu.device(), scene) {
+            return false;
+        }
+        self.install(prepared);
+        true
     }
 
     fn upload_scene(&mut self, scene: &Scene) {
-        self.resident_scene = Some(scene.instance());
-        // Snapshot the scene's grid set so a later scene switch is detected
-        // (see `resident_matches_scene`). Recorded even when no grids are
-        // uploadable yet — the empty set still has to match next frame.
-        self.resident_scene_grids = {
-            let mut ids: Vec<u32> = scene.render_grids().map(|(g, _)| g.raw()).collect();
-            ids.sort_unstable();
-            ids
-        };
+        let prepared = self.scene_loader().prepare(scene, |_| {});
+        self.install(prepared);
+    }
 
-        // FW.1 — upload only rendered grids: the real fog-of-war grid is
-        // excluded (shown via its twin), so its live geometry — and any
-        // GPU shadow it would cast in-shader — never reaches the frame.
-        let mut grids_by_id: Vec<_> = scene.render_grids().collect();
-        grids_by_id.sort_by_key(|(gid, _)| gid.raw());
-
-        let mut scene_grids: Vec<roxlap_gpu::GridUpload> = Vec::new();
-        let mut grid_ids: Vec<GridId> = Vec::new();
-        let mut total_chunks = 0usize;
-        for (gid, grid) in grids_by_id {
-            let is_streaming = grid.generator.is_some();
-            // FW.1 — a fog-of-war twin (`gpu_residency_hint`) also gains
-            // chunks over later frames (as the observer explores), so it
-            // is "dynamic" exactly like a streaming grid: registered even
-            // when empty, or `refresh_dirty` would never install the
-            // chunks that arrive after the first upload (the twin never
-            // renders → the whole fogged world stays invisible on GPU).
-            let is_dynamic = is_streaming || grid.gpu_residency_hint.is_some();
-            if grid.chunks.is_empty() && !is_dynamic {
-                continue;
-            }
-            let chunk_idxs: Vec<[i32; 3]> = grid.chunks.keys().map(|i| [i.x, i.y, i.z]).collect();
-            // FW.1 — a hinted grid (twin) sizes its chunk-space region +
-            // pool from the REAL grid's FULL bbox, not its own currently-
-            // seen subset: a later-explored chunk outside the initial box
-            // would otherwise be unaddressable (marcher skips it) or
-            // alias an occupied modular slot (rooms flicker). Empty
-            // streaming grid → placeholder bbox; the modular pool ignores
-            // the bbox for slot assignment anyway.
-            let (origin_chunk, chunks_dims) = grid.gpu_residency_hint.unwrap_or_else(|| {
-                roxlap_gpu::bounding_box_of(chunk_idxs.iter().copied())
-                    .unwrap_or(([0, 0, 0], [1, 1, 1]))
-            });
-            let chunks: Vec<([i32; 3], roxlap_gpu::ChunkUpload)> = grid
-                .chunks
-                .iter()
-                .map(|(idx, vxl)| ([idx.x, idx.y, idx.z], roxlap_gpu::decompress_chunk(vxl)))
-                .collect();
-            total_chunks += chunks.len();
-            // A hinted twin's pool covers its full (real-grid) region so
-            // every explored chunk gets a collision-free slot. Streaming
-            // grids get a generous modular pool; plain static grids fit
-            // their bbox exactly.
-            let pool_dims = if grid.gpu_residency_hint.is_some() {
-                roxlap_gpu::GridUpload::default_pool_dims(chunks_dims)
-            } else if is_streaming {
-                [8, 8, 4]
-            } else {
-                roxlap_gpu::GridUpload::default_pool_dims(chunks_dims)
-            };
-            scene_grids.push(roxlap_gpu::GridUpload {
-                vsid: roxlap_scene::CHUNK_SIZE_XY,
-                origin_chunk,
-                chunks_dims,
-                pool_dims,
-                chunks,
-            });
-            grid_ids.push(gid);
-        }
-
-        if scene_grids.is_empty() {
-            // No grids yet (e.g. streaming hasn't materialised the
-            // first chunk) — leave `resident` None; render clears.
-            return;
-        }
-
-        let info = roxlap_gpu::SceneUpload { grids: scene_grids };
-        let resident = GpuSceneResident::upload(self.gpu.device(), &info);
-        log::info!(
-            "uploaded scene — {} grids, {total_chunks} chunks, {:.1} MiB resident",
-            grid_ids.len(),
-            resident.resident_bytes() as f64 / (1024.0 * 1024.0),
-        );
-
-        // Seed the sync trackers with each chunk's current version.
-        // `complete_at: u64::MAX` forces one full refresh_dirty pass
-        // per grid (PF.13 H9); that pass finds everything already
-        // synced and records the real counter, arming the quiet-frame
-        // skip from frame 2.
-        let sync: Vec<GridSync> = grid_ids
-            .iter()
-            .map(|gid| GridSync {
-                chunk_versions: scene
-                    .grid(*gid)
-                    .map(|grid| grid.chunk_versions().clone())
-                    .unwrap_or_default(),
-                complete_at: u64::MAX,
-            })
-            .collect();
-        self.resident = Some(resident);
-        self.grid_ids = grid_ids;
-        self.sync = sync;
+    fn install(&mut self, prepared: PreparedScene) {
+        self.resident_scene = Some(prepared.instance);
+        self.resident_scene_grids = prepared.rendered;
+        self.resident = prepared.resident;
+        self.grid_ids = prepared.grid_ids;
+        self.sync = prepared.sync;
+        self.last_fog = None;
     }
 
     /// Re-upload any chunk whose `chunk_version` bumped since last

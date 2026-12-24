@@ -77,6 +77,7 @@ use roxlap_formats::voxel_clip::{duration_prefix_sums, frame_at_prefix};
 use roxlap_scene::Scene;
 
 pub use debris::{DebrisImpact, DebrisSystem};
+pub use gpu::upload::{PreparedScene, SceneLoader};
 pub use light::{DirectionalLight, LightRig, PointLight, SpotLight};
 pub use particles::{
     CARVE_DEBRIS_CAP, CollisionMode, ConeDef, DEFAULT_MAX_PARTICLES, EmitterId, EmitterShape,
@@ -99,7 +100,7 @@ pub use roxlap_formats::sprite::Sprite;
 pub use roxlap_formats::voxel_clip::{
     DecodeError, DecodedClip, LoopMode, StreamingClip, VoxelClip, VoxelFrame,
 };
-pub use roxlap_gpu::{GpuInitError, GpuRendererSettings, PowerPreference};
+pub use roxlap_gpu::{GpuInitError, GpuRendererSettings, PowerPreference, SceneUploadProgress};
 // Re-exported so hosts can name the [`SceneRenderer::new`] bounds
 // without adding a direct `raw-window-handle` dependency of their own.
 pub use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -2171,6 +2172,28 @@ pub struct SceneRenderer {
 }
 
 impl SceneRenderer {
+    /// Obtain a window-independent handle for preparing a GPU scene.
+    /// CPU rendering reads the scene directly and returns `None`.
+    #[must_use]
+    pub fn scene_loader(&self) -> Option<SceneLoader> {
+        match &self.inner {
+            BackendImpl::Gpu(g) => Some(g.scene_loader()),
+            BackendImpl::Cpu(_) => None,
+        }
+    }
+
+    /// Install a completed background upload before the next [`Self::render`].
+    /// Returns false without disturbing the current resident if the device,
+    /// scene instance or set of rendered grids changed. Normal per-chunk
+    /// edits after preparation still reach the next dirty refresh.
+    #[must_use]
+    pub fn install_prepared(&mut self, scene: &Scene, prepared: PreparedScene) -> bool {
+        match &mut self.inner {
+            BackendImpl::Gpu(g) => g.install_prepared(scene, prepared),
+            BackendImpl::Cpu(_) => false,
+        }
+    }
+
     /// Wrap a constructed backend with the facade's (empty) handle
     /// registries — the shared tail of every constructor.
     fn from_backend(inner: BackendImpl) -> Self {

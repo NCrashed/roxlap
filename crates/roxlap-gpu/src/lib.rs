@@ -60,6 +60,7 @@ pub use headless::HeadlessGpu;
 pub use resident::GpuChunkResident;
 pub use scene::{
     GpuSceneResident, GridRuntimeTransform, GridStaticMeta, RefreshOutcome, SceneUpload,
+    SceneUploadProgress,
 };
 pub use sprite_model::{
     SpriteInstance, SpriteInstanceTransform, SpriteModel, SpriteModelRegistry,
@@ -67,6 +68,8 @@ pub use sprite_model::{
     sprite_model_from_clip_frame, sprite_model_from_clip_frame_with_materials,
     sprite_model_from_voxel_frame, sprite_model_from_voxel_frame_with_materials,
 };
+/// Device type used for resident uploads, independent of the window surface.
+pub use wgpu::Device as GpuDevice;
 
 pub use lights::{GpuLight, MAX_POINT_LIGHTS, MAX_SHADOW_CASTERS, SceneLights};
 pub use overlay::{GpuImageQuad, GpuLine, GpuLineCamera};

@@ -167,6 +167,34 @@ impl Default for GridRuntimeTransform {
     }
 }
 
+/// Completed work in a scene upload. The host can report decompression
+/// while building the input. Packing and device writes are reported by
+/// [`GpuSceneResident::upload_with_progress`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SceneUploadProgress {
+    /// Chunks decoded from voxel columns.
+    Decompress {
+        /// Decoded chunks.
+        done: usize,
+        /// Materialised chunks across all rendered grids.
+        total: usize,
+    },
+    /// Packed grids, including any reserved empty grids.
+    Pack {
+        /// Grids packed into the shared layout.
+        done: usize,
+        /// Grids selected for upload.
+        total: usize,
+    },
+    /// Device buffers initialised. Counts exclude dummy bindings.
+    Upload {
+        /// Bytes written so far.
+        done: u64,
+        /// Total resident bytes.
+        total: u64,
+    },
+}
+
 /// CPU-side aggregation of every grid in a scene. Built once at
 /// startup; per-grid transforms are recomputed each frame and
 /// passed to `render_scene` separately.
@@ -384,6 +412,19 @@ pub struct GpuSceneResident {
     pub(crate) slot_z_ext_shadow: Vec<Vec<[i32; 2]>>,
 }
 
+// The initial pack and later streaming writes share the same empty slot sentinel.
+fn slot_z_extent(chunk: &ChunkUpload) -> [i32; 2] {
+    crate::decompress::solid_z_extent(&chunk.mips[0])
+        .map_or([i32::MAX, i32::MIN], |(lo, hi)| [lo as i32, hi as i32])
+}
+
+// A binding must contain at least one element, even for an empty scene.
+fn pad_empty<T: Zeroable + Clone>(words: &mut Vec<T>, count: usize) {
+    if words.is_empty() {
+        words.resize(count, T::zeroed());
+    }
+}
+
 impl GpuSceneResident {
     /// Pack + upload `info`. Each grid is uploaded as a contiguous
     /// slab inside the shared storage buffers; per-grid offsets
@@ -391,6 +432,16 @@ impl GpuSceneResident {
     /// the device's storage-buffer limits (per-grid cameras + metadata
     /// are runtime-sized storage arrays, not a fixed shader array).
     pub fn upload(device: &wgpu::Device, info: &SceneUpload) -> Self {
+        Self::upload_with_progress(device, info, |_| {})
+    }
+
+    /// Like [`Self::upload`], reporting completed grids and buffer writes
+    /// on the calling thread. This does not acquire a surface texture.
+    pub fn upload_with_progress(
+        device: &wgpu::Device,
+        info: &SceneUpload,
+        mut progress: impl FnMut(SceneUploadProgress),
+    ) -> Self {
         let grid_count = info.grid_count();
 
         let mut all_occupancy: Vec<u32> = Vec::new();
@@ -443,24 +494,22 @@ impl GpuSceneResident {
             // shader's `chunk_idx & (pool_dims - 1)` modular slot
             // indexing.
             assert!(
-                grid.pool_dims[0].is_power_of_two()
-                    && grid.pool_dims[1].is_power_of_two()
-                    && grid.pool_dims[2].is_power_of_two(),
+                grid.pool_dims.into_iter().all(u32::is_power_of_two),
                 "scene grid: pool_dims {:?} must all be powers of 2",
                 grid.pool_dims,
             );
-            let pool_x = grid.pool_dims[0] as usize;
-            let pool_y = grid.pool_dims[1] as usize;
-            let pool_z = grid.pool_dims[2] as usize;
-            let total_slots = pool_x * pool_y * pool_z;
+            let total_slots = grid
+                .pool_dims
+                .map(|n| n as usize)
+                .into_iter()
+                .product::<usize>();
 
             let mut grid_occupancy = vec![0u32; total_slots * occ_words_per_slot];
             let mut grid_color_offsets = vec![0u32; total_slots * offsets_words_per_slot];
             let mut grid_colors = vec![0u32; total_slots * colors_stride];
-            let mut grid_chunk_colors_base = vec![0u32; total_slots];
-            for i in 0..total_slots {
-                grid_chunk_colors_base[i] = (i * colors_stride) as u32;
-            }
+            let grid_chunk_colors_base: Vec<_> = (0..total_slots)
+                .map(|i| (i * colors_stride) as u32)
+                .collect();
             let mut grid_chunk_occupancy = vec![0u32; total_slots.div_ceil(32)];
             // slot_chunk_idx: vec3<i32> per slot, std430 stride = 16
             // bytes (4 u32 words: x, y, z, _pad). Initialise every
@@ -468,29 +517,14 @@ impl GpuSceneResident {
             // with the actual chunk_idx below.
             let mut grid_offsets_shadow: std::collections::HashMap<usize, Vec<u32>> =
                 std::collections::HashMap::new();
-            let mut grid_slot_chunk_idx: Vec<[i32; 4]> = Vec::with_capacity(total_slots);
-            for _ in 0..total_slots {
-                grid_slot_chunk_idx.push([
-                    SLOT_EMPTY_SENTINEL[0],
-                    SLOT_EMPTY_SENTINEL[1],
-                    SLOT_EMPTY_SENTINEL[2],
-                    0,
-                ]);
-            }
+            let [x, y, z] = SLOT_EMPTY_SENTINEL;
+            let mut grid_slot_chunk_idx = vec![[x, y, z, 0]; total_slots];
             // CA perf — per-slot in-chunk solid z-extent (marcher clamp).
             let mut grid_slot_z_ext: Vec<[i32; 2]> = vec![[i32::MAX, i32::MIN]; total_slots];
 
-            let mask_x = (grid.pool_dims[0] - 1) as i32;
-            let mask_y = (grid.pool_dims[1] - 1) as i32;
-            let mask_z = (grid.pool_dims[2] - 1) as i32;
-            let chunks_per_layer = pool_x * pool_y;
-
             for (chunk_idx, chunk) in &grid.chunks {
                 assert_eq!(chunk.vsid, vsid, "scene grid: chunk vsid mismatch");
-                let sx = (chunk_idx[0] & mask_x) as usize;
-                let sy = (chunk_idx[1] & mask_y) as usize;
-                let sz = (chunk_idx[2] & mask_z) as usize;
-                let slot_idx = sx + sy * pool_x + sz * chunks_per_layer;
+                let slot_idx = modular_slot_idx(*chunk_idx, grid.pool_dims);
 
                 // GPU.11 — write each mip at its within-slot offset.
                 // occupancy + color_offsets land in per-mip sub-blocks
@@ -534,11 +568,7 @@ impl GpuSceneResident {
                 }
                 grid_slot_chunk_idx[slot_idx] = [chunk_idx[0], chunk_idx[1], chunk_idx[2], 0];
                 // CA perf — the slot's in-chunk solid z-extent.
-                grid_slot_z_ext[slot_idx] = match crate::decompress::solid_z_extent(&chunk.mips[0])
-                {
-                    Some((lo, hi)) => [lo as i32, hi as i32],
-                    None => [i32::MAX, i32::MIN],
-                };
+                grid_slot_z_ext[slot_idx] = slot_z_extent(chunk);
                 // PF.12.c — mirror the slot's color_offsets window.
                 grid_offsets_shadow.insert(
                     slot_idx,
@@ -594,12 +624,6 @@ impl GpuSceneResident {
                 _pad4: 0,
             };
 
-            chunk_occupancy_shadow.push(grid_chunk_occupancy.clone());
-            chunk_occ_pyramid_shadow.push(pyramid.clone());
-            slot_chunk_idx_shadow.push(grid_slot_chunk_idx.clone());
-            slot_z_ext_shadow.push(grid_slot_z_ext);
-            color_offsets_shadow.push(grid_offsets_shadow);
-
             all_occupancy.extend_from_slice(&grid_occupancy);
             all_color_offsets.extend_from_slice(&grid_color_offsets);
             all_colors.extend_from_slice(&grid_colors);
@@ -608,37 +632,27 @@ impl GpuSceneResident {
             for level in &pyramid {
                 all_chunk_occupancy.extend_from_slice(level);
             }
-            for entry in &grid_slot_chunk_idx {
-                all_slot_chunk_idx.extend_from_slice(entry);
-            }
+            all_slot_chunk_idx.extend_from_slice(grid_slot_chunk_idx.as_flattened());
+
+            chunk_occupancy_shadow.push(grid_chunk_occupancy);
+            chunk_occ_pyramid_shadow.push(pyramid);
+            slot_chunk_idx_shadow.push(grid_slot_chunk_idx);
+            slot_z_ext_shadow.push(grid_slot_z_ext);
+            color_offsets_shadow.push(grid_offsets_shadow);
             static_meta.push(meta);
+            progress(SceneUploadProgress::Pack {
+                done: static_meta.len(),
+                total: info.grids.len(),
+            });
         }
 
-        // Pad an empty scene's storage buffers — wgpu rejects
-        // zero-size storage bindings.
-        if all_occupancy.is_empty() {
-            all_occupancy.push(0);
-        }
-        if all_color_offsets.is_empty() {
-            all_color_offsets.push(0);
-        }
-        if all_colors.is_empty() {
-            all_colors.push(0);
-        }
-        if all_chunk_colors_base.is_empty() {
-            all_chunk_colors_base.push(0);
-        }
-        if all_chunk_occupancy.is_empty() {
-            all_chunk_occupancy.push(0);
-        }
-        if all_slot_chunk_idx.is_empty() {
-            // 4 zeros = single padded vec3<i32>. wgpu rejects
-            // zero-sized storage bindings.
-            all_slot_chunk_idx.extend_from_slice(&[0; 4]);
-        }
-        if static_meta.is_empty() {
-            static_meta.push(GridStaticMeta::zeroed());
-        }
+        pad_empty(&mut all_occupancy, 1);
+        pad_empty(&mut all_color_offsets, 1);
+        pad_empty(&mut all_colors, 1);
+        pad_empty(&mut all_chunk_colors_base, 1);
+        pad_empty(&mut all_chunk_occupancy, 1);
+        pad_empty(&mut all_slot_chunk_idx, 4); // One padded vec3<i32>.
+        pad_empty(&mut static_meta, 1);
 
         let occupancy_bytes = (all_occupancy.len() * 4) as u64;
         let color_offsets_bytes = (all_color_offsets.len() * 4) as u64;
@@ -669,11 +683,21 @@ impl GpuSceneResident {
             .max()
             .unwrap_or(1)
             .max(1);
+        let mut written = 0;
+        let mut report = |bytes| {
+            written += bytes;
+            progress(SceneUploadProgress::Upload {
+                done: written,
+                total: total_bytes,
+            });
+        };
         let (occupancy_pages, occupancy_page_words, occupancy_num_pages) =
-            split_occupancy_pages(device, &all_occupancy, slot_align_words);
+            split_occupancy_pages(device, &all_occupancy, slot_align_words, &mut report);
         let all_color_offsets =
             create_storage(device, "roxlap-gpu scene.color_offsets", &all_color_offsets);
+        report(color_offsets_bytes);
         let all_colors = create_storage(device, "roxlap-gpu scene.colors", &all_colors);
+        report(colors_bytes);
         let all_chunk_colors_base = create_storage(
             device,
             "roxlap-gpu scene.chunk_colors_base",
@@ -701,6 +725,13 @@ impl GpuSceneResident {
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
         });
+
+        report(
+            chunk_colors_base_bytes
+                + chunk_occupancy_bytes
+                + slot_chunk_idx_bytes
+                + static_meta_bytes,
+        );
 
         Self {
             grid_count,
@@ -850,11 +881,7 @@ impl GpuSceneResident {
 
         // CA perf — the slot's in-chunk solid z-extent (the grid clamp
         // recomputes inside sync_aabb below).
-        self.slot_z_ext_shadow[scene_idx][slot_idx] =
-            match crate::decompress::solid_z_extent(&chunk.mips[0]) {
-                Some((lo, hi)) => [lo as i32, hi as i32],
-                None => [i32::MAX, i32::MIN],
-            };
+        self.slot_z_ext_shadow[scene_idx][slot_idx] = slot_z_extent(chunk);
 
         // ---- GPU.13.0 grid-AABB early-out box ----
         self.sync_aabb(queue, scene_idx);
@@ -1394,6 +1421,7 @@ fn split_occupancy_pages(
     device: &wgpu::Device,
     words: &[u32],
     slot_align_words: u64,
+    report: &mut impl FnMut(u64),
 ) -> (Vec<wgpu::Buffer>, u32, u32) {
     let total_words = words.len() as u64;
     // wgpu 29 widened `max_storage_buffer_binding_size` to `u64`.
@@ -1421,6 +1449,7 @@ fn split_occupancy_pages(
             &format!("roxlap-gpu scene.occupancy.page{p}"),
             &words[start..end],
         ));
+        report(((end - start) * 4) as u64);
     }
     // Dummy 1-word buffers for the unused bindings.
     while pages.len() < MAX_OCC_PAGES {
@@ -1440,6 +1469,55 @@ fn split_occupancy_pages(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn upload_counts_real_buffers_once_including_an_empty_scene() {
+        use roxlap_formats::{color::VoxColor, vxl::Vxl};
+        let Ok(gpu) = crate::HeadlessGpu::new_blocking(crate::GpuRendererSettings::default())
+        else {
+            eprintln!("No headless GPU, skipping upload counters");
+            return;
+        };
+        let voxels = Vxl::from_dense(64, |_, _, z| (z == 60).then_some(VoxColor(0x8077_7777)));
+        let grid = GridUpload {
+            vsid: 64,
+            origin_chunk: [-1, 0, 0],
+            chunks_dims: [2, 1, 1],
+            pool_dims: [2, 1, 1],
+            chunks: vec![([-1, 0, 0], crate::decompress_chunk(&voxels))],
+        };
+        for grids in [Vec::new(), vec![grid]] {
+            let info = SceneUpload { grids };
+            let mut writes = Vec::new();
+            let mut resident = GpuSceneResident::upload_with_progress(&gpu.device, &info, |step| {
+                if let SceneUploadProgress::Upload { done, total } = step {
+                    writes.push((done, total));
+                }
+            });
+            let bytes = resident.resident_bytes();
+            assert_eq!(writes.last(), Some(&(bytes, bytes)));
+            assert!(
+                writes
+                    .iter()
+                    .all(|&(done, total)| done > 0 && total == bytes)
+            );
+            assert!(writes.windows(2).all(|pair| pair[0].0 < pair[1].0));
+            assert_eq!(resident.grid_count, info.grid_count());
+            if let Some(grid) = info.grids.first() {
+                // Filling the empty neighbour after handoff must produce the
+                // same bounds as packing the negative-coordinate slot.
+                let chunk = &grid.chunks[0].1;
+                let extent = resident.slot_z_ext_shadow[0][1];
+                assert_ne!(resident.slot_z_ext_shadow[0][0], extent);
+                assert_eq!(
+                    resident.refresh_chunk(&gpu.queue, 0, [0; 3], chunk),
+                    RefreshOutcome::Ok
+                );
+                assert_eq!(resident.slot_z_ext_shadow[0][0], extent);
+            }
+        }
+    }
 
     #[test]
     fn grid_static_meta_matches_wgsl_std430_size() {
