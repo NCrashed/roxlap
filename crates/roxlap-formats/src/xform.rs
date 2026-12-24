@@ -7,6 +7,7 @@
 //! hinge axis) — see `roxlap_core::kfa_draw::setlimb`.
 
 pub use glam::Quat;
+use glam::Vec3;
 
 /// A bone's local transform for one keyframe: translation, rotation, scale.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -37,14 +38,15 @@ impl BoneXform {
         let rad = f32::from(val) * (core::f32::consts::PI * 2.0 / 65536.0);
         // Not `Quat::from_axis_angle`, which needs a unit axis: hinge
         // axes come from files.
-        let len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        let axis = Vec3::from(axis);
+        let len = axis.length();
         // An axis too long to square gives an infinite length.
         let r = if len < 1e-12 || !len.is_finite() {
             Quat::IDENTITY
         } else {
             let (sin, cos) = (-rad * 0.5).sin_cos();
-            let k = sin / len;
-            Quat::from_xyzw(axis[0] * k, axis[1] * k, axis[2] * k, cos)
+            let v = axis * (sin / len);
+            Quat::from_xyzw(v.x, v.y, v.z, cos)
         };
         BoneXform {
             t: [0.0, 0.0, 0.0],
@@ -60,11 +62,12 @@ impl BoneXform {
     /// translation / scale / off-axis rotation).
     #[must_use]
     pub fn hinge_angle(self, axis: [f32; 3]) -> i16 {
-        let len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        let axis = Vec3::from(axis);
+        let len = axis.length();
         if len < 1e-12 {
             return 0;
         }
-        let s = (self.r.x * axis[0] + self.r.y * axis[1] + self.r.z * axis[2]) / len;
+        let s = Vec3::new(self.r.x, self.r.y, self.r.z).dot(axis) / len;
         let phi = 2.0 * s.atan2(self.r.w); // signed rotation about `axis`
         let val = -phi * (65536.0 / (core::f32::consts::PI * 2.0));
         // Wrap into i16 range the same way voxlap's `short` assignment does.
@@ -75,12 +78,11 @@ impl BoneXform {
     /// rotation. Used to interpolate keyframes during playback.
     #[must_use]
     pub fn blend(self, b: BoneXform, t: f32) -> BoneXform {
+        // Not `Vec3::lerp`, which computes `x * (1 - t) + y * t` and can
+        // move a value that is equal in both keys.
         let lerp3 = |x: [f32; 3], y: [f32; 3]| {
-            [
-                x[0] + (y[0] - x[0]) * t,
-                x[1] + (y[1] - x[1]) * t,
-                x[2] + (y[2] - x[2]) * t,
-            ]
+            let x = Vec3::from(x);
+            (x + (Vec3::from(y) - x) * t).to_array()
         };
         BoneXform {
             t: lerp3(self.t, b.t),

@@ -203,6 +203,7 @@ dependencies = [
 name = "roxlap-core"
 version = "0.33.0"
 dependencies = [
+ "glam",
  "rayon",
  "roxlap-formats",
 ]
