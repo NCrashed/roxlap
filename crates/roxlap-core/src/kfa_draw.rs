@@ -35,130 +35,70 @@
     clippy::useless_vec
 )]
 
+use glam::{Mat3, Vec3};
 use roxlap_formats::kfa::{Hinge, KfaSprite, Point3};
 use roxlap_formats::sprite::Sprite;
 use roxlap_formats::xform::BoneXform;
 
-/// 3×3 + translation matrix multiply. Composes transform
-/// `(a_s, a_h, a_f, a_o)` with `(b_s, b_h, b_f, b_o)` into
-/// `(c_s, c_h, c_f, c_o)`: `c_* = a_s·b_*.x + a_h·b_*.y + a_f·b_*.z`,
-/// and `c_o` adds `a_o`. Used by [`setlimb`] to chain a child bone's
-/// world transform onto its parent's.
-#[allow(clippy::too_many_arguments)]
-fn mat2(
-    a_s: [f32; 3],
-    a_h: [f32; 3],
-    a_f: [f32; 3],
-    a_o: [f32; 3],
-    b_s: [f32; 3],
-    b_h: [f32; 3],
-    b_f: [f32; 3],
-    b_o: [f32; 3],
-) -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3]) {
-    let c_s = [
-        a_s[0] * b_s[0] + a_h[0] * b_s[1] + a_f[0] * b_s[2],
-        a_s[1] * b_s[0] + a_h[1] * b_s[1] + a_f[1] * b_s[2],
-        a_s[2] * b_s[0] + a_h[2] * b_s[1] + a_f[2] * b_s[2],
-    ];
-    let c_h = [
-        a_s[0] * b_h[0] + a_h[0] * b_h[1] + a_f[0] * b_h[2],
-        a_s[1] * b_h[0] + a_h[1] * b_h[1] + a_f[1] * b_h[2],
-        a_s[2] * b_h[0] + a_h[2] * b_h[1] + a_f[2] * b_h[2],
-    ];
-    let c_f = [
-        a_s[0] * b_f[0] + a_h[0] * b_f[1] + a_f[0] * b_f[2],
-        a_s[1] * b_f[0] + a_h[1] * b_f[1] + a_f[1] * b_f[2],
-        a_s[2] * b_f[0] + a_h[2] * b_f[1] + a_f[2] * b_f[2],
-    ];
-    let c_o = [
-        a_s[0] * b_o[0] + a_h[0] * b_o[1] + a_f[0] * b_o[2] + a_o[0],
-        a_s[1] * b_o[0] + a_h[1] * b_o[1] + a_f[1] * b_o[2] + a_o[1],
-        a_s[2] * b_o[0] + a_h[2] * b_o[1] + a_f[2] * b_o[2] + a_o[2],
-    ];
-    (c_s, c_h, c_f, c_o)
+/// Basis (columns `s`, `h`, `f`) plus origin.
+type Frame = (Mat3, Vec3);
+
+/// 3×3 + translation matrix multiply: composes transform `(a, a_o)` with
+/// `(b, b_o)`. Used by [`setlimb`] to chain a child bone's world transform
+/// onto its parent's.
+fn mat2(a: Mat3, a_o: Vec3, b: Mat3, b_o: Vec3) -> Frame {
+    (a * b, a * b_o + a_o)
 }
 
 /// Given a non-zero axis vector `a`, build two unit vectors `b`, `c`
 /// such that `(a, b, c)` is a right-handed orthogonal frame with `a` as
 /// the primary axis (`a` is not normalised; `b` and `c` are). A zero
-/// input returns `([0; 3], [0; 3])`.
+/// input returns two zero vectors.
 ///
 /// `b` is formed by zeroing `a`'s smallest-magnitude component and
 /// normalising the perpendicular it leaves; `c = a × b` completes the
 /// frame. Zeroing the smallest component keeps the perpendicular
 /// well-conditioned.
-fn genperp(a: [f32; 3]) -> ([f32; 3], [f32; 3]) {
-    if a == [0.0, 0.0, 0.0] {
-        return ([0.0; 3], [0.0; 3]);
+fn genperp(a: Vec3) -> (Vec3, Vec3) {
+    if a == Vec3::ZERO {
+        return (Vec3::ZERO, Vec3::ZERO);
     }
     // Pick the smallest-magnitude axis to zero out in `b`, so the
     // remaining two components dominate and the cross-product
     // `c = a × b` stays well-conditioned.
-    let ax = a[0].abs();
-    let ay = a[1].abs();
-    let az = a[2].abs();
+    let Vec3 {
+        x: ax,
+        y: ay,
+        z: az,
+    } = a.abs();
     let b = if ax < ay && ax < az {
-        let t = 1.0 / (a[1] * a[1] + a[2] * a[2]).sqrt();
-        [0.0, a[2] * t, -a[1] * t]
+        let t = 1.0 / (a.y * a.y + a.z * a.z).sqrt();
+        Vec3::new(0.0, a.z * t, -a.y * t)
     } else if ay < az {
-        let t = 1.0 / (a[0] * a[0] + a[2] * a[2]).sqrt();
-        [-a[2] * t, 0.0, a[0] * t]
+        let t = 1.0 / (a.x * a.x + a.z * a.z).sqrt();
+        Vec3::new(-a.z * t, 0.0, a.x * t)
     } else {
-        let t = 1.0 / (a[0] * a[0] + a[1] * a[1]).sqrt();
-        [a[1] * t, -a[0] * t, 0.0]
+        let t = 1.0 / (a.x * a.x + a.y * a.y).sqrt();
+        Vec3::new(a.y * t, -a.x * t, 0.0)
     };
-    let c = [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ];
-    (b, c)
+    (b, a.cross(b))
 }
 
-/// Given orthonormal frames `B` and `C` (each a 3×3 basis + origin),
-/// find the rigid transform `A` with `A · B = C`. Since `B` is
-/// orthonormal, `A = C · Bᵀ`: each column of `A` is `C`'s column
-/// re-expressed in `B`'s frame, and the origin follows by subtracting
-/// `A · B_o`. Used by [`limb_xform`] to find the rotation mapping a
-/// bone's parent-side hinge frame onto its child-side frame.
-fn mat0(
-    b_s: [f32; 3],
-    b_h: [f32; 3],
-    b_f: [f32; 3],
-    b_o: [f32; 3],
-    c_s: [f32; 3],
-    c_h: [f32; 3],
-    c_f: [f32; 3],
-    c_o: [f32; 3],
-) -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3]) {
-    // Each output column = C's column re-expressed in B's frame
-    // (= C · Bᵀ, B orthonormal).
-    let ts = [
-        b_s[0] * c_s[0] + b_h[0] * c_h[0] + b_f[0] * c_f[0],
-        b_s[0] * c_s[1] + b_h[0] * c_h[1] + b_f[0] * c_f[1],
-        b_s[0] * c_s[2] + b_h[0] * c_h[2] + b_f[0] * c_f[2],
-    ];
-    let th = [
-        b_s[1] * c_s[0] + b_h[1] * c_h[0] + b_f[1] * c_f[0],
-        b_s[1] * c_s[1] + b_h[1] * c_h[1] + b_f[1] * c_f[1],
-        b_s[1] * c_s[2] + b_h[1] * c_h[2] + b_f[1] * c_f[2],
-    ];
-    let tf = [
-        b_s[2] * c_s[0] + b_h[2] * c_h[0] + b_f[2] * c_f[0],
-        b_s[2] * c_s[1] + b_h[2] * c_h[1] + b_f[2] * c_f[1],
-        b_s[2] * c_s[2] + b_h[2] * c_h[2] + b_f[2] * c_f[2],
-    ];
-    let to = [
-        c_o[0] - b_o[0] * ts[0] - b_o[1] * th[0] - b_o[2] * tf[0],
-        c_o[1] - b_o[0] * ts[1] - b_o[1] * th[1] - b_o[2] * tf[1],
-        c_o[2] - b_o[0] * ts[2] - b_o[1] * th[2] - b_o[2] * tf[2],
-    ];
-    (ts, th, tf, to)
+/// Given orthonormal frames `B` and `C`, find the rigid transform `A` with
+/// `A · B = C`. Since `B` is orthonormal, `A = C · Bᵀ`, and the origin
+/// follows by subtracting `A · B_o`. Used by [`limb_xform`] to find the
+/// rotation mapping a bone's parent-side hinge frame onto its child-side
+/// frame.
+fn mat0(b: Mat3, b_o: Vec3, c: Mat3, c_o: Vec3) -> Frame {
+    let t = c * b.transpose();
+    // Subtracted one column at a time: `c_o - t * b_o` rounds differently.
+    let t_o = c_o - t.x_axis * b_o.x - t.y_axis * b_o.y - t.z_axis * b_o.z;
+    (t, t_o)
 }
 
 #[inline]
-fn pt(p: Point3) -> [f32; 3] {
-    [p.x, p.y, p.z]
+fn pt(p: Point3) -> Vec3 {
+    Vec3::new(p.x, p.y, p.z)
 }
 
 /// Compute child limb `i`'s world transform from its parent's, via the
@@ -187,12 +127,7 @@ fn limb_xform(
 
     // Step 1: child-side anchor frame, with the animated translation added to
     // the child anchor (anchor-local).
-    let qp0 = pt(hinge.p[0]);
-    let qp = [
-        qp0[0] + xform.t[0],
-        qp0[1] + xform.t[1],
-        qp0[2] + xform.t[2],
-    ];
+    let qp = pt(hinge.p[0]) + Vec3::from(xform.t);
     let qs0 = pt(hinge.v[0]);
     let (qh0, qf0) = genperp(qs0);
 
@@ -201,9 +136,9 @@ fn limb_xform(
     // and spins `(qh, qf)` in their plane — the legacy single-axis hinge
     // case (see `BoneXform::from_hinge_angle`); a free quaternion gives
     // full 3-DOF.
-    let qs = xform.r.mul_vec3(qs0.into()).to_array();
-    let qh = xform.r.mul_vec3(qh0.into()).to_array();
-    let qf = xform.r.mul_vec3(qf0.into()).to_array();
+    let qs = xform.r * qs0;
+    let qh = xform.r * qh0;
+    let qf = xform.r * qf0;
 
     // Step 3: parent-side anchor frame.
     let pp = pt(hinge.p[1]);
@@ -211,18 +146,24 @@ fn limb_xform(
     let (ph, pf) = genperp(ps);
 
     // Step 4: mat0 — find R such that R * (ps,ph,pf,pp) = (qs,qh,qf,qp).
-    let (rs, rh, rf, ro) = mat0(ps, ph, pf, pp, qs, qh, qf, qp);
+    let (r, ro) = mat0(
+        Mat3::from_cols(ps, ph, pf),
+        pp,
+        Mat3::from_cols(qs, qh, qf),
+        qp,
+    );
 
     // Step 5: mat2 — child_world = parent_world * R.
-    let (cs, ch, cf, co) = mat2(parent_s, parent_h, parent_f, parent_p, rs, rh, rf, ro);
+    let parent = Mat3::from_cols(parent_s.into(), parent_h.into(), parent_f.into());
+    let (c, co) = mat2(parent, parent_p.into(), r, ro);
 
     // Step 6: non-uniform scale along the bone's local axes — the Sprite basis
     // vectors' length scales the kv6 (children inherit it via `mat2`).
     (
-        [cs[0] * xform.s[0], cs[1] * xform.s[0], cs[2] * xform.s[0]],
-        [ch[0] * xform.s[1], ch[1] * xform.s[1], ch[2] * xform.s[1]],
-        [cf[0] * xform.s[2], cf[1] * xform.s[2], cf[2] * xform.s[2]],
-        co,
+        (c.x_axis * xform.s[0]).to_array(),
+        (c.y_axis * xform.s[1]).to_array(),
+        (c.z_axis * xform.s[2]).to_array(),
+        co.to_array(),
     )
 }
 
@@ -269,11 +210,11 @@ pub fn solve_kfa_limbs(kfa: &mut KfaSprite) {
             limb.s = s;
             limb.h = h;
             limb.f = f;
-            limb.p = [
-                p_world[0] - tp[0] * s[0] - tp[1] * h[0] - tp[2] * f[0],
-                p_world[1] - tp[0] * s[1] - tp[1] * h[1] - tp[2] * f[1],
-                p_world[2] - tp[0] * s[2] - tp[1] * h[2] - tp[2] * f[2],
-            ];
+            limb.p = (Vec3::from(p_world)
+                - Vec3::from(s) * tp.x
+                - Vec3::from(h) * tp.y
+                - Vec3::from(f) * tp.z)
+                .to_array();
         }
     }
 }
@@ -296,23 +237,15 @@ pub fn compose_attachment(
     bp: [f32; 3],
     off: &BoneXform,
 ) -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3]) {
-    // Map a bone-local vector into world space via the bone basis columns.
-    let mbone = |v: [f32; 3]| {
-        [
-            bs[0] * v[0] + bh[0] * v[1] + bf[0] * v[2],
-            bs[1] * v[0] + bh[1] * v[1] + bf[1] * v[2],
-            bs[2] * v[0] + bh[2] * v[1] + bf[2] * v[2],
-        ]
-    };
+    let bone = Mat3::from_cols(bs.into(), bh.into(), bf.into());
     // Attachment local basis = rotation · scale, in the bone frame.
-    let lx = off.r.mul_vec3([off.s[0], 0.0, 0.0].into()).to_array();
-    let ly = off.r.mul_vec3([0.0, off.s[1], 0.0].into()).to_array();
-    let lz = off.r.mul_vec3([0.0, 0.0, off.s[2]].into()).to_array();
-    let s = mbone(lx);
-    let h = mbone(ly);
-    let f = mbone(lz);
-    let tp = mbone(off.t);
-    let p = [bp[0] + tp[0], bp[1] + tp[1], bp[2] + tp[2]];
+    let lx = off.r * Vec3::new(off.s[0], 0.0, 0.0);
+    let ly = off.r * Vec3::new(0.0, off.s[1], 0.0);
+    let lz = off.r * Vec3::new(0.0, 0.0, off.s[2]);
+    let s = (bone * lx).to_array();
+    let h = (bone * ly).to_array();
+    let f = (bone * lz).to_array();
+    let p = (Vec3::from(bp) + bone * Vec3::from(off.t)).to_array();
     (s, h, f, p)
 }
 
@@ -372,28 +305,28 @@ mod tests {
     /// as the dominant direction.
     #[test]
     fn genperp_orthonormal() {
-        let a = [1.0_f32, 0.0, 0.0];
+        let a = Vec3::X;
         let (b, c) = genperp(a);
         // b · a = 0
-        assert!((a[0] * b[0] + a[1] * b[1] + a[2] * b[2]).abs() < 1e-6);
+        assert!(a.dot(b).abs() < 1e-6);
         // c · a = 0
-        assert!((a[0] * c[0] + a[1] * c[1] + a[2] * c[2]).abs() < 1e-6);
+        assert!(a.dot(c).abs() < 1e-6);
         // b · c = 0
-        assert!((b[0] * c[0] + b[1] * c[1] + b[2] * c[2]).abs() < 1e-6);
+        assert!(b.dot(c).abs() < 1e-6);
         // |b| ≈ 1
-        let lb = b[0] * b[0] + b[1] * b[1] + b[2] * b[2];
+        let lb = b.length_squared();
         assert!((lb - 1.0).abs() < 1e-5, "|b|² = {lb}");
         // |c| ≈ 1
-        let lc = c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
+        let lc = c.length_squared();
         assert!((lc - 1.0).abs() < 1e-5, "|c|² = {lc}");
     }
 
     /// genperp of zero vector returns zero vectors.
     #[test]
     fn genperp_zero() {
-        let (b, c) = genperp([0.0, 0.0, 0.0]);
-        assert_eq!(b, [0.0, 0.0, 0.0]);
-        assert_eq!(c, [0.0, 0.0, 0.0]);
+        let (b, c) = genperp(Vec3::ZERO);
+        assert_eq!(b, Vec3::ZERO);
+        assert_eq!(c, Vec3::ZERO);
     }
 
     /// The single-axis hinge rotation in closed form (rotate `(qh, qf)`
@@ -407,25 +340,28 @@ mod tests {
         let (ps0, ph0, pf0, pp0) = parent;
         let qp = pt(hinge.p[0]);
         let qs = pt(hinge.v[0]);
-        let (mut qh, mut qf) = genperp(qs);
+        let (ih, jf) = genperp(qs);
         let ang = (i32::from(val) as f32) * (std::f32::consts::PI * 2.0 / 65536.0);
         let (c, s) = (ang.cos(), ang.sin());
-        let (ih, jf) = (qh, qf);
-        qh = [
-            ih[0] * c - jf[0] * s,
-            ih[1] * c - jf[1] * s,
-            ih[2] * c - jf[2] * s,
-        ];
-        qf = [
-            ih[0] * s + jf[0] * c,
-            ih[1] * s + jf[1] * c,
-            ih[2] * s + jf[2] * c,
-        ];
+        let qh = ih * c - jf * s;
+        let qf = ih * s + jf * c;
         let pp = pt(hinge.p[1]);
         let ps = pt(hinge.v[1]);
         let (ph, pf) = genperp(ps);
-        let (rs, rh, rf, ro) = mat0(ps, ph, pf, pp, qs, qh, qf, qp);
-        mat2(ps0, ph0, pf0, pp0, rs, rh, rf, ro)
+        let (r, ro) = mat0(
+            Mat3::from_cols(ps, ph, pf),
+            pp,
+            Mat3::from_cols(qs, qh, qf),
+            qp,
+        );
+        let parent = Mat3::from_cols(ps0.into(), ph0.into(), pf0.into());
+        let (m, mo) = mat2(parent, pp0.into(), r, ro);
+        (
+            m.x_axis.to_array(),
+            m.y_axis.to_array(),
+            m.z_axis.to_array(),
+            mo.to_array(),
+        )
     }
 
     /// The new TRS solver, fed a rotation-only `BoneXform` from a hinge angle,
@@ -468,7 +404,11 @@ mod tests {
         let close = |a: [f32; 3], b: [f32; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-4);
         for val in [0i16, 8000, 16384, -16384, 30000, i16::MIN] {
             let want = legacy_limb_xform(parent, &hinge, val);
-            let got = limb_xform(parent, &hinge, &BoneXform::from_hinge_angle(pt(axis), val));
+            let got = limb_xform(
+                parent,
+                &hinge,
+                &BoneXform::from_hinge_angle(pt(axis).to_array(), val),
+            );
             assert!(
                 close(got.0, want.0),
                 "s mismatch at {val}: {:?} vs {:?}",
