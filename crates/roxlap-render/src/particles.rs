@@ -355,7 +355,7 @@ impl Pcg32 {
 
     /// Uniform direction on the unit sphere (cube-rejection — no
     /// trig, deterministic step count per accepted sample stream).
-    fn unit_vec(&mut self) -> [f32; 3] {
+    fn unit_vec(&mut self) -> Vec3 {
         loop {
             let v = Vec3::new(
                 self.next_f32() * 2.0 - 1.0,
@@ -364,7 +364,7 @@ impl Pcg32 {
             );
             let len2 = v.length_squared();
             if len2 > 1e-4 && len2 <= 1.0 {
-                return v.normalize().to_array();
+                return v.normalize();
             }
         }
     }
@@ -964,7 +964,7 @@ impl ParticleSystem {
             let dir = if len > 1e-4 {
                 d / len
             } else {
-                Vec3::from_array(self.rng.unit_vec())
+                self.rng.unit_vec()
             };
             let vel = Vec3::from_array(sample_velocity(&mut self.rng, &def.velocity));
             let speed = self.rng.range_f32(&outward);
@@ -1015,7 +1015,7 @@ impl ParticleSystem {
                 EmitterShape::Point => {}
                 EmitterShape::Sphere { radius } => {
                     // Uniform in the ball: direction × r·∛u.
-                    let dir = Vec3::from_array(self.rng.unit_vec());
+                    let dir = self.rng.unit_vec();
                     let r = radius * self.rng.next_f32().cbrt();
                     pos = (Vec3::from_array(pos) + dir * r).to_array();
                 }
@@ -1088,12 +1088,12 @@ fn particle_xf(p: &Particle) -> DynSpriteTransform {
 fn sample_velocity(rng: &mut Pcg32, v: &VelocityDef) -> [f32; 3] {
     let mut vel = Vec3::from_array(v.base);
     if v.spread > 0.0 {
-        let dir = Vec3::from_array(rng.unit_vec());
+        let dir = rng.unit_vec();
         let speed = rng.next_f32() * v.spread;
         vel += dir * speed;
     }
     if let Some(cone) = &v.cone {
-        let dir = Vec3::from_array(cone_dir(rng, cone.axis, cone.half_angle_deg));
+        let dir = cone_dir(rng, cone.axis, cone.half_angle_deg);
         let speed = rng.range_f32(&cone.speed);
         vel += dir * speed;
     }
@@ -1103,7 +1103,7 @@ fn sample_velocity(rng: &mut Pcg32, v: &VelocityDef) -> [f32; 3] {
 /// Uniform random direction within `half_angle_deg` of `axis` —
 /// uniform over the spherical cap, so a wide cone doesn't bunch at the
 /// rim. A degenerate axis falls back to straight up (`[0, 0, -1]`).
-fn cone_dir(rng: &mut Pcg32, axis: [f32; 3], half_angle_deg: f32) -> [f32; 3] {
+fn cone_dir(rng: &mut Pcg32, axis: [f32; 3], half_angle_deg: f32) -> Vec3 {
     let axis = Vec3::from_array(axis);
     let w = if axis.length_squared() > 1e-12 {
         axis.normalize()
@@ -1121,7 +1121,7 @@ fn cone_dir(rng: &mut Pcg32, axis: [f32; 3], half_angle_deg: f32) -> [f32; 3] {
     let u = w.cross(t).normalize();
     let v = w.cross(u);
     let (cp, sp) = (phi.cos() * sz, phi.sin() * sz);
-    (w * cz + u * cp + v * sp).to_array()
+    w * cz + u * cp + v * sp
 }
 
 /// Whether a solid voxel sits at `pos` nudged half a voxel along
@@ -1422,10 +1422,7 @@ mod tests {
             );
         }
         // A zero axis falls back to straight up (-z).
-        assert_eq!(
-            cone_dir(&mut Pcg32::new(1), [0.0; 3], 0.0),
-            [0.0, 0.0, -1.0]
-        );
+        assert_eq!(cone_dir(&mut Pcg32::new(1), [0.0; 3], 0.0), Vec3::NEG_Z);
     }
 
     #[test]

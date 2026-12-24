@@ -724,9 +724,9 @@ struct BillboardRec {
 const BILLBOARD_UP: [f32; 3] = [0.0, 0.0, -1.0];
 
 /// `v` normalised, or `None` when it is too short to have a direction.
-fn bb_norm(v: Vec3) -> Option<[f32; 3]> {
+fn bb_norm(v: Vec3) -> Option<Vec3> {
     let len = v.length();
-    (len > 1e-6).then(|| (v / len).to_array())
+    (len > 1e-6).then(|| v / len)
 }
 
 /// Resolve a [`BillboardUp`] to a unit world-space axis for this frame
@@ -735,11 +735,9 @@ fn bb_norm(v: Vec3) -> Option<[f32; 3]> {
 fn billboard_up_axis(up: BillboardUp, camera: &Camera) -> [f32; 3] {
     match up {
         BillboardUp::World => BILLBOARD_UP,
-        #[allow(clippy::cast_possible_truncation)]
-        BillboardUp::Camera => {
-            bb_norm(-DVec3::from_array(camera.down).as_vec3()).unwrap_or(BILLBOARD_UP)
-        }
-        BillboardUp::Axis(v) => bb_norm(v.into()).unwrap_or(BILLBOARD_UP),
+        BillboardUp::Camera => bb_norm(-DVec3::from_array(camera.down).as_vec3())
+            .map_or(BILLBOARD_UP, |v| v.to_array()),
+        BillboardUp::Axis(v) => bb_norm(v.into()).map_or(BILLBOARD_UP, |v| v.to_array()),
     }
 }
 
@@ -768,7 +766,7 @@ fn billboard_transform(
     // edge-on/invisible right then anyway, but the POSITION update must
     // never be dropped, or the actor freezes at its last pose (the CC.4
     // third-person bug).
-    const FALLBACK: [f32; 3] = [0.0, 1.0, 0.0];
+    const FALLBACK: Vec3 = Vec3::Y;
     // The view-plane modes aim every card the same way — back along the
     // camera's forward axis — instead of each card at the eye. Same
     // direction dead centre, up to half the field of view apart at the
@@ -789,18 +787,16 @@ fn billboard_transform(
     // A view straight along the up axis (spherical only — cylindrical's
     // normal is perpendicular to it by construction) degenerates; fall
     // back to the world axis, then to a fixed one.
-    let ny = Vec3::from_array(ny);
     let nx = bb_norm(up.cross(ny))
         .or_else(|| bb_norm(Vec3::from_array(BILLBOARD_UP).cross(ny)))
-        .unwrap_or([1.0, 0.0, 0.0]);
+        .unwrap_or(Vec3::X);
     // `+z` = image vertical (≈ the up axis; exactly it for cylindrical).
-    let nz = ny.cross(Vec3::from_array(nx)).to_array();
-    let ny = ny.to_array();
+    let nz = ny.cross(nx);
     Some(DynSpriteTransform {
         pos,
-        right: nx,
-        up: ny,
-        forward: nz,
+        right: nx.to_array(),
+        up: ny.to_array(),
+        forward: nz.to_array(),
     })
 }
 
@@ -1028,7 +1024,7 @@ impl BillboardActor {
 fn actor_ground_axis(up: BillboardUp) -> [f32; 3] {
     match up {
         BillboardUp::World | BillboardUp::Camera => BILLBOARD_UP,
-        BillboardUp::Axis(v) => bb_norm(v.into()).unwrap_or(BILLBOARD_UP),
+        BillboardUp::Axis(v) => bb_norm(v.into()).map_or(BILLBOARD_UP, |v| v.to_array()),
     }
 }
 
@@ -5173,7 +5169,7 @@ mod tests {
         .unwrap();
         // Normal (local +y) = normalized direction to the camera.
         let n = bb_norm(DVec3::from_array(cam).as_vec3()).unwrap();
-        for (u, ni) in xf.up.iter().zip(n.iter()) {
+        for (u, ni) in xf.up.iter().zip(n.to_array()) {
             assert!((u - ni).abs() < 1e-5);
         }
         // Not vertical-locked: image vertical tilts off world up.

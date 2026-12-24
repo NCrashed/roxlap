@@ -87,7 +87,7 @@ crossbeam-channel = "0.5"
 # `DQuat` is the per-grid orientation primitive S5 will compose with
 # camera basis vectors. Pinned to a stable 0.x; std-only build.
 # `serde` feature enabled for S2.3 scene-snapshot round-trip.
-glam = { version = "0.34", default-features = false, features = ["std", "serde", "all-types"] }
+glam = { version = "0.34", default-features = false, features = ["std", "serde", "f64", "i32", "i64", "u32"] }
 # S2.3 — serde derives for the scene snapshot (Scene → bytes → Scene
 # round-trip). Format-agnostic — downstream picks bincode / postcard
 # / json / etc.

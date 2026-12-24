@@ -1341,7 +1341,7 @@ impl Scene {
         let dn = dir / len; // unit world direction → t is world distance
         let mut best: Option<RayHit> = None;
         for (id, grid) in self.query_grids() {
-            // World ray → grid-local voxel space. `ld = inv * dn` stays
+            // World ray → grid-local voxel space. `ld` stays
             // UNIT (rotation preserves length), so `voxel_dda` marches
             // in voxel units and returns a voxel-distance `t`. SC — the
             // grid's `voxel_world_size` scales the boundary both ways:
