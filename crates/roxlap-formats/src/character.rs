@@ -774,10 +774,16 @@ fn unit_or_identity(q: Quat) -> Quat {
     let len2 = q.length_squared();
     if (len2 - 1.0).abs() <= 1e-6 {
         q
-    } else if len2.is_finite() && len2 > 1e-24 {
-        q.normalize()
     } else {
-        Quat::IDENTITY
+        // Scale by the largest component first, so that squaring a huge
+        // one can't overflow.
+        let c = q.to_array();
+        let max = c.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        if q.is_finite() && max > 1e-12 {
+            Quat::from_array(c.map(|v| v / max)).normalize()
+        } else {
+            Quat::IDENTITY
+        }
     }
 }
 
@@ -1390,6 +1396,9 @@ mod tests {
         assert_eq!(unit_or_identity(unit), unit);
         let scaled = Quat::from_xyzw(0.0, 0.0, 0.0, 2.0);
         assert_eq!(unit_or_identity(scaled), Quat::IDENTITY);
+        let huge = Quat::from_xyzw(1e20, 0.0, 0.0, 1e20);
+        let quarter = Quat::from_xyzw(1.0, 0.0, 0.0, 1.0).normalize();
+        assert_eq!(unit_or_identity(huge), quarter);
         for bad in [0.0, f32::NAN, f32::INFINITY] {
             let q = Quat::from_xyzw(bad, 0.0, 0.0, 0.0);
             assert_eq!(unit_or_identity(q), Quat::IDENTITY);

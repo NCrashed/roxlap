@@ -84,10 +84,19 @@ impl BoneXform {
         };
         BoneXform {
             t: lerp3(self.t, b.t),
-            r: self.r.lerp(b.r, t),
+            r: nlerp(self.r, b.r, t),
             s: lerp3(self.s, b.s),
         }
     }
+}
+
+/// Normalised lerp along the shortest arc. Not `Quat::lerp`: it takes the
+/// dot product in SIMD order, and for keys half a turn apart, where it is
+/// zero but for rounding, that can pick the other arc.
+fn nlerp(a: Quat, b: Quat, t: f32) -> Quat {
+    let dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    let b = if dot < 0.0 { -b } else { b };
+    (a + (b - a) * t).normalize()
 }
 
 #[cfg(test)]
@@ -112,5 +121,13 @@ mod tests {
             let r = BoneXform::from_hinge_angle([x, 0.0, 0.0], 12000).r;
             assert_eq!(r, Quat::IDENTITY, "axis {x}");
         }
+    }
+
+    #[test]
+    fn half_turn_blend_keeps_its_arc() {
+        let axis = [0.6, 0.8, 0.0];
+        let a = BoneXform::from_hinge_angle(axis, 7424);
+        let b = BoneXform::from_hinge_angle(axis, -25344);
+        assert_eq!(a.blend(b, 0.5).hinge_angle(axis), -8960);
     }
 }
