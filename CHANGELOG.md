@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `GridTransform::world_to_local` and `GridTransform::world_dir_to_local`.
+
 ## [0.33.0] — 2026-12-10
 
 **Strategy-map fog, view-plane billboards, actor previews** — the fog

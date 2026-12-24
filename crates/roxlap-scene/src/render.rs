@@ -99,7 +99,6 @@ pub struct CpuFog {
 /// The basis is rotated as a free vector (no translation
 /// component); position is rotated about the grid origin.
 fn world_camera_to_grid_local(camera: &Camera, transform: &GridTransform) -> Camera {
-    let inv = transform.rotation.inverse();
     // SC — un-rotate into the grid frame, then divide the origin AND the
     // pinhole basis by the grid's world units per voxel so the whole
     // world ray `pos + t·(px·right + py·down + hz·forward)` maps into
@@ -108,11 +107,11 @@ fn world_camera_to_grid_local(camera: &Camera, transform: &GridTransform) -> Cam
     // `voxel_world_size` before compositing). `vws == 1.0` is the pre-SC
     // path, bit-for-bit.
     let vws = transform.voxel_world_size;
-    let world_offset = DVec3::from_array(camera.pos) - transform.origin;
-    let local_pos = (inv * world_offset) / vws;
-    let local_right = (inv * DVec3::from_array(camera.right)) / vws;
-    let local_down = (inv * DVec3::from_array(camera.down)) / vws;
-    let local_forward = (inv * DVec3::from_array(camera.forward)) / vws;
+    let local_dir = |d| transform.world_dir_to_local(DVec3::from_array(d)) / vws;
+    let local_pos = transform.world_to_local(DVec3::from_array(camera.pos));
+    let local_right = local_dir(camera.right);
+    let local_down = local_dir(camera.down);
+    let local_forward = local_dir(camera.forward);
     Camera {
         pos: local_pos.to_array(),
         right: local_right.to_array(),
@@ -228,11 +227,10 @@ fn grid_local_lights<'a>(
     if !world.enabled {
         return CpuLights::default();
     }
-    let inv = transform.rotation.inverse();
     let vws = transform.voxel_world_size;
     #[allow(clippy::cast_possible_truncation)]
     let sun_dir = if world.sun {
-        let d = inv * DVec3::from_array(world.sun_dir.map(f64::from));
+        let d = transform.world_dir_to_local(DVec3::from_array(world.sun_dir.map(f64::from)));
         d.as_vec3().to_array()
     } else {
         [0.0; 3]
@@ -253,9 +251,9 @@ fn grid_local_lights<'a>(
         // and its RADIUS too (a world distance → voxel distance), so the
         // reach sphere stays the same world size. The cone axis is a
         // direction — scale-invariant (uniform scale), rotate only.
-        let lp = (inv * (DVec3::from_array(p.pos.map(f64::from)) - transform.origin)) / vws;
+        let lp = transform.world_to_local(DVec3::from_array(p.pos.map(f64::from)));
         // SL — the cone axis is a vector: inverse-rotate only (no origin).
-        let sd = inv * DVec3::from_array(p.spot_dir.map(f64::from));
+        let sd = transform.world_dir_to_local(DVec3::from_array(p.spot_dir.map(f64::from)));
         #[allow(clippy::cast_possible_truncation)]
         scratch.push(CpuPointLight {
             pos: lp.as_vec3().to_array(),
@@ -423,7 +421,7 @@ pub fn cutout_grid_local(
     transform: &GridTransform,
 ) -> (DVec3, i32) {
     let vws = transform.voxel_world_size;
-    let local = (transform.rotation.inverse() * (focus_world - transform.origin)) / vws;
+    let local = transform.world_to_local(focus_world);
     let plane = (local.z + z_bias / vws).floor() as i32;
     (local, plane)
 }
@@ -1096,7 +1094,7 @@ fn render_scene_composed_scissored(
                 continue;
             }
             let query_dir_world = centre_to_cam_world / ctc_len;
-            let query_dir_local = grid.transform.rotation.inverse() * query_dir_world;
+            let query_dir_local = grid.transform.world_dir_to_local(query_dir_world);
             // Cache was populated in phase A for non-empty Far grids; if it's
             // somehow absent, skip (a future frame re-enters Far and builds).
             let Some(cache) = grid.billboards.as_ref() else {

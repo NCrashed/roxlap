@@ -316,9 +316,8 @@ fn path_thickness_impl(scene: &Scene, a: DVec3, b: DVec3, weights: Option<&Weigh
         // thicker). Mirrors `Scene::raycast`'s t-invariant. vws == 1 is
         // unchanged.
         let vws = grid.transform.voxel_world_size;
-        let inv = grid.transform.rotation.inverse();
-        let la = (inv * (a - grid.transform.origin)) / vws;
-        let lb = (inv * (b - grid.transform.origin)) / vws;
+        let la = grid.transform.world_to_local(a);
+        let lb = grid.transform.world_to_local(b);
         total += grid_thickness(grid, la, lb, weights) * vws;
     }
     total

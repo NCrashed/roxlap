@@ -429,6 +429,23 @@ impl GridTransform {
             voxel_world_size,
         }
     }
+
+    /// A world-space **point** in this grid's local voxel frame:
+    /// un-translated, un-rotated, then divided by
+    /// [`voxel_world_size`](Self::voxel_world_size).
+    #[must_use]
+    pub fn world_to_local(&self, point: DVec3) -> DVec3 {
+        self.world_dir_to_local(point - self.origin) / self.voxel_world_size
+    }
+
+    /// A world-space **direction** in this grid's axes: rotated only, so
+    /// its length stays in world units. Divide by
+    /// [`voxel_world_size`](Self::voxel_world_size) for a voxel-space
+    /// vector.
+    #[must_use]
+    pub fn world_dir_to_local(&self, dir: DVec3) -> DVec3 {
+        self.rotation.inverse() * dir
+    }
 }
 
 impl Default for GridTransform {
@@ -1333,10 +1350,9 @@ impl Scene {
             // multiplies back to a WORLD distance so it stays
             // comparable across grids of different scale. `vws == 1.0`
             // is the pre-SC path, bit-for-bit.
-            let inv = grid.transform.rotation.inverse();
             let vws = grid.transform.voxel_world_size;
-            let lo = (inv * (origin - grid.transform.origin)) / vws;
-            let ld = inv * dn;
+            let lo = grid.transform.world_to_local(origin);
+            let ld = grid.transform.world_dir_to_local(dn);
             // CA.4 — the clipped variant applies each grid's OWN clip.
             let z_clip = if apply_clip {
                 grid.z_clip.unwrap_or(i32::MIN)
@@ -1533,7 +1549,7 @@ fn pump_grid_streaming_sync(grid: &mut Grid, camera_world_pos: DVec3) {
     if radius.is_disabled() {
         return;
     }
-    let cam_local = streaming::world_to_grid_local_pos(camera_world_pos, &grid.transform);
+    let cam_local = grid.transform.world_to_local(camera_world_pos);
 
     // --- Pass 1: stream in active chunks (sync) ---------------
     // QE.5a — a ChunkStore alone (no generator) still restores
@@ -1560,7 +1576,7 @@ fn evict_grid_chunks(grid: &mut Grid, camera_world_pos: DVec3) {
     if radius.is_disabled() {
         return;
     }
-    let cam_local = streaming::world_to_grid_local_pos(camera_world_pos, &grid.transform);
+    let cam_local = grid.transform.world_to_local(camera_world_pos);
     evict_grid_chunks_with_cam(grid, cam_local);
 }
 
@@ -1693,7 +1709,7 @@ fn dispatch_grid_async(
     if generator.is_none() && store.is_none() {
         return;
     }
-    let cam_local = streaming::world_to_grid_local_pos(camera_world_pos, &grid.transform);
+    let cam_local = grid.transform.world_to_local(camera_world_pos);
     for_each_chunk_in_radius(cam_local, radius.r_active, |idx| {
         if grid.chunks.contains_key(&idx) {
             return; // already present

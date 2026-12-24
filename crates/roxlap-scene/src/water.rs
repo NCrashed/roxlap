@@ -122,7 +122,7 @@ impl Scene {
         self.query_grids()
             .filter(|(_, grid)| !grid.water_volumes.is_empty())
             .filter_map(|(id, grid)| {
-                let local = crate::streaming::world_to_grid_local_pos(world, &grid.transform);
+                let local = grid.transform.world_to_local(world);
                 let d_local = grid.water_depth_local(local)?;
                 Some((id, d_local * grid.transform.voxel_world_size))
             })
@@ -138,7 +138,7 @@ impl Scene {
         self.query_grids()
             .filter(|(_, grid)| !grid.water_volumes.is_empty())
             .any(|(_, grid)| {
-                let local = crate::streaming::world_to_grid_local_pos(world, &grid.transform);
+                let local = grid.transform.world_to_local(world);
                 grid.water_depth_local(local).is_some()
             })
     }
