@@ -24,7 +24,7 @@
 //! rule — so trajectories are unit-testable: same scene + same input
 //! sequence = identical path.
 
-use glam::{DVec2, DVec3};
+use glam::DVec3;
 
 use crate::Scene;
 use crate::collide::{Solidity, box_overlaps_solid};
@@ -573,13 +573,8 @@ impl CharacterBody {
     /// length, approach `wish · speed` at `accel` (also the friction
     /// rate — zero wish brakes).
     fn steer_horizontal(&mut self, wish: DVec3, speed: f64, accel: f64, dt: f64) {
-        let wish = wish.truncate();
-        let wish = if wish.length_squared() > 1.0 {
-            wish.normalize()
-        } else {
-            wish
-        };
-        let horizontal = move_toward(self.vel.truncate(), wish * speed, accel * dt);
+        let wish = wish.truncate().clamp_length_max(1.0);
+        let horizontal = self.vel.truncate().move_towards(wish * speed, accel * dt);
         self.vel.x = horizontal.x;
         self.vel.y = horizontal.y;
     }
@@ -590,20 +585,10 @@ impl CharacterBody {
         // WT.1 — the fly modes ignore water entirely.
         self.swimming = false;
         self.breach_latched = false;
-        let wish = if input.wish.length_squared() > 1.0 {
-            input.wish.normalize()
-        } else {
-            input.wish
-        };
-        let target = wish * self.def.fly_speed;
-        let max_delta = self.def.fly_accel * dt;
-        let delta = target - self.vel;
-        let len = delta.length();
-        self.vel = if len <= max_delta || len < 1e-12 {
-            target
-        } else {
-            self.vel + delta * (max_delta / len)
-        };
+        let wish = input.wish.clamp_length_max(1.0);
+        self.vel = self
+            .vel
+            .move_towards(wish * self.def.fly_speed, self.def.fly_accel * dt);
 
         if collide {
             if !self.slide_move(scene, dt, false) {
@@ -767,18 +752,6 @@ impl CharacterBody {
             self.pos = flush;
         }
         true
-    }
-}
-
-/// Move `from` toward `to` by at most `max_delta` (a deterministic
-/// approach — no overshoot, exact arrival).
-fn move_toward(from: DVec2, to: DVec2, max_delta: f64) -> DVec2 {
-    let delta = to - from;
-    let len = delta.length();
-    if len <= max_delta || len < 1e-12 {
-        to
-    } else {
-        from + delta * (max_delta / len)
     }
 }
 
