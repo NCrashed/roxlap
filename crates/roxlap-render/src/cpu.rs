@@ -1255,9 +1255,10 @@ impl CpuBackend {
                 Some(s) => {
                     // Direction TO the sun = normalized −travel.
                     let d = s.direction;
-                    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                    let d = glam::Vec3::from_array(d);
+                    let len = d.length();
                     let to = if len > 1e-6 {
-                        [-d[0] / len, -d[1] / len, -d[2] / len]
+                        (-d / len).to_array()
                     } else {
                         [0.0; 3]
                     };
@@ -1423,8 +1424,7 @@ impl CpuBackend {
             let cam =
                 camera_math::derive(camera, width, height, settings.hx, settings.hy, settings.hz);
             let f = c.focus_world;
-            let d = [f[0] - cam.pos[0], f[1] - cam.pos[1], f[2] - cam.pos[2]];
-            let cz = cam.forward[0] * d[0] + cam.forward[1] * d[1] + cam.forward[2] * d[2];
+            let [_, _, cz] = crate::camera_coords(&cam, f);
             if f64::from(cz) < crate::CUTOUT_NEAR_Z || settings.hz <= 0.0 {
                 return None;
             }
@@ -1819,14 +1819,7 @@ impl CpuBackend {
         // World point → camera-relative (right, down, forward) coords.
         // The forward component is the CPU z-buffer metric (perpendicular
         // distance); right/down drive the pinhole screen projection.
-        let cam_coords = |p: [f32; 3]| -> [f32; 3] {
-            let d = [p[0] - cam.pos[0], p[1] - cam.pos[1], p[2] - cam.pos[2]];
-            [
-                cam.right[0] * d[0] + cam.right[1] * d[1] + cam.right[2] * d[2],
-                cam.down[0] * d[0] + cam.down[1] * d[1] + cam.down[2] * d[2],
-                cam.forward[0] * d[0] + cam.forward[1] * d[1] + cam.forward[2] * d[2],
-            ]
-        };
+        let cam_coords = |p: [f32; 3]| crate::camera_coords(&cam, p);
 
         let fb = &mut self.framebuffer[..pixel_count];
         let zb = &self.zbuffer[..pixel_count];
@@ -1973,17 +1966,10 @@ impl CpuBackend {
             return None;
         }
         let cam = camera_math::derive(camera, w, h, hx, hy, hz);
-        let d = [
-            world[0] - cam.pos[0],
-            world[1] - cam.pos[1],
-            world[2] - cam.pos[2],
-        ];
-        let cz = cam.forward[0] * d[0] + cam.forward[1] * d[1] + cam.forward[2] * d[2];
+        let [cx, cy, cz] = crate::camera_coords(&cam, world);
         if cz < NEAR_Z {
             return None;
         }
-        let cx = cam.right[0] * d[0] + cam.right[1] * d[1] + cam.right[2] * d[2];
-        let cy = cam.down[0] * d[0] + cam.down[1] * d[1] + cam.down[2] * d[2];
         // RP.0 — the projection was derived at the LOGICAL size, and the
         // caller is placing something over the window (this is `pixel_ray`
         // run backwards, and that takes window pixels).
@@ -2007,14 +1993,7 @@ impl CpuBackend {
             return;
         }
         let cam = camera_math::derive(camera, w, h, hx, hy, hz);
-        let cam_coords = |p: [f32; 3]| -> [f32; 3] {
-            let d = [p[0] - cam.pos[0], p[1] - cam.pos[1], p[2] - cam.pos[2]];
-            [
-                cam.right[0] * d[0] + cam.right[1] * d[1] + cam.right[2] * d[2],
-                cam.down[0] * d[0] + cam.down[1] * d[1] + cam.down[2] * d[2],
-                cam.forward[0] * d[0] + cam.forward[1] * d[1] + cam.forward[2] * d[2],
-            ]
-        };
+        let cam_coords = |p: [f32; 3]| crate::camera_coords(&cam, p);
 
         let fb = &mut self.framebuffer[..pixel_count];
         let zb = &self.zbuffer[..pixel_count];
