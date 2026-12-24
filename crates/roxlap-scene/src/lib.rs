@@ -37,6 +37,7 @@
 //! [`parse`]: roxlap_formats::vxl::parse
 
 pub mod addr;
+pub mod archive;
 pub mod billboard;
 pub mod cavegen;
 /// Character controller (stage CC) — a walking body over the scene;
@@ -157,7 +158,7 @@ fn grid_voxel_aabb_f64(grid: &Grid) -> Option<(DVec3, DVec3)> {
     let mut min = IVec3::splat(i32::MAX);
     let mut max = IVec3::splat(i32::MIN);
     let mut any = false;
-    for idx in grid.chunks.keys() {
+    for idx in grid.chunk_indices() {
         any = true;
         min = min.min(*idx);
         max = max.max(*idx);
@@ -477,8 +478,9 @@ pub struct Grid {
     /// World placement (origin + rotation).
     pub transform: GridTransform,
     /// Sparse chunk storage keyed by `(chx, chy, chz)` chunk
-    /// coordinates. A missing entry means the chunk is fully air.
+    /// coordinates. Use `chunk` and `chunk_indices` to include disk terrain.
     pub chunks: HashMap<IVec3, Vxl>,
+    archive: archive::Archive,
     /// Whether sky pixels rendered for this grid should be
     /// composited into the final framebuffer. `true` is the
     /// historical "grid owns its own sky" behaviour: ray misses
@@ -698,8 +700,8 @@ impl Grid {
     pub fn nearby_chunks(&self, eye: DVec3, radius: f64, mut visit: impl FnMut(IVec3, f64)) {
         let local = self.transform.world_to_local(eye);
         let distance = |idx| streaming::chunk_aabb_dist_sq(local, idx);
-        if self.chunks.len() < 1024 {
-            for &idx in self.chunks.keys() {
+        if self.chunk_count() < 1024 {
+            for &idx in self.chunk_indices() {
                 let d = distance(idx);
                 if d <= radius * radius {
                     visit(idx, d);
@@ -707,7 +709,7 @@ impl Grid {
             }
         } else {
             for_each_chunk_in_radius(local, radius, |idx| {
-                if self.chunks.contains_key(&idx) {
+                if self.has_chunk(idx) {
                     visit(idx, distance(idx));
                 }
             });
@@ -722,6 +724,7 @@ impl Grid {
         Self {
             transform,
             chunks: HashMap::new(),
+            archive: archive::Archive::default(),
             render_sky: true,
             mip_levels_override: None,
             z_clip: None,
@@ -993,7 +996,7 @@ impl Grid {
     /// [`ChunkGenerator::should_generate`] declines, since edits can
     /// materialise chunks the generator never would.
     pub fn ensure_chunk_generated(&mut self, chunk_idx: IVec3) -> bool {
-        if self.chunks.contains_key(&chunk_idx) {
+        if self.has_chunk(chunk_idx) {
             return false;
         }
         // QE.5a — persisted edits win over regeneration.
@@ -1042,11 +1045,11 @@ impl Grid {
             let hi = (oc + glam::IVec2::new(dims[0] as i32, dims[1] as i32)) * cs;
             return Some((lo, hi));
         }
-        if self.chunks.is_empty() {
+        if self.chunk_count() == 0 {
             return None;
         }
         let (mut min, mut max) = (glam::IVec2::splat(i32::MAX), glam::IVec2::splat(i32::MIN));
-        for idx in self.chunks.keys() {
+        for idx in self.chunk_indices() {
             min = min.min(idx.truncate());
             max = max.max(idx.truncate());
         }
@@ -1073,12 +1076,12 @@ impl Grid {
     /// [`Scene`]-level cache (added when S6.2 needs it).
     #[must_use]
     pub fn bounding_radius(&self) -> f64 {
-        if self.chunks.is_empty() {
+        if self.chunk_count() == 0 {
             return 0.0;
         }
         let mut min = IVec3::splat(i32::MAX);
         let mut max = IVec3::splat(i32::MIN);
-        for &idx in self.chunks.keys() {
+        for &idx in self.chunk_indices() {
             min = min.min(idx);
             max = max.max(idx);
         }
@@ -1479,7 +1482,7 @@ impl Scene {
                 // duplicate result for an already-handled chunk.
                 continue;
             }
-            if grid.chunks.contains_key(&result.chunk_idx) {
+            if grid.has_chunk(result.chunk_idx) {
                 // Some other path (e.g. `ensure_chunk_generated`
                 // sync helper, or a manual edit's `ensure_chunk`)
                 // already populated the slot. Don't overwrite.
@@ -1731,7 +1734,7 @@ fn dispatch_grid_async(
     }
     let cam_local = grid.transform.world_to_local(camera_world_pos);
     for_each_chunk_in_radius(cam_local, radius.r_active, |idx| {
-        if grid.chunks.contains_key(&idx) {
+        if grid.has_chunk(idx) {
             return; // already present
         }
         if grid.pending_gen.contains(&idx) {

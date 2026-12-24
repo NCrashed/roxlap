@@ -132,7 +132,7 @@ fn grid_voxel_aabb(grid: &Grid) -> Option<([f32; 3], [f32; 3])> {
     let mut min = IVec3::splat(i32::MAX);
     let mut max = IVec3::splat(i32::MIN);
     let mut any = false;
-    for idx in grid.chunks.keys() {
+    for idx in grid.chunk_indices() {
         any = true;
         min = min.min(*idx);
         max = max.max(*idx);
@@ -448,7 +448,7 @@ mod tests {
             // Render-solid, like the production march (the zero-RGB
             // bedrock placeholder must not occlude — see there).
             let (chunk_idx, in_chunk) = crate::voxel_split(IVec3::from_array(cell));
-            if let Some(vxl) = g.grid.chunks.get(&chunk_idx)
+            if let Some(vxl) = g.grid.chunk(chunk_idx)
                 && crate::chunks::vxl_voxel_solid(vxl, in_chunk.x, in_chunk.y, in_chunk.z)
                 && roxlap_core::GridView::from_single_vxl(vxl)
                     .surface_color_mip(in_chunk.x, in_chunk.y, in_chunk.z, 0)

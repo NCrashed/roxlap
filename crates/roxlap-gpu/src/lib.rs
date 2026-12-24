@@ -32,6 +32,7 @@
 
 #![allow(clippy::must_use_candidate, clippy::too_many_lines)]
 
+pub mod backdrop;
 pub mod camera;
 pub mod decompress;
 pub mod fow;

@@ -65,7 +65,7 @@ impl SceneLoader {
     ) -> PreparedScene {
         let mut grids: Vec<_> = scene.render_grids().collect();
         grids.sort_unstable_by_key(|(id, _)| id.raw());
-        let total = grids.iter().map(|(_, grid)| grid.chunks.len()).sum();
+        let total = grids.iter().map(|(_, grid)| grid.chunk_count()).sum();
         let mut done = 0;
         let mut grid_ids = Vec::new();
         let mut sync = Vec::new();
@@ -74,7 +74,7 @@ impl SceneLoader {
         let mut info = SceneUpload { grids: Vec::new() };
         for (id, grid) in grids {
             // Reserve empty streaming grids and fog-of-war twins too.
-            if grid.chunks.is_empty()
+            if grid.chunk_count() == 0
                 && grid.generator.is_none()
                 && grid.gpu_residency_hint.is_none()
             {
@@ -95,8 +95,7 @@ impl SceneLoader {
                 // Raw imports may omit version-zero chunks. They are already
                 // resident, and a second refresh would unmap their warm pages.
                 chunk_versions: grid
-                    .chunks
-                    .keys()
+                    .chunk_indices()
                     .map(|&at| (at, grid.chunk_version(at)))
                     .collect(),
                 complete_at: u64::MAX,
@@ -149,7 +148,16 @@ fn allocation(grid: &roxlap_scene::Grid) -> GridAllocation {
     } else if grid.gpu_detail_slots > 0 && !cfg!(target_arch = "wasm32") {
         // Allow small edits (e.g. carving a sign) even in the densest
         // chunk without resizing the whole resident.
-        let color_words = grid.chunks.values().map(detail_words).max().unwrap_or(1);
+        let color_words = grid
+            .chunk_indices()
+            .map(|&at| {
+                grid.archived_chunk(at).map_or_else(
+                    || detail_words(&grid.chunks[&at]),
+                    roxlap_scene::archive::ArchivedChunk::detail_words,
+                )
+            })
+            .max()
+            .unwrap_or(1);
         GridAllocation::Streamed {
             slots: usize::from(grid.gpu_detail_slots),
             color_words: color_words + 1024,
@@ -157,7 +165,7 @@ fn allocation(grid: &roxlap_scene::Grid) -> GridAllocation {
     } else {
         // Leave room for sparse edits without paying for the whole bbox.
         GridAllocation::Compact {
-            spare: grid.chunks.len().div_ceil(32),
+            spare: grid.chunk_count().div_ceil(32),
         }
     }
 }
@@ -200,11 +208,27 @@ pub(super) fn refresh(
     resident.refresh_chunk(queue, index, at, &chunk) == roxlap_gpu::RefreshOutcome::Ok
 }
 
+fn initial_chunk(
+    grid: &roxlap_scene::Grid,
+    at: glam::IVec3,
+    paged: bool,
+) -> roxlap_gpu::ChunkUpload {
+    if paged && let Some(page) = grid.archived_chunk(at) {
+        if let Ok(bytes) = page.backdrop()
+            && let Some(chunk) = roxlap_gpu::backdrop::decode(&bytes, roxlap_scene::CHUNK_SIZE_XY)
+        {
+            return chunk;
+        }
+        log::warn!("rebuilding unreadable terrain preview at {at}");
+    }
+    decode_chunk(grid.chunk(at).expect("indexed chunk"), paged)
+}
+
 fn decode(grid: &roxlap_scene::Grid, paged: bool, mut chunk_done: impl FnMut()) -> GridUpload {
     // Hints reserve the real grid's full region for a partially explored
     // twin. A generator without a hint uses a rolling modular pool.
     let (origin_chunk, chunks_dims) = grid.gpu_residency_hint.unwrap_or_else(|| {
-        roxlap_gpu::bounding_box_of(grid.chunks.keys().map(glam::IVec3::to_array))
+        roxlap_gpu::bounding_box_of(grid.chunk_indices().map(glam::IVec3::to_array))
             .unwrap_or(([0; 3], [1; 3]))
     });
     let pool_dims = if grid.generator.is_some() && grid.gpu_residency_hint.is_none() {
@@ -212,11 +236,13 @@ fn decode(grid: &roxlap_scene::Grid, paged: bool, mut chunk_done: impl FnMut()) 
     } else {
         GridUpload::default_pool_dims(chunks_dims)
     };
-    let chunks = grid
-        .chunks
-        .iter()
-        .map(|(at, vxl)| {
-            let chunk = decode_chunk(vxl, paged);
+    let mut keys: Vec<_> = grid.chunk_indices().copied().collect();
+    // Archive previews are consecutive in this order.
+    keys.sort_unstable_by_key(glam::IVec3::to_array);
+    let chunks = keys
+        .into_iter()
+        .map(|at| {
+            let chunk = initial_chunk(grid, at, paged);
             chunk_done();
             (at.to_array(), chunk)
         })
@@ -295,6 +321,65 @@ mod tests {
         grid.gpu_residency_hint = None;
         grid.stream_radius = roxlap_scene::StreamRadius::new(64., 128.);
         assert_eq!(allocation(grid), GridAllocation::Full);
+    }
+
+    #[test]
+    fn archived_terrain_upload_only_reads_nearby_fine_pages() {
+        use std::time::{Duration, Instant};
+        let Ok(gpu) =
+            roxlap_gpu::HeadlessGpu::new_blocking(roxlap_gpu::GpuRendererSettings::default())
+        else {
+            return;
+        };
+        let path = std::env::temp_dir().join(format!("roxlap-render-{}.rxp", std::process::id()));
+        let mut source = roxlap_scene::Grid::new(GridTransform::identity());
+        let far = IVec3::X * 12;
+        for at in [IVec3::ZERO, far] {
+            source.set_voxel(at * 128, Some(VoxColor(0x8077_7777)));
+        }
+        source.compact_chunks();
+        roxlap_scene::archive::write_archive(&path, &source, roxlap_gpu::backdrop::encode).unwrap();
+        let mut scene = Scene::new();
+        let id = scene.add_grid(GridTransform::identity());
+        let grid = scene.grid_mut(id).unwrap();
+        grid.mount_archive(&path, IVec3::ZERO).unwrap();
+        grid.gpu_detail_slots = 1;
+        let loader = SceneLoader {
+            device: gpu.device,
+            queue: gpu.queue,
+            scan: 140.,
+        };
+        let mut prepared = loader.prepare_at(&scene, DVec3::X * -1000., |_| {});
+        let cache = &mut prepared.detail;
+        let resident = prepared.resident.as_mut().unwrap();
+        assert_eq!(scene.grid(id).unwrap().archive_resident(), 0);
+        assert_eq!(cache.stats.resident, 0);
+        for at in [IVec3::ZERO, far, IVec3::ZERO] {
+            let until = Instant::now() + Duration::from_secs(8);
+            loop {
+                assert!(Instant::now() < until);
+                cache.advance(
+                    &scene,
+                    (at * 128).as_dvec3(),
+                    140.,
+                    &loader.queue,
+                    resident,
+                    &prepared.sync,
+                );
+                cache.trim(&mut scene);
+                if cache.stats.missing == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(cache.stats.disk_resident, 1);
+            let g = scene.grid(id).unwrap();
+            assert!(g.voxel_solid(at * 128));
+            assert_eq!(g.archive_resident(), 1);
+        }
+        assert_eq!(cache.stats.uploaded, 3);
+        drop(scene);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

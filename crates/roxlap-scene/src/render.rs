@@ -1003,7 +1003,7 @@ fn render_scene_composed_scissored(
                 .billboards
                 .as_ref()
                 .is_some_and(|c| c.built_z_clip != grid.z_clip);
-            if !grid.chunks.is_empty() && (grid.billboards.is_none() || stale_clip) {
+            if grid.chunk_count() > 0 && (grid.billboards.is_none() || stale_clip) {
                 let cache = BillboardCache::build(grid, BILLBOARD_RESOLUTION);
                 grid.billboards = Some(cache);
             }
@@ -1076,7 +1076,7 @@ fn render_scene_composed_scissored(
             // phase A (above); this immutable pass only reads it.
             //
             // Empty grids have nothing to impostor; skip.
-            if grid.chunks.is_empty() {
+            if grid.chunk_count() == 0 {
                 continue;
             }
             // Grid bounds → world-space centre + radius (SC.3 folds in vws).

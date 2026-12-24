@@ -443,11 +443,16 @@ impl Scene {
         let mut grids = Vec::with_capacity(grid_ids.len());
         for id in grid_ids {
             let grid = &self.grids[&id];
-            let mut chunk_addrs: Vec<IVec3> = grid.chunks.keys().copied().collect();
+            let mut chunk_addrs: Vec<IVec3> = grid.chunk_indices().copied().collect();
             chunk_addrs.sort_unstable_by_key(|a| (a.x, a.y, a.z));
             let chunks = chunk_addrs
                 .into_iter()
-                .map(|addr| (addr, compact_serialize_chunk(&grid.chunks[&addr])))
+                .map(|addr| {
+                    (
+                        addr,
+                        compact_serialize_chunk(grid.chunk(addr).expect("indexed chunk")),
+                    )
+                })
                 .collect();
             // S7.2: emit chunk_versions sorted by chunk idx so the
             // snapshot bytes stay deterministic (HashMap iter order

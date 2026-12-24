@@ -34,6 +34,8 @@ pub struct DetailStats {
     pub bytes: u64,
     /// Number of near chunks missing their finest level on this frame.
     pub missing: usize,
+    /// Exact read-only VXL chunks held on the CPU for streamed grids.
+    pub disk_resident: usize,
 }
 
 #[derive(Default)]
@@ -116,15 +118,29 @@ impl Cache {
             sync[key.grid].chunk_versions.get(&key.at) == Some(&key.version)
                 && !self.pages.contains(&Some(*key))
                 && !self.jobs.iter().any(|(pending, _)| pending == key)
+                && !scene
+                    .grid(key.id)
+                    .and_then(|g| g.archived_chunk(key.at))
+                    .is_some_and(roxlap_scene::archive::ArchivedChunk::failed)
         }) else {
             return;
         };
-        let source = scene.grid(key.id).unwrap().chunks[&key.at].clone();
+        let grid = scene.grid(key.id).unwrap();
         let (tx, rx) = sync_channel(1);
         self.jobs.push((key, rx));
-        rayon::spawn(move || {
-            let _ = tx.send(decompress_detail(&source));
-        });
+        if let Some(page) = grid.archived_chunk(key.at).cloned() {
+            rayon::spawn(move || match page.load() {
+                Ok(vxl) => {
+                    let _ = tx.send(decompress_detail(vxl));
+                }
+                Err(e) => log::error!("failed to read terrain at {}: {e}", key.at),
+            });
+        } else {
+            let source = grid.chunks[&key.at].clone();
+            rayon::spawn(move || {
+                let _ = tx.send(decompress_detail(&source));
+            });
+        }
     }
 
     fn ready(&mut self) -> Option<(Key, MipUpload)> {
@@ -156,7 +172,11 @@ impl Cache {
     ) {
         self.plan(scene, eye, scan);
         for (page, &(_, key)) in self.wanted.iter().enumerate() {
-            let vxl = &scene.grid(key.id).unwrap().chunks[&key.at];
+            let vxl = scene
+                .grid(key.id)
+                .unwrap()
+                .chunk(key.at)
+                .expect("warm chunk");
             if gpu.install_detail(
                 queue,
                 page,
@@ -196,6 +216,20 @@ impl Cache {
         }
         self.dispatch(scene, sync);
         self.account();
+    }
+
+    pub(super) fn trim(&mut self, scene: &mut Scene) {
+        self.stats.disk_resident = 0;
+        for &(grid, id) in &self.grids {
+            if let Some(g) = scene.grid_mut(id) {
+                g.retain_archive(|at| {
+                    self.wanted
+                        .iter()
+                        .any(|(_, k)| k.grid == grid && k.at == at)
+                });
+                self.stats.disk_resident += g.archive_resident();
+            }
+        }
     }
 
     fn publish(&mut self, queue: &GpuQueue, gpu: &mut GpuSceneResident, key: Key, mip: &MipUpload) {

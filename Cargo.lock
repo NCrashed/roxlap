@@ -2681,6 +2681,7 @@ dependencies = [
  "crossbeam-channel",
  "glam",
  "log",
+ "miniz_oxide 0.9.1",
  "rayon",
  "roxlap-cavegen",
  "roxlap-core",

@@ -13,6 +13,7 @@ keywords = ["voxlap", "voxel", "scene-graph", "chunk", "engine"]
 categories = ["game-development", "graphics"]
 
 [dependencies]
+miniz_oxide = "0.9"
 glam = { workspace = true }
 roxlap-cavegen = { path = "../roxlap-cavegen", version = "0.33" }
 roxlap-core = { path = "../roxlap-core", version = "0.33" }

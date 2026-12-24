@@ -193,7 +193,7 @@ impl GridSync {
     fn recycle(&mut self, grid: &roxlap_scene::Grid, mut evict: impl FnMut(IVec3)) -> usize {
         let before = self.chunk_versions.len();
         self.chunk_versions.retain(|at, _| {
-            let present = grid.chunks.contains_key(at);
+            let present = grid.has_chunk(*at);
             if !present {
                 evict(*at);
             }
@@ -214,7 +214,7 @@ impl GridSync {
     }
 
     fn pending(&self, grid: &roxlap_scene::Grid, budget: u32) -> (Vec<(IVec3, u64)>, bool) {
-        let mut dirty = grid.chunks.keys().filter_map(|&at| {
+        let mut dirty = grid.chunk_indices().filter_map(|&at| {
             let version = grid.chunk_version(at);
             (self.chunk_versions.get(&at) != Some(&version)).then_some((at, version))
         });
@@ -1526,7 +1526,7 @@ impl GpuBackend {
         true
     }
 
-    fn stream_detail(&mut self, scene: &Scene, eye: DVec3) {
+    fn stream_detail(&mut self, scene: &mut Scene, eye: DVec3) {
         if let Some(resident) = self.resident.as_mut() {
             self.detail.advance(
                 scene,
@@ -1536,6 +1536,7 @@ impl GpuBackend {
                 resident,
                 &self.sync,
             );
+            self.detail.trim(scene);
         } else {
             let prepared = self.scene_loader().prepare_at(scene, eye, |_| {});
             self.install(prepared);
@@ -1585,7 +1586,7 @@ impl GpuBackend {
                     queue,
                     index,
                     at.to_array(),
-                    &grid.chunks[&at],
+                    grid.chunk(at).expect("dirty chunk"),
                     rect,
                 ) {
                     log::info!("chunk {at} no longer fits, rebuilding scene");

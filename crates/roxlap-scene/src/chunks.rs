@@ -323,7 +323,9 @@ impl Grid {
     /// `None` means the chunk is implicitly all-air.
     #[must_use]
     pub fn chunk(&self, chunk_idx: IVec3) -> Option<&Vxl> {
-        self.chunks.get(&chunk_idx)
+        self.chunks
+            .get(&chunk_idx)
+            .or_else(|| self.archived_vxl(chunk_idx))
     }
 
     /// Bake per-voxel lighting (voxlap `updatevxl`/`estnorm` shading)
@@ -370,7 +372,7 @@ impl Grid {
         let cs_xy = CHUNK_SIZE_XY as i32;
         #[allow(clippy::cast_possible_wrap)]
         let cs_z = CHUNK_SIZE_Z as i32;
-        let chunk_idxs: Vec<IVec3> = self.chunks.keys().copied().collect();
+        let chunk_idxs: Vec<IVec3> = self.chunk_indices().copied().collect();
         // PF.11 — wave-parallel cache phase: each chunk's estnorm cache
         // reads the grid immutably and is independent of the others, so a
         // wave of `current_num_threads` caches builds in parallel; the
@@ -396,6 +398,7 @@ impl Grid {
                 // lights, rebased chunk-local + sphere-culled; the
                 // other modes ignore lights, so skip the translation.
                 let lights = self.chunk_bake_lights(chunk_idx, lightmode);
+                self.promote_chunk(chunk_idx);
                 let target = self.chunks.get_mut(&chunk_idx).expect("populated chunk");
                 roxlap_core::apply_lighting_with_cache(
                     &mut target.data,
@@ -472,7 +475,7 @@ impl Grid {
             for chy in c_lo.y..=c_hi.y {
                 for chx in c_lo.x..=c_hi.x {
                     let chunk_idx = IVec3::new(chx, chy, chz);
-                    if !self.chunks.contains_key(&chunk_idx) {
+                    if !self.has_chunk(chunk_idx) {
                         continue;
                     }
                     // Clip the padded region to this chunk, chunk-local.
@@ -490,6 +493,7 @@ impl Grid {
                     // EV.3 — carve relights keep their glow pools: the
                     // grid's baked lights flow into the bbox re-bake too.
                     let lights = self.chunk_bake_lights(chunk_idx, lightmode);
+                    self.promote_chunk(chunk_idx);
                     let target = self.chunks.get_mut(&chunk_idx).expect("populated chunk");
                     roxlap_core::apply_lighting_with_cache(
                         &mut target.data,
@@ -566,6 +570,7 @@ impl Grid {
     /// implicit-air chunks; use [`Grid::ensure_chunk`] when you
     /// need a `&mut Vxl` for an edit that may write voxels.
     pub fn chunk_mut(&mut self, chunk_idx: IVec3) -> Option<&mut Vxl> {
+        self.promote_chunk(chunk_idx);
         self.chunks.get_mut(&chunk_idx).map(prepare_edit)
     }
 
@@ -574,6 +579,7 @@ impl Grid {
     /// is valid for editing via [`roxlap_formats::edit`] — the new
     /// chunk has [`Vxl::reserve_edit_capacity`] already applied.
     pub fn ensure_chunk(&mut self, chunk_idx: IVec3) -> &mut Vxl {
+        self.promote_chunk(chunk_idx);
         // PF.13 (H9) — materialising a chunk mutates the chunk set.
         if !self.chunks.contains_key(&chunk_idx) {
             self.note_chunk_set_changed();
@@ -585,7 +591,7 @@ impl Grid {
     /// count.
     #[must_use]
     pub fn chunk_count(&self) -> usize {
-        self.chunks.len()
+        self.chunks.len() + self.archive.pages.len()
     }
 
     /// S4B.2.c.3: build a per-chunk [`roxlap_core::GridView`] table
@@ -626,7 +632,7 @@ impl Grid {
         let mut max_x = i32::MIN;
         let mut max_y = i32::MIN;
         let mut any = false;
-        for chunk_idx in self.chunks.keys() {
+        for chunk_idx in self.chunk_indices() {
             if chunk_idx.z != 0 {
                 continue;
             }
@@ -645,7 +651,8 @@ impl Grid {
         let chunks_y = (max_y - min_y + 1) as u32;
         let mut table: Vec<Option<roxlap_core::GridView<'_>>> =
             vec![None; (chunks_x * chunks_y) as usize];
-        for (chunk_idx, vxl) in &self.chunks {
+        for chunk_idx in self.chunk_indices() {
+            let vxl = self.chunk(*chunk_idx).expect("indexed chunk");
             if chunk_idx.z != 0 {
                 continue;
             }
@@ -686,7 +693,7 @@ impl Grid {
         let mut max_y = i32::MIN;
         let mut max_z = i32::MIN;
         let mut any = false;
-        for chunk_idx in self.chunks.keys() {
+        for chunk_idx in self.chunk_indices() {
             min_x = min_x.min(chunk_idx.x);
             min_y = min_y.min(chunk_idx.y);
             min_z = min_z.min(chunk_idx.z);
@@ -706,7 +713,8 @@ impl Grid {
         let chunks_z = (max_z - min_z + 1) as u32;
         let mut table: Vec<Option<roxlap_core::GridView<'_>>> =
             vec![None; (chunks_x * chunks_y * chunks_z) as usize];
-        for (chunk_idx, vxl) in &self.chunks {
+        for chunk_idx in self.chunk_indices() {
+            let vxl = self.chunk(*chunk_idx).expect("indexed chunk");
             let dx = chunk_idx.x - min_x;
             let dy = chunk_idx.y - min_y;
             let dz = chunk_idx.z - min_z;

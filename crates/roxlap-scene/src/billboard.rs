@@ -378,12 +378,12 @@ pub fn canonical_viewpoints() -> Vec<DVec3> {
 /// snapshot camera still renders to all-sky in this case (no
 /// chunks → opticast skips the dispatch).
 fn grid_local_centre_and_radius(grid: &Grid) -> (DVec3, f64) {
-    if grid.chunks.is_empty() {
+    if grid.chunk_count() == 0 {
         return (DVec3::ZERO, 0.0);
     }
     let mut lo = IVec3::splat(i32::MAX);
     let mut hi = IVec3::splat(i32::MIN);
-    for &idx in grid.chunks.keys() {
+    for &idx in grid.chunk_indices() {
         lo = lo.min(idx);
         hi = hi.max(idx);
     }
