@@ -453,22 +453,15 @@ impl Grid {
         let cs_z = CHUNK_SIZE_Z as i32;
         let pad = roxlap_core::ESTNORMRAD;
         // Padded half-open apply region in grid-local voxel coords.
-        let a_lo = IVec3::new(lo.x - pad, lo.y - pad, lo.z - pad);
-        let a_hi = IVec3::new(hi.x + pad + 1, hi.y + pad + 1, hi.z + pad + 1);
+        let a_lo = lo - IVec3::splat(pad);
+        let a_hi = hi + IVec3::splat(pad + 1);
         if a_lo.x >= a_hi.x || a_lo.y >= a_hi.y || a_lo.z >= a_hi.z {
             return;
         }
         // Chunk range the padded region touches (inclusive).
-        let c_lo = IVec3::new(
-            a_lo.x.div_euclid(cs_xy),
-            a_lo.y.div_euclid(cs_xy),
-            a_lo.z.div_euclid(cs_z),
-        );
-        let c_hi = IVec3::new(
-            (a_hi.x - 1).div_euclid(cs_xy),
-            (a_hi.y - 1).div_euclid(cs_xy),
-            (a_hi.z - 1).div_euclid(cs_z),
-        );
+        let size = IVec3::new(cs_xy, cs_xy, cs_z);
+        let c_lo = a_lo.div_euclid(size);
+        let c_hi = (a_hi - IVec3::ONE).div_euclid(size);
         for chz in c_lo.z..=c_hi.z {
             for chy in c_lo.y..=c_hi.y {
                 for chx in c_lo.x..=c_hi.x {

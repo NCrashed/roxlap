@@ -1809,7 +1809,7 @@ impl GpuBackend {
         // world space, not grid-local). Sun dir = normalized −travel.
         if let Some(sun) = rig.sun {
             let to_sun = (-DVec3::from_array(sun.direction.map(f64::from))).normalize_or_zero();
-            lights.world_sun_dir = [to_sun.x as f32, to_sun.y as f32, to_sun.z as f32];
+            lights.world_sun_dir = to_sun.as_vec3().to_array();
         }
         // World-space copies keep the axis in world space (sprites shade in
         // world space); spots chain after points, mirroring the per-grid order.
@@ -1877,7 +1877,7 @@ impl GpuBackend {
             let r = grid.transform.rotation;
             let col = |v: DVec3| {
                 let w = r * v;
-                [w.x as f32, w.y as f32, w.z as f32]
+                w.as_vec3().to_array()
             };
             // OC — the cutout's focus + focus plane in this grid's
             // frame via the SHARED `roxlap-scene` conversion the CPU
@@ -1903,7 +1903,7 @@ impl GpuBackend {
                 )
             });
             out.push(roxlap_gpu::GridWorldTransform {
-                origin: [o.x as f32, o.y as f32, o.z as f32],
+                origin: o.as_vec3().to_array(),
                 rot_cols: [col(DVec3::X), col(DVec3::Y), col(DVec3::Z)],
                 // SC.4 — the shader marcher scales chunk/voxel dims by this.
                 voxel_world_size: grid.transform.voxel_world_size as f32,
@@ -1943,22 +1943,10 @@ pub(crate) fn grid_local_camera(
     let local_down = inv_rot * DVec3::from_array(camera.down);
     let local_forward = inv_rot * DVec3::from_array(camera.forward);
     roxlap_gpu::Camera {
-        position: [local_pos.x as f32, local_pos.y as f32, local_pos.z as f32],
-        right: [
-            local_right.x as f32,
-            local_right.y as f32,
-            local_right.z as f32,
-        ],
-        down: [
-            local_down.x as f32,
-            local_down.y as f32,
-            local_down.z as f32,
-        ],
-        forward: [
-            local_forward.x as f32,
-            local_forward.y as f32,
-            local_forward.z as f32,
-        ],
+        position: local_pos.as_vec3().to_array(),
+        right: local_right.as_vec3().to_array(),
+        down: local_down.as_vec3().to_array(),
+        forward: local_forward.as_vec3().to_array(),
         // fov is passed to render_scene separately; the per-grid
         // Camera's fov field is unused by the marcher.
         fov_y_rad: 60_f32.to_radians(),
@@ -1974,7 +1962,7 @@ pub(crate) fn grid_local_camera(
 pub(crate) fn grid_local_sun_dir(rotation: glam::DQuat, travel_world: [f32; 3]) -> [f32; 3] {
     let to_sun = (rotation.inverse() * (-DVec3::from_array(travel_world.map(f64::from))))
         .normalize_or_zero();
-    [to_sun.x as f32, to_sun.y as f32, to_sun.z as f32]
+    to_sun.as_vec3().to_array()
 }
 
 /// DL — a world-space point-light position → its position in a grid's
@@ -1986,7 +1974,7 @@ pub(crate) fn grid_local_point(
     pos_world: [f32; 3],
 ) -> [f32; 3] {
     let local = rotation.inverse() * (DVec3::from_array(pos_world.map(f64::from)) - origin);
-    [local.x as f32, local.y as f32, local.z as f32]
+    local.as_vec3().to_array()
 }
 
 /// SL — a world-space spot cone axis (travel direction) → its grid-local
@@ -1994,7 +1982,7 @@ pub(crate) fn grid_local_point(
 /// `spot_cone` wants the travel direction, not the toward-light vector.
 pub(crate) fn grid_local_dir(rotation: glam::DQuat, dir_world: [f32; 3]) -> [f32; 3] {
     let d = (rotation.inverse() * DVec3::from_array(dir_world.map(f64::from))).normalize_or_zero();
-    [d.x as f32, d.y as f32, d.z as f32]
+    d.as_vec3().to_array()
 }
 
 #[cfg(test)]
@@ -2092,7 +2080,7 @@ mod tests {
         let rot = glam::DQuat::from_rotation_z(std::f64::consts::FRAC_PI_2);
         let got = grid_local_sun_dir(rot, [3.0, 0.0, 0.0]);
         let want = rot.inverse() * DVec3::new(-1.0, 0.0, 0.0); // -travel, normalized
-        approx(got, [want.x as f32, want.y as f32, want.z as f32]);
+        approx(got, want.as_vec3().to_array());
         // Still unit length after the rotation.
         let len = (got[0] * got[0] + got[1] * got[1] + got[2] * got[2]).sqrt();
         assert!((len - 1.0).abs() < 1e-5, "sun dir not unit: {len}");

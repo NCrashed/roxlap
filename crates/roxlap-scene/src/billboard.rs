@@ -389,16 +389,9 @@ fn grid_local_centre_and_radius(grid: &Grid) -> (DVec3, f64) {
     }
     let sx = f64::from(CHUNK_SIZE_XY);
     let sz = f64::from(CHUNK_SIZE_Z);
-    let lo_v = DVec3::new(
-        f64::from(lo.x) * sx,
-        f64::from(lo.y) * sx,
-        f64::from(lo.z) * sz,
-    );
-    let hi_v = DVec3::new(
-        f64::from(hi.x + 1) * sx,
-        f64::from(hi.y + 1) * sx,
-        f64::from(hi.z + 1) * sz,
-    );
+    let size = DVec3::new(sx, sx, sz);
+    let lo_v = lo.as_dvec3() * size;
+    let hi_v = (hi + IVec3::ONE).as_dvec3() * size;
     let centre = (lo_v + hi_v) * 0.5;
     let half_extent = (hi_v - lo_v) * 0.5;
     let radius = half_extent.length();

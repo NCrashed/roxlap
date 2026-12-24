@@ -372,6 +372,15 @@ impl Pcg32 {
 /// Default [`ParticleSystem`] particle budget.
 pub const DEFAULT_MAX_PARTICLES: usize = 4096;
 
+/// One debris fragment to spawn.
+struct DebrisSite {
+    pos: [f32; 3],
+    /// Direction away from the burst centre, any length; (near) zero
+    /// means "at the centre".
+    offset: [f32; 3],
+    tint: Rgb,
+}
+
 /// Debris cap per [`ParticleSystem::carve_debris`] call: bigger carves
 /// stride-sample an even spatial subset down to this many particles,
 /// so one large explosion can't monopolise the pool budget.
@@ -863,23 +872,31 @@ impl ParticleSystem {
         // 3. Burst the sampled colours (DT.3 factored this half out so
         //    a landed island can shatter without a carve). Stride
         //    BEFORE the world conversion so a big carve never converts
-        //    samples the cap would drop anyway; the pre-strided list is
-        //    ≤ cap, so `voxel_debris`'s own stride resolves to 1 and
-        //    the spawn sequence is byte-identical to the unfactored
-        //    original.
+        //    samples the cap would drop anyway.
+        //
+        //    The kick direction comes from the voxel offset, not from
+        //    the world positions: far from the origin, neighbouring
+        //    voxels of a small-voxel grid round to the same `f32`. It
+        //    stays in voxel units so a small scale can't shrink it
+        //    under the "at the centre" threshold.
         let to_world = |v: glam::IVec3| -> [f32; 3] {
-            let w =
-                transform.origin + transform.rotation * (v.as_dvec3() + glam::DVec3::splat(0.5));
-            #[allow(clippy::cast_possible_truncation)]
-            [w.x as f32, w.y as f32, w.z as f32]
+            let local = (v.as_dvec3() + glam::DVec3::splat(0.5)) * transform.voxel_world_size;
+            let w = transform.origin + transform.rotation * local;
+            w.as_vec3().to_array()
         };
         let stride = samples.len().div_ceil(self.carve_debris_cap).max(1);
-        let sites: Vec<([f32; 3], Rgb)> = samples
+        let sites: Vec<DebrisSite> = samples
             .iter()
             .step_by(stride)
-            .map(|&(v, col)| (to_world(v), col.rgb_part()))
+            .map(|&(v, col)| DebrisSite {
+                pos: to_world(v),
+                offset: (transform.rotation * (v - centre).as_dvec3())
+                    .as_vec3()
+                    .to_array(),
+                tint: col.rgb_part(),
+            })
             .collect();
-        self.voxel_debris(&sites, to_world(centre), outward, def)
+        self.spawn_debris(&sites, outward, def)
     }
 
     /// Burst a set of **world-space voxel sites** as debris — the
@@ -890,8 +907,8 @@ impl ParticleSystem {
     /// `from` at a speed from `outward` (a site at `from` itself
     /// scatters in a random direction).
     ///
-    /// Same contract as `carve_debris` (which is now this on top of a
-    /// sphere sample+carve): `def`'s `pos`/`shape`/`spawn`/`tint` are
+    /// Same contract as `carve_debris` (except that the latter takes
+    /// its kick directions from the voxel offsets): `def`'s `pos`/`shape`/`spawn`/`tint` are
     /// ignored, `tint_end` lerps from the site colour, big sets are
     /// stride-sampled to the debris cap, the pool budget counts
     /// overflow in [`dropped_spawns`](Self::dropped_spawns). Returns
@@ -900,6 +917,26 @@ impl ParticleSystem {
         &mut self,
         sites: &[([f32; 3], Rgb)],
         from: [f32; 3],
+        outward: Range<f32>,
+        def: &ParticleEmitterDef,
+    ) -> u32 {
+        let stride = sites.len().div_ceil(self.carve_debris_cap).max(1);
+        let sites: Vec<DebrisSite> = sites
+            .iter()
+            .step_by(stride)
+            .map(|&(pos, tint)| DebrisSite {
+                pos,
+                offset: [pos[0] - from[0], pos[1] - from[1], pos[2] - from[2]],
+                tint,
+            })
+            .collect();
+        self.spawn_debris(&sites, outward, def)
+    }
+
+    /// Spawn one debris particle per (already cap-strided) site.
+    fn spawn_debris(
+        &mut self,
+        sites: &[DebrisSite],
         outward: Range<f32>,
         def: &ParticleEmitterDef,
     ) -> u32 {
@@ -913,17 +950,15 @@ impl ParticleSystem {
         let id = self.add_emitter(def.clone());
         let slot = self.map.index(id).expect("just allocated");
 
-        let stride = sites.len().div_ceil(self.carve_debris_cap).max(1);
         let mut spawned: u32 = 0;
-        for (pos, col) in sites.iter().step_by(stride) {
+        for site in sites {
             if self.particles.len() >= self.max_particles {
                 self.dropped_spawns += 1;
                 continue;
             }
-            let pos = *pos;
             // Radial kick away from the burst origin; a site at the
             // origin itself scatters randomly.
-            let d = [pos[0] - from[0], pos[1] - from[1], pos[2] - from[2]];
+            let d = site.offset;
             let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
             let dir = if len > 1e-4 {
                 [d[0] / len, d[1] / len, d[2] / len]
@@ -937,7 +972,7 @@ impl ParticleSystem {
             }
             let lifetime = self.rng.range_f32(&def.lifetime).max(1e-3);
             self.particles.push(Particle {
-                pos,
+                pos: site.pos,
                 vel,
                 age: 0.0,
                 lifetime,
@@ -945,12 +980,12 @@ impl ParticleSystem {
                 yaw: 0.0,
                 spin_rate: self.rng.range_f32(&def.spin),
                 alpha: fade_alpha(0.0, lifetime, def.fade_in_frac, def.fade_out_frac),
-                tint: *col,
+                tint: site.tint,
                 emitter_slot: slot as u32,
                 instance: None,
                 last_alpha: 255,
                 last_tint: Rgb::WHITE,
-                tint_start: *col,
+                tint_start: site.tint,
             });
             spawned += 1;
         }
@@ -1124,8 +1159,8 @@ fn cone_dir(rng: &mut Pcg32, axis: [f32; 3], half_angle_deg: f32) -> [f32; 3] {
 ///
 /// [`Scene::resolve_voxel`]: roxlap_scene::Scene::resolve_voxel
 fn scene_solid_ahead(scene: &roxlap_scene::Scene, pos: [f32; 3], vel: [f32; 3]) -> bool {
-    let world = glam::DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
-    let dir = glam::DVec3::new(f64::from(vel[0]), f64::from(vel[1]), f64::from(vel[2]));
+    let world = glam::DVec3::from_array(pos.map(f64::from));
+    let dir = glam::DVec3::from_array(vel.map(f64::from));
     scene.resolve_voxel(world, dir).is_some()
 }
 
@@ -1813,6 +1848,66 @@ mod tests {
         sys.update(200.0);
         assert_eq!(sys.particle_count(), 0);
         assert!(sys.emitters.iter().all(Option::is_none));
+    }
+
+    /// Debris of a scaled grid spawns where its voxels were in the
+    /// world: `origin + rotation * (voxel centre * voxel_world_size)`.
+    #[test]
+    fn carve_debris_respects_grid_scale() {
+        use glam::{DQuat, DVec3, IVec3};
+        let transform = roxlap_scene::GridTransform {
+            origin: DVec3::new(100.0, -50.0, 20.0),
+            rotation: DQuat::from_rotation_z(std::f64::consts::FRAC_PI_2),
+            voxel_world_size: 0.25,
+        };
+        let mut scene = roxlap_scene::Scene::new();
+        let grid = scene.add_grid(transform);
+        // One solid voxel, so there is exactly one spawn site.
+        let voxel = IVec3::new(10, 4, 40);
+        scene
+            .grid_mut(grid)
+            .expect("grid")
+            .set_voxel(voxel, Some(roxlap_formats::VoxColor(0x80_12_34_56)));
+        let mut sys = ParticleSystem::new(4);
+        let spawned = sys.carve_debris(&mut scene, grid, voxel, 0, 1.0..1.0, &base_def());
+        assert_eq!(spawned, 1);
+        // Voxel centre (10.5, 4.5, 40.5), scaled, turned 90° about z, offset.
+        let want = [100.0 - 1.125, -50.0 + 2.625, 20.0 + 10.125];
+        let got = sys.particles()[0].pos;
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 1e-4, "debris at {got:?}, voxel at {want:?}");
+        }
+    }
+
+    /// Far from the origin, neighbouring small voxels round to the
+    /// same `f32` position; the kick must still point outward.
+    #[test]
+    fn carve_debris_kicks_outward_far_from_origin() {
+        use glam::{DQuat, DVec3, IVec3};
+        let mut scene = roxlap_scene::Scene::new();
+        let grid = scene.add_grid(roxlap_scene::GridTransform {
+            origin: DVec3::new(200_000.0, 0.0, 0.0),
+            rotation: DQuat::IDENTITY,
+            voxel_world_size: 0.01,
+        });
+        // Only the +X neighbour of the carve centre is solid.
+        let voxel = IVec3::new(3, 0, 0);
+        scene.grid_mut(grid).expect("grid").set_rect(
+            voxel,
+            voxel,
+            Some(roxlap_formats::VoxColor(0x80_12_34_56)),
+        );
+        let mut sys = ParticleSystem::new(4);
+        let spawned = sys.carve_debris(
+            &mut scene,
+            grid,
+            IVec3::new(2, 0, 0),
+            1,
+            1.0..1.0,
+            &base_def(),
+        );
+        assert_eq!(spawned, 1);
+        assert_eq!(sys.particles()[0].vel, [1.0, 0.0, 0.0]);
     }
 
     /// DT.3 — `carve_debris` is byte-compatible with its factored
