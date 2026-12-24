@@ -439,7 +439,7 @@ fn span_shift_of(config: &VisionConfig) -> u32 {
 #[inline]
 fn sample_column(cell: IVec2, span_shift: u32) -> IVec2 {
     let half = (1 << span_shift) >> 1;
-    IVec2::new((cell.x << span_shift) + half, (cell.y << span_shift) + half)
+    (cell << span_shift) + IVec2::splat(half)
 }
 
 fn split_cell(cell: IVec2) -> ((i32, i32), usize) {
@@ -716,13 +716,13 @@ impl FogOfWar {
     /// than the one truncation would round it toward.
     #[inline]
     fn mask_of(&self, column: IVec2) -> IVec2 {
-        IVec2::new(column.x >> self.span_shift, column.y >> self.span_shift)
+        column >> self.span_shift
     }
 
     /// …and back: the mask cell's low-corner column.
     #[inline]
     fn column_of(&self, cell: IVec2) -> IVec2 {
-        IVec2::new(cell.x << self.span_shift, cell.y << self.span_shift)
+        cell << self.span_shift
     }
 
     /// Bumped whenever any mask byte changes — FW.3 gates the GPU
