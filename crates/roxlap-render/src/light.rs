@@ -125,10 +125,10 @@ impl SpotLight {
     /// The normalized world-space cone axis (travel direction). `[0,0,1]`
     /// if `direction` is degenerate.
     pub(crate) fn axis(&self) -> [f32; 3] {
-        let d = self.direction;
-        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        let d = glam::Vec3::from_array(self.direction);
+        let len = d.length();
         if len > 1e-6 {
-            [d[0] / len, d[1] / len, d[2] / len]
+            (d / len).to_array()
         } else {
             [0.0, 0.0, 1.0]
         }

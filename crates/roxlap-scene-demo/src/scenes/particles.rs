@@ -177,7 +177,7 @@ impl ParticlesScene {
         // Spark flash: a transient burst emitter, lifted half a voxel
         // off the surface so the first collision sample doesn't sit
         // inside the (now carved) floor.
-        let origin = [world[0], world[1], world[2] - 0.5];
+        let origin = (glam::Vec3::from_array(world) - glam::Vec3::new(0.0, 0.0, 0.5)).to_array();
         if let Some(spark) = self.spark {
             let em = self.particles.add_emitter(ParticleEmitterDef {
                 pos: origin,
@@ -202,8 +202,10 @@ impl ParticlesScene {
         // rendered as an extra rig point light). `ROXLAP_NOFLASH`
         // disables it — the probe's A/B for the flash's frame cost.
         if !self.noflash {
-            self.flashes
-                .push(([world[0], world[1], world[2] - 2.0], FLASH_SECS));
+            self.flashes.push((
+                (glam::Vec3::from_array(world) - glam::Vec3::new(0.0, 0.0, 2.0)).to_array(),
+                FLASH_SECS,
+            ));
         }
         self.explosions += 1;
         // Probe: the click's CPU half (carve + sample + spawns) — the
@@ -461,21 +463,11 @@ fn crosshair_lines(cam: &Camera) -> Vec<Line3> {
     const DIST: f64 = 2.0; // ahead of the camera
     const GAP: f64 = 0.016; // half-gap around the exact centre
     const ARM: f64 = 0.05; // tick length
-    let centre = [
-        cam.pos[0] + cam.forward[0] * DIST,
-        cam.pos[1] + cam.forward[1] * DIST,
-        cam.pos[2] + cam.forward[2] * DIST,
-    ];
+    let centre = DVec3::from(cam.pos) + DVec3::from(cam.forward) * DIST;
     let mut out = Vec::with_capacity(4);
-    for axis in [cam.right, cam.down] {
+    for axis in [cam.right, cam.down].map(DVec3::from) {
         for sign in [-1.0, 1.0] {
-            let at = |k: f64| {
-                [
-                    centre[0] + axis[0] * sign * k,
-                    centre[1] + axis[1] * sign * k,
-                    centre[2] + axis[2] * sign * k,
-                ]
-            };
+            let at = |k: f64| (centre + axis * sign * k).to_array();
             out.push(Line3 {
                 a: at(GAP),
                 b: at(GAP + ARM),

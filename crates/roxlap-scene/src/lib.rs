@@ -165,18 +165,9 @@ fn grid_voxel_aabb_f64(grid: &Grid) -> Option<(DVec3, DVec3)> {
     if !any {
         return None;
     }
-    let (cs_xy, cs_z) = (
-        i64::from(CHUNK_SIZE_XY as i32),
-        i64::from(CHUNK_SIZE_Z as i32),
-    );
-    #[allow(clippy::cast_precision_loss)]
-    let v = |i: IVec3, add: i64| {
-        DVec3::new(
-            ((i64::from(i.x) + add) * cs_xy) as f64,
-            ((i64::from(i.y) + add) * cs_xy) as f64,
-            ((i64::from(i.z) + add) * cs_z) as f64,
-        )
-    };
+    let cs_xy = i64::from(CHUNK_SIZE_XY as i32);
+    let size = glam::I64Vec3::new(cs_xy, cs_xy, i64::from(CHUNK_SIZE_Z as i32));
+    let v = |i: IVec3, add: i64| ((i.as_i64vec3() + add) * size).as_dvec3();
     Some((v(min, 0), v(max, 1)))
 }
 
@@ -428,6 +419,23 @@ impl GridTransform {
             rotation: DQuat::IDENTITY,
             voxel_world_size,
         }
+    }
+
+    /// A world-space **point** in this grid's local voxel frame:
+    /// un-translated, un-rotated, then divided by
+    /// [`voxel_world_size`](Self::voxel_world_size).
+    #[must_use]
+    pub fn world_to_local(&self, point: DVec3) -> DVec3 {
+        self.world_dir_to_local(point - self.origin) / self.voxel_world_size
+    }
+
+    /// A world-space **direction** in this grid's axes: rotated only, so
+    /// its length stays in world units. Divide by
+    /// [`voxel_world_size`](Self::voxel_world_size) for a voxel-space
+    /// vector.
+    #[must_use]
+    pub fn world_dir_to_local(&self, dir: DVec3) -> DVec3 {
+        self.rotation.inverse() * dir
     }
 }
 
@@ -688,7 +696,7 @@ impl Grid {
     /// to their bounds in local voxel units. Large maps only visit the
     /// neighbourhood, even when the camera is inside a moving grid.
     pub fn nearby_chunks(&self, eye: DVec3, radius: f64, mut visit: impl FnMut(IVec3, f64)) {
-        let local = streaming::world_to_grid_local_pos(eye, &self.transform);
+        let local = self.transform.world_to_local(eye);
         let distance = |idx| streaming::chunk_aabb_dist_sq(local, idx);
         if self.chunks.len() < 1024 {
             for &idx in self.chunks.keys() {
@@ -1029,8 +1037,9 @@ impl Grid {
     pub fn footprint_cells(&self) -> Option<(glam::IVec2, glam::IVec2)> {
         let cs = CHUNK_SIZE_XY as i32;
         if let Some((oc, dims)) = self.gpu_residency_hint {
-            let lo = glam::IVec2::new(oc[0] * cs, oc[1] * cs);
-            let hi = glam::IVec2::new((oc[0] + dims[0] as i32) * cs, (oc[1] + dims[1] as i32) * cs);
+            let oc = glam::IVec2::new(oc[0], oc[1]);
+            let lo = oc * cs;
+            let hi = (oc + glam::IVec2::new(dims[0] as i32, dims[1] as i32)) * cs;
             return Some((lo, hi));
         }
         if self.chunks.is_empty() {
@@ -1352,7 +1361,7 @@ impl Scene {
         let dn = dir / len; // unit world direction → t is world distance
         let mut best: Option<RayHit> = None;
         for (id, grid) in self.query_grids() {
-            // World ray → grid-local voxel space. `ld = inv * dn` stays
+            // World ray → grid-local voxel space. `ld` stays
             // UNIT (rotation preserves length), so `voxel_dda` marches
             // in voxel units and returns a voxel-distance `t`. SC — the
             // grid's `voxel_world_size` scales the boundary both ways:
@@ -1361,10 +1370,9 @@ impl Scene {
             // multiplies back to a WORLD distance so it stays
             // comparable across grids of different scale. `vws == 1.0`
             // is the pre-SC path, bit-for-bit.
-            let inv = grid.transform.rotation.inverse();
             let vws = grid.transform.voxel_world_size;
-            let lo = (inv * (origin - grid.transform.origin)) / vws;
-            let ld = inv * dn;
+            let lo = grid.transform.world_to_local(origin);
+            let ld = grid.transform.world_dir_to_local(dn);
             // CA.4 — the clipped variant applies each grid's OWN clip.
             let z_clip = if apply_clip {
                 grid.z_clip.unwrap_or(i32::MIN)
@@ -1561,7 +1569,7 @@ fn pump_grid_streaming_sync(grid: &mut Grid, camera_world_pos: DVec3) {
     if radius.is_disabled() {
         return;
     }
-    let cam_local = streaming::world_to_grid_local_pos(camera_world_pos, &grid.transform);
+    let cam_local = grid.transform.world_to_local(camera_world_pos);
 
     // --- Pass 1: stream in active chunks (sync) ---------------
     // QE.5a — a ChunkStore alone (no generator) still restores
@@ -1588,7 +1596,7 @@ fn evict_grid_chunks(grid: &mut Grid, camera_world_pos: DVec3) {
     if radius.is_disabled() {
         return;
     }
-    let cam_local = streaming::world_to_grid_local_pos(camera_world_pos, &grid.transform);
+    let cam_local = grid.transform.world_to_local(camera_world_pos);
     evict_grid_chunks_with_cam(grid, cam_local);
 }
 
@@ -1721,7 +1729,7 @@ fn dispatch_grid_async(
     if generator.is_none() && store.is_none() {
         return;
     }
-    let cam_local = streaming::world_to_grid_local_pos(camera_world_pos, &grid.transform);
+    let cam_local = grid.transform.world_to_local(camera_world_pos);
     for_each_chunk_in_radius(cam_local, radius.r_active, |idx| {
         if grid.chunks.contains_key(&idx) {
             return; // already present

@@ -68,7 +68,9 @@ mod particles;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
+use glam::{DVec3, Vec3};
 use roxlap_core::Camera;
+use roxlap_core::camera_math;
 use roxlap_core::kfa_draw::{compose_attachment, solve_kfa_limbs};
 use roxlap_core::opticast::OpticastSettings;
 use roxlap_core::sky::Sky;
@@ -723,28 +725,10 @@ struct BillboardRec {
 /// in unless it is given an explicit [`BillboardUp::Axis`].
 const BILLBOARD_UP: [f32; 3] = [0.0, 0.0, -1.0];
 
-fn bb_norm(v: [f32; 3]) -> Option<[f32; 3]> {
-    let m = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    (m > 1e-6).then(|| [v[0] / m, v[1] / m, v[2] / m])
-}
-
-fn bb_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-fn bb_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-/// `v` with its component along the **unit** axis `u` removed — the
-/// projection into the plane `u` is normal to.
-fn bb_reject(v: [f32; 3], u: [f32; 3]) -> [f32; 3] {
-    let d = bb_dot(v, u);
-    [v[0] - u[0] * d, v[1] - u[1] * d, v[2] - u[2] * d]
+/// `v` normalised, or `None` when it is too short to have a direction.
+fn bb_norm(v: Vec3) -> Option<Vec3> {
+    let len = v.length();
+    (len > 1e-6).then(|| v / len)
 }
 
 /// Resolve a [`BillboardUp`] to a unit world-space axis for this frame
@@ -753,14 +737,9 @@ fn bb_reject(v: [f32; 3], u: [f32; 3]) -> [f32; 3] {
 fn billboard_up_axis(up: BillboardUp, camera: &Camera) -> [f32; 3] {
     match up {
         BillboardUp::World => BILLBOARD_UP,
-        #[allow(clippy::cast_possible_truncation)]
-        BillboardUp::Camera => bb_norm([
-            -camera.down[0] as f32,
-            -camera.down[1] as f32,
-            -camera.down[2] as f32,
-        ])
-        .unwrap_or(BILLBOARD_UP),
-        BillboardUp::Axis(v) => bb_norm(v).unwrap_or(BILLBOARD_UP),
+        BillboardUp::Camera => bb_norm(-DVec3::from_array(camera.down).as_vec3())
+            .map_or(BILLBOARD_UP, |v| v.to_array()),
+        BillboardUp::Axis(v) => bb_norm(v.into()).map_or(BILLBOARD_UP, |v| v.to_array()),
     }
 }
 
@@ -779,13 +758,8 @@ fn billboard_transform(
     up: BillboardUp,
 ) -> Option<DynSpriteTransform> {
     let cam = camera.pos;
-    #[allow(clippy::cast_possible_truncation)]
-    let to_cam = [
-        cam[0] as f32 - pos[0],
-        cam[1] as f32 - pos[1],
-        cam[2] as f32 - pos[2],
-    ];
-    let up = billboard_up_axis(up, camera);
+    let to_cam = DVec3::from_array(cam).as_vec3() - Vec3::from_array(pos);
+    let up = Vec3::from_array(billboard_up_axis(up, camera));
     // `+y` = slab normal toward the camera (projected into the card's
     // floor plane for cylindrical). Degenerate view axes (camera exactly
     // on the up axis through the sprite / exactly at the pos — e.g. a
@@ -794,21 +768,20 @@ fn billboard_transform(
     // edge-on/invisible right then anyway, but the POSITION update must
     // never be dropped, or the actor freezes at its last pose (the CC.4
     // third-person bug).
-    const FALLBACK: [f32; 3] = [0.0, 1.0, 0.0];
+    const FALLBACK: Vec3 = Vec3::Y;
     // The view-plane modes aim every card the same way — back along the
     // camera's forward axis — instead of each card at the eye. Same
     // direction dead centre, up to half the field of view apart at the
     // edges.
-    #[allow(clippy::cast_possible_truncation)]
-    let to_view = [
-        -camera.forward[0] as f32,
-        -camera.forward[1] as f32,
-        -camera.forward[2] as f32,
-    ];
+    let to_view = -DVec3::from_array(camera.forward).as_vec3();
     let ny = match mode {
-        BillboardMode::Cylindrical => bb_norm(bb_reject(to_cam, up)).unwrap_or(FALLBACK),
+        BillboardMode::Cylindrical => {
+            bb_norm(to_cam.reject_from_normalized(up)).unwrap_or(FALLBACK)
+        }
         BillboardMode::Spherical => bb_norm(to_cam).unwrap_or(FALLBACK),
-        BillboardMode::CylindricalViewPlane => bb_norm(bb_reject(to_view, up)).unwrap_or(FALLBACK),
+        BillboardMode::CylindricalViewPlane => {
+            bb_norm(to_view.reject_from_normalized(up)).unwrap_or(FALLBACK)
+        }
         BillboardMode::SphericalViewPlane => bb_norm(to_view).unwrap_or(FALLBACK),
         BillboardMode::None => return None,
     };
@@ -816,16 +789,16 @@ fn billboard_transform(
     // A view straight along the up axis (spherical only — cylindrical's
     // normal is perpendicular to it by construction) degenerates; fall
     // back to the world axis, then to a fixed one.
-    let nx = bb_norm(bb_cross(up, ny))
-        .or_else(|| bb_norm(bb_cross(BILLBOARD_UP, ny)))
-        .unwrap_or([1.0, 0.0, 0.0]);
+    let nx = bb_norm(up.cross(ny))
+        .or_else(|| bb_norm(Vec3::from_array(BILLBOARD_UP).cross(ny)))
+        .unwrap_or(Vec3::X);
     // `+z` = image vertical (≈ the up axis; exactly it for cylindrical).
-    let nz = bb_cross(ny, nx);
+    let nz = ny.cross(nx);
     Some(DynSpriteTransform {
         pos,
-        right: nx,
-        up: ny,
-        forward: nz,
+        right: nx.to_array(),
+        up: ny.to_array(),
+        forward: nz.to_array(),
     })
 }
 
@@ -1053,7 +1026,7 @@ impl BillboardActor {
 fn actor_ground_axis(up: BillboardUp) -> [f32; 3] {
     match up {
         BillboardUp::World | BillboardUp::Camera => BILLBOARD_UP,
-        BillboardUp::Axis(v) => bb_norm(v).unwrap_or(BILLBOARD_UP),
+        BillboardUp::Axis(v) => bb_norm(v.into()).map_or(BILLBOARD_UP, |v| v.to_array()),
     }
 }
 
@@ -1078,12 +1051,11 @@ fn dir_index(
         // Fast path — a world-aligned floor and a yaw: the BB.4 expression,
         // unchanged (so every pre-BB.6 actor bins bit-for-bit as before).
         ActorFacing::Yaw(yaw) if ground == BILLBOARD_UP => {
-            let dx = cam[0] - f64::from(pos[0]);
-            let dy = cam[1] - f64::from(pos[1]);
-            if dx * dx + dy * dy < 1e-12 {
+            let flat = (DVec3::from_array(cam) - Vec3::from_array(pos).as_dvec3()).truncate();
+            if flat.length_squared() < 1e-12 {
                 return 0; // camera directly above/below → no horizontal bearing
             }
-            (dy.atan2(dx) - yaw).rem_euclid(std::f64::consts::TAU)
+            (flat.y.atan2(flat.x) - yaw).rem_euclid(std::f64::consts::TAU)
         }
         // General frame: the signed angle from the facing to the camera,
         // both flattened into the actor's floor plane. Measured about
@@ -1091,34 +1063,19 @@ fn dir_index(
         // above — where down is `+z` and the angle runs `+x` → `+y` — the
         // same convention.
         _ => {
-            let u = [
-                f64::from(ground[0]),
-                f64::from(ground[1]),
-                f64::from(ground[2]),
-            ];
+            let u = Vec3::from_array(ground).as_dvec3();
             let f = match facing {
-                ActorFacing::Yaw(yaw) => [yaw.cos(), yaw.sin(), 0.0],
-                ActorFacing::Dir(d) => [f64::from(d[0]), f64::from(d[1]), f64::from(d[2])],
+                ActorFacing::Yaw(yaw) => DVec3::new(yaw.cos(), yaw.sin(), 0.0),
+                ActorFacing::Dir(d) => Vec3::from_array(d).as_dvec3(),
             };
-            let t = [
-                cam[0] - f64::from(pos[0]),
-                cam[1] - f64::from(pos[1]),
-                cam[2] - f64::from(pos[2]),
-            ];
-            let reject = |v: [f64; 3]| {
-                let d = v[0] * u[0] + v[1] * u[1] + v[2] * u[2];
-                [v[0] - u[0] * d, v[1] - u[1] * d, v[2] - u[2] * d]
-            };
-            let (fp, tp) = (reject(f), reject(t));
-            let len2 = |v: [f64; 3]| v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-            if len2(fp) < 1e-12 || len2(tp) < 1e-12 {
+            let t = DVec3::from_array(cam) - Vec3::from_array(pos).as_dvec3();
+            let (fp, tp) = (f.reject_from_normalized(u), t.reject_from_normalized(u));
+            if fp.length_squared() < 1e-12 || tp.length_squared() < 1e-12 {
                 return 0; // camera on the up axis, or a facing along it
             }
             // sin·|fp||tp| = (fp × tp)·(−u), cos·|fp||tp| = fp·tp.
-            let sin = -((fp[1] * tp[2] - fp[2] * tp[1]) * u[0]
-                + (fp[2] * tp[0] - fp[0] * tp[2]) * u[1]
-                + (fp[0] * tp[1] - fp[1] * tp[0]) * u[2]);
-            let cos = fp[0] * tp[0] + fp[1] * tp[1] + fp[2] * tp[2];
+            let sin = -fp.cross(tp).dot(u);
+            let cos = fp.dot(tp);
             sin.atan2(cos).rem_euclid(std::f64::consts::TAU)
         }
     };
@@ -1880,32 +1837,22 @@ const PICK_DEPTH_BIAS: f32 = 0.5;
 
 // --- image-sprite geometry helpers (shared by both backends) ---
 
-fn v_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+/// `v` normalised; a (near) zero vector is returned unchanged.
+fn v_norm(v: Vec3) -> Vec3 {
+    let len = v.length();
+    if len < 1e-12 { v } else { v * (1.0 / len) }
 }
-fn v_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+
+/// World point or basis vector of a [`Camera`], narrowed to `f32`.
+fn narrow(v: [f64; 3]) -> Vec3 {
+    DVec3::from_array(v).as_vec3()
 }
-fn v_scale(a: [f32; 3], s: f32) -> [f32; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-fn v_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-fn v_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-fn v_norm(a: [f32; 3]) -> [f32; 3] {
-    let len = v_dot(a, a).sqrt();
-    if len < 1e-12 {
-        a
-    } else {
-        v_scale(a, 1.0 / len)
-    }
+
+/// `p` in camera space: its `(right, down, forward)` coordinates
+/// relative to `pos`.
+pub(crate) fn camera_coords(cam: &camera_math::CameraState, p: [f32; 3]) -> [f32; 3] {
+    let d = Vec3::from_array(p) - Vec3::from_array(cam.pos);
+    [cam.right, cam.down, cam.forward].map(|axis| Vec3::from_array(axis).dot(d))
 }
 
 /// Intersect a ray (`origin` + `dir`, `dir` un-normalised) with a quad
@@ -1920,29 +1867,30 @@ fn ray_quad_uv(
     dir: [f32; 3],
     corners: &[[f32; 3]; 4],
 ) -> Option<([f32; 2], f32)> {
-    let [tl, tr, bl, _br] = *corners;
-    let ue = v_sub(tr, tl); // +u edge (width)
-    let ve = v_sub(bl, tl); // +v edge (height)
-    let n = v_cross(ue, ve);
-    let denom = v_dot(dir, n);
+    let [tl, tr, bl, _br] = corners.map(Vec3::from_array);
+    let (origin, dir) = (Vec3::from_array(origin), Vec3::from_array(dir));
+    let ue = tr - tl; // +u edge (width)
+    let ve = bl - tl; // +v edge (height)
+    let n = ue.cross(ve);
+    let denom = dir.dot(n);
     if denom.abs() < 1e-12 {
         return None; // ray parallel to the quad's plane
     }
-    let t = v_dot(v_sub(tl, origin), n) / denom;
+    let t = (tl - origin).dot(n) / denom;
     if t <= 1e-6 {
         return None; // behind / at the origin
     }
-    let p = v_add(origin, v_scale(dir, t));
-    let rel = v_sub(p, tl);
-    let guu = v_dot(ue, ue);
-    let guv = v_dot(ue, ve);
-    let gvv = v_dot(ve, ve);
+    let p = origin + dir * t;
+    let rel = p - tl;
+    let guu = ue.dot(ue);
+    let guv = ue.dot(ve);
+    let gvv = ve.dot(ve);
     let det = guu * gvv - guv * guv;
     if det.abs() < 1e-12 {
         return None; // degenerate quad
     }
-    let wu = v_dot(rel, ue);
-    let wv = v_dot(rel, ve);
+    let wu = rel.dot(ue);
+    let wv = rel.dot(ve);
     let a = (gvv * wu - guv * wv) / det;
     let b = (guu * wv - guv * wu) / det;
     if !(0.0..=1.0).contains(&a) || !(0.0..=1.0).contains(&b) {
@@ -1957,60 +1905,49 @@ fn ray_quad_uv(
 /// camera basis is used only for [`ImageFacing::Billboard`] and the cull
 /// test.
 fn resolve_quad(sprite: &ImageSprite, camera: &Camera) -> Option<QuadDraw> {
-    let cam_pos = [
-        camera.pos[0] as f32,
-        camera.pos[1] as f32,
-        camera.pos[2] as f32,
-    ];
-    let cam_fwd = v_norm([
-        camera.forward[0] as f32,
-        camera.forward[1] as f32,
-        camera.forward[2] as f32,
-    ]);
+    let cam_pos = narrow(camera.pos);
+    let cam_fwd = v_norm(narrow(camera.forward));
 
     let (u_hat, v_hat) = match sprite.facing {
-        ImageFacing::World { u, v } => (v_norm(u), v_norm(v)),
+        ImageFacing::World { u, v } => (v_norm(u.into()), v_norm(v.into())),
         ImageFacing::Billboard { up } => {
             // Horizontal axis ⟂ both the view direction and `up`; fall
             // back to the camera right when `up` is parallel to the view.
-            let mut u_hat = v_norm(v_cross(up, cam_fwd));
-            if v_dot(u_hat, u_hat) < 1e-12 {
-                u_hat = v_norm([
-                    camera.right[0] as f32,
-                    camera.right[1] as f32,
-                    camera.right[2] as f32,
-                ]);
+            let up = Vec3::from_array(up);
+            let mut u_hat = v_norm(up.cross(cam_fwd));
+            if u_hat.dot(u_hat) < 1e-12 {
+                u_hat = v_norm(narrow(camera.right));
             }
             // Vertical axis ⟂ both, pointing *down* (rows grow downward)
             // so the top edge ends up toward `up`.
-            let mut v_hat = v_norm(v_cross(cam_fwd, u_hat));
-            if v_dot(v_hat, up) > 0.0 {
-                v_hat = v_scale(v_hat, -1.0);
+            let mut v_hat = v_norm(cam_fwd.cross(u_hat));
+            if v_hat.dot(up) > 0.0 {
+                v_hat = -v_hat;
             }
             (u_hat, v_hat)
         }
     };
 
-    let du = v_scale(u_hat, sprite.size[0]);
-    let dv = v_scale(v_hat, sprite.size[1]);
-    let tl = sprite.origin;
-    let tr = v_add(tl, du);
-    let bl = v_add(tl, dv);
-    let br = v_add(tr, dv);
+    let du = u_hat * sprite.size[0];
+    let dv = v_hat * sprite.size[1];
+    let tl = Vec3::from_array(sprite.origin);
+    let tr = tl + du;
+    let bl = tl + dv;
+    let br = tr + dv;
 
     // Back-face cull for fixed world quads (billboards always face us).
     if !sprite.double_sided
         && let ImageFacing::World { .. } = sprite.facing
     {
-        let normal = v_cross(du, dv);
+        let normal = du.cross(dv);
         // Front-facing when the quad normal points toward the camera.
-        if v_dot(normal, v_sub(cam_pos, tl)) <= 0.0 {
+        if normal.dot(cam_pos - tl) <= 0.0 {
             return None;
         }
     }
 
     Some(QuadDraw {
-        corners: [tl, tr, bl, br],
+        corners: [tl, tr, bl, br].map(|c| c.to_array()),
         image: 0, // placeholder — draw_images resolves the real slot
         tint: sprite.tint,
         depth_test: sprite.depth_test,
@@ -2680,16 +2617,12 @@ impl SceneRenderer {
             return None;
         }
         let dir = self.pixel_ray(camera, x, y)?;
-        let dir = [dir[0] as f32, dir[1] as f32, dir[2] as f32];
-        let dir_len = v_dot(dir, dir).sqrt();
+        let dir = narrow(dir);
+        let dir_len = dir.length();
         if dir_len < 1e-9 {
             return None;
         }
-        let origin = [
-            camera.pos[0] as f32,
-            camera.pos[1] as f32,
-            camera.pos[2] as f32,
-        ];
+        let origin = narrow(camera.pos);
         // Scene surface distance under this pixel (sky / no-hit → None);
         // used to occlude depth-tested sprites. Same metric as `pick`.
         let scene_t = self.pick_depth(x as u32, y as u32);
@@ -2701,14 +2634,15 @@ impl SceneRenderer {
             let Some(q) = resolve_quad(sprite, camera) else {
                 continue;
             };
-            let Some(([a, b], t)) = ray_quad_uv(origin, dir, &q.corners) else {
+            let Some(([a, b], t)) = ray_quad_uv(origin.to_array(), dir.to_array(), &q.corners)
+            else {
                 continue; // miss / parallel / behind
             };
             let d_eucl = t * dir_len;
             if best.is_some_and(|cur| d_eucl >= cur.t) {
                 continue; // a nearer sprite already won
             }
-            let p = v_add(origin, v_scale(dir, t));
+            let p = origin + dir * t;
 
             let Some((iw, ih)) = self.image_dims(sprite.image) else {
                 continue; // dropped / unknown image
@@ -2736,7 +2670,7 @@ impl SceneRenderer {
                 image: sprite.image,
                 uv: [a, b],
                 texel: (tx, ty),
-                world: p,
+                world: p.to_array(),
                 t: d_eucl,
             });
         }
@@ -4716,14 +4650,14 @@ impl SceneRenderer {
     /// `renderer.view_ray(cam, x, y).and_then(|r| scene.raycast(r.origin, r.dir, max))`.
     #[must_use]
     pub fn view_ray(&self, camera: &Camera, x: f64, y: f64) -> Option<Ray> {
-        let d = self.pixel_ray(camera, x, y)?;
-        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        let d = DVec3::from_array(self.pixel_ray(camera, x, y)?);
+        let len = d.length();
         if len < 1e-12 {
             return None;
         }
         Some(Ray {
-            origin: glam::DVec3::from_array([camera.pos[0], camera.pos[1], camera.pos[2]]),
-            dir: glam::DVec3::new(d[0] / len, d[1] / len, d[2] / len),
+            origin: DVec3::from_array(camera.pos),
+            dir: d / len,
         })
     }
 
@@ -4742,19 +4676,15 @@ impl SceneRenderer {
     /// click and poll again next frame.
     #[must_use]
     pub fn pick(&self, scene: &Scene, camera: &Camera, x: u32, y: u32) -> Option<PickHit> {
-        let dir = self.pixel_ray(camera, f64::from(x), f64::from(y))?;
+        let dir = DVec3::from_array(self.pixel_ray(camera, f64::from(x), f64::from(y))?);
         let t = f64::from(self.pick_depth(x, y)?);
-        let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+        let len = dir.length();
         if len < 1e-9 {
             return None;
         }
         let s = t / len; // world = cam.pos + t · (dir / |dir|)
-        let world = glam::DVec3::new(
-            camera.pos[0] + dir[0] * s,
-            camera.pos[1] + dir[1] * s,
-            camera.pos[2] + dir[2] * s,
-        );
-        let (grid, voxel) = scene.resolve_voxel(world, glam::DVec3::from_array(dir))?;
+        let world = DVec3::from_array(camera.pos) + dir * s;
+        let (grid, voxel) = scene.resolve_voxel(world, dir)?;
         let world_f32 = world.as_vec3().to_array();
         Some(PickHit {
             world: world_f32,
@@ -5270,8 +5200,8 @@ mod tests {
         )
         .unwrap();
         // Normal (local +y) = normalized direction to the camera.
-        let n = bb_norm([cam[0] as f32, cam[1] as f32, cam[2] as f32]).unwrap();
-        for (u, ni) in xf.up.iter().zip(n.iter()) {
+        let n = bb_norm(DVec3::from_array(cam).as_vec3()).unwrap();
+        for (u, ni) in xf.up.iter().zip(n.to_array()) {
             assert!((u - ni).abs() < 1e-5);
         }
         // Not vertical-locked: image vertical tilts off world up.
@@ -5921,14 +5851,14 @@ mod tests {
             double_sided: false, // billboards must NEVER cull
         };
         let q = resolve_quad(&sprite, &cam_looking_y()).expect("billboard always faces camera");
-        let u = v_sub(q.corners[1], q.corners[0]); // TR - TL = u·size
-        let v = v_sub(q.corners[2], q.corners[0]); // BL - TL = v·size
-        let fwd = [0.0, 1.0, 0.0];
-        assert!(v_dot(u, fwd).abs() < 1e-5, "u ⟂ view");
-        assert!(v_dot(v, fwd).abs() < 1e-5, "v ⟂ view");
-        assert!(v_dot(u, v).abs() < 1e-5, "u ⟂ v");
+        let [tl, tr, bl, _] = q.corners.map(Vec3::from_array);
+        let (u, v) = (tr - tl, bl - tl); // u·size, v·size
+        let fwd = Vec3::Y;
+        assert!(u.dot(fwd).abs() < 1e-5, "u ⟂ view");
+        assert!(v.dot(fwd).abs() < 1e-5, "v ⟂ view");
+        assert!(u.dot(v).abs() < 1e-5, "u ⟂ v");
         assert!(
-            v_dot(v, up) < 0.0,
+            v.dot(Vec3::from_array(up)) < 0.0,
             "rows grow away from `up` (top edge toward up)"
         );
     }

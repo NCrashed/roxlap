@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `GridTransform::world_to_local` and `GridTransform::world_dir_to_local`.
+- `roxlap_audio::listener_orientation`.
+
+### Changed
+
+- **Breaking:** `roxlap_formats::xform::Quat` is now `glam::Quat`.
+  `rotate(v)` becomes `q * v`, `nlerp` becomes `lerp`, `from_basis`
+  becomes `from_mat3`, and the Euler functions take `EulerRot::ZYX`
+  (`to_euler` returns yaw, pitch, roll). Unlike the old type,
+  `normalize` gives NaN for a zero quaternion and `from_axis_angle` needs
+  a unit axis. This also fixes `to_euler` at a pitch of ±90°.
+
 ## [0.33.0] — 2026-12-10
 
 **Strategy-map fog, view-plane billboards, actor previews** — the fog

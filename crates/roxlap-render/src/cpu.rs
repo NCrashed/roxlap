@@ -11,6 +11,7 @@ use std::num::NonZeroU32;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
+use glam::{DVec3, Vec2, Vec3};
 use roxlap_core::Camera;
 use roxlap_core::camera_math;
 use roxlap_core::dda_sprite::{
@@ -136,16 +137,13 @@ fn clip_near(poly: &[ClipVert]) -> Vec<ClipVert> {
         let prev_in = prev.cam[2] >= NEAR_Z;
         if cur_in != prev_in {
             let t = (NEAR_Z - prev.cam[2]) / (cur.cam[2] - prev.cam[2]);
+            let (from, to) = (Vec3::from_array(prev.cam), Vec3::from_array(cur.cam));
+            let (uv0, uv1) = (Vec2::from_array(prev.uv), Vec2::from_array(cur.uv));
+            let mut cam = from + (to - from) * t;
+            cam.z = NEAR_Z;
             out.push(ClipVert {
-                cam: [
-                    prev.cam[0] + (cur.cam[0] - prev.cam[0]) * t,
-                    prev.cam[1] + (cur.cam[1] - prev.cam[1]) * t,
-                    NEAR_Z,
-                ],
-                uv: [
-                    prev.uv[0] + (cur.uv[0] - prev.uv[0]) * t,
-                    prev.uv[1] + (cur.uv[1] - prev.uv[1]) * t,
-                ],
+                cam: cam.to_array(),
+                uv: (uv0 + (uv1 - uv0) * t).to_array(),
             });
         }
         if cur_in {
@@ -281,11 +279,8 @@ pub(crate) fn setcamera_pixel_ray(
     hz: f32,
 ) -> [f64; 3] {
     let (a, b, c) = (x - f64::from(hx), y - f64::from(hy), f64::from(hz));
-    [
-        a * right[0] + b * down[0] + c * forward[0],
-        a * right[1] + b * down[1] + c * forward[1],
-        a * right[2] + b * down[2] + c * forward[2],
-    ]
+    (a * DVec3::from_array(right) + b * DVec3::from_array(down) + c * DVec3::from_array(forward))
+        .to_array()
 }
 
 /// RP.1 — box-average one `s × s` march block into a single logical pixel.
@@ -1255,9 +1250,10 @@ impl CpuBackend {
                 Some(s) => {
                     // Direction TO the sun = normalized −travel.
                     let d = s.direction;
-                    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                    let d = Vec3::from_array(d);
+                    let len = d.length();
                     let to = if len > 1e-6 {
-                        [-d[0] / len, -d[1] / len, -d[2] / len]
+                        (-d / len).to_array()
                     } else {
                         [0.0; 3]
                     };
@@ -1423,8 +1419,7 @@ impl CpuBackend {
             let cam =
                 camera_math::derive(camera, width, height, settings.hx, settings.hy, settings.hz);
             let f = c.focus_world;
-            let d = [f[0] - cam.pos[0], f[1] - cam.pos[1], f[2] - cam.pos[2]];
-            let cz = cam.forward[0] * d[0] + cam.forward[1] * d[1] + cam.forward[2] * d[2];
+            let [_, _, cz] = crate::camera_coords(&cam, f);
             if f64::from(cz) < crate::CUTOUT_NEAR_Z || settings.hz <= 0.0 {
                 return None;
             }
@@ -1438,7 +1433,7 @@ impl CpuBackend {
             Some(SceneViewCutout {
                 tan_outer,
                 tan_inner,
-                focus_world: [f64::from(f[0]), f64::from(f[1]), f64::from(f[2])],
+                focus_world: Vec3::from_array(f).as_dvec3().to_array(),
                 margin: c.margin.max(0.0),
                 z_bias: f64::from(c.z_bias),
             })
@@ -1819,29 +1814,22 @@ impl CpuBackend {
         // World point → camera-relative (right, down, forward) coords.
         // The forward component is the CPU z-buffer metric (perpendicular
         // distance); right/down drive the pinhole screen projection.
-        let cam_coords = |p: [f32; 3]| -> [f32; 3] {
-            let d = [p[0] - cam.pos[0], p[1] - cam.pos[1], p[2] - cam.pos[2]];
-            [
-                cam.right[0] * d[0] + cam.right[1] * d[1] + cam.right[2] * d[2],
-                cam.down[0] * d[0] + cam.down[1] * d[1] + cam.down[2] * d[2],
-                cam.forward[0] * d[0] + cam.forward[1] * d[1] + cam.forward[2] * d[2],
-            ]
-        };
+        let cam_coords = |p: [f32; 3]| crate::camera_coords(&cam, p);
 
         let fb = &mut self.framebuffer[..pixel_count];
         let zb = &self.zbuffer[..pixel_count];
         let (wi, hi) = (w as i32, h as i32);
 
         for line in lines {
-            let a = [line.a[0] as f32, line.a[1] as f32, line.a[2] as f32];
-            let b = [line.b[0] as f32, line.b[1] as f32, line.b[2] as f32];
-            let ca = cam_coords(a);
-            let cb = cam_coords(b);
+            let a = DVec3::from_array(line.a).as_vec3().to_array();
+            let b = DVec3::from_array(line.b).as_vec3().to_array();
+            let ca = Vec3::from_array(cam_coords(a));
+            let cb = Vec3::from_array(cam_coords(b));
 
             // Near-plane clip in segment-parameter space (forward depth
             // `cz >= NEAR_Z`) so the pinhole divide stays finite and points
             // behind the camera don't wrap. Both behind → invisible.
-            let (cza, czb) = (ca[2], cb[2]);
+            let (cza, czb) = (ca.z, cb.z);
             if cza < NEAR_Z && czb < NEAR_Z {
                 continue;
             }
@@ -1858,24 +1846,17 @@ impl CpuBackend {
             if t0 > t1 {
                 continue;
             }
-            let lerp3 = |t: f32| {
-                [
-                    ca[0] + (cb[0] - ca[0]) * t,
-                    ca[1] + (cb[1] - ca[1]) * t,
-                    ca[2] + (cb[2] - ca[2]) * t,
-                ]
-            };
+            let lerp3 = |t: f32| ca + (cb - ca) * t;
             let p0 = lerp3(t0);
             let p1 = lerp3(t1);
 
             // Pinhole project; carry 1/cz for perspective-correct depth
             // (1/cz is linear in screen space, cz is not).
-            let inv0 = 1.0 / p0[2];
-            let inv1 = 1.0 / p1[2];
-            let sx0 = hx + p0[0] * hz * inv0;
-            let sy0 = hy + p0[1] * hz * inv0;
-            let sx1 = hx + p1[0] * hz * inv1;
-            let sy1 = hy + p1[1] * hz * inv1;
+            let inv0 = 1.0 / p0.z;
+            let inv1 = 1.0 / p1.z;
+            let centre = Vec2::new(hx, hy);
+            let s0 = centre + p0.truncate() * hz * inv0;
+            let s1 = centre + p1.truncate() * hz * inv1;
 
             let alpha = (line.color.0 >> 24) & 0xff;
             if alpha == 0 {
@@ -1885,11 +1866,10 @@ impl CpuBackend {
 
             // DDA along the dominant screen axis, stamping `width_px`
             // pixels perpendicular to the segment.
-            let dx = sx1 - sx0;
-            let dy = sy1 - sy0;
-            let steps = dx.abs().max(dy.abs()).ceil().max(1.0);
-            let len = (dx * dx + dy * dy).sqrt().max(1e-6);
-            let (perp_x, perp_y) = (-dy / len, dx / len);
+            let delta = s1 - s0;
+            let steps = delta.abs().max_element().ceil().max(1.0);
+            let len = delta.length().max(1e-6);
+            let (perp_x, perp_y) = (-delta.y / len, delta.x / len);
             let half = ((line.width_px - 1.0).max(0.0) * 0.5).round() as i32;
 
             let nsteps = steps as i32;
@@ -1897,8 +1877,7 @@ impl CpuBackend {
                 let t = s as f32 / steps;
                 let inv_z = inv0 + (inv1 - inv0) * t;
                 let depth = 1.0 / inv_z; // perpendicular distance at this pixel
-                let cx = sx0 + dx * t;
-                let cy = sy0 + dy * t;
+                let Vec2 { x: cx, y: cy } = s0 + delta * t;
                 for woff in -half..=half {
                     let px = (cx + perp_x * woff as f32).round() as i32;
                     let py = (cy + perp_y * woff as f32).round() as i32;
@@ -1973,17 +1952,10 @@ impl CpuBackend {
             return None;
         }
         let cam = camera_math::derive(camera, w, h, hx, hy, hz);
-        let d = [
-            world[0] - cam.pos[0],
-            world[1] - cam.pos[1],
-            world[2] - cam.pos[2],
-        ];
-        let cz = cam.forward[0] * d[0] + cam.forward[1] * d[1] + cam.forward[2] * d[2];
+        let [cx, cy, cz] = crate::camera_coords(&cam, world);
         if cz < NEAR_Z {
             return None;
         }
-        let cx = cam.right[0] * d[0] + cam.right[1] * d[1] + cam.right[2] * d[2];
-        let cy = cam.down[0] * d[0] + cam.down[1] * d[1] + cam.down[2] * d[2];
         // RP.0 — the projection was derived at the LOGICAL size, and the
         // caller is placing something over the window (this is `pixel_ray`
         // run backwards, and that takes window pixels).
@@ -2007,14 +1979,7 @@ impl CpuBackend {
             return;
         }
         let cam = camera_math::derive(camera, w, h, hx, hy, hz);
-        let cam_coords = |p: [f32; 3]| -> [f32; 3] {
-            let d = [p[0] - cam.pos[0], p[1] - cam.pos[1], p[2] - cam.pos[2]];
-            [
-                cam.right[0] * d[0] + cam.right[1] * d[1] + cam.right[2] * d[2],
-                cam.down[0] * d[0] + cam.down[1] * d[1] + cam.down[2] * d[2],
-                cam.forward[0] * d[0] + cam.forward[1] * d[1] + cam.forward[2] * d[2],
-            ]
-        };
+        let cam_coords = |p: [f32; 3]| crate::camera_coords(&cam, p);
 
         let fb = &mut self.framebuffer[..pixel_count];
         let zb = &self.zbuffer[..pixel_count];

@@ -23,6 +23,8 @@
 
 use std::ops::Range;
 
+use glam::Vec3;
+
 use crate::Rgb;
 use crate::{
     BillboardLighting, DynSpriteTransform, EpochSlotMap, SceneRenderer, ShadowFlags, SlotHandle,
@@ -353,17 +355,16 @@ impl Pcg32 {
 
     /// Uniform direction on the unit sphere (cube-rejection — no
     /// trig, deterministic step count per accepted sample stream).
-    fn unit_vec(&mut self) -> [f32; 3] {
+    fn unit_vec(&mut self) -> Vec3 {
         loop {
-            let v = [
+            let v = Vec3::new(
                 self.next_f32() * 2.0 - 1.0,
                 self.next_f32() * 2.0 - 1.0,
                 self.next_f32() * 2.0 - 1.0,
-            ];
-            let len2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+            );
+            let len2 = v.length_squared();
             if len2 > 1e-4 && len2 <= 1.0 {
-                let inv = 1.0 / len2.sqrt();
-                return [v[0] * inv, v[1] * inv, v[2] * inv];
+                return v.normalize();
             }
         }
     }
@@ -548,10 +549,10 @@ impl ParticleSystem {
                 .expect("live particle ⇒ emitter state retained")
                 .def;
             let prev = p.pos;
-            for a in 0..3 {
-                p.vel[a] += (def.gravity[a] - def.drag * p.vel[a]) * dtf;
-                p.pos[a] += p.vel[a] * dtf;
-            }
+            let mut vel = Vec3::from_array(p.vel);
+            vel += (Vec3::from_array(def.gravity) - def.drag * vel) * dtf;
+            p.vel = vel.to_array();
+            p.pos = (Vec3::from_array(p.pos) + vel * dtf).to_array();
             // PS.3 — voxel collision at the post-step position (see
             // `CollisionMode` for the sampling caveats).
             if let Some(scene) = scene
@@ -926,7 +927,7 @@ impl ParticleSystem {
             .step_by(stride)
             .map(|&(pos, tint)| DebrisSite {
                 pos,
-                offset: [pos[0] - from[0], pos[1] - from[1], pos[2] - from[2]],
+                offset: (Vec3::from_array(pos) - Vec3::from_array(from)).to_array(),
                 tint,
             })
             .collect();
@@ -958,18 +959,16 @@ impl ParticleSystem {
             }
             // Radial kick away from the burst origin; a site at the
             // origin itself scatters randomly.
-            let d = site.offset;
-            let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            let d = Vec3::from_array(site.offset);
+            let len = d.length();
             let dir = if len > 1e-4 {
-                [d[0] / len, d[1] / len, d[2] / len]
+                d / len
             } else {
                 self.rng.unit_vec()
             };
-            let mut vel = sample_velocity(&mut self.rng, &def.velocity);
+            let vel = Vec3::from_array(sample_velocity(&mut self.rng, &def.velocity));
             let speed = self.rng.range_f32(&outward);
-            for a in 0..3 {
-                vel[a] += dir[a] * speed;
-            }
+            let vel = (vel + dir * speed).to_array();
             let lifetime = self.rng.range_f32(&def.lifetime).max(1e-3);
             self.particles.push(Particle {
                 pos: site.pos,
@@ -1018,14 +1017,17 @@ impl ParticleSystem {
                     // Uniform in the ball: direction × r·∛u.
                     let dir = self.rng.unit_vec();
                     let r = radius * self.rng.next_f32().cbrt();
-                    for a in 0..3 {
-                        pos[a] += dir[a] * r;
-                    }
+                    pos = (Vec3::from_array(pos) + dir * r).to_array();
                 }
                 EmitterShape::Box { half } => {
-                    for a in 0..3 {
-                        pos[a] += (self.rng.next_f32() * 2.0 - 1.0) * half[a];
-                    }
+                    // Arguments evaluate left to right, so the draw order is x, y, z.
+                    let jitter = Vec3::new(
+                        self.rng.next_f32(),
+                        self.rng.next_f32(),
+                        self.rng.next_f32(),
+                    ) * 2.0
+                        - 1.0;
+                    pos = (Vec3::from_array(pos) + jitter * Vec3::from_array(half)).to_array();
                 }
             }
 
@@ -1089,34 +1091,29 @@ fn particle_xf(p: &Particle) -> DynSpriteTransform {
 /// Sample one initial velocity from a [`VelocityDef`]: base +
 /// isotropic spread + cone, by addition.
 fn sample_velocity(rng: &mut Pcg32, v: &VelocityDef) -> [f32; 3] {
-    let mut vel = v.base;
+    let mut vel = Vec3::from_array(v.base);
     if v.spread > 0.0 {
         let dir = rng.unit_vec();
         let speed = rng.next_f32() * v.spread;
-        for a in 0..3 {
-            vel[a] += dir[a] * speed;
-        }
+        vel += dir * speed;
     }
     if let Some(cone) = &v.cone {
         let dir = cone_dir(rng, cone.axis, cone.half_angle_deg);
         let speed = rng.range_f32(&cone.speed);
-        for a in 0..3 {
-            vel[a] += dir[a] * speed;
-        }
+        vel += dir * speed;
     }
-    vel
+    vel.to_array()
 }
 
 /// Uniform random direction within `half_angle_deg` of `axis` —
 /// uniform over the spherical cap, so a wide cone doesn't bunch at the
 /// rim. A degenerate axis falls back to straight up (`[0, 0, -1]`).
-fn cone_dir(rng: &mut Pcg32, axis: [f32; 3], half_angle_deg: f32) -> [f32; 3] {
-    let len2 = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
-    let w = if len2 > 1e-12 {
-        let inv = 1.0 / len2.sqrt();
-        [axis[0] * inv, axis[1] * inv, axis[2] * inv]
+fn cone_dir(rng: &mut Pcg32, axis: [f32; 3], half_angle_deg: f32) -> Vec3 {
+    let axis = Vec3::from_array(axis);
+    let w = if axis.length_squared() > 1e-12 {
+        axis.normalize()
     } else {
-        [0.0, 0.0, -1.0]
+        Vec3::NEG_Z
     };
     // cos θ uniform on [cos half, 1] ⇒ uniform area on the cap.
     let cos_half = half_angle_deg.clamp(0.0, 180.0).to_radians().cos();
@@ -1125,31 +1122,11 @@ fn cone_dir(rng: &mut Pcg32, axis: [f32; 3], half_angle_deg: f32) -> [f32; 3] {
     let phi = rng.next_f32() * std::f32::consts::TAU;
     // Any orthonormal frame around `w`: cross with the axis `w` leans
     // on least.
-    let t = if w[0].abs() < 0.5 {
-        [1.0, 0.0, 0.0]
-    } else {
-        [0.0, 1.0, 0.0]
-    };
-    let u = {
-        let c = [
-            w[1] * t[2] - w[2] * t[1],
-            w[2] * t[0] - w[0] * t[2],
-            w[0] * t[1] - w[1] * t[0],
-        ];
-        let inv = 1.0 / (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
-        [c[0] * inv, c[1] * inv, c[2] * inv]
-    };
-    let v = [
-        w[1] * u[2] - w[2] * u[1],
-        w[2] * u[0] - w[0] * u[2],
-        w[0] * u[1] - w[1] * u[0],
-    ];
+    let t = if w.x.abs() < 0.5 { Vec3::X } else { Vec3::Y };
+    let u = w.cross(t).normalize();
+    let v = w.cross(u);
     let (cp, sp) = (phi.cos() * sz, phi.sin() * sz);
-    [
-        w[0] * cz + u[0] * cp + v[0] * sp,
-        w[1] * cz + u[1] * cp + v[1] * sp,
-        w[2] * cz + u[2] * cp + v[2] * sp,
-    ]
+    w * cz + u * cp + v * sp
 }
 
 /// Whether a solid voxel sits at `pos` nudged half a voxel along
@@ -1450,10 +1427,7 @@ mod tests {
             );
         }
         // A zero axis falls back to straight up (-z).
-        assert_eq!(
-            cone_dir(&mut Pcg32::new(1), [0.0; 3], 0.0),
-            [0.0, 0.0, -1.0]
-        );
+        assert_eq!(cone_dir(&mut Pcg32::new(1), [0.0; 3], 0.0), Vec3::NEG_Z);
     }
 
     #[test]

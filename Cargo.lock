@@ -2605,6 +2605,7 @@ name = "roxlap-core"
 version = "0.33.0"
 dependencies = [
  "flate2",
+ "glam",
  "rayon",
  "roxlap-formats",
 ]
@@ -2615,6 +2616,7 @@ version = "0.33.0"
 dependencies = [
  "flate2",
  "gif",
+ "glam",
  "miniz_oxide 0.9.1",
  "png",
 ]

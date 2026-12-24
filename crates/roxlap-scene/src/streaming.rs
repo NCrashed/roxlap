@@ -216,25 +216,11 @@ pub(crate) fn chunk_aabb_dist_sq(p_local: DVec3, chunk_idx: IVec3) -> f64 {
     let size = DVec3::new(sxy, sxy, sz);
     let lo = chunk_idx.as_dvec3() * size;
     let hi = lo + size;
-    let dx = (lo.x - p_local.x).max(0.0).max(p_local.x - hi.x);
-    let dy = (lo.y - p_local.y).max(0.0).max(p_local.y - hi.y);
-    let dz = (lo.z - p_local.z).max(0.0).max(p_local.z - hi.z);
-    dx * dx + dy * dy + dz * dz
-}
-
-/// World-to-grid-local f64 transform — the same inverse-rotation
-/// path as [`crate::addr::world_to_grid_local`], but skipping the
-/// chunk + voxel + fract decomposition. Used by
-/// [`crate::Scene::pump_streaming_sync`] which only needs the
-/// continuous grid-local position to test chunk-AABB distances.
-///
-/// SC.3 — divides by `voxel_world_size` so the result is in grid-local
-/// VOXEL units, matching the chunk-AABB coordinates and the voxel-space
-/// [`StreamRadius`] it's compared against (so a grid's WORLD stream radius
-/// is `r_voxels · voxel_world_size`). `vws == 1.0` is byte-identical.
-#[must_use]
-pub(crate) fn world_to_grid_local_pos(world_pos: DVec3, transform: &crate::GridTransform) -> DVec3 {
-    transform.rotation.inverse() * (world_pos - transform.origin) / transform.voxel_world_size
+    // Operand order matters for a NaN position: `DVec3::max` keeps its
+    // argument, so this stays 0 like `f64::max`.
+    (p_local - hi)
+        .max((lo - p_local).max(DVec3::ZERO))
+        .length_squared()
 }
 
 // ===========================================================
@@ -526,19 +512,19 @@ pub(crate) mod tests {
     // ---- S7.1: StreamRadius + Scene::pump_streaming_sync ----
 
     #[test]
-    fn sc3_world_to_grid_local_pos_scales_by_vws() {
+    fn sc3_world_to_local_scales_by_vws() {
         // SC.3 — StreamRadius is in grid-local VOXELS, so the camera world
         // position must be divided by vws to compare against chunk-AABB
         // (voxel) distances. A world point at (40,0,0) on a vws=4.0 grid maps
         // to voxel (10,0,0); the grid's WORLD stream radius is thus r·vws.
         let t = GridTransform::at_scale(DVec3::new(0.0, 0.0, 0.0), 4.0);
-        let local = world_to_grid_local_pos(DVec3::new(40.0, 0.0, 0.0), &t);
+        let local = t.world_to_local(DVec3::new(40.0, 0.0, 0.0));
         assert!(
             (local - DVec3::new(10.0, 0.0, 0.0)).length() < 1e-9,
             "world (40,0,0) at vws=4 must be voxel (10,0,0): got {local:?}"
         );
         // vws == 1.0 is byte-identical to the pre-SC translate-only form.
-        let unit = world_to_grid_local_pos(DVec3::new(40.0, 0.0, 0.0), &GridTransform::identity());
+        let unit = GridTransform::identity().world_to_local(DVec3::new(40.0, 0.0, 0.0));
         assert!((unit - DVec3::new(40.0, 0.0, 0.0)).length() < 1e-9);
     }
 

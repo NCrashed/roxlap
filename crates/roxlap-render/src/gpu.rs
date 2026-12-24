@@ -1375,8 +1375,8 @@ impl GpuBackend {
                 let g = ((l.color.0 >> 8) & 0xff) as f32 / 255.0;
                 let b = (l.color.0 & 0xff) as f32 / 255.0;
                 roxlap_gpu::GpuLine {
-                    a: [l.a[0] as f32, l.a[1] as f32, l.a[2] as f32],
-                    b: [l.b[0] as f32, l.b[1] as f32, l.b[2] as f32],
+                    a: DVec3::from_array(l.a).as_vec3().to_array(),
+                    b: DVec3::from_array(l.b).as_vec3().to_array(),
                     color: [r, g, b, a],
                     width_px: l.width_px,
                     depth_test: l.depth_test,
@@ -1772,14 +1772,7 @@ impl GpuBackend {
                     &grid.transform,
                 );
                 let vws = grid.transform.voxel_world_size;
-                (
-                    [
-                        (local.x * vws) as f32,
-                        (local.y * vws) as f32,
-                        (local.z * vws) as f32,
-                    ],
-                    plane,
-                )
+                ((local * vws).as_vec3().to_array(), plane)
             });
             out.push(roxlap_gpu::GridWorldTransform {
                 origin: o.as_vec3().to_array(),
@@ -1794,7 +1787,8 @@ impl GpuBackend {
                 z_clip: grid.z_clip,
                 cutaway_footprint: grid.cutaway_volume().map(|v| {
                     let (lo, hi) = v.footprint_xy();
-                    ([lo[0] as f32, lo[1] as f32], [hi[0] as f32, hi[1] as f32])
+                    let narrow = |v| glam::DVec2::from_array(v).as_vec2().to_array();
+                    (narrow(lo), narrow(hi))
                 }),
                 // `i32::MIN` = no cutout (the kernel's first-gate
                 // sentinel).

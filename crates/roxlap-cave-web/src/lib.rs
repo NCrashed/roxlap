@@ -453,7 +453,7 @@ fn build_bullet_kv6() -> Kv6 {
 /// rotationally symmetric, so no per-bullet orientation is needed.
 fn bullet_pose(pos: [f64; 3]) -> DynSpriteTransform {
     DynSpriteTransform {
-        pos: [pos[0] as f32, pos[1] as f32, pos[2] as f32],
+        pos: DVec3::from_array(pos).as_vec3().to_array(),
         ..DynSpriteTransform::default()
     }
 }
@@ -565,9 +565,10 @@ fn integrate_input(state: &mut State, dt: f64) {
     let mut feet = state.body.pos();
     let hi_xy = f64::from(VSID) - PLAYER_RADIUS - 1e-3;
     let hi_z = f64::from(MAXZDIM) - 1e-3;
-    feet.x = feet.x.clamp(PLAYER_RADIUS, hi_xy);
-    feet.y = feet.y.clamp(PLAYER_RADIUS, hi_xy);
-    feet.z = feet.z.clamp(2.0 * PLAYER_RADIUS, hi_z);
+    feet = feet.clamp(
+        DVec3::new(PLAYER_RADIUS, PLAYER_RADIUS, 2.0 * PLAYER_RADIUS),
+        DVec3::new(hi_xy, hi_xy, hi_z),
+    );
     if feet != state.body.pos() {
         state.body.set_pos(feet);
     }
@@ -580,16 +581,9 @@ fn integrate_input(state: &mut State, dt: f64) {
 
 fn fire_bullet(state: &mut State) {
     let cam = cam_from_yaw_pitch(state.cam_pos, state.yaw, state.pitch);
-    let pos = [
-        cam.pos[0] + cam.forward[0] * 0.5,
-        cam.pos[1] + cam.forward[1] * 0.5,
-        cam.pos[2] + cam.forward[2] * 0.5,
-    ];
-    let vel = [
-        cam.forward[0] * BULLET_VEL,
-        cam.forward[1] * BULLET_VEL,
-        cam.forward[2] * BULLET_VEL,
-    ];
+    let forward = DVec3::from_array(cam.forward);
+    let pos = (DVec3::from_array(cam.pos) + forward * 0.5).to_array();
+    let vel = (forward * BULLET_VEL).to_array();
     // The bullet model is registered at startup, so the spawn cannot
     // see a stale handle.
     let inst = state
@@ -624,20 +618,18 @@ fn step_bullets(state: &mut State, dt: f64) {
     {
         let grid = state.scene.grid(state.grid).expect("cave grid present");
         state.bullets.retain_mut(|b| {
-            let dx = b.vel[0] * dt;
-            let dy = b.vel[1] * dt;
-            let dz = b.vel[2] * dt;
-            b.pos[0] += dx;
-            b.pos[1] += dy;
-            b.pos[2] += dz;
-            b.travelled += (dx * dx + dy * dy + dz * dz).sqrt();
+            let step = DVec3::from_array(b.vel) * dt;
+            b.pos = (DVec3::from_array(b.pos) + step).to_array();
+            b.travelled += step.length();
             if b.travelled > BULLET_MAX_DIST {
                 despawned.push(b.inst);
                 return false;
             }
-            let vx = b.pos[0].floor() as i32;
-            let vy = b.pos[1].floor() as i32;
-            let vz = b.pos[2].floor() as i32;
+            let IVec3 {
+                x: vx,
+                y: vy,
+                z: vz,
+            } = DVec3::from_array(b.pos).floor().as_ivec3();
             if vx < 0 || vy < 0 || vx >= vsid || vy >= vsid || !(0..MAXZDIM).contains(&vz) {
                 despawned.push(b.inst);
                 return false;
@@ -753,24 +745,20 @@ fn tick_splash(state: &mut State) {
     }
     let shell_here = state.scene.grid(state.grid).is_some_and(|g| {
         (0..=1).any(|dz| {
-            g.voxel_color(IVec3::new(
-                feet.x.floor() as i32,
-                feet.y.floor() as i32,
-                WATERLINE_Z + dz,
-            ))
-            .is_some_and(water_passes)
+            g.voxel_color(feet.truncate().floor().as_ivec2().extend(WATERLINE_Z + dz))
+                .is_some_and(water_passes)
         })
     });
     if !shell_here {
         return;
     }
-    let at = [feet.x as f32, feet.y as f32, WATERLINE_Z as f32];
+    let at = feet.truncate().extend(f64::from(WATERLINE_Z)).as_vec3();
     let sites: Vec<([f32; 3], Rgb)> = (0..12)
         .map(|i| {
             #[allow(clippy::cast_precision_loss)]
             let a = i as f32 / 12.0 * std::f32::consts::TAU;
             (
-                [at[0] + a.cos() * 0.5, at[1] + a.sin() * 0.5, at[2]],
+                (at + glam::Vec3::new(a.cos(), a.sin(), 0.0) * 0.5).to_array(),
                 WATER_COLOR.rgb_part(),
             )
         })
@@ -778,7 +766,7 @@ fn tick_splash(state: &mut State) {
     let kick = (speed as f32 * 0.4).min(6.0);
     state.particles.voxel_debris(
         &sites,
-        at,
+        at.to_array(),
         (1.0 + 0.3 * kick)..(2.5 + kick),
         &ParticleEmitterDef {
             lifetime: 0.25..0.6,
@@ -800,7 +788,7 @@ fn tick_crumble(state: &mut State, dt: f64) {
     st.debris.tick(&mut st.renderer, &st.scene, dt);
     let mut booms: Vec<IVec3> = Vec::new();
     for hit in st.debris.drain_impacts() {
-        let from = [hit.pos.x as f32, hit.pos.y as f32, hit.pos.z as f32];
+        let from = hit.pos.as_vec3().to_array();
         // Harder landings kick the shards faster.
         let kick = hit.speed as f32 * 0.25;
         st.particles.voxel_debris(
@@ -817,11 +805,7 @@ fn tick_crumble(state: &mut State, dt: f64) {
             },
         );
         // Identity grid: world == grid-local voxel coords.
-        booms.push(IVec3::new(
-            hit.pos.x.floor() as i32,
-            hit.pos.y.floor() as i32,
-            hit.pos.z.floor() as i32,
-        ));
+        booms.push(hit.pos.floor().as_ivec3());
         st.shatters_since_compact += 1;
     }
     st.particles
@@ -1412,7 +1396,7 @@ fn install_touch_handlers(
                 let duration = now_ms - active.started_ms;
                 let (lx, ly) = active.last;
                 let (ox, oy) = active.origin;
-                let drag = ((lx - ox).powi(2) + (ly - oy).powi(2)).sqrt();
+                let drag = glam::DVec2::new(lx, ly).distance(glam::DVec2::new(ox, oy));
                 if duration <= TAP_MAX_DURATION_MS && drag <= TAP_MAX_DRAG_PX {
                     s.input.tap_fire = true;
                 }

@@ -439,7 +439,7 @@ fn span_shift_of(config: &VisionConfig) -> u32 {
 #[inline]
 fn sample_column(cell: IVec2, span_shift: u32) -> IVec2 {
     let half = (1 << span_shift) >> 1;
-    IVec2::new((cell.x << span_shift) + half, (cell.y << span_shift) + half)
+    (cell << span_shift) + IVec2::splat(half)
 }
 
 fn split_cell(cell: IVec2) -> ((i32, i32), usize) {
@@ -716,13 +716,13 @@ impl FogOfWar {
     /// than the one truncation would round it toward.
     #[inline]
     fn mask_of(&self, column: IVec2) -> IVec2 {
-        IVec2::new(column.x >> self.span_shift, column.y >> self.span_shift)
+        column >> self.span_shift
     }
 
     /// …and back: the mask cell's low-corner column.
     #[inline]
     fn column_of(&self, cell: IVec2) -> IVec2 {
-        IVec2::new(cell.x << self.span_shift, cell.y << self.span_shift)
+        cell << self.span_shift
     }
 
     /// Bumped whenever any mask byte changes — FW.3 gates the GPU
@@ -783,7 +783,7 @@ impl FogOfWar {
         let mut cells = Vec::new();
         for dy in -ri..=ri {
             for dx in -ri..=ri {
-                let d = f64::from(dx * dx + dy * dy).sqrt() as f32;
+                let d = IVec2::new(dx, dy).as_dvec2().length() as f32;
                 let t = ((r - d) / taper).clamp(0.0, 1.0);
                 if t > 0.0 {
                     cells.push((centre + IVec2::new(dx, dy), t * f32::from(INTENSITY_MAX)));
@@ -1872,7 +1872,7 @@ impl LosScan<'_> {
     /// Classify an LOS-clear (or wall-face) cell at offset
     /// `(dx, dy)` from the origin and record its target intensity.
     fn visit(&mut self, cell: IVec2, dx: i32, dy: i32) {
-        let d = f64::from(dx * dx + dy * dy).sqrt() as f32;
+        let d = IVec2::new(dx, dy).as_dvec2().length() as f32;
         let taper = self.reach.taper;
         let mut vis = 0.0f32;
         if d <= self.reach.peripheral {
@@ -1933,10 +1933,11 @@ impl LosScan<'_> {
                 if end > l_slope {
                     break;
                 }
-                let sx = dx * m[0] + dy * m[1];
-                let sy = dx * m[2] + dy * m[3];
+                let d = IVec2::new(dx, dy);
+                let sx = d.dot(IVec2::new(m[0], m[1]));
+                let sy = d.dot(IVec2::new(m[2], m[3]));
                 let cell = self.origin + IVec2::new(sx, sy);
-                if i64::from(dx) * i64::from(dx) + i64::from(dy) * i64::from(dy) <= r2 {
+                if d.as_i64vec2().length_squared() <= r2 {
                     self.visit(cell, sx, sy);
                 }
                 let blk = self.blocked_at(cell);

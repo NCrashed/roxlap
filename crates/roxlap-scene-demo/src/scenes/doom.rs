@@ -89,18 +89,10 @@ const DECK_UP: BillboardUp = BillboardUp::Axis([0.0, 0.422_618_3, -0.906_307_8])
 /// for a camera whose frame rides a turning grid).
 fn rolled(cam: &Camera, ang: f64) -> Camera {
     let (s, c) = ang.sin_cos();
-    let (r, d) = (cam.right, cam.down);
+    let (r, d) = (DVec3::from(cam.right), DVec3::from(cam.down));
     Camera {
-        right: [
-            r[0] * c + d[0] * s,
-            r[1] * c + d[1] * s,
-            r[2] * c + d[2] * s,
-        ],
-        down: [
-            -r[0] * s + d[0] * c,
-            -r[1] * s + d[1] * c,
-            -r[2] * s + d[2] * c,
-        ],
+        right: (r * c + d * s).to_array(),
+        down: (-r * s + d * c).to_array(),
         ..*cam
     }
 }
@@ -158,7 +150,7 @@ impl DoomScene {
         let a = self.clock * 0.35;
         // +z is down (voxlap), so a positive z keeps the sun above the horizon.
         let v = DVec3::new(0.65 * a.cos(), 0.65 * a.sin(), 0.6).normalize();
-        [v.x as f32, v.y as f32, v.z as f32]
+        v.as_vec3().to_array()
     }
 
     /// Register an animated GIF (built from RGBA `frames`) as a voxel clip,

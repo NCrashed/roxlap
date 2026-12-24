@@ -62,7 +62,7 @@ use std::time::Instant;
 #[cfg(feature = "audio")]
 mod audio;
 
-use glam::{IVec3, Vec3};
+use glam::{DVec3, IVec3, Vec3};
 use roxlap_cavegen::{BlueCaveGenerator, CaveParams, MAXZDIM, MagCaveGenerator};
 use roxlap_core::Camera;
 use roxlap_core::Engine;
@@ -500,7 +500,12 @@ impl App {
         if self.audio.is_none() {
             return; // silent: skip the per-frame camera/quat build
         }
-        let orientation = audio::listener_orientation(&self.camera());
+        let cam = self.camera();
+        let orientation = roxlap_audio::listener_orientation(
+            cam.right.into(),
+            cam.down.into(),
+            cam.forward.into(),
+        );
         let listener = glam::DVec3::from(self.cam_pos);
         let grid_id = self.grid_id;
         if let Some(audio) = self.audio.as_mut() {
@@ -594,26 +599,19 @@ impl App {
             speed *= FAST_MULT;
         }
         let cam = self.camera();
-        let mut delta = [0.0f64; 3];
+        let (forward, right) = (DVec3::from_array(cam.forward), DVec3::from_array(cam.right));
+        let mut delta = DVec3::ZERO;
         if self.keys.has(KeyState::FWD) {
-            for i in 0..3 {
-                delta[i] += cam.forward[i];
-            }
+            delta += forward;
         }
         if self.keys.has(KeyState::BACK) {
-            for i in 0..3 {
-                delta[i] -= cam.forward[i];
-            }
+            delta -= forward;
         }
         if self.keys.has(KeyState::RIGHT) {
-            for i in 0..3 {
-                delta[i] += cam.right[i];
-            }
+            delta += right;
         }
         if self.keys.has(KeyState::LEFT) {
-            for i in 0..3 {
-                delta[i] -= cam.right[i];
-            }
+            delta -= right;
         }
         // WT.4 review #3 — Space/Shift feed the wish's z only in the
         // FLY modes. In Walk they are the jump/sink FLAGS instead; if
@@ -623,21 +621,21 @@ impl App {
         let flying = self.body.mode() != MoveMode::Walk;
         if self.keys.has(KeyState::UP) && flying {
             // `-z` is up in voxlap convention.
-            delta[2] -= 1.0;
+            delta.z -= 1.0;
         }
         if self.keys.has(KeyState::DOWN) && flying {
-            delta[2] += 1.0;
+            delta.z += 1.0;
         }
         // Normalise diagonal motion so two-key combos don't move √2×
         // faster. NO early return on idle: walk() must run every
         // frame so the wish-zero target stops the body (an early
         // return here left stale velocity — "every key moves like W"
         // right after flying forward).
-        let mag = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+        let mag = delta.length();
         let wish = if mag <= 1e-6 {
-            glam::DVec3::ZERO
+            DVec3::ZERO
         } else {
-            glam::DVec3::new(delta[0] / mag, delta[1] / mag, delta[2] / mag)
+            delta / mag
         };
 
         // CC.3: the engine controller slides the cube body; regen or
@@ -685,11 +683,12 @@ impl App {
         let mut feet = self.body.pos();
         let hi_xy = f64::from(VSID) - PLAYER_RADIUS - 1e-3;
         let hi_z = f64::from(MAXZDIM) - 1e-3;
-        feet.x = feet.x.clamp(PLAYER_RADIUS, hi_xy);
-        feet.y = feet.y.clamp(PLAYER_RADIUS, hi_xy);
         // The head (feet − height) must stay inside the world top —
         // the lower bound follows the CURRENT mode's body height.
-        feet.z = feet.z.clamp(self.body.def().height, hi_z);
+        feet = feet.clamp(
+            DVec3::new(PLAYER_RADIUS, PLAYER_RADIUS, self.body.def().height),
+            DVec3::new(hi_xy, hi_xy, hi_z),
+        );
         if feet != self.body.pos() {
             self.body.set_pos(feet);
         }
@@ -708,16 +707,9 @@ impl App {
         let cam = self.camera();
         // Spawn slightly ahead of the camera to avoid "shooting yourself
         // in the chin" if the player is brushing a wall.
-        let pos = [
-            cam.pos[0] + cam.forward[0] * 0.5,
-            cam.pos[1] + cam.forward[1] * 0.5,
-            cam.pos[2] + cam.forward[2] * 0.5,
-        ];
-        let vel = [
-            cam.forward[0] * BULLET_VEL,
-            cam.forward[1] * BULLET_VEL,
-            cam.forward[2] * BULLET_VEL,
-        ];
+        let forward = DVec3::from_array(cam.forward);
+        let pos = (DVec3::from_array(cam.pos) + forward * 0.5).to_array();
+        let vel = (forward * BULLET_VEL).to_array();
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
@@ -752,21 +744,19 @@ impl App {
         {
             let chunk = self.scene.grid(grid_id).and_then(|g| g.chunk(IVec3::ZERO));
             self.bullets.retain_mut(|b| {
-                let dx = b.vel[0] * dt;
-                let dy = b.vel[1] * dt;
-                let dz = b.vel[2] * dt;
-                b.pos[0] += dx;
-                b.pos[1] += dy;
-                b.pos[2] += dz;
-                b.travelled += (dx * dx + dy * dy + dz * dz).sqrt();
+                let step = DVec3::from_array(b.vel) * dt;
+                b.pos = (DVec3::from_array(b.pos) + step).to_array();
+                b.travelled += step.length();
                 // Despawn once the bullet outruns its flight envelope.
                 if b.travelled >= BULLET_MAX_DIST {
                     despawned.push(b.inst);
                     return false;
                 }
-                let vx = b.pos[0].floor() as i32;
-                let vy = b.pos[1].floor() as i32;
-                let vz = b.pos[2].floor() as i32;
+                let IVec3 {
+                    x: vx,
+                    y: vy,
+                    z: vz,
+                } = DVec3::from_array(b.pos).floor().as_ivec3();
                 // Out of world.
                 if vx < 0
                     || vy < 0
@@ -873,7 +863,7 @@ impl App {
             self.debris.tick(renderer, &self.scene, dt);
             if let Some(model) = self.debris_model {
                 for hit in self.debris.drain_impacts() {
-                    let from = [hit.pos.x as f32, hit.pos.y as f32, hit.pos.z as f32];
+                    let from = hit.pos.as_vec3().to_array();
                     // Harder landings kick the shards faster.
                     let kick = hit.speed as f32 * 0.25;
                     self.particles.voxel_debris(
@@ -890,11 +880,7 @@ impl App {
                         },
                     );
                     // Identity grid: world == grid-local voxel coords.
-                    booms.push(IVec3::new(
-                        hit.pos.x.floor() as i32,
-                        hit.pos.y.floor() as i32,
-                        hit.pos.z.floor() as i32,
-                    ));
+                    booms.push(hit.pos.floor().as_ivec3());
                     self.shatters_since_compact += 1;
                 }
             }
@@ -938,12 +924,8 @@ impl App {
         }
         let shell_here = self.scene.grid(self.grid_id).is_some_and(|g| {
             (0..=1).any(|dz| {
-                g.voxel_color(IVec3::new(
-                    feet.x.floor() as i32,
-                    feet.y.floor() as i32,
-                    WATERLINE_Z + dz,
-                ))
-                .is_some_and(water_passes)
+                g.voxel_color(feet.truncate().floor().as_ivec2().extend(WATERLINE_Z + dz))
+                    .is_some_and(water_passes)
             })
         });
         if !shell_here {
@@ -953,13 +935,13 @@ impl App {
             return;
         };
         // The crossing point sits on the waterline plane under the body.
-        let at = [feet.x as f32, feet.y as f32, WATERLINE_Z as f32];
+        let at = feet.truncate().extend(f64::from(WATERLINE_Z)).as_vec3();
         let sites: Vec<([f32; 3], Rgb)> = (0..12)
             .map(|i| {
                 #[allow(clippy::cast_precision_loss)]
                 let a = i as f32 / 12.0 * std::f32::consts::TAU;
                 (
-                    [at[0] + a.cos() * 0.5, at[1] + a.sin() * 0.5, at[2]],
+                    (at + glam::Vec3::new(a.cos(), a.sin(), 0.0) * 0.5).to_array(),
                     WATER_COLOR.rgb_part(),
                 )
             })
@@ -967,7 +949,7 @@ impl App {
         let kick = (speed as f32 * 0.4).min(6.0);
         self.particles.voxel_debris(
             &sites,
-            at,
+            at.to_array(),
             (1.0 + 0.3 * kick)..(2.5 + kick),
             &ParticleEmitterDef {
                 lifetime: 0.25..0.6,
@@ -1744,7 +1726,7 @@ fn build_bullet_kv6() -> Kv6 {
 #[allow(clippy::cast_possible_truncation)]
 fn bullet_pose(pos: [f64; 3]) -> DynSpriteTransform {
     DynSpriteTransform {
-        pos: [pos[0] as f32, pos[1] as f32, pos[2] as f32],
+        pos: DVec3::from_array(pos).as_vec3().to_array(),
         ..DynSpriteTransform::default()
     }
 }
