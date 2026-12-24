@@ -196,8 +196,8 @@ struct Uniforms {
 @group(0) @binding(4) var<storage, read> all_chunk_colors_base: array<u32>;
 @group(0) @binding(5) var<storage, read> all_chunk_occupancy: array<u32>;
 @group(0) @binding(6) var<storage, read> grid_static_meta: array<GridStaticMeta>;
-// GPU.7: per-slot chunk_idx, vec3<i32> with std430 16-byte stride.
-@group(0) @binding(7) var<storage, read> all_slot_chunk_idx: array<vec3<i32>>;
+// GPU.7: per-slot chunk_idx, vec4<i32> with payload index in w.
+@group(0) @binding(7) var<storage, read> all_slot_chunk_idx: array<vec4<i32>>;
 // Framebuffer as a storage BUFFER (packed `rgba8unorm` per pixel),
 // not a storage texture: Chrome's Dawn lays out write storage
 // textures with GPU-optimal tiling that the sampled read-back
@@ -545,18 +545,15 @@ fn aabb_passed(mn: vec3<i32>, mx: vec3<i32>, p: vec3<i32>, step: vec3<i32>) -> b
 }
 
 // PF.1: `slot_base` = the caller-hoisted `slot_chunk_idx_offset / 4`
-// (vec3<i32> entries use 16-byte stride, hence the /4), `chunk_occ_off`
+// (vec4<i32> entries use 16-byte stride, hence the /4), `chunk_occ_off`
 // = the hoisted `chunk_occupancy_offset` — both loop-invariant.
-fn chunk_has_content(slot_base: u32, chunk_occ_off: u32, slot_idx: u32, chunk_idx: vec3<i32>) -> bool {
-    // Identity check: does this slot actually hold the chunk the
-    // outer DDA is visiting? An empty slot's sentinel
-    // (i32::MIN, i32::MIN, i32::MIN) fails this check.
+// The pyramid and identity use logical slots. Only present chunks
+// dereference the physical payload index stored alongside xyz.
+fn chunk_payload(slot_base: u32, chunk_occ_off: u32, slot_idx: u32, chunk_idx: vec3<i32>) -> i32 {
     let stored = all_slot_chunk_idx[slot_base + slot_idx];
-    if (stored.x != chunk_idx.x || stored.y != chunk_idx.y || stored.z != chunk_idx.z) {
-        return false;
-    }
-    return (all_chunk_occupancy[chunk_occ_off + (slot_idx >> 5u)]
-        & (1u << (slot_idx & 31u))) != 0u;
+    if (any(stored.xyz != chunk_idx)) { return -1; }
+    let bit = all_chunk_occupancy[chunk_occ_off + (slot_idx >> 5u)] & (1u << (slot_idx & 31u));
+    return select(-1, stored.w, bit != 0u);
 }
 
 // GPU.13.1 — is the level-`lvl` chunk-occupancy pyramid cell that
@@ -566,7 +563,7 @@ fn chunk_has_content(slot_base: u32, chunk_occ_off: u32, slot_idx: u32, chunk_id
 // aliasing it (including the ray's) holds no resident voxels, and
 // the outer DDA may cross the whole block without touching memory
 // again. A set bit may be an aliased false positive; the caller just
-// descends (conservative, like `chunk_has_content`'s identity check).
+// descends (conservative, like `chunk_payload`'s identity check).
 fn chunk_block_empty(g: u32, pool_dims: vec3<u32>, lvl: u32, c: vec3<i32>) -> bool {
     let d = max(pool_dims >> vec3<u32>(lvl), vec3<u32>(1u));
     // Arithmetic >> floors negative chunk indices onto their block;
@@ -703,9 +700,10 @@ fn shadow_occluded(g: u32, origin: vec3<f32>, dir: vec3<f32>, max_t: f32, t_base
         if (t_enter > t_cap) { return false; }
         // Left the occupied chunk-AABB along the ray ⇒ nothing ahead.
         if (aabb_passed(aabb_mn, aabb_mx, p_chunk, step_chunk)) { return false; }
-        let slot_id = slot_idx_of(pool_dims, p_chunk);
-        let has_content = chunk_has_content(slot_base, chunk_occ_off, slot_id, p_chunk);
-        if (has_content) {
+        let logical = slot_idx_of(pool_dims, p_chunk);
+        let payload = chunk_payload(slot_base, chunk_occ_off, logical, p_chunk);
+        if (payload >= 0) {
+            let slot_id = u32(payload);
             // PF.2 — mip for this chunk from the receiver's screen distance
             // plus the travel along the shadow ray (mirrors march_grid).
             let mip = pick_mip(t_base + t_enter, mip_count);
@@ -898,7 +896,7 @@ fn shadow_occluded(g: u32, origin: vec3<f32>, dir: vec3<f32>, max_t: f32, t_base
         // GPU.13.1 — same read-free empty-block skip as march_grid
         // (see there): shadow rays cross the same empty chunks.
         var skip_lvl: u32 = 0u;
-        if (!has_content && occ_levels > 0u) {
+        if (payload < 0 && occ_levels > 0u) {
             loop {
                 if (skip_lvl >= occ_levels) { break; }
                 if (!chunk_block_empty(g, pool_dims, skip_lvl + 1u, p_chunk)) { break; }
@@ -1286,10 +1284,11 @@ fn march_grid(
         if (aabb_passed(aabb_mn, aabb_mx, p_chunk, step_chunk)) {
             return finalize_sky_grid(touched, accum, trans, ray_dir);
         }
-        let slot_id = slot_idx_of(pool_dims, p_chunk);
+        let logical = slot_idx_of(pool_dims, p_chunk);
         prev_solid = false; // fresh chunk: start a new solid run
-        let has_content = chunk_has_content(slot_base, chunk_occ_off, slot_id, p_chunk);
-        if (has_content) {
+        let payload = chunk_payload(slot_base, chunk_occ_off, logical, p_chunk);
+        if (payload >= 0) {
+            let slot_id = u32(payload);
             // GPU.11.1 — pick the mip for this chunk by entry distance.
             // Voxels are `vsize` world units; the chunk holds
             // `vsid>>mip` × `vsid>>mip` × `CHUNK_Z>>mip` of them.
@@ -1678,7 +1677,7 @@ fn march_grid(
         // byte-identical, only the control flow over empty space
         // changes.
         var skip_lvl: u32 = 0u;
-        if (!has_content && occ_levels > 0u) {
+        if (payload < 0 && occ_levels > 0u) {
             loop {
                 if (skip_lvl >= occ_levels) { break; }
                 if (!chunk_block_empty(g, pool_dims, skip_lvl + 1u, p_chunk)) { break; }

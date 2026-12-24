@@ -64,7 +64,7 @@ struct GridStaticMeta {
 @group(0) @binding(18) var<storage, read> occ_page2: array<u32>;
 @group(0) @binding(19) var<storage, read> occ_page3: array<u32>;
 @group(0) @binding(20) var<storage, read> all_chunk_occupancy: array<u32>;
-@group(0) @binding(21) var<storage, read> all_slot_chunk_idx: array<vec3<i32>>;
+@group(0) @binding(21) var<storage, read> all_slot_chunk_idx: array<vec4<i32>>;
 @group(0) @binding(22) var<storage, read> grid_static_meta: array<GridStaticMeta>;
 @group(0) @binding(23) var<storage, read> grid_cameras: array<PerGridCamera>;
 
@@ -97,13 +97,13 @@ fn aabb_passed(mn: vec3<i32>, mx: vec3<i32>, p: vec3<i32>, step: vec3<i32>) -> b
     if (step.z == 0 && (p.z < mn.z || p.z > mx.z)) { return true; }
     return false;
 }
-fn chunk_has_content(slot_base: u32, chunk_occ_off: u32, slot_idx: u32, chunk_idx: vec3<i32>) -> bool {
+// The pyramid and identity use logical slots. Only present chunks
+// dereference the physical payload index stored alongside xyz.
+fn chunk_payload(slot_base: u32, chunk_occ_off: u32, slot_idx: u32, chunk_idx: vec3<i32>) -> i32 {
     let stored = all_slot_chunk_idx[slot_base + slot_idx];
-    if (stored.x != chunk_idx.x || stored.y != chunk_idx.y || stored.z != chunk_idx.z) {
-        return false;
-    }
-    return (all_chunk_occupancy[chunk_occ_off + (slot_idx >> 5u)]
-        & (1u << (slot_idx & 31u))) != 0u;
+    if (any(stored.xyz != chunk_idx)) { return -1; }
+    let bit = all_chunk_occupancy[chunk_occ_off + (slot_idx >> 5u)] & (1u << (slot_idx & 31u));
+    return select(-1, stored.w, bit != 0u);
 }
 fn world_to_grid_local(g: u32, w: vec3<f32>) -> vec3<f32> {
     let c = grid_cameras[g];
@@ -214,8 +214,10 @@ fn shadow_occluded(g: u32, origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> boo
     for (var oc: u32 = 0u; oc < u.max_outer_steps; oc = oc + 1u) {
         if (t_enter > t_cap) { return false; }
         if (aabb_passed(aabb_mn, aabb_mx, p_chunk, step_chunk)) { return false; }
-        let slot_id = slot_idx_of(pool_dims, p_chunk);
-        if (chunk_has_content(slot_base, chunk_occ_off, slot_id, p_chunk)) {
+        let logical = slot_idx_of(pool_dims, p_chunk);
+        let payload = chunk_payload(slot_base, chunk_occ_off, logical, p_chunk);
+        if (payload >= 0) {
+            let slot_id = u32(payload);
             let solid_col0 = occ_off + slot_id * occ_words_slot + solid_rel0;
             var occ_idx_cached: u32 = 0xffffffffu;
             var occ_word_cached: u32 = 0u;

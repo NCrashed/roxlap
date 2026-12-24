@@ -23,7 +23,10 @@
     clippy::pub_underscore_fields
 )]
 
+mod storage;
 use bytemuck::Zeroable;
+pub use storage::GridAllocation;
+use storage::Storage;
 use wgpu::util::DeviceExt;
 
 use crate::decompress::{ChunkUpload, gpu_mip_count, occ_words_per_column_for_mip};
@@ -38,10 +41,8 @@ pub const MAX_GPU_MIPS: usize = 6;
 /// GPU.11 — per-slot occupancy/color-offset strides + per-mip
 /// within-slot relative offsets for a grid of side `vsid`. All
 /// chunks of a grid share these (uniform mip count by
-/// [`gpu_mip_count`]). `colors` keep their fixed
-/// [`COLORS_PER_CHUNK_WORDS`] stride; each mip's colours are
-/// concatenated within that block and indexed by the chunk's own
-/// (absolute) `color_offsets`.
+/// [`gpu_mip_count`]). Each physical payload has a colour base.
+/// Its mips share one contiguous range with chunk-local offsets.
 #[derive(Debug, Clone, Copy)]
 pub struct MipLayout {
     /// Number of mip levels stored per slot = [`gpu_mip_count`]`(vsid)`,
@@ -94,7 +95,7 @@ impl MipLayout {
     }
 }
 
-/// Per-chunk colour-slot stride, in u32 words (256 KiB). Each
+/// Default full-pool colour stride, in u32 words (256 KiB). Each
 /// chunk's colour data lives at `meta_idx * COLORS_PER_CHUNK_WORDS`
 /// within its grid's colours range. Fixed-stride layout means
 /// every slot — present or absent at upload time — has the same
@@ -234,8 +235,7 @@ pub struct GridStaticMeta {
     /// `color_offsets_offset + meta_id * offsets_words_per_slot`.
     pub color_offsets_offset: u32,
     /// `all_colors` (binding 3) u32-word offset where this grid's
-    /// packed voxel colours start (per-slot blocks of the grid's
-    /// colour stride).
+    /// packed voxel colours start. The base table addresses each payload.
     pub colors_offset: u32,
     /// `all_chunk_colors_base` (binding 4) u32-word offset of this
     /// grid's per-slot table mapping `meta_id` → the slot's colour
@@ -247,8 +247,7 @@ pub struct GridStaticMeta {
     /// the outer DDA's whole-chunk skip test.
     pub chunk_occupancy_offset: u32,
     /// New in GPU.7: u32-word offset where this grid's
-    /// `slot_chunk_idx` array starts (one `vec3<i32>` per slot,
-    /// i.e. 3 u32 words each, plus 1 padding word for std430).
+    /// `slot_chunk_idx` array starts (xyz identity and physical payload index).
     pub slot_chunk_idx_offset: u32,
     /// Chunk XY extent in voxels (typically 128); the chunk's Z extent
     /// is the fixed `CHUNK_Z = 256`.
@@ -356,15 +355,14 @@ pub struct GpuSceneResident {
     pub all_colors: wgpu::Buffer,
     /// Binding 4 — per-slot colour base table: word `meta_id` of grid
     /// `g`'s region holds the slot's colour start (in words, relative
-    /// to `static_meta[g].colors_offset`) = `meta_id × colour stride`.
+    /// to `static_meta[g].colors_offset`).
     pub all_chunk_colors_base: wgpu::Buffer,
     /// Binding 5 — per-grid chunk-occupancy bitmaps (one bit per pool
     /// slot: set iff the slot holds a non-empty chunk). The outer DDA
     /// tests it to skip whole 128×128×256 chunks per step.
     pub all_chunk_occupancy: wgpu::Buffer,
     /// GPU.7 — per-slot chunk_idx for identity verification in the
-    /// shader. Stored as `vec3<i32>` with std430 16-byte stride
-    /// (each entry is `[i32; 4]` on the host: x, y, z, _pad).
+    /// shader. Each `vec4<i32>` stores xyz identity and the payload index.
     pub all_slot_chunk_idx: wgpu::Buffer,
     /// Binding 6 — the [`GridStaticMeta`] array, one element per grid.
     /// Mostly upload-time constant; the live chunk-AABB fields are
@@ -386,16 +384,12 @@ pub struct GpuSceneResident {
     /// refresh/evict reads children from here instead of the GPU.
     pub(crate) chunk_occ_pyramid_shadow: Vec<Vec<Vec<u32>>>,
     /// CPU shadow of `slot_chunk_idx`. Indexed `[scene_idx][slot]`
-    /// → `[i32; 4]` (vec3 + pad). Host uses this to detect "slot is
+    /// → `[i32; 4]` (xyz + payload). Host uses this to detect "slot is
     /// holding a different chunk than expected" + as the eviction
     /// origin.
     pub(crate) slot_chunk_idx_shadow: Vec<Vec<[i32; 4]>>,
-    /// Per-grid colour stride in u32 words (the adaptive
-    /// [`COLORS_PER_CHUNK_WORDS`]-or-larger value chosen at upload to
-    /// fit the grid's densest chunk). `refresh_chunk` reads it so a
-    /// streamed re-upload addresses colours with the same stride the
-    /// initial upload used.
-    pub(crate) colors_stride_shadow: Vec<u32>,
+    /// Physical payloads and colour ranges per grid.
+    storage: Vec<Storage>,
     /// PF.12.c — CPU mirror of each installed slot's per-mip
     /// `color_offsets` tables (`offsets_words_per_slot` words, the exact
     /// content of the GPU window). [`Self::refresh_chunk_partial`] reads
@@ -416,6 +410,106 @@ pub struct GpuSceneResident {
 fn slot_z_extent(chunk: &ChunkUpload) -> [i32; 2] {
     crate::decompress::solid_z_extent(&chunk.mips[0])
         .map_or([i32::MAX, i32::MIN], |(lo, hi)| [lo as i32, hi as i32])
+}
+
+struct RowRun {
+    /// Textured-occupancy word offset within the slot.
+    occ_word: usize,
+    /// Solid block sits `block_words` after the textured one.
+    block_words: usize,
+    occ: Vec<u32>,
+    solid: Vec<u32>,
+    /// Colour word offset within the slot's colour block.
+    color_word: usize,
+    colors: Vec<u32>,
+}
+
+fn include_column(z: &mut [i32; 2], column: &[u32]) {
+    for (k, &word) in column.iter().enumerate() {
+        if word != 0 {
+            let start = (k as i32) * 32;
+            z[0] = z[0].min(start + word.trailing_zeros() as i32);
+            z[1] = z[1].max(start + 31 - word.leading_zeros() as i32);
+        }
+    }
+}
+
+// Verify all mips against the current physical colour range before the
+// first GPU write. A change to a column's count requires a full install.
+fn partial_rows(
+    vxl: &roxlap_formats::vxl::Vxl,
+    layout: &MipLayout,
+    offs_shadow: &[u32],
+    colors_stride: usize,
+    [x0, y0, x1, y1]: [i32; 4],
+) -> Option<(Vec<RowRun>, [i32; 2])> {
+    let mut runs: Vec<RowRun> = Vec::new();
+    // CA perf — mip-0 solid z-extent of the re-derived columns, to
+    // WIDEN the slot's clamp below (widen-only is safe: an edit
+    // that removed the extremes leaves the clamp conservatively
+    // large; the next full refresh re-tightens it).
+    let mut dirty_z = [i32::MAX, i32::MIN];
+    for m in 0..layout.mip_count {
+        let vsid_m = (vxl.vsid >> m).max(1) as i32;
+        let cz_m = crate::decompress::CHUNK_Z >> m;
+        let wpc = occ_words_per_column_for_mip(m) as usize;
+        let block_words = (vsid_m as usize) * (vsid_m as usize) * wpc;
+        let rx0 = (x0 >> m).clamp(0, vsid_m - 1);
+        let ry0 = (y0 >> m).clamp(0, vsid_m - 1);
+        let rx1 = (x1 >> m).clamp(0, vsid_m - 1);
+        let ry1 = (y1 >> m).clamp(0, vsid_m - 1);
+        let coff_base = layout.mip_coff_rel[m as usize] as usize;
+        for y in ry0..=ry1 {
+            let row_col0 = (y * vsid_m + rx0) as usize;
+            let n_cols = (rx1 - rx0 + 1) as usize;
+            let mut occ = vec![0u32; n_cols * wpc];
+            let mut solid = vec![0u32; n_cols * wpc];
+            let mut colors: Vec<u32> = Vec::new();
+            for i in 0..n_cols {
+                let col_idx = row_col0 + i;
+                let slab = vxl.column_data_for_mip(m, col_idx);
+                let before = colors.len();
+                // vsid=1 / (0,0) → the column scratch windows index
+                // from word 0 of the per-column slices.
+                crate::decompress::decompress_column(
+                    slab,
+                    0,
+                    0,
+                    1,
+                    cz_m,
+                    wpc as u32,
+                    &mut occ[i * wpc..(i + 1) * wpc],
+                    &mut solid[i * wpc..(i + 1) * wpc],
+                    &mut colors,
+                );
+                // Count stability vs the mirrored offsets table.
+                let old_count = offs_shadow[coff_base + col_idx + 1]
+                    .saturating_sub(offs_shadow[coff_base + col_idx])
+                    as usize;
+                if colors.len() - before != old_count {
+                    return None; // reflow → full path
+                }
+                // CA perf — fold this column's mip-0 solid extent.
+                if m == 0 {
+                    include_column(&mut dirty_z, &solid[i * wpc..(i + 1) * wpc]);
+                }
+            }
+            let color_word = offs_shadow[coff_base + row_col0] as usize;
+            if color_word + colors.len() > colors_stride {
+                return None; // stride overflow → full path handles
+            }
+            runs.push(RowRun {
+                occ_word: layout.mip_occ_rel[m as usize] as usize + row_col0 * wpc,
+                block_words,
+                occ,
+                solid,
+                color_word,
+                colors,
+            });
+        }
+    }
+
+    Some((runs, dirty_z))
 }
 
 // A binding must contain at least one element, even for an empty scene.
@@ -440,6 +534,18 @@ impl GpuSceneResident {
     pub fn upload_with_progress(
         device: &wgpu::Device,
         info: &SceneUpload,
+        progress: impl FnMut(SceneUploadProgress),
+    ) -> Self {
+        Self::upload_with_allocation(device, info, |_| GridAllocation::Full, progress)
+    }
+
+    /// Choose a storage policy per grid in upload order. Logical coordinates,
+    /// occupancy pyramids and shader bindings are independent of this choice.
+    /// Compact grids require collision-free initial chunk coordinates.
+    pub fn upload_with_allocation(
+        device: &wgpu::Device,
+        info: &SceneUpload,
+        allocation: impl Fn(usize) -> GridAllocation,
         mut progress: impl FnMut(SceneUploadProgress),
     ) -> Self {
         let grid_count = info.grid_count();
@@ -457,39 +563,14 @@ impl GpuSceneResident {
         let mut slot_z_ext_shadow: Vec<Vec<[i32; 2]>> = Vec::with_capacity(info.grids.len());
         let mut color_offsets_shadow: Vec<std::collections::HashMap<usize, Vec<u32>>> =
             Vec::with_capacity(info.grids.len());
-        // Per-grid colour stride (words/slot) — adaptive to the grid's
-        // densest chunk (see the in-loop derivation). `refresh_chunk`
-        // reads it back so streamed re-uploads use the same stride.
-        let mut grid_colors_strides: Vec<u32> = Vec::with_capacity(info.grids.len());
+        let mut storage = Vec::with_capacity(info.grids.len());
 
-        for grid in &info.grids {
+        for (index, grid) in info.grids.iter().enumerate() {
             let vsid = grid.vsid;
             // GPU.11 — per-slot strides span the whole mip ladder.
             let layout = MipLayout::for_vsid(vsid);
             let occ_words_per_slot = layout.occ_words_per_slot as usize;
             let offsets_words_per_slot = layout.offsets_words_per_slot as usize;
-            // Per-slot colour stride. The fixed-stride layout gives every
-            // slot — present or not — the same capacity, so streaming /
-            // re-bake can write a fresh chunk's colours into any slot.
-            // [`COLORS_PER_CHUNK_WORDS`] is sized for sparse terrain
-            // chunks (~36 k colours); a *fully dense* chunk (the cave
-            // demo's single 128×128×256 chunk carries ~207 k colours
-            // across its mip ladder) needs more, or its colours truncate
-            // and the chunk's high-`y` columns render black. Grow the
-            // stride to the grid's densest chunk, floored at the default
-            // so denser chunks that stream in later still fit the common
-            // case. Per-grid: a sparse grid keeps the small stride; only
-            // a grid that actually holds dense chunks pays for the
-            // bigger one.
-            let max_chunk_colors = grid
-                .chunks
-                .iter()
-                .map(|(_, c)| c.mips.iter().map(|m| m.colors.len()).sum::<usize>())
-                .max()
-                .unwrap_or(0);
-            let colors_stride = colors_stride_for(max_chunk_colors);
-            grid_colors_strides.push(colors_stride as u32);
-
             // Validate pool_dims are powers of 2 — required for the
             // shader's `chunk_idx & (pool_dims - 1)` modular slot
             // indexing.
@@ -504,21 +585,14 @@ impl GpuSceneResident {
                 .into_iter()
                 .product::<usize>();
 
-            let mut grid_occupancy = vec![0u32; total_slots * occ_words_per_slot];
-            let mut grid_color_offsets = vec![0u32; total_slots * offsets_words_per_slot];
-            let mut grid_colors = vec![0u32; total_slots * colors_stride];
-            let grid_chunk_colors_base: Vec<_> = (0..total_slots)
-                .map(|i| (i * colors_stride) as u32)
-                .collect();
+            let (store, mut grid_slot_chunk_idx) =
+                Storage::plan(grid, total_slots, allocation(index));
+            let payloads = store.bases().len();
+            let mut grid_occupancy = vec![0u32; payloads * occ_words_per_slot];
+            let mut grid_color_offsets = vec![0u32; payloads * offsets_words_per_slot];
+            let mut grid_colors = vec![0u32; store.total()];
             let mut grid_chunk_occupancy = vec![0u32; total_slots.div_ceil(32)];
-            // slot_chunk_idx: vec3<i32> per slot, std430 stride = 16
-            // bytes (4 u32 words: x, y, z, _pad). Initialise every
-            // slot to the empty sentinel; populated slots overwrite
-            // with the actual chunk_idx below.
-            let mut grid_offsets_shadow: std::collections::HashMap<usize, Vec<u32>> =
-                std::collections::HashMap::new();
-            let [x, y, z] = SLOT_EMPTY_SENTINEL;
-            let mut grid_slot_chunk_idx = vec![[x, y, z, 0]; total_slots];
+            let mut grid_offsets_shadow = std::collections::HashMap::new();
             // CA perf — per-slot in-chunk solid z-extent (marcher clamp).
             let mut grid_slot_z_ext: Vec<[i32; 2]> = vec![[i32::MAX, i32::MIN]; total_slots];
 
@@ -526,16 +600,10 @@ impl GpuSceneResident {
                 assert_eq!(chunk.vsid, vsid, "scene grid: chunk vsid mismatch");
                 let slot_idx = modular_slot_idx(*chunk_idx, grid.pool_dims);
 
-                // GPU.11 — write each mip at its within-slot offset.
-                // occupancy + color_offsets land in per-mip sub-blocks
-                // (mip-0 first, so its data is byte-identical to the
-                // pre-mip layout); colours of every mip concatenate
-                // into the slot's fixed COLORS_PER_CHUNK_WORDS block in
-                // level order, indexed by each chunk's own absolute
-                // `color_offsets`.
-                let occ_start = slot_idx * occ_words_per_slot;
-                let off_start = slot_idx * offsets_words_per_slot;
-                let col_start = slot_idx * colors_stride;
+                let payload = grid_slot_chunk_idx[slot_idx][3] as usize;
+                let occ_start = payload * occ_words_per_slot;
+                let off_start = payload * offsets_words_per_slot;
+                let col_start = store.colors(payload).start;
                 let mut color_cursor = 0usize;
                 for (m, mip) in chunk.mips.iter().enumerate() {
                     let occ_dst = occ_start + layout.mip_occ_rel[m] as usize;
@@ -549,24 +617,15 @@ impl GpuSceneResident {
                     grid_color_offsets[coff_dst..coff_dst + mip.color_offsets.len()]
                         .copy_from_slice(&mip.color_offsets);
 
-                    let remaining = colors_stride.saturating_sub(color_cursor);
-                    let n = mip.colors.len().min(remaining);
-                    if n < mip.colors.len() {
-                        eprintln!(
-                            "roxlap-gpu SceneUpload: scene grid chunk {chunk_idx:?} mip {m} \
-                             colours overflow COLORS_PER_CHUNK_WORDS ({colors_stride}); \
-                             truncating",
-                        );
-                    }
-                    grid_colors[col_start + color_cursor..col_start + color_cursor + n]
-                        .copy_from_slice(&mip.colors[..n]);
-                    color_cursor += n;
+                    let start = col_start + color_cursor;
+                    grid_colors[start..start + mip.colors.len()].copy_from_slice(&mip.colors);
+                    color_cursor += mip.colors.len();
                 }
 
                 if !chunk.mips[0].colors.is_empty() {
                     grid_chunk_occupancy[slot_idx >> 5] |= 1u32 << (slot_idx & 31);
                 }
-                grid_slot_chunk_idx[slot_idx] = [chunk_idx[0], chunk_idx[1], chunk_idx[2], 0];
+                grid_slot_chunk_idx[slot_idx][..3].copy_from_slice(chunk_idx);
                 // CA perf — the slot's in-chunk solid z-extent.
                 grid_slot_z_ext[slot_idx] = slot_z_extent(chunk);
                 // PF.12.c — mirror the slot's color_offsets window.
@@ -577,7 +636,7 @@ impl GpuSceneResident {
             }
 
             // Slot_chunk_idx storage offset: each entry is 4 u32
-            // words (vec3 padded to 16 bytes in std430).
+            // words (xyz and physical payload).
             let slot_chunk_idx_offset = u32::try_from(all_slot_chunk_idx.len()).expect("fits");
             // GPU.13.0 — occupied chunk-AABB for the outer-DDA early-out.
             let (aabb_min, aabb_max) = aabb_of_slots(&grid_slot_chunk_idx);
@@ -627,7 +686,8 @@ impl GpuSceneResident {
             all_occupancy.extend_from_slice(&grid_occupancy);
             all_color_offsets.extend_from_slice(&grid_color_offsets);
             all_colors.extend_from_slice(&grid_colors);
-            all_chunk_colors_base.extend_from_slice(&grid_chunk_colors_base);
+            all_chunk_colors_base.extend_from_slice(store.bases());
+            storage.push(store);
             all_chunk_occupancy.extend_from_slice(&grid_chunk_occupancy);
             for level in &pyramid {
                 all_chunk_occupancy.extend_from_slice(level);
@@ -651,7 +711,7 @@ impl GpuSceneResident {
         pad_empty(&mut all_colors, 1);
         pad_empty(&mut all_chunk_colors_base, 1);
         pad_empty(&mut all_chunk_occupancy, 1);
-        pad_empty(&mut all_slot_chunk_idx, 4); // One padded vec3<i32>.
+        pad_empty(&mut all_slot_chunk_idx, 4); // One vec4<i32>.
         pad_empty(&mut static_meta, 1);
 
         let occupancy_bytes = (all_occupancy.len() * 4) as u64;
@@ -750,7 +810,7 @@ impl GpuSceneResident {
             chunk_occ_pyramid_shadow,
             slot_chunk_idx_shadow,
             color_offsets_shadow,
-            colors_stride_shadow: grid_colors_strides,
+            storage,
             slot_z_ext_shadow,
         }
     }
@@ -764,11 +824,9 @@ impl GpuSceneResident {
 
     /// Install or refresh a chunk in its modular pool slot. GPU.7
     /// generalises GPU.6's in-place refresh: any chunk_idx maps to
-    /// a slot via `chunk_idx & (pool_dims - 1)`. The previous
-    /// occupant (if a different chunk) is silently replaced — the
-    /// host is responsible for guaranteeing that the pool is sized
-    /// large enough that two simultaneously-resident chunks never
-    /// collide on the same slot.
+    /// a slot via `chunk_idx & (pool_dims - 1)`. Full pools replace the
+    /// previous occupant on a collision. Compact pools reject collisions
+    /// and exhausted storage with [`RefreshOutcome::ChunkOutOfBbox`].
     pub fn refresh_chunk(
         &mut self,
         queue: &wgpu::Queue,
@@ -786,12 +844,6 @@ impl GpuSceneResident {
         let layout = MipLayout::for_vsid(meta.vsid);
         let occ_words_per_slot = layout.occ_words_per_slot as usize;
         let offsets_words_per_slot = layout.offsets_words_per_slot as usize;
-        // Same adaptive stride the initial upload chose for this grid.
-        let colors_stride = self
-            .colors_stride_shadow
-            .get(scene_idx)
-            .map_or(COLORS_PER_CHUNK_WORDS as usize, |&s| s as usize);
-
         assert_eq!(
             chunk.mips.len() as u32,
             layout.mip_count,
@@ -800,11 +852,18 @@ impl GpuSceneResident {
             layout.mip_count,
         );
 
-        // ---- occupancy ----
+        let held = self.slot_chunk_idx_shadow[scene_idx][slot_idx];
+        let store = &mut self.storage[scene_idx];
+        let Some(payload) = store.claim(held, chunk_idx, storage::words(chunk)) else {
+            return RefreshOutcome::ChunkOutOfBbox;
+        };
+        let colors = store.colors(payload);
+        let colors_stride = colors.len();
+
         // Route each mip's write to its page. Page size is slot-
         // aligned (see `split_occupancy_pages`) so the whole slot's
         // occupancy ladder lands in a single page.
-        let slot_occ_base = meta.occupancy_offset as usize + slot_idx * occ_words_per_slot;
+        let slot_occ_base = meta.occupancy_offset as usize + payload * occ_words_per_slot;
         let page_words = self.occupancy_page_words as usize;
         let page = slot_occ_base / page_words;
         let slot_local_word = slot_occ_base % page_words;
@@ -812,8 +871,8 @@ impl GpuSceneResident {
             slot_local_word + occ_words_per_slot <= page_words,
             "occupancy slot straddles a page boundary — page size not slot-aligned",
         );
-        let off_slot_base = meta.color_offsets_offset as usize + slot_idx * offsets_words_per_slot;
-        let col_slot_base = meta.colors_offset as usize + slot_idx * colors_stride;
+        let off_slot_base = meta.color_offsets_offset as usize + payload * offsets_words_per_slot;
+        let col_slot_base = meta.colors_offset as usize + colors.start;
 
         let mut outcome = RefreshOutcome::Ok;
         let mut color_cursor = 0usize;
@@ -867,7 +926,7 @@ impl GpuSceneResident {
         );
 
         // ---- slot_chunk_idx (identity for the shader) ----
-        self.set_slot_chunk_idx(queue, scene_idx, &meta, slot_idx, chunk_idx);
+        self.set_slot_chunk_idx(queue, scene_idx, &meta, slot_idx, chunk_idx, payload as i32);
 
         // ---- PF.12.c — mirror the slot's color_offsets window ----
         // (`refresh_chunk_partial` verifies counts + places colours
@@ -889,13 +948,6 @@ impl GpuSceneResident {
         outcome
     }
 
-    /// Evict a chunk's slot — clear its `chunk_occupancy` bit and
-    /// reset `slot_chunk_idx` to the empty sentinel. Used by the
-    /// host when a chunk disappears from the CPU-side `Grid::chunks`
-    /// (e.g. streaming eviction past `r_evict`).
-    ///
-    /// Returns `false` if `scene_idx` is past `grid_count` (no-op);
-    /// `true` otherwise.
     /// PF.12.c — partial refresh: re-derive + re-upload ONLY the columns
     /// inside the inclusive chunk-local mip-0 column rect `[x0..=x1] ×
     /// [y0..=y1]` (pre-padded by the caller with the edit's ±1 adjacency
@@ -926,119 +978,36 @@ impl GpuSceneResident {
             return false;
         };
         let layout = MipLayout::for_vsid(meta.vsid);
-        if vxl.mip_count() < layout.mip_count {
+        if vxl.vsid != meta.vsid || vxl.mip_count() < layout.mip_count {
             return false;
         }
         let slot_idx = modular_slot_idx(chunk_idx, meta.pool_dims);
         // The slot must currently hold THIS chunk (modular pools reuse
         // slots; a partial write over another chunk's data = garbage).
         let held = self.slot_chunk_idx_shadow[scene_idx][slot_idx];
-        if held[0] != chunk_idx[0] || held[1] != chunk_idx[1] || held[2] != chunk_idx[2] {
+        if held[..3] != chunk_idx {
             return false;
         }
         let Some(offs_shadow) = self.color_offsets_shadow[scene_idx].get(&slot_idx) else {
             return false;
         };
-        let colors_stride = self
-            .colors_stride_shadow
-            .get(scene_idx)
-            .map_or(COLORS_PER_CHUNK_WORDS as usize, |&s| s as usize);
+        let payload = held[3] as usize;
+        let colors = self.storage[scene_idx].colors(payload);
+        let colors_stride = colors.len();
 
-        // Phase 1 — recompute every dirty column per mip into row-run
-        // buffers (rows are contiguous in both the occupancy layout and
-        // the packed colour block), verifying colour counts. NOTHING is
-        // written until the whole extent verifies.
-        struct RowRun {
-            /// Textured-occupancy word offset within the slot.
-            occ_word: usize,
-            /// Solid block sits `block_words` after the textured one.
-            block_words: usize,
-            occ: Vec<u32>,
-            solid: Vec<u32>,
-            /// Colour word offset within the slot's colour block.
-            color_word: usize,
-            colors: Vec<u32>,
-        }
-        let mut runs: Vec<RowRun> = Vec::new();
-        // CA perf — mip-0 solid z-extent of the re-derived columns, to
-        // WIDEN the slot's clamp below (widen-only is safe: an edit
-        // that removed the extremes leaves the clamp conservatively
-        // large; the next full refresh re-tightens it).
-        let mut dirty_z = [i32::MAX, i32::MIN];
-        for m in 0..layout.mip_count {
-            let vsid_m = (meta.vsid >> m).max(1) as i32;
-            let cz_m = crate::decompress::CHUNK_Z >> m;
-            let wpc = occ_words_per_column_for_mip(m) as usize;
-            let block_words = (vsid_m as usize) * (vsid_m as usize) * wpc;
-            let rx0 = (x0 >> m).clamp(0, vsid_m - 1);
-            let ry0 = (y0 >> m).clamp(0, vsid_m - 1);
-            let rx1 = (x1 >> m).clamp(0, vsid_m - 1);
-            let ry1 = (y1 >> m).clamp(0, vsid_m - 1);
-            let coff_base = layout.mip_coff_rel[m as usize] as usize;
-            for y in ry0..=ry1 {
-                let row_col0 = (y * vsid_m + rx0) as usize;
-                let n_cols = (rx1 - rx0 + 1) as usize;
-                let mut occ = vec![0u32; n_cols * wpc];
-                let mut solid = vec![0u32; n_cols * wpc];
-                let mut colors: Vec<u32> = Vec::new();
-                for i in 0..n_cols {
-                    let col_idx = row_col0 + i;
-                    let slab = vxl.column_data_for_mip(m, col_idx);
-                    let before = colors.len();
-                    // vsid=1 / (0,0) → the column scratch windows index
-                    // from word 0 of the per-column slices.
-                    crate::decompress::decompress_column(
-                        slab,
-                        0,
-                        0,
-                        1,
-                        cz_m,
-                        wpc as u32,
-                        &mut occ[i * wpc..(i + 1) * wpc],
-                        &mut solid[i * wpc..(i + 1) * wpc],
-                        &mut colors,
-                    );
-                    // Count stability vs the mirrored offsets table.
-                    let old_count = offs_shadow[coff_base + col_idx + 1]
-                        .saturating_sub(offs_shadow[coff_base + col_idx])
-                        as usize;
-                    if colors.len() - before != old_count {
-                        return false; // reflow → full path
-                    }
-                    // CA perf — fold this column's mip-0 solid extent.
-                    if m == 0 {
-                        for (k, &w) in solid[i * wpc..(i + 1) * wpc].iter().enumerate() {
-                            if w == 0 {
-                                continue;
-                            }
-                            let zb = (k as i32) * 32;
-                            dirty_z[0] = dirty_z[0].min(zb + w.trailing_zeros() as i32);
-                            dirty_z[1] = dirty_z[1].max(zb + 31 - w.leading_zeros() as i32);
-                        }
-                    }
-                }
-                let color_word = offs_shadow[coff_base + row_col0] as usize;
-                if color_word + colors.len() > colors_stride {
-                    return false; // stride overflow → full path handles
-                }
-                runs.push(RowRun {
-                    occ_word: layout.mip_occ_rel[m as usize] as usize + row_col0 * wpc,
-                    block_words,
-                    occ,
-                    solid,
-                    color_word,
-                    colors,
-                });
-            }
-        }
+        let Some((runs, dirty_z)) =
+            partial_rows(vxl, &layout, offs_shadow, colors_stride, [x0, y0, x1, y1])
+        else {
+            return false;
+        };
 
-        // Phase 2 — verified: write the row runs.
+        // Write the verified row runs at the physical payload offsets.
         let occ_words_per_slot = layout.occ_words_per_slot as usize;
-        let slot_occ_base = meta.occupancy_offset as usize + slot_idx * occ_words_per_slot;
+        let slot_occ_base = meta.occupancy_offset as usize + payload * occ_words_per_slot;
         let page_words = self.occupancy_page_words as usize;
         let page = slot_occ_base / page_words;
         let slot_local_word = slot_occ_base % page_words;
-        let col_slot_base = meta.colors_offset as usize + slot_idx * colors_stride;
+        let col_slot_base = meta.colors_offset as usize + colors.start;
         for run in &runs {
             let tex = slot_local_word + run.occ_word;
             queue.write_buffer(
@@ -1098,14 +1067,19 @@ impl GpuSceneResident {
         // Otherwise we'd be wiping out a different (newer) chunk
         // that happens to share the slot.
         let shadow_entry = self.slot_chunk_idx_shadow[scene_idx][slot_idx];
-        if shadow_entry[0] != chunk_idx[0]
-            || shadow_entry[1] != chunk_idx[1]
-            || shadow_entry[2] != chunk_idx[2]
-        {
+        if shadow_entry[..3] != chunk_idx || chunk_idx == SLOT_EMPTY_SENTINEL {
             return true;
         }
         self.set_chunk_occupancy_bit(queue, scene_idx, &meta, slot_idx, false);
-        self.set_slot_chunk_idx(queue, scene_idx, &meta, slot_idx, SLOT_EMPTY_SENTINEL);
+        let payload = self.storage[scene_idx].release(shadow_entry[3]);
+        self.set_slot_chunk_idx(
+            queue,
+            scene_idx,
+            &meta,
+            slot_idx,
+            SLOT_EMPTY_SENTINEL,
+            payload,
+        );
         // PF.12.c — drop the evicted slot's offsets mirror.
         self.color_offsets_shadow[scene_idx].remove(&slot_idx);
         // CA perf — the slot no longer contributes to the z-extent.
@@ -1201,8 +1175,9 @@ impl GpuSceneResident {
         meta: &GridStaticMeta,
         slot_idx: usize,
         chunk_idx: [i32; 3],
+        payload: i32,
     ) {
-        let entry = [chunk_idx[0], chunk_idx[1], chunk_idx[2], 0];
+        let entry = [chunk_idx[0], chunk_idx[1], chunk_idx[2], payload];
         self.slot_chunk_idx_shadow[scene_idx][slot_idx] = entry;
         let global_word_idx = meta.slot_chunk_idx_offset as usize + slot_idx * 4;
         queue.write_buffer(
@@ -1376,9 +1351,8 @@ pub fn modular_slot_idx(chunk_idx: [i32; 3], pool_dims: [u32; 3]) -> usize {
     sx + sy * (pool_dims[0] as usize) + sz * (pool_dims[0] as usize) * (pool_dims[1] as usize)
 }
 
-/// Outcome of `GpuSceneResident::refresh_chunk`. Most callers
-/// can ignore the result; `ColorsTruncated` indicates the chunk's
-/// colour data overflowed the per-slot stride and was clipped.
+/// Outcome of [`GpuSceneResident::refresh_chunk`]. Only `Ok` marks
+/// the chunk as fully synchronised.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshOutcome {
     /// The chunk was installed/refreshed in full — every mip's
@@ -1388,8 +1362,8 @@ pub enum RefreshOutcome {
     /// first `stride` of them. Rebuild the resident (a fresh upload sizes
     /// the stride for the chunk as it is now).
     ColorsTruncated,
-    /// Retained for ABI compatibility; the GPU.7 modular pool no
-    /// longer rejects chunks by bbox.
+    /// A compact pool needs more space or a larger address range.
+    /// Nothing was written. Rebuild with the current set of chunks.
     ChunkOutOfBbox,
     /// `scene_idx` is past `grid_count`. Programming error.
     SceneIdxOob,

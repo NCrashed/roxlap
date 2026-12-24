@@ -2969,3 +2969,69 @@ fn scene_dda_cutout_hidden_wall_still_shadows() {
          cut {cut:#010x} clipped {clipped:#010x}"
     );
 }
+
+#[test]
+fn compact_payloads_match_full_render_after_relocation_and_reuse() {
+    use roxlap_gpu::scene::GridAllocation;
+    let Some((gpu, _lock)) = try_init() else {
+        return;
+    };
+    let side = 32;
+    let red = decompress_chunk(&block_chunk_bgra(side, 0, 31, [0, 0, 255, 128]));
+    let blue = decompress_chunk(&block_chunk_bgra(side, 0, 31, [255, 0, 0, 128]));
+    let near = [0, -5, 0];
+    let far = [0, 1, 0];
+    let info = SceneUpload {
+        grids: vec![GridUpload {
+            vsid: side,
+            origin_chunk: near,
+            chunks_dims: [1, 7, 1],
+            pool_dims: [1, 8, 1],
+            chunks: vec![(near, red.clone()), (far, blue.clone())],
+        }],
+    };
+    let mut full = GpuSceneResident::upload(&gpu.device, &info);
+    let mut compact = GpuSceneResident::upload_with_allocation(
+        &gpu.device,
+        &info,
+        |_| GridAllocation::Compact { spare: 0 },
+        |_| {},
+    );
+    assert!(compact.resident_bytes() < full.resident_bytes() / 3);
+    let renderer = HeadlessSceneRenderer::new(&gpu.device, &gpu.queue, 32, 32);
+    let cam = Camera {
+        position: [16., -192., 16.],
+        right: [1., 0., 0.],
+        down: [0., 0., 1.],
+        forward: [0., 1., 0.],
+        fov_y_rad: 30f32.to_radians(),
+    };
+    let render = |scene: &GpuSceneResident, dist| {
+        renderer.render(
+            &gpu.device,
+            &gpu.queue,
+            scene,
+            &[cam],
+            cam.fov_y_rad,
+            64,
+            dist,
+        )
+    };
+    let first = render(&full, 0.);
+    assert_eq!(first, render(&compact, 0.));
+    for scene in [&mut full, &mut compact] {
+        assert!(scene.evict_chunk(&gpu.queue, 0, near));
+    }
+    let second = render(&full, 8.);
+    assert_ne!(first, second);
+    assert_eq!(second, render(&compact, 8.));
+    for scene in [&mut full, &mut compact] {
+        assert_eq!(
+            scene.refresh_chunk(&gpu.queue, 0, [0, -4, 0], &red),
+            roxlap_gpu::RefreshOutcome::Ok
+        );
+    }
+    let third = render(&full, 0.);
+    assert_ne!(second, third);
+    assert_eq!(third, render(&compact, 0.));
+}

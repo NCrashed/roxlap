@@ -1,5 +1,6 @@
 //! Prepare an independent resident while the window continues to draw.
 use super::GridSync;
+use roxlap_gpu::scene::GridAllocation;
 use roxlap_gpu::{GpuSceneResident, GridUpload, SceneUpload, SceneUploadProgress};
 use roxlap_scene::{GridId, Scene, SceneInstance};
 
@@ -50,6 +51,7 @@ impl SceneLoader {
         let mut done = 0;
         let mut grid_ids = Vec::new();
         let mut sync = Vec::new();
+        let mut allocations = Vec::new();
         let mut info = SceneUpload { grids: Vec::new() };
         for (id, grid) in grids {
             // Reserve empty streaming grids and fog-of-war twins too.
@@ -63,6 +65,7 @@ impl SceneLoader {
                 done += 1;
                 progress(SceneUploadProgress::Decompress { done, total });
             }));
+            allocations.push(allocation(grid));
             grid_ids.push(id);
             sync.push(GridSync {
                 chunk_versions: grid.chunk_versions().clone(),
@@ -70,7 +73,12 @@ impl SceneLoader {
             });
         }
         let resident = (!grid_ids.is_empty()).then(|| {
-            let resident = GpuSceneResident::upload_with_progress(&self.0, &info, progress);
+            let resident = GpuSceneResident::upload_with_allocation(
+                &self.0,
+                &info,
+                |i| allocations[i],
+                progress,
+            );
             log::info!(
                 "uploaded scene — {} grids, {total} chunks, {:.1} MiB resident",
                 grid_ids.len(),
@@ -85,6 +93,20 @@ impl SceneLoader {
             grid_ids,
             resident,
             sync,
+        }
+    }
+}
+
+fn allocation(grid: &roxlap_scene::Grid) -> GridAllocation {
+    if grid.generator.is_some()
+        || grid.gpu_residency_hint.is_some()
+        || !grid.stream_radius.is_disabled()
+    {
+        GridAllocation::Full
+    } else {
+        // Leave room for sparse edits without paying for the whole bbox.
+        GridAllocation::Compact {
+            spare: grid.chunks.len().div_ceil(32),
         }
     }
 }
@@ -124,6 +146,67 @@ mod tests {
     use super::*;
     use glam::IVec3;
     use roxlap_scene::{GridTransform, VoxColor};
+
+    #[test]
+    fn recycling_precedes_budgeted_installs_and_keeps_deferred_versions_dirty() {
+        let mut scene = Scene::new();
+        let id = scene.add_grid(GridTransform::identity());
+        let grid = scene.grid_mut(id).unwrap();
+        let color = Some(VoxColor(0x8077_7777));
+        grid.set_voxel(IVec3::ZERO, color);
+        let mut sync = GridSync {
+            chunk_versions: grid.chunk_versions().clone(),
+            complete_at: u64::MAX,
+        };
+        let patch = Some(roxlap_scene::DirtyExtent::Bbox(
+            IVec3::new(1, 2, 3),
+            IVec3::new(5, 6, 7),
+        ));
+        assert_eq!(sync.dirty_rect(IVec3::ZERO, patch), Some([0, 1, 6, 7]));
+        assert_eq!(sync.dirty_rect(IVec3::X, patch), None);
+        assert_eq!(
+            sync.dirty_rect(IVec3::ZERO, Some(roxlap_scene::DirtyExtent::Full)),
+            None
+        );
+        assert_eq!(sync.dirty_rect(IVec3::ZERO, None), None);
+        assert_eq!(sync.pending(grid, 0), (vec![], true));
+        grid.chunks.remove(&IVec3::ZERO);
+        grid.set_voxel(IVec3::new(129, 10, 10), color);
+        grid.set_voxel(IVec3::new(257, 10, 10), color);
+        let mut dropped = vec![];
+        assert_eq!(sync.recycle(grid, |at| dropped.push(at)), 1);
+        assert_eq!(dropped, [IVec3::ZERO]);
+        assert_eq!(sync.pending(grid, 0), (vec![], false));
+        let (first, complete) = sync.pending(grid, 1);
+        assert!(!complete);
+        assert_eq!(first.len(), 1);
+        sync.chunk_versions.extend(first);
+        let (second, complete) = sync.pending(grid, 1);
+        assert!(complete);
+        assert_eq!(second.len(), 1);
+        sync.chunk_versions.extend(second);
+        assert_eq!(sync.pending(grid, 1), (vec![], true));
+        grid.bump_chunk_version(IVec3::X);
+        assert_eq!(
+            sync.pending(grid, 1),
+            (vec![(IVec3::X, grid.chunk_version(IVec3::X))], true)
+        );
+        assert_eq!(sync.recycle(grid, |_| panic!("still resident")), 0);
+    }
+
+    #[test]
+    fn only_static_grids_compact_their_payloads() {
+        let mut scene = Scene::new();
+        let id = scene.add_grid(GridTransform::identity());
+        let grid = scene.grid_mut(id).unwrap();
+        grid.set_voxel(IVec3::ZERO, Some(VoxColor(0x8077_7777)));
+        assert_eq!(allocation(grid), GridAllocation::Compact { spare: 1 });
+        grid.gpu_residency_hint = Some(([0; 3], [4, 2, 1]));
+        assert_eq!(allocation(grid), GridAllocation::Full);
+        grid.gpu_residency_hint = None;
+        grid.stream_radius = roxlap_scene::StreamRadius::new(64., 128.);
+        assert_eq!(allocation(grid), GridAllocation::Full);
+    }
 
     #[test]
     fn background_upload_keeps_the_scene_identity_and_version_watermarks() {

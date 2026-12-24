@@ -160,3 +160,47 @@ fn partial_matches_full_and_refuses_reflow() {
     let after = snapshot(&gpu, &part_res);
     assert_eq!(before, after, "refused partial must write nothing");
 }
+
+#[test]
+fn sparse_grid_allocates_payloads_only_for_live_chunks_and_recycles_them() {
+    let Ok(gpu) = HeadlessGpu::new_blocking(GpuRendererSettings::default()) else {
+        eprintln!("[skip] no GPU adapter reachable");
+        return;
+    };
+    let vxl = floor_chunk(64);
+    let at = [-5, 1, 0];
+    let other = [2, 0, 0];
+    let info = SceneUpload {
+        grids: vec![GridUpload {
+            vsid: vxl.vsid,
+            origin_chunk: [-5, 0, 0],
+            chunks_dims: [8, 2, 1],
+            pool_dims: [8, 2, 1],
+            chunks: vec![
+                (at, decompress_chunk(&vxl)),
+                (other, decompress_chunk(&vxl)),
+            ],
+        }],
+    };
+    let mut scene = GpuSceneResident::upload_with_allocation(
+        &gpu.device,
+        &info,
+        |_| roxlap_gpu::scene::GridAllocation::Compact { spare: 1 },
+        |_| {},
+    );
+    let stride = u64::from(scene.static_meta[0].occ_words_per_slot) * 4;
+    assert_eq!(scene.occupancy_pages[0].size(), 3 * stride);
+    assert!(scene.all_colors.size() < 3 * 65536 * 4);
+    let bytes = scene.resident_bytes();
+    let chunk = decompress_chunk(&vxl);
+    let put = |scene: &mut GpuSceneResident, idx| scene.refresh_chunk(&gpu.queue, 0, idx, &chunk);
+    use roxlap_gpu::RefreshOutcome::{ChunkOutOfBbox, Ok as Installed};
+    assert_eq!(put(&mut scene, [0; 3]), Installed);
+    assert_eq!(put(&mut scene, [1; 3]), ChunkOutOfBbox);
+    assert!(scene.evict_chunk(&gpu.queue, 0, at));
+    assert_eq!(put(&mut scene, [1; 3]), Installed);
+    assert!(scene.evict_chunk(&gpu.queue, 0, at));
+    assert_eq!(put(&mut scene, at), ChunkOutOfBbox);
+    assert!(scene.refresh_chunk_partial(&gpu.queue, 0, [1; 3], &vxl, 0, 0, 10, 10));
+    assert_eq!(scene.resident_bytes(), bytes);
+}

@@ -185,6 +185,42 @@ struct GridSync {
     complete_at: u64,
 }
 
+impl GridSync {
+    // Release before installing. A moving window can reuse its outgoing
+    // payloads immediately, even when the frame has a zero upload budget.
+    fn recycle(&mut self, grid: &roxlap_scene::Grid, mut evict: impl FnMut(IVec3)) -> usize {
+        let before = self.chunk_versions.len();
+        self.chunk_versions.retain(|at, _| {
+            let present = grid.chunks.contains_key(at);
+            if !present {
+                evict(*at);
+            }
+            present
+        });
+        before - self.chunk_versions.len()
+    }
+
+    // A new chunk needs a full install. For known chunks pad the edit by
+    // one more column to cover every column remip_bbox may have rewritten.
+    fn dirty_rect(&self, at: IVec3, extent: Option<roxlap_scene::DirtyExtent>) -> Option<[i32; 4]> {
+        let roxlap_scene::DirtyExtent::Bbox(lo, hi) = extent? else {
+            return None;
+        };
+        self.chunk_versions
+            .contains_key(&at)
+            .then(|| [lo.x - 1, lo.y - 1, hi.x + 1, hi.y + 1])
+    }
+
+    fn pending(&self, grid: &roxlap_scene::Grid, budget: u32) -> (Vec<(IVec3, u64)>, bool) {
+        let mut dirty = grid.chunks.keys().filter_map(|&at| {
+            let version = grid.chunk_version(at);
+            (self.chunk_versions.get(&at) != Some(&version)).then_some((at, version))
+        });
+        let batch = dirty.by_ref().take(budget as usize).collect();
+        (batch, dirty.next().is_none())
+    }
+}
+
 /// An upload budget as stored: the `0 = unbounded` public convention
 /// mapped to `u32::MAX` so the per-frame counters can compare plainly.
 /// Env-vs-option resolution happened upstream (`env_config`, QE-C6).
@@ -1180,8 +1216,7 @@ impl GpuBackend {
         }
 
         if self.resident.is_some() && !self.refresh_dirty(scene) {
-            // An edited chunk outgrew its colour slot: rebuild with slots
-            // sized for it rather than draw it with clipped colours.
+            // Repack with the new chunk bounds and colour capacities.
             self.resident = None;
         }
         if self.resident.is_none() {
@@ -1500,141 +1535,54 @@ impl GpuBackend {
         self.last_fog = None;
     }
 
-    /// Re-upload any chunk whose `chunk_version` bumped since last
-    /// frame; evict chunks the streamer dropped. Moved verbatim from
-    /// the scene-demo's `refresh_dirty_chunks`.
-    ///
-    /// PF.12 — takes `&mut Scene` so each refreshed chunk's accumulated
-    /// [`DirtyExtent`](roxlap_scene::DirtyExtent) is consumed at sync
-    /// time (the future partial-refresh path keys on it; consuming now
-    /// keeps the "changes since the GPU last synced" contract exact).
-    /// Returns `false` when a chunk no longer fits its colour slot and
-    /// the resident must be rebuilt with a larger stride.
+    /// Recycle stale payloads and upload changes within the frame budget.
+    /// A rejected install needs a fresh resident sized for the new grid.
     fn refresh_dirty(&mut self, scene: &mut Scene) -> bool {
         let Some(resident) = self.resident.as_mut() else {
             return true;
         };
-        let mut fits = true;
         let queue = self.gpu.queue();
-        let mut decompressed = 0u32;
-        let mut evicted = 0u32;
-        for (scene_idx, gid) in self.grid_ids.iter().enumerate() {
-            let Some(grid) = scene.grid(*gid) else {
+        let mut uploaded = 0u32;
+        let mut evicted = 0usize;
+        for (index, (&id, sync)) in self.grid_ids.iter().zip(&mut self.sync).enumerate() {
+            let Some(grid) = scene.grid_mut(id) else {
                 continue;
             };
-            // PF.13 (H9) — quiet grid (no edits / installs / evictions
-            // since the last COMPLETE sync): skip the whole O(chunks)
-            // version poll + stale-eviction scan.
             let mutations = grid.mutation_counter();
-            if self.sync.get(scene_idx).map(|s| s.complete_at) == Some(mutations) {
+            if sync.complete_at == mutations {
                 continue;
             }
-            let tracker = &mut self.sync[scene_idx].chunk_versions;
-
-            // Install / refresh current chunks, up to the per-frame
-            // budget — the rest stay dirty and ride the next frames, so a
-            // big streamed-in batch spreads its upload cost instead of
-            // freezing one frame.
-            //
-            // PF.12.c — three phases per grid: (1) collect this frame's
-            // budgeted candidates, (2) consume their accumulated
-            // [`DirtyExtent`]s, (3) refresh — PARTIALLY when the chunk is
-            // already resident and the extent is a bbox (the resident
-            // verifies colour-count stability and falls back by returning
-            // `false` with nothing written).
-            let mut cand: Vec<(IVec3, u64)> = Vec::new();
-            // PF.13 (H9) — `complete` records whether this pass fully
-            // synced the grid; only then may the mutation counter be
-            // stored (a budget-deferred chunk must keep the scans alive).
-            let mut complete = true;
-            for chunk_ivec3 in grid.chunks.keys() {
-                let cur = grid.chunk_version(*chunk_ivec3);
-                if tracker.get(chunk_ivec3).copied() == Some(cur) {
-                    continue;
+            evicted += sync.recycle(grid, |at| {
+                resident.evict_chunk(queue, index, at.to_array());
+            });
+            let remaining = self.chunk_upload_budget.saturating_sub(uploaded);
+            let (batch, complete) = sync.pending(grid, remaining);
+            for (at, version) in batch {
+                let rect = sync.dirty_rect(at, grid.take_chunk_dirty(at));
+                let vxl = &grid.chunks[&at];
+                let partial = rect.is_some_and(|[x0, y0, x1, y1]| {
+                    resident.refresh_chunk_partial(queue, index, at.to_array(), vxl, x0, y0, x1, y1)
+                });
+                if !partial {
+                    let chunk = roxlap_gpu::decompress_chunk(vxl);
+                    let outcome = resident.refresh_chunk(queue, index, at.to_array(), &chunk);
+                    if outcome != roxlap_gpu::RefreshOutcome::Ok {
+                        log::info!("chunk {at} no longer fits ({outcome:?}), rebuilding scene");
+                        return false;
+                    }
                 }
-                if cand.len() as u32 >= self.chunk_upload_budget.saturating_sub(decompressed) {
-                    complete = false;
-                    break;
-                }
-                cand.push((*chunk_ivec3, cur));
+                sync.chunk_versions.insert(at, version);
+                uploaded += 1;
             }
-            let extents: Vec<Option<roxlap_scene::DirtyExtent>> = {
-                let Some(grid) = scene.grid_mut(*gid) else {
-                    continue;
-                };
-                cand.iter()
-                    .map(|(c, _)| grid.take_chunk_dirty(*c))
-                    .collect()
-            };
-            let Some(grid) = scene.grid(*gid) else {
-                continue;
-            };
-            for ((chunk_ivec3, cur), extent) in cand.iter().zip(extents) {
-                let Some(vxl) = grid.chunks.get(chunk_ivec3) else {
-                    complete = false;
-                    continue;
-                };
-                let idx3 = [chunk_ivec3.x, chunk_ivec3.y, chunk_ivec3.z];
-                // Partial path: known bounded extent + previously-synced
-                // chunk (the slot already holds this chunk's data). The
-                // extent is already ±1-padded by the producers; pad once
-                // more to mirror `remip_bbox`'s defensive belt so the GPU
-                // covers every column the re-mip may have rewritten.
-                if let (Some(roxlap_scene::DirtyExtent::Bbox(lo, hi)), true) =
-                    (extent, tracker.contains_key(chunk_ivec3))
-                    && resident.refresh_chunk_partial(
-                        queue,
-                        scene_idx,
-                        idx3,
-                        vxl,
-                        lo.x - 1,
-                        lo.y - 1,
-                        hi.x + 1,
-                        hi.y + 1,
-                    )
-                {
-                    tracker.insert(*chunk_ivec3, *cur);
-                    decompressed += 1;
-                    continue;
-                }
-                let upload = roxlap_gpu::decompress_chunk(vxl);
-                let outcome = resident.refresh_chunk(queue, scene_idx, idx3, &upload);
-                if outcome == roxlap_gpu::RefreshOutcome::ColorsTruncated {
-                    log::info!(
-                        "chunk {chunk_ivec3} outgrew its colour slot; re-uploading the scene"
-                    );
-                    fits = false;
-                }
-                if outcome == roxlap_gpu::RefreshOutcome::ChunkOutOfBbox {
-                    complete = false;
-                } else {
-                    tracker.insert(*chunk_ivec3, *cur);
-                    decompressed += 1;
-                }
-            }
-
-            // Evict chunks dropped since last frame.
-            let stale: Vec<IVec3> = tracker
-                .keys()
-                .filter(|i| !grid.chunks.contains_key(*i))
-                .copied()
-                .collect();
-            for c in stale {
-                resident.evict_chunk(queue, scene_idx, [c.x, c.y, c.z]);
-                tracker.remove(&c);
-                evicted += 1;
-            }
-            // (PF.12.c — dirty extents were consumed in the candidate phase.)
-            // PF.13 (H9) — grid fully synced at counter `mutations`:
-            // arm the quiet-frame skip.
-            if complete && let Some(s) = self.sync.get_mut(scene_idx) {
-                s.complete_at = mutations;
+            // Only a complete pass can arm the quiet-frame skip.
+            if complete {
+                sync.complete_at = mutations;
             }
         }
-        if decompressed > 8 || evicted > 0 {
-            log::debug!("refreshed {decompressed} chunks, evicted {evicted}");
+        if uploaded > 8 || evicted > 0 {
+            log::debug!("refreshed {uploaded} chunks, evicted {evicted}");
         }
-        fits
+        true
     }
 
     /// DL — translate the per-frame world-space [`LightRig`] into each
