@@ -24,6 +24,7 @@
 )]
 
 use bytemuck::Zeroable;
+use glam::{IVec3, IVec4};
 use wgpu::util::DeviceExt;
 
 use crate::decompress::{ChunkUpload, gpu_mip_count, occ_words_per_column_for_mip};
@@ -1313,25 +1314,17 @@ fn build_occ_pyramid(pool: [u32; 3], l0: &[u32]) -> Vec<Vec<u32>> {
 }
 
 fn aabb_of_slots(slots: &[[i32; 4]]) -> ([i32; 3], [i32; 3]) {
-    let mut min = [i32::MAX; 3];
-    let mut max = [i32::MIN; 3];
-    for e in slots {
-        if e[0] == SLOT_EMPTY_SENTINEL[0]
-            && e[1] == SLOT_EMPTY_SENTINEL[1]
-            && e[2] == SLOT_EMPTY_SENTINEL[2]
-        {
-            continue;
-        }
-        for k in 0..3 {
-            if e[k] < min[k] {
-                min[k] = e[k];
-            }
-            if e[k] > max[k] {
-                max[k] = e[k];
-            }
+    let mut min = IVec3::MAX;
+    let mut max = IVec3::MIN;
+    let empty = IVec3::from_array(SLOT_EMPTY_SENTINEL);
+    for &e in slots {
+        let idx = IVec4::from_array(e).truncate();
+        if idx != empty {
+            min = min.min(idx);
+            max = max.max(idx);
         }
     }
-    (min, max)
+    (min.to_array(), max.to_array())
 }
 
 /// Modular slot index for `chunk_idx` given the grid's

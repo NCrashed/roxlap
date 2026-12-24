@@ -1020,9 +1020,14 @@ impl ParticleSystem {
                     pos = (Vec3::from_array(pos) + dir * r).to_array();
                 }
                 EmitterShape::Box { half } => {
-                    for a in 0..3 {
-                        pos[a] += (self.rng.next_f32() * 2.0 - 1.0) * half[a];
-                    }
+                    // Arguments evaluate left to right, so the draw order is x, y, z.
+                    let jitter = Vec3::new(
+                        self.rng.next_f32(),
+                        self.rng.next_f32(),
+                        self.rng.next_f32(),
+                    ) * 2.0
+                        - 1.0;
+                    pos = (Vec3::from_array(pos) + jitter * Vec3::from_array(half)).to_array();
                 }
             }
 

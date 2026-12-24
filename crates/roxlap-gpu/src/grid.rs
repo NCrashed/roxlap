@@ -33,6 +33,8 @@
 //! meta_idx = rel.x + rel.y * chunks_dims.x + rel.z * chunks_dims.x * chunks_dims.y
 //! ```
 
+use glam::IVec3;
+
 use crate::decompress::{CHUNK_Z, ChunkUpload, OCC_WORDS_PER_COLUMN};
 
 /// CPU-side aggregation of a grid's chunks ready to upload. Host
@@ -132,30 +134,21 @@ pub fn ceil_pow2(n: u32) -> u32 {
 /// empty.
 #[must_use]
 pub fn bounding_box_of(chunks: impl IntoIterator<Item = [i32; 3]>) -> Option<([i32; 3], [u32; 3])> {
-    let mut min = [i32::MAX; 3];
-    let mut max = [i32::MIN; 3];
+    let mut min = IVec3::MAX;
+    let mut max = IVec3::MIN;
     let mut any = false;
     for idx in chunks {
-        for i in 0..3 {
-            if idx[i] < min[i] {
-                min[i] = idx[i];
-            }
-            if idx[i] > max[i] {
-                max[i] = idx[i];
-            }
-        }
+        let idx = IVec3::from_array(idx);
+        min = min.min(idx);
+        max = max.max(idx);
         any = true;
     }
     if !any {
         return None;
     }
     #[allow(clippy::cast_sign_loss)]
-    let dims = [
-        (max[0] - min[0] + 1) as u32,
-        (max[1] - min[1] + 1) as u32,
-        (max[2] - min[2] + 1) as u32,
-    ];
-    Some((min, dims))
+    let dims = (max - min + 1).as_uvec3().to_array();
+    Some((min.to_array(), dims))
 }
 
 /// Number of u32 words a single chunk's per-chunk occupancy slice
