@@ -26,23 +26,31 @@ pub fn bench_demolition() -> io::Result<()> {
     let mut times = Vec::with_capacity(600);
     let mut peak = 0;
     let mut commit = None;
+    let trigger = Instant::now();
     for tick in 1..=600 {
         let elapsed = step(&mut play, &mut input, &mut stalls)?;
         times.push(elapsed);
         let count = play.works.fragments();
-        if count > 0 && commit.is_none() {
-            commit = Some((tick, elapsed, count));
+        if commit.is_none() {
+            if count == 0 {
+                // Leave time for the worker, outside the step measurement.
+                let dt = Duration::from_secs_f64(roxlap_physics::DT);
+                std::thread::sleep(dt.saturating_sub(elapsed));
+            } else {
+                commit = Some((tick, elapsed, count, trigger.elapsed()));
+            }
         }
         peak = peak.max(count);
     }
-    let (tick, cost, bodies) = commit.ok_or_else(|| io::Error::other("no demolition committed"))?;
+    let (tick, cost, bodies, delay) =
+        commit.ok_or_else(|| io::Error::other("no demolition committed"))?;
     times.sort_unstable();
     println!(
         "Foundry demolition, 600 ticks at radius {} (headless)",
         play.physics_radius
     );
     println!(
-        "Commit tick {tick}, {cost:?}, {bodies} resident fragments, peak {peak}, {stalls} retries"
+        "Commit tick {tick} after {delay:?}, step {cost:?}, {bodies} resident fragments, peak {peak}, {stalls} retries"
     );
     println!(
         "p50 {:?}, p95 {:?}, p99 {:?}, max {:?}",

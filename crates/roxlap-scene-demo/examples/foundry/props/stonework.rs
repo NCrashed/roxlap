@@ -1,15 +1,15 @@
 //! A quarried arch on the left bank, with a working pendulum and two rock types.
 use super::{
     Body, BodyId, DVec3, GOLD, Grid, IRON, IVec3, Kind, OnCut, PIVOT, PhysicsWorld, SceneRenderer,
-    SpanOp, TEAL, Works, block, io, paint,
+    SpanOp, TEAL, Volume, Works, block, io, paint,
 };
 use crate::{
     architecture::{EMBER, JADE},
     play::SCALE,
 };
 use roxlap_physics::{
-    ChipMaterial, DT, FractureAction, TerrainChipping, TerrainCut, TerrainImpact, TerrainVoxel,
-    patterns,
+    ChipMaterial, DT, FractureAction, TerrainChipping, TerrainCut, TerrainImpact, TerrainPiece,
+    TerrainVoxel, patterns,
 };
 use roxlap_render::{CollisionMode, Kv6, ParticleEmitterDef, ParticleSystem};
 use roxlap_scene::{GridId, GridTransform, Scene};
@@ -201,7 +201,70 @@ fn launch_speed(count: usize, loose: bool, pinned: bool, slots: usize, speed: f6
     }
 }
 
+pub(super) struct PreparedChip {
+    origin: IVec3,
+    volume: Volume,
+    speed: f64,
+    free: bool,
+}
+
+// One entry per piece, in cut order. None goes straight to the particle pool.
+pub(super) type PreparedChips = Vec<Option<PreparedChip>>;
+
+pub(super) struct ChipBatch {
+    pins: Vec<IVec3>,
+    slots: usize,
+    backend: Option<roxlap_render::Backend>,
+}
+
+impl ChipBatch {
+    pub(super) fn prepare(
+        mut self,
+        pieces: &[TerrainPiece],
+        t: GridTransform,
+        speed: f64,
+    ) -> io::Result<PreparedChips> {
+        pieces
+            .iter()
+            .map(|piece| self.piece(piece, t, speed))
+            .collect()
+    }
+
+    fn piece(
+        &mut self,
+        piece: &TerrainPiece,
+        t: GridTransform,
+        speed: f64,
+    ) -> io::Result<Option<PreparedChip>> {
+        let pinned = piece.cells.iter().any(|v| self.pins.contains(&v.at));
+        let Some(speed) = launch_speed(piece.cells.len(), piece.loose, pinned, self.slots, speed)
+        else {
+            return Ok(None);
+        };
+        self.slots = self.slots.saturating_sub(1);
+        let (origin, cells) = piece.to_volume(PIVOT);
+        let mut volume = Volume::debris(cells, t.voxel_world_size)?;
+        if let Some(backend) = self.backend {
+            volume.tiles.prepare(&volume.grid, backend);
+        }
+        Ok(Some(PreparedChip {
+            origin,
+            volume,
+            speed,
+            free: !piece.loose && !pinned,
+        }))
+    }
+}
+
 impl Works {
+    pub(super) fn chip_batch(&self, backend: Option<roxlap_render::Backend>) -> ChipBatch {
+        ChipBatch {
+            pins: self.supports.iter().map(|&(_, at, _)| at).collect(),
+            slots: self.chip_slots(),
+            backend,
+        }
+    }
+
     pub(super) fn install_ram(&mut self, world: &mut PhysicsWorld) -> io::Result<()> {
         let id = self.prop(
             world,
@@ -272,7 +335,8 @@ impl Works {
         let speed = (0.08 * hit.energy() / (crate::edit::DEBRIS_KG_PER_CELL * total.max(1) as f64))
             .sqrt()
             .min(3.);
-        self.eject(world, t, cut.pieces, speed, |_| {
+        let prepared = self.chip_batch(None).prepare(&cut.pieces, t, speed)?;
+        self.eject(world, t, cut.pieces, prepared, |_| {
             (hit.point - normal * 6., normal)
         })
     }
@@ -281,28 +345,23 @@ impl Works {
         &mut self,
         world: &mut PhysicsWorld,
         t: GridTransform,
-        pieces: Vec<roxlap_physics::TerrainPiece>,
-        speed: f64,
+        pieces: Vec<TerrainPiece>,
+        prepared: PreparedChips,
         launch: impl Fn(IVec3) -> (DVec3, DVec3),
     ) -> io::Result<()> {
         let mut slots = self.chip_slots();
-        for piece in pieces {
+        debug_assert_eq!(pieces.len(), prepared.len());
+        for (piece, chip) in pieces.into_iter().zip(prepared) {
             let (from, normal) = launch(piece.cells[0].at);
-            let pinned = self
-                .supports
-                .iter()
-                .any(|(_, at, _)| piece.cells.iter().any(|v| v.at == *at));
-            let Some(speed) = launch_speed(piece.cells.len(), piece.loose, pinned, slots, speed)
-            else {
-                if let Some(dust) = &mut self.dust {
-                    dust.emit(&piece.cells, from, t, piece.cells.len() >= 8);
-                }
-                continue;
-            };
-            slots = slots.saturating_sub(1);
-            let (origin, volume) = piece.to_volume(PIVOT);
-            let velocity = normal * speed * SCALE;
-            self.detach(world, t, origin, volume, velocity)?;
+            // Other impacts can fill slots during preparation. Structural
+            // islands and mounted hardware must still be installed.
+            if let Some(chip) = chip.filter(|chip| !chip.free || slots > 0) {
+                slots = slots.saturating_sub(1);
+                let velocity = normal * chip.speed * SCALE;
+                self.detach(world, t, chip.origin, chip.volume, velocity)?;
+            } else if let Some(dust) = &mut self.dust {
+                dust.emit(&piece.cells, from, t, piece.cells.len() >= 8);
+            }
         }
         Ok(())
     }
@@ -321,6 +380,50 @@ mod tests {
         assert_eq!(launch_speed(32, false, false, 0, 2.), None);
         assert_eq!(launch_speed(2, true, false, 0, 2.), Some(0.));
         assert_eq!(launch_speed(2, false, true, 0, 2.), Some(0.));
+    }
+
+    #[test]
+    fn recheck_the_last_slot_at_commit_and_always_keep_structural_and_pinned_bodies() {
+        for slots in [0, 1] {
+            let mut world = PhysicsWorld::new(Config::default()).unwrap();
+            let mut works = Works::default();
+            let t = GridTransform::identity();
+            let pieces = [0, 1, 2].map(|x| TerrainPiece {
+                cells: (0..32)
+                    .map(|z| TerrainVoxel {
+                        at: IVec3::new(x, 0, z),
+                        color: paint(TEAL),
+                        material: 2,
+                    })
+                    .collect(),
+                loose: x == 1,
+            });
+            let mut batch = works.chip_batch(None);
+            batch.pins.push(IVec3::new(2, 0, 9));
+            let prepared = batch.prepare(&pieces, t, 3.).unwrap();
+            assert_eq!(prepared.iter().flatten().count(), 3);
+            works.set_debris_budget(slots);
+            works
+                .eject(&mut world, t, pieces.into(), prepared, |_| {
+                    (DVec3::ZERO, DVec3::X)
+                })
+                .unwrap();
+            let ids = works.bodies(Kind::DEBRIS);
+            assert_eq!(ids.len(), 2 + slots);
+            for (i, id) in ids.into_iter().enumerate() {
+                let state = world.body(id).unwrap();
+                let x = i + 1 - slots;
+                assert_eq!(state.position.x, x as f64);
+                assert_eq!(
+                    state.velocity,
+                    if x == 0 {
+                        DVec3::X * 3. * SCALE
+                    } else {
+                        DVec3::ZERO
+                    }
+                );
+            }
+        }
     }
 
     #[test]

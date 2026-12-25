@@ -111,16 +111,20 @@ impl Works {
             .as_ref()
             .is_none_or(|job| !job.is_current(scene))
         {
-            self.demolition = Some(prepare(scene, id, chips.limits)?);
+            let batch = self.chip_batch(self.backend);
+            self.demolition = Some(
+                prepare(scene, id, chips.limits)?
+                    .prepare_async(move |cut, t| batch.prepare(&cut.pieces, t, 3.)),
+            );
         }
         let job = self.demolition.as_mut().unwrap();
-        let Some(cut) = job.poll(world, scene, &chips.materials, VISITS)? else {
+        let Some((cut, prepared)) = job.poll(world, scene, &chips.materials, VISITS)? else {
             return Ok(());
         };
         self.demolition = None;
         let g = scene.grid(id).unwrap();
         self.blast_dust(cut.dust, g.transform);
-        self.eject(world, g.transform, cut.pieces, 3., launch)?;
+        self.eject(world, g.transform, cut.pieces, prepared, launch)?;
         self.release_mounts(world, g);
         Ok(())
     }

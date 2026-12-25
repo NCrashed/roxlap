@@ -61,11 +61,12 @@ enum OnCut {
 #[derive(Default)]
 pub struct Works {
     props: Vec<Prop>,
-    demolition: Option<roxlap_physics::TerrainDemolition>,
+    demolition: Option<roxlap_physics::AsyncDemolition<stonework::PreparedChips>>,
     budget: streaming::Budget,
     fixed: usize,
     retired: Vec<crate::tiles::Tiles>,
     removed_models: usize,
+    backend: Option<roxlap_render::Backend>,
     dust: Option<stonework::Dust>,
     shot: Option<BodyId>,
     shot_sprite: Option<SpriteInstanceId>,
@@ -564,7 +565,8 @@ impl Works {
             return Ok(false);
         }
         for (origin, cells) in crate::quarry::carve(grid, hit, radius) {
-            self.detach(world, grid.transform, origin, cells, DVec3::ZERO)?;
+            let volume = Volume::debris(cells, grid.transform.voxel_world_size)?;
+            self.detach(world, grid.transform, origin, volume, DVec3::ZERO)?;
         }
         self.release_mounts(world, grid);
         Ok(true)
@@ -575,11 +577,10 @@ impl Works {
         world: &mut PhysicsWorld,
         transform: GridTransform,
         origin: IVec3,
-        cells: roxlap_physics::VoxelVolume,
+        volume: Volume,
         velocity: DVec3,
     ) -> io::Result<()> {
         let scale = transform.voxel_world_size;
-        let volume = Volume::debris(cells, scale)?;
         let pos = transform.origin + transform.rotation * (origin.as_dvec3() * scale);
         let mut body = Body::ball(pos, scale, 1.);
         body.rotation = transform.rotation;
@@ -682,6 +683,7 @@ impl Works {
         self.props.iter().find(|p| p.id == id).map(|p| p.kind)
     }
     pub fn register(&mut self, r: &mut SceneRenderer) {
+        self.backend = Some(r.backend());
         self.dust = Some(stonework::Dust::new(r));
         let cable = r.add_sprite_model(&cable_mesh());
         self.cable_instances = self

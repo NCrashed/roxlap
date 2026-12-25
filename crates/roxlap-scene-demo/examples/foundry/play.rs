@@ -845,7 +845,12 @@ mod tests {
             c.demolish = true;
             run(&mut p, &mut c, 1);
             assert!(p.works.bodies(Kind::DEBRIS).is_empty());
-            run(&mut p, &mut c, 30);
+            let start = std::time::Instant::now();
+            while p.works.fragments() == 0 {
+                assert!(start.elapsed().as_secs() < 15);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                run(&mut p, &mut c, 1);
+            }
             p.works.check_demolition_joints(&p.world);
             let grid = p.scene.grids().next().unwrap().1;
             for (x, y) in [
