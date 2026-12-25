@@ -5,7 +5,9 @@ use crate::{
 };
 use glam::DVec3;
 use roxlap_core::Camera;
-use roxlap_physics::{Anchor, Body, BodyId, Config, DT, Hit, PhysicsWorld, Shape};
+use roxlap_physics::{
+    Anchor, Attachment, Body, BodyId, Config, DT, Hit, Joint, JointId, PhysicsWorld, Shape,
+};
 use roxlap_scene::Scene;
 use std::io;
 
@@ -24,7 +26,16 @@ pub struct Controls {
     pub push: f64,
 }
 
+#[derive(Clone, Copy)]
+struct Drag {
+    joint: JointId,
+    body: BodyId,
+    local: DVec3,
+    depth: f64,
+}
+
 pub struct Playground {
+    drag: Option<Drag>,
     pub scene: Scene,
     world: PhysicsWorld,
     pub works: Works,
@@ -54,6 +65,7 @@ impl Playground {
         let works = Works::install(&mut world)?;
         let walker = walker(&mut world)?;
         let p = Self {
+            drag: None,
             scene,
             world,
             works,
@@ -91,6 +103,66 @@ impl Playground {
     }
     pub fn aimed(&self) -> Option<Kind> {
         self.works.kind(self.target()?.0)
+    }
+
+    pub fn begin_drag(&mut self) -> io::Result<()> {
+        self.end_drag();
+        let Some((id, hit)) = self.target() else {
+            return Ok(());
+        };
+        let body = self.world.body(id).unwrap();
+        let local = body.rotation.conjugate() * (hit.point - body.position);
+        let joint = self.world.connect(
+            Attachment::World(hit.point),
+            Attachment::Local(id, local),
+            Joint::PointSpring {
+                stiffness: 400.,
+                damping: 34.,
+                max_force: 650. * SCALE,
+            },
+        )?;
+        let depth = hit.point.distance(self.camera().pos.into());
+        self.drag = Some(Drag {
+            joint,
+            body: id,
+            local,
+            depth,
+        });
+        Ok(())
+    }
+
+    pub fn end_drag(&mut self) {
+        if let Some(drag) = self.drag.take() {
+            self.world.disconnect(drag.joint);
+        }
+    }
+
+    pub fn scroll(&mut self, lines: f64) {
+        if let Some(drag) = &mut self.drag {
+            drag.depth = (drag.depth - lines * SCALE * 0.25).clamp(SCALE, REACH);
+        }
+    }
+
+    pub fn drag_point(&self) -> Option<DVec3> {
+        let drag = self.drag?;
+        let body = self.world.body(drag.body)?;
+        Some(body.position + body.rotation * drag.local)
+    }
+
+    fn update_drag(&mut self) -> io::Result<()> {
+        let Some(drag) = self.drag else { return Ok(()) };
+        let cam = self.camera();
+        let eye = DVec3::from_array(cam.pos);
+        let goal = eye + DVec3::from_array(cam.forward) * drag.depth;
+        // Allow some stretch, but release before the object leaves the active region.
+        if self
+            .drag_point()
+            .is_none_or(|point| point.distance(eye) > REACH + SCALE)
+            || !self.world.move_pin(drag.joint, goal)?
+        {
+            self.end_drag();
+        }
+        Ok(())
     }
 
     pub fn can_release(&self) -> bool {
@@ -147,6 +219,7 @@ impl Playground {
     pub fn tick(&mut self, input: &mut Controls) -> io::Result<bool> {
         // Never repeat a jump or a drive impulse on a stalled tick.
         if !self.driven {
+            self.update_drag()?;
             self.drive(input)?;
             self.driven = true;
         }
@@ -159,6 +232,7 @@ impl Playground {
         }
         self.driven = false;
         if self.centre().z > 212. {
+            self.end_drag();
             self.world.remove(self.walker);
             self.walker = walker(&mut self.world)?;
             self.yaw = 0.;
@@ -277,5 +351,145 @@ mod tests {
         }
         assert!(p.world.body(first).is_none());
         assert_eq!(p.centre(), START);
+    }
+    #[test]
+    fn bridge_settles_and_bends_gradually_under_a_walker() {
+        let mut p = Playground::new().unwrap();
+        let mut c = Controls::default();
+        let deck = p.works.bodies(Kind::Deck);
+        assert_eq!(deck.len(), 12);
+        let settled = |p: &Playground| deck.iter().all(|&id| p.world.body(id).unwrap().sleeping);
+        run(&mut p, &mut c, 240);
+        assert!(settled(&p));
+        for (ticks, forward) in [(155, 1.), (120, 0.), (75, 1.)] {
+            c.forward = forward;
+            for _ in 0..ticks {
+                run(&mut p, &mut c, 1);
+                for pair in deck.windows(2) {
+                    let rotation = |i| p.world.body(pair[i]).unwrap().rotation;
+                    let bend = rotation(0).angle_between(rotation(1)).abs().to_degrees();
+                    assert!(bend < 10., "bend {bend}°");
+                }
+            }
+        }
+        assert!(p.centre().x > 65.);
+        c.forward = 0.;
+        run(&mut p, &mut c, 240);
+        assert!(settled(&p));
+    }
+
+    #[test]
+    fn pulling_a_plank_lifts_it_and_the_deck_settles_again() {
+        let mut p = Playground::new().unwrap();
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 180);
+        c.forward = 1.;
+        run(&mut p, &mut c, 90);
+        c.forward = 0.;
+        run(&mut p, &mut c, 40);
+        p.pitch = 0.49;
+        assert_eq!(p.aimed(), Some(Kind::Deck));
+        p.begin_drag().unwrap();
+        let rest = p.drag_point().unwrap();
+        p.pitch = -0.5;
+        run(&mut p, &mut c, 90);
+        let rise = rest.z - p.drag_point().unwrap().z;
+        assert!((0.2..8.).contains(&rise));
+        p.end_drag();
+        run(&mut p, &mut c, 240);
+        assert!(
+            p.works
+                .bodies(Kind::Deck)
+                .into_iter()
+                .all(|id| p.world.body(id).unwrap().sleeping)
+        );
+    }
+
+    #[test]
+    fn bell_has_a_smaller_hit_radius_and_loses_swing_after_a_pull() {
+        let mut p = Playground::new().unwrap();
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 120);
+        p.yaw = -0.61;
+        let (id, hit) = p.target().unwrap();
+        let rest = p.world.body(id).unwrap().position;
+        let radius = hit.point.distance(rest);
+        c.push = -1.;
+        let mut swing = |ticks| {
+            let mut peak = 0_f64;
+            for _ in 0..ticks {
+                run(&mut p, &mut c, 1);
+                peak = peak.max(p.world.body(id).unwrap().position.distance(rest));
+            }
+            peak
+        };
+        let early = swing(120);
+        swing(360);
+        let late = swing(120);
+        assert!((radius - 8.).abs() < 0.01);
+        assert!(early > 8. && late < early * 0.08);
+    }
+
+    #[test]
+    fn drag_follows_the_picked_corner_with_lag_then_drops_the_crate() {
+        let mut p = Playground::new().unwrap();
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 180);
+        p.begin_drag().unwrap();
+        assert!(p.drag_point().is_none());
+        p.yaw = 0.58;
+        p.pitch = -0.13;
+        let (id, hit) = p.target().unwrap();
+        assert_eq!(p.works.kind(id), Some(Kind::Cargo));
+        let start = p.world.body(id).unwrap().position;
+        p.begin_drag().unwrap();
+        assert!(p.drag_point().unwrap().distance(hit.point) < 1e-6);
+        p.pitch -= 0.16;
+        run(&mut p, &mut c, 1);
+        let rise = start.z - p.world.body(id).unwrap().position.z;
+        assert!((0.001..1.).contains(&rise), "first tick {rise}");
+        for _ in 0..24 {
+            p.yaw -= 0.01;
+            p.pitch -= 0.011;
+            run(&mut p, &mut c, 1);
+        }
+        p.scroll(4.);
+        run(&mut p, &mut c, 100);
+        let eye = DVec3::from_array(p.camera().pos);
+        let depth = hit.point.distance(eye) - SCALE;
+        let target = eye + DVec3::from_array(p.camera().forward) * depth;
+        let point = p.drag_point().unwrap();
+        let held = p.world.body(id).unwrap();
+        assert!(point.distance(target) < 1., "anchor {point}, goal {target}");
+        assert!(
+            start.z - held.position.z > 8. && start.y - held.position.y > 10.,
+            "{start} to {}",
+            held.position
+        );
+        assert!(held.rotation.to_scaled_axis().length() > 0.3);
+        p.end_drag();
+        p.end_drag();
+        assert!(p.drag_point().is_none());
+        run(&mut p, &mut c, 22);
+        assert!(p.world.body(id).unwrap().position.z > held.position.z + 6.);
+    }
+
+    #[test]
+    fn walking_away_from_a_pinned_bell_breaks_the_grip() {
+        let mut p = Playground::new().unwrap();
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 90);
+        p.yaw = -0.61;
+        p.begin_drag().unwrap();
+        let grip = p.drag.unwrap();
+        p.scroll(100.);
+        assert!(p.drag.unwrap().depth >= SCALE);
+        p.scroll(-100.);
+        assert_eq!(p.drag.unwrap().depth, REACH);
+        p.yaw = 1.57;
+        c.forward = 1.;
+        run(&mut p, &mut c, 70);
+        assert!(p.drag_point().is_none());
+        assert!(!p.world.disconnect(grip.joint));
     }
 }

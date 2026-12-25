@@ -10,6 +10,7 @@ use roxlap_scene::{Grid, GridTransform, SpanOp};
 use std::io;
 
 const PIN: DVec3 = DVec3::new(-80., -44., 100.);
+const BELL_SCALE: f64 = 0.8;
 const PLANKS: usize = 12;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -186,6 +187,9 @@ impl Works {
         paint_grid: impl FnOnce(&mut Grid),
     ) -> io::Result<BodyId> {
         let id = world.spawn(body)?;
+        if kind == Kind::Cargo {
+            world.set_damping(id, 0., 1.6)?;
+        }
         let half = match kind {
             Kind::Deck => [4, 18, 3],
             Kind::Bell => [12, 12, 15],
@@ -217,34 +221,43 @@ impl Works {
     }
 
     fn bridge(&mut self, world: &mut PhysicsWorld) -> io::Result<()> {
-        // A little extra length lets the deck sag between its pins.
-        let reach = DVec3::X * 4.04;
-        let hinge = Joint::Hinge {
+        // Match the pins to a shallow hanging curve at rest. Each local hinge
+        // is exactly half its segment away from the plank centre.
+        let sag = |x: f64| 5.6 * (1. - (x / 48.).powi(2));
+        let hinge = |angle: f64| Joint::Hinge {
             axis: DVec3::Y,
-            limits: [-0.42, 0.42],
+            limits: [-angle, angle],
         };
         let mut previous = World(DVec3::new(-48., 0., 162.));
         for i in 0..PLANKS {
             let x = i as f64 * 8. - 44.;
-            let p = DVec3::new(x, 0., 162.);
-            let id = self.prop(
-                world,
-                Body::cuboid(p, DVec3::new(3.77, 18., 1.95), 14.),
-                Kind::Deck,
-                |g| plank(g, i),
-            )?;
-            world.connect(previous, Local(id, -reach), hinge)?;
+            let (left, right) = (sag(x - 4.), sag(x + 4.));
+            let p = DVec3::new(x, 0., 162. + f64::midpoint(left, right));
+            let slope = (right - left) / 8.;
+            let reach = DVec3::X * 4. * slope.hypot(1.);
+            // Leave room for the bottom corners to rotate past the stone banks.
+            let half_length = if i == 0 || i == PLANKS - 1 {
+                3.45
+            } else {
+                3.77
+            };
+            let mut board = Body::cuboid(p, DVec3::new(half_length, 18., 1.95), 14.);
+            board.rotation = DQuat::from_rotation_y(-slope.atan());
+            let id = self.prop(world, board, Kind::Deck, |g| plank(g, i))?;
+            world.set_damping(id, 3.5, 9.)?;
+            let limit = if i == 0 { 0.42 } else { 0.115 };
+            world.connect(previous, Local(id, -reach), hinge(limit))?;
             previous = Local(id, reach);
             if i == 4 || i == 7 {
                 for side in [-1., 1.] {
                     let from = DVec3::new(54. * x.signum(), 22. * side, 122.);
                     let offset = DVec3::new(0., 16. * side, -2.);
-                    let length = from.distance(p + offset + DVec3::Z * 5.5);
+                    let length = from.distance(p.with_z(167.5) + offset);
                     self.rope(world, from, id, offset, length)?;
                 }
             }
         }
-        world.connect(previous, World(DVec3::new(48., 0., 162.)), hinge)?;
+        world.connect(previous, World(DVec3::new(48., 0., 162.)), hinge(0.42))?;
         Ok(())
     }
 
@@ -323,13 +336,15 @@ impl Works {
                 limits: [-1.6, 1.6],
             },
         )?;
+        let radius = 10. * BELL_SCALE;
         let id = works.prop(
             world,
-            Body::ball(PIN + DVec3::Z * 37., 10., 32.),
+            Body::ball(PIN + DVec3::Z * 37., radius, 32.),
             Kind::Bell,
             bell,
         )?;
-        works.rope(world, PIN, id, -DVec3::Z * 10., 27.)?;
+        world.set_damping(id, 0.8, 1.6)?;
+        works.rope(world, PIN, id, -DVec3::Z * radius, 37. - radius)?;
         for (x, y, z) in [
             (-78., 36., 153.),
             (-78., 51., 153.),
@@ -411,7 +426,8 @@ impl Works {
     ) {
         let bodies = self.props.iter().map(|p| {
             let b = world.body(p.id).unwrap();
-            pose(b.position, b.rotation, 1.)
+            let scale = if p.kind == Kind::Bell { BELL_SCALE } else { 1. };
+            pose(b.position, b.rotation, scale)
         });
         let cables = self.cables.iter().map(|c| {
             let b = world.body(c.to).unwrap();
@@ -425,5 +441,16 @@ impl Works {
         for (&id, xf) in instances.iter().zip(bodies.chain(cables)) {
             r.set_sprite_instance_transform(id, xf);
         }
+    }
+}
+
+#[cfg(test)]
+impl Works {
+    pub fn bodies(&self, kind: Kind) -> Vec<BodyId> {
+        self.props
+            .iter()
+            .filter(|p| p.kind == kind)
+            .map(|p| p.id)
+            .collect()
     }
 }

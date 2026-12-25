@@ -37,8 +37,9 @@ at 480×270 with [Bayer-dithered posterization](https://ncrashed.github.io/roxla
 
 Walk through [the Sun Foundry](https://github.com/NCrashed/roxlap/tree/master/crates/roxlap-physics#walk-through-the-sun-foundry).
 Swing the bell, cross a suspended bridge, push the gate and release a
-counterweight to launch a crate. Click for mouse look, walk with **WASD**,
-push and pull with **E / Q**, then press **F** in the rear courtyard.
+counterweight to launch a crate. Walk with **WASD**. Hold **left mouse** to
+drag a prop by the point under the reticle and scroll to change its distance.
+Use **E / Q** for a quick push or pull and **F** in the rear courtyard.
 
 ```sh
 cargo run --release -p roxlap-scene-demo --example foundry

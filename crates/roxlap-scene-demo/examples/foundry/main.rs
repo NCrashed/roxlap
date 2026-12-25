@@ -16,7 +16,7 @@ use std::{
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
-    event::{DeviceEvent, DeviceId, MouseButton, WindowEvent},
+    event::{DeviceEvent, DeviceId, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop},
     keyboard::{KeyCode, PhysicalKey},
     window::{CursorGrabMode, Window, WindowId},
@@ -140,6 +140,7 @@ impl Viewer {
                 .or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined))
                 .is_ok()
         } else {
+            self.play.end_drag();
             let _ = self.window.set_cursor_grab(CursorGrabMode::None);
             false
         };
@@ -266,14 +267,20 @@ impl Viewer {
                 let t = ((f64::from(frame) - start) / duration).clamp(0., 1.);
                 t * t * (3. - 2. * t)
             };
-            self.play.yaw = -0.61 * ease(12., 28.) + 1.12 * ease(68., 46.) - 0.51 * ease(140., 28.);
-            self.play.pitch =
-                0.03 + 0.29 * (ease(178., 28.) - ease(218., 31.)) - 0.045 * ease(300., 19.);
-            self.controls.push = match frame {
-                44 => -1.,
-                116 | 283 => 1.,
-                _ => 0.,
-            };
+            let aim_crate = ease(68., 46.) - ease(143., 23.);
+            let lift = ease(115., 17.) - ease(143., 23.);
+            self.play.yaw =
+                -0.61 * (ease(12., 28.) - ease(68., 46.)) + 0.58 * aim_crate + 0.23 * lift;
+            self.play.pitch = 0.03 - 0.16 * aim_crate - 0.27 * lift
+                + 0.29 * (ease(178., 28.) - ease(218., 31.))
+                - 0.045 * ease(300., 19.);
+            match frame {
+                44 => self.controls.push = -1.,
+                114 => self.play.begin_drag().unwrap(),
+                138 => self.play.end_drag(),
+                283 => self.controls.push = 1.,
+                _ => {}
+            }
             self.controls.forward =
                 f64::from((166..280).contains(&frame) || (301..336).contains(&frame));
             self.controls.release = frame == 355;
@@ -354,14 +361,24 @@ impl ApplicationHandler for App {
                 v.keys.clear();
                 v.controls = Controls::default();
             }
-            WindowEvent::MouseInput { button, state, .. } if state.is_pressed() => {
-                if !v.mouse {
+            WindowEvent::MouseInput { button, state, .. } => {
+                if state.is_pressed() && !v.mouse {
                     v.grab(true);
-                } else if button == MouseButton::Left {
-                    v.controls.push = 1.;
-                } else if button == MouseButton::Right {
-                    v.controls.push = -1.;
                 }
+                if button == MouseButton::Left {
+                    if state.is_pressed() && v.mouse {
+                        v.play.begin_drag().expect("attach spring");
+                    } else {
+                        v.play.end_drag();
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } if v.mouse => {
+                let lines = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => f64::from(y),
+                    MouseScrollDelta::PixelDelta(point) => point.y / 40.,
+                };
+                v.play.scroll(lines);
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(key) = event.physical_key {

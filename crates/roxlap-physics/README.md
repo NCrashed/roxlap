@@ -14,16 +14,19 @@ has one static compound collider. Empty results are cached too.
 cargo run --release -p roxlap-scene-demo --example foundry
 ```
 
-Click to look around. Swing the bell on the left, hit the top crate on the
-right and walk over the twelve planks. Aim near the brass handle to open
-the gate. In the courtyard beyond, press **F** to release the weight from
+Click to look around. Swing the bell on the left and watch it slow down.
+Grab the top crate on the right by a corner, lift it and let it drop.
+Walk across the twelve planks and aim near the brass handle to open the gate.
+In the courtyard beyond, press **F** to release the weight from
 the last link. The beam throws the crate on its opposite end. Every movement
 comes from the same collision world, including the 72 kg walker.
 
 | Input | Action |
 |---|---|
 | WASD, mouse or arrows, Space | Walk, look, jump |
-| Left click or E, right click or Q | Push or pull at the point under the reticle, up to 5 m away |
+| Hold left mouse | Grab a point up to 5 m away and drag it with a spring. Release to drop |
+| Mouse wheel | Scroll up to pull closer, down to extend the spring target |
+| E, Q | Push or pull once at the point under the reticle |
 | F, R | Release the weight in the rear courtyard, reset all mechanisms |
 | − / +, L | Change render resolution, toggle sun shadows |
 | H, Tab, Esc | Toggle HUD, toggle pointer capture, quit |
@@ -56,6 +59,19 @@ The line between its endpoints has no collision shape. Use jointed bodies
 for a chain that can strike other objects. Direct neighbours ignore mutual
 contacts while connected. `disconnect` cuts a link. Removing a body also
 removes its links.
+
+For a spring grip, convert the hit point to the body's local frame with
+`rotation.conjugate() * (hit.point - position)`. Connect `World(hit.point)`
+to `Local(body, offset)` with `Joint::PointSpring`. Each physics tick, pass
+the desired position to `move_pin`. The three drives limit force per axis
+and leave the body free to rotate. The Foundry keeps the original distance
+along the view ray until you scroll. It disconnects the spring when you
+let go, lose pointer capture or move more than 6 m from the grip.
+
+`set_damping` sets independent linear and angular rates in inverse seconds.
+The bell and bridge use these rates to settle after an impulse. The planks
+start on a shallow curve with coincident hinge anchors and clearance at
+both stone banks.
 
 `ray` queries the last completed step. Pass the walker's ID to exclude it.
 A terrain hit has no body and occludes objects behind it. Use

@@ -123,7 +123,8 @@ pub fn overlay(
     let ivory = Color32::from_rgb(255, 244, 215);
     let mint = Color32::from_rgb(117, 255, 215);
     let center = area.center();
-    let aimed = p.aimed();
+    let held = p.drag_point();
+    let aimed = if held.is_none() { p.aimed() } else { None };
     let label = |at: Pos2, text: &str, color| {
         let galley = pen.layout_no_wrap(text.to_owned(), FontId::proportional(15.), color);
         let rect = Align2::CENTER_CENTER.anchor_size(at, galley.size());
@@ -140,17 +141,23 @@ pub fn overlay(
         6.,
         Stroke::new(
             1.6,
-            if aimed.is_some() {
+            if held.is_some() || aimed.is_some() {
                 mint
             } else {
                 Color32::from_white_alpha(175)
             },
         ),
     );
-    if let Some(kind) = aimed {
+    if let Some(point) = held {
+        if let Some((x, y)) = renderer.project_point(&p.camera(), point.as_vec3().to_array()) {
+            let at = Pos2::new(x, y);
+            pen.line_segment([center, at], Stroke::new(1.5, mint));
+            pen.circle_filled(at, 3., mint);
+        }
+    } else if let Some(kind) = aimed {
         label(
             center + Vec2::new(0., 34.),
-            &format!("{}     E  Push     Q  Pull", kind.name()),
+            &format!("{}     Hold LMB  Drag     E  Push     Q  Pull", kind.name()),
             mint,
         );
     }
@@ -162,18 +169,24 @@ pub fn overlay(
         );
     }
     let bottom = Pos2::new(center.x, area.bottom() - 29.);
-    if area.width() > 665. {
+    if held.is_some() {
+        label(bottom, "Wheel  Distance      Release LMB  Drop", mint);
+    } else if area.width() > 700. {
         label(
             bottom,
             if mouse {
-                "WASD  Walk      Space  Jump      LMB / RMB  Push / Pull      R  Reset      H  Hide      Tab  Release"
+                "WASD  Walk     Space  Jump     Hold LMB  Drag     E / Q  Push / Pull     R  Reset     H  Hide     Tab  Cursor"
             } else {
                 "Click to look around       WASD  Walk       Arrows  Look       E / Q  Push / Pull       R  Reset       H  Hide"
             },
             ivory,
         );
     } else {
-        label(bottom, "WASD    E / Q    Space    R    H", ivory);
+        label(
+            bottom,
+            "WASD    LMB  Drag    E / Q    Space    R    H",
+            ivory,
+        );
     }
     let mut full = ctx.end_pass();
     let ppp = ctx.pixels_per_point();
