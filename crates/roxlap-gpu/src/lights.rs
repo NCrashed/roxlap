@@ -69,6 +69,8 @@ pub struct SceneLights {
     /// term + sun + point lights), even with no sun/points set, so the
     /// `ambient` multiplier still applies.
     pub enabled: bool,
+    /// Water Z, inverse spacing, time, inverse half-depth, then RGB and enable.
+    pub caustics: [[f32; 4]; 2],
     /// Per-grid unit direction **to** the sun (grid-local). Empty ⇒ no sun.
     pub grid_sun_dirs: Vec<[f32; 3]>,
     /// Sun colour, linear RGB `0..1`. The shader's sun term is

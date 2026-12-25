@@ -78,6 +78,8 @@ struct Uniform {
     _pad_xs0: u32,
     _pad_xs1: u32,
     _pad_xs2: u32,
+    water: vec4<f32>,
+    caustic_color: vec4<f32>,
 };
 // DL.4 — world-space point light (std430, 64 bytes — four vec4). Mirrors
 // GpuPointLight. SL added the spot (cone) fields; `cos_outer == -1.0` marks
@@ -286,6 +288,10 @@ fn shade_sprite_lit(m: ModelMeta, vidx: u32, p: vec3<i32>, inst: Instance, ray_d
         lit = albedo * mix(u.shadow_tint.rgb, warm, key);
     } else {
         lit = albedo * u.ambient_color.rgb + albedo * u.sun_color.rgb * u.sun_color.w * sun_key;
+    }
+    if (u.caustic_color.w > 0.0) {
+        lit += caustic_light(sample, n_world.z / max(length(n_world), 1e-6),
+                              albedo, u.water, u.caustic_color.rgb);
     }
 
     for (var i: u32 = 0u; i < u.point_light_count; i = i + 1u) {

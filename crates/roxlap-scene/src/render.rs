@@ -269,6 +269,14 @@ fn grid_local_lights<'a>(
     }
     CpuLights {
         enabled: true,
+        caustics: world.caustics.map(|(field, _)| {
+            let basis = glam::DAffine3::from_scale_rotation_translation(
+                DVec3::splat(vws),
+                transform.rotation,
+                transform.origin,
+            );
+            (field, basis.as_affine3a())
+        }),
         sun: world.sun,
         sun_dir,
         sun_color: world.sun_color,
@@ -1596,6 +1604,37 @@ mod tests {
         assert!(
             (lit - shadowed) * 200 > lit,
             "cross-grid shadow should remove >0.5% of total luminance: lit={lit} shadowed={shadowed}"
+        );
+    }
+
+    #[test]
+    fn caustics_project_from_scaled_grid_voxels_to_world_units() {
+        let field = roxlap_core::Caustics {
+            surface_z: 1.0,
+            spacing: 6.0,
+            time: 4.0,
+            half_depth: 8.0,
+            color: [1.0; 3],
+        };
+        let world = CpuLights {
+            enabled: true,
+            caustics: Some((field, glam::Affine3A::IDENTITY)),
+            ..CpuLights::default()
+        };
+        let grid = GridTransform {
+            origin: DVec3::new(10.0, 20.0, 30.0),
+            rotation: glam::DQuat::from_rotation_y(std::f64::consts::FRAC_PI_2),
+            voxel_world_size: 0.5,
+        };
+        let mut scratch = Vec::new();
+        let local = grid_local_lights(&world, &grid, &mut scratch, None);
+        let (projection, basis) = local.caustics.unwrap();
+        assert_eq!(projection, field);
+        let p = DVec3::new(1.0, 4.0, 6.0);
+        assert!(
+            basis
+                .transform_point3(p.as_vec3())
+                .abs_diff_eq(glam::Vec3::new(13.0, 22.0, 29.5), 0.0001)
         );
     }
 

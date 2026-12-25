@@ -184,6 +184,8 @@ struct Uniforms {
     // `PerGridCamera.cutout_focus_local`, pre-converted host-side).
     cutout_a: vec4<f32>,
     cutout_b: vec4<f32>,
+    water: vec4<f32>,
+    caustic_color: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -1081,6 +1083,11 @@ fn shade_lit(
     } else {
         lit = albedo * u.ambient_color.rgb * ao
             + albedo * u.sun_color.rgb * u.sun_color.w * sun_key;
+    }
+
+    if (u.caustic_color.w > 0.0) {
+        lit += caustic_light(grid_local_to_world(g, sample), grid_dir_to_world(g, n).z,
+                              albedo, u.water, u.caustic_color.rgb);
     }
 
     // Point lights: per-grid, grid-major rows at [g*count .. (g+1)*count].

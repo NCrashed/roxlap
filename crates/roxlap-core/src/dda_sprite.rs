@@ -1456,6 +1456,7 @@ mod tests {
     #[test]
     fn sprite_light_mode_world_up_and_ambient_only() {
         let lights = CpuLights {
+            caustics: None,
             enabled: true,
             sun: true,
             sun_dir: [0.0, 0.0, -1.0], // toward the sun (world up, z-down)

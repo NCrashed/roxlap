@@ -1619,6 +1619,9 @@ impl GpuBackend {
             return;
         };
         let mut lights = roxlap_gpu::SceneLights {
+            caustics: frame
+                .caustics
+                .map_or([[0.0; 4]; 2], roxlap_core::Caustics::uniforms),
             // A rig is present ⇒ take the lit path (so `ambient` applies even
             // with no sun/points). `None` keeps the default `enabled: false`.
             enabled: true,

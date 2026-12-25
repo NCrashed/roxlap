@@ -1164,6 +1164,9 @@ pub struct FrameParams<'a> {
     /// reinterpreted as the ambient/AO channel; direct light composites
     /// on top (`albedo*ambient + Σ direct`).
     pub lights: Option<LightRig<'a>>,
+    /// Optional underwater projection for lit terrain and sprites.
+    /// Requires a light rig, which may be [`LightRig::default()`].
+    pub caustics: Option<roxlap_core::Caustics>,
     /// GPU scattering in air from shadow-casting lights. Disabled by default.
     pub volumetric_light: Option<VolumetricLight>,
     /// WT.2 — full-screen colour tint ([`Tint`]), applied by **both**
@@ -1355,6 +1358,7 @@ impl<'a> FrameParams<'a> {
             draw_sprites: true,
             side_shades: [0; 6],
             lights: None,
+            caustics: None,
             volumetric_light: None,
             tint: None,
             view_cutout: None,

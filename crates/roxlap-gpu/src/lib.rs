@@ -803,6 +803,7 @@ struct SpriteModelUniform {
     /// Fraction of a caster's light removed in shadow (`in_shadow = 1 - this`).
     shadow_strength: f32,
     _pad_xs: [u32; 3],
+    caustics: [[f32; 4]; 2],
 }
 
 /// GPU.10.3 — sprite screen-tile edge in pixels for instance binning.
@@ -1207,6 +1208,7 @@ struct SceneDdaUniform {
     /// `SceneDdaPerGridCamera::cutout_focus_local`, pre-converted
     /// host-side). Kept zeroed for the WGSL layout.
     cutout_b: [f32; 4],
+    caustics: [[f32; 4]; 2],
 }
 
 impl GpuRenderer {
@@ -2054,6 +2056,7 @@ impl GpuRenderer {
                 cut.tan_inner,
                 f32::from(u8::from(cut_on)),
             ],
+            caustics: lights.caustics,
             cutout_b: [0.0; 4],
         };
         self.queue
@@ -2213,6 +2216,7 @@ impl GpuRenderer {
                     shadow_max_dist: dl.shadow_max_dist,
                     shadow_strength: dl.shadow_strength,
                     _pad_xs: [0; 3],
+                    caustics: dl.caustics,
                 };
                 self.queue
                     .write_buffer(&smd.uniform_buf, 0, bytemuck::bytes_of(&uni));
@@ -3575,6 +3579,7 @@ impl HeadlessSceneRenderer {
                 .view_cutout
                 .map_or([0.0; 4], |c| [c.margin, c.tan_outer, c.tan_inner, 1.0]),
             cutout_b: [0.0; 4],
+            caustics: dl.caustics,
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniform));
 

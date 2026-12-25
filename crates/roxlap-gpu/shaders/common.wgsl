@@ -59,3 +59,39 @@ fn cel_band(x: f32, bands: u32) -> f32 {
     let b = f32(bands);
     return clamp(round(x * b) / b, 0.0, 1.0);
 }
+
+// Mirror of roxlap-core/caustics.rs. Project from the surface onto the
+// actual receiver, before fog, so a moving camera never drags the pattern.
+fn caustic_light(world: vec3<f32>, normal_z: f32, albedo: vec3<f32>,
+                  water: vec4<f32>, color: vec3<f32>) -> vec3<f32> {
+    let depth = world.z - water.x;
+    let facing = clamp(0.54 - 0.54 * normal_z, 0.0, 1.0);
+    if (depth <= 0.0 || facing <= 0.0) { return vec3<f32>(0.0); }
+    let t = water.z;
+    let p = (world.xy + vec2<f32>(0.32, -0.24) * depth) * water.y;
+    let ripple = sin(5.3 * p.x + 3.1 * p.y - 1.29 * t);
+    let q = p + vec2<f32>(
+        0.18 * sin(3.4 * p.y + 0.83 * t) + 0.08 * ripple,
+        0.18 * sin(3.7 * p.x - 0.71 * t) + 0.08 * sin(4.9 * p.y - 3.7 * p.x + 1.87 * t)
+    );
+    let base = floor(q);
+    var nearest = 8.0;
+    var second = 8.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let cell = base + vec2<f32>(f32(x), f32(y));
+            let phase = dot(cell, vec2<f32>(17.37, 43.11));
+            let jitter = sin(vec2<f32>(phase * 1.337 + 0.57 * t, phase - 0.46 * t));
+            let delta = cell + vec2<f32>(0.5) + 0.26 * jitter - q;
+            let d = dot(delta, delta);
+            second = min(second, max(nearest, d));
+            nearest = min(nearest, d);
+        }
+    }
+    let gap = sqrt(second) - sqrt(nearest);
+    let fringe = max(0.0, 1.0 - 3.6 * gap);
+    let core = max(0.0, 1.0 - 9.0 * gap);
+    let folds = 0.25 * fringe * fringe + 0.75 * core * core;
+    let energy = facing * min(depth * water.y, 1.0) / (1.0 + depth * water.w);
+    return color * (energy * folds * (0.74 + 0.26 * ripple)) * (albedo * 0.75 + vec3<f32>(0.2));
+}

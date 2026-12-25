@@ -267,6 +267,8 @@ pub struct CpuPointLight {
 pub struct CpuLights<'a> {
     /// Whether dynamic lighting is active this frame (else the baked path).
     pub enabled: bool,
+    /// Water projection and the transform from shading coordinates to world units.
+    pub caustics: Option<(crate::Caustics, glam::Affine3A)>,
     /// Whether the sun is present.
     pub sun: bool,
     /// Grid-local unit direction **to** the sun.
@@ -664,7 +666,7 @@ fn shade_lit_cpu(
 /// `albedo` × (ambient/AO + sun + point lights), sampled **flat per voxel**
 /// at `sample` with surface normal `n`. `bands > 0` quantizes (cel) and
 /// gradient-maps the sun key from `shadow_tint` (cool) to the sun colour
-/// (warm). **No shadows** (GPU-only). Returns a packed `0x80RRGGBB` colour.
+/// (warm). Optional water caustics are additive. Returns a packed `0x80RRGGBB` colour.
 pub(crate) fn shade_dynamic(
     albedo: [f32; 3],
     ao: f32,
@@ -715,6 +717,33 @@ pub(crate) fn shade_dynamic(
         [base(0), base(1), base(2)]
     };
 
+    if let Some((field, basis)) = l.caustics {
+        let world = basis.transform_point3(sample.into());
+        let normal = basis.transform_vector3(n.into()).normalize_or_zero();
+        let light = field.light(world, normal.z, albedo.into());
+        lit = (glam::Vec3::from_array(lit) + light).to_array();
+    }
+
+    accumulate_points(&mut lit, albedo, n, sample, l, shadow_origin, shadow);
+    let pack = |v: f32| -> u32 { (v.clamp(0.0, 1.0) * 255.0) as u32 };
+    0x8000_0000 | (pack(lit[0]) << 16) | (pack(lit[1]) << 8) | pack(lit[2])
+}
+
+// Keep the shadow origin shared with the sun. The caustic projection
+// and the ambient term need no shadow ray or point-light traversal.
+#[inline]
+fn accumulate_points(
+    lit: &mut [f32; 3],
+    albedo: [f32; 3],
+    n: [f32; 3],
+    sample: [f32; 3],
+    l: &CpuLights<'_>,
+    shadow_origin: [f32; 3],
+    mut shadow: Option<&mut dyn ShadowTester>,
+) {
+    use glam::Vec3;
+    let albedo = Vec3::from_array(albedo);
+    let in_shadow = 1.0 - l.shadow_strength;
     // Point lights (flat per voxel). CPU.2 — a flagged caster's shadow ray
     // marches to the light; an occluded sample keeps `in_shadow` of it.
     for p in l.points {
@@ -746,18 +775,14 @@ pub(crate) fn shade_dynamic(
                     1.0
                 };
                 let mut f = ndl * point_falloff(dist, p.radius) * cone * sh;
-                if styled {
+                if l.bands > 0 {
                     f = cel_band(f, l.bands);
                 }
-                for i in 0..3 {
-                    lit[i] += albedo[i] * p.color[i] * p.intensity * f;
-                }
+                let contribution = albedo * Vec3::from_array(p.color) * p.intensity * f;
+                *lit = (Vec3::from_array(*lit) + contribution).to_array();
             }
         }
     }
-
-    let pack = |v: f32| -> u32 { (v.clamp(0.0, 1.0) * 255.0) as u32 };
-    0x8000_0000 | (pack(lit[0]) << 16) | (pack(lit[1]) << 8) | pack(lit[2])
 }
 
 /// Blend `color` toward `env.fog_color` by perpendicular `depth`
@@ -2393,6 +2418,41 @@ mod tests {
         assert!((cel_band(0.8, 2) - 1.0).abs() < 1e-6);
         // ...but a low factor lands on a different band.
         assert_ne!(cel_band(0.3, 2), cel_band(0.8, 2));
+    }
+
+    #[test]
+    fn caustics_follow_the_world_across_voxel_frames() {
+        use glam::{Affine3A, Quat, Vec3};
+        let field = crate::Caustics {
+            surface_z: 40.0,
+            spacing: 23.0,
+            time: 23.0,
+            half_depth: 120.0,
+            color: [0.0, 0.5, 1.0],
+        };
+        let draw = |basis: Affine3A, p: Vec3, n: Vec3| {
+            let rig = CpuLights {
+                enabled: true,
+                caustics: Some((field, basis)),
+                ..CpuLights::default()
+            };
+            shade_dynamic([0.6; 3], 1.0, n.into(), p.into(), &rig, None)
+        };
+        let origin = Vec3::new(74.0, 20.0, 62.0);
+        let grid = Affine3A::from_scale_rotation_translation(
+            Vec3::splat(2.0),
+            Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+            origin,
+        );
+        let mut lit = 0;
+        for i in 0_i16..64 {
+            let p = Vec3::X * f32::from(i);
+            let world = draw(Affine3A::IDENTITY, origin + p * 2.0, Vec3::NEG_Z);
+            assert_eq!(draw(grid, p, Vec3::NEG_Y), world);
+            assert_eq!(world & 0x00ff_0000, 0);
+            lit += i32::from(world & 0xff > 24);
+        }
+        assert!(lit > 0);
     }
 
     #[test]

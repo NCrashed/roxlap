@@ -1323,6 +1323,7 @@ impl CpuBackend {
                 self.shadow_demote_warned = demoted;
             }
             roxlap_core::CpuLights {
+                caustics: frame.caustics.map(|c| (c, glam::Affine3A::IDENTITY)),
                 enabled: true,
                 sun,
                 sun_dir,

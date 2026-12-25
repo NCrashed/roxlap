@@ -54,6 +54,8 @@
 
 mod camera;
 pub mod camera_math;
+mod caustics;
+pub use caustics::Caustics;
 pub mod dda;
 pub mod dda_sprite;
 mod engine;
