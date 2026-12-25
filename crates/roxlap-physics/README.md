@@ -68,9 +68,9 @@ device connects. Impacts during an outage are discarded.
 The [interactive host](../roxlap-scene-demo/examples/foundry/) keeps the window
 and renderer dependencies out of the physics crate. It renders moving parts as
 posed KV6 instances. One collision grid holds the masonry. The title shows
-measured FPS and the internal resolution. The default height is 270 pixels
-on low-power GPUs, 540 on other GPUs and 216 on CPU. Add `-- --cpu` to
-force software rendering, `-- --native` for window resolution, or
+measured FPS and the internal resolution. The default height is 360 pixels
+on discrete GPUs and 180 on low-power GPUs and CPU. Add `-- --cpu`
+to force software rendering, `-- --native` for window resolution, or
 `-- --no-shadows` to skip direct sun shadows. CPU starts with shadows off.
 
 From a graphical session, append `-- --bench` for 300 fixed ticks with the

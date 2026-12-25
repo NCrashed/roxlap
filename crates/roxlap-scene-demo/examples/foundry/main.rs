@@ -29,6 +29,16 @@ use winit::{
 // Keep the physical window and HUD at native size, even on a large desktop.
 const HEIGHTS: [u32; 7] = [180, 216, 270, 360, 450, 540, u32::MAX];
 
+fn startup_quality(cpu: bool, low_power: bool, native: bool) -> usize {
+    if native {
+        HEIGHTS.len() - 1
+    } else if cpu || low_power {
+        0
+    } else {
+        3
+    }
+}
+
 struct Meter {
     since: Instant,
     frames: u32,
@@ -132,18 +142,14 @@ impl Viewer {
             renderer.adapter_info()
         );
         let sky = view::setup(&mut renderer);
-        let mut play = Playground::new().expect("build foundry");
+        let mut play = or_exit(Playground::new());
         play.works.register(&mut renderer);
         let cpu = renderer.backend() == roxlap_render::Backend::Cpu;
-        let quality = if std::env::args().any(|a| a == "--native") {
-            HEIGHTS.len() - 1
-        } else if cpu {
-            1
-        } else if renderer.is_low_power() {
-            2
-        } else {
-            5
-        };
+        let quality = startup_quality(
+            cpu,
+            renderer.is_low_power(),
+            std::env::args().any(|a| a == "--native"),
+        );
         Self {
             quality,
             shadows: !cpu && !std::env::args().any(|a| a == "--no-shadows"),
@@ -197,7 +203,7 @@ impl Viewer {
             }
             KeyCode::KeyR => {
                 self.painting = None;
-                self.play = Playground::new().expect("rebuild foundry");
+                self.play = or_exit(Playground::new());
                 self.renderer.clear_sprites();
                 self.play.works.register(&mut self.renderer);
                 self.controls = Controls::default();
@@ -508,15 +514,36 @@ impl ApplicationHandler for App {
     }
 }
 
+fn or_exit<T>(result: std::io::Result<T>) -> T {
+    result.unwrap_or_else(|error| {
+        eprintln!("Foundry — {error}");
+        std::process::exit(1)
+    })
+}
+
 fn main() {
     if std::env::args().any(|a| a == "--bench-demolition") {
-        play::bench_demolition().expect("benchmark demolition");
+        or_exit(play::bench_demolition());
         return;
     }
     EventLoop::new()
         .unwrap()
         .run_app(&mut App::default())
         .unwrap();
+}
+
+#[test]
+fn startup_resolution_is_two_minus_presses_lower_unless_native() {
+    for (cpu, low_power, old) in [
+        (false, false, 5_usize),
+        (false, true, 2),
+        (true, false, 1),
+        (true, true, 1),
+    ] {
+        let expected = old.saturating_sub(1).saturating_sub(1);
+        assert_eq!(startup_quality(cpu, low_power, false), expected);
+        assert_eq!(HEIGHTS[startup_quality(cpu, low_power, true)], u32::MAX);
+    }
 }
 
 #[test]
