@@ -69,6 +69,9 @@ pub(crate) fn scene_shader_source(capable: bool) -> String {
     with_common(&out)
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod sprite_depth;
+
 #[cfg(test)]
 mod tests {
     /// Statically validate every WGSL shader with naga (the same

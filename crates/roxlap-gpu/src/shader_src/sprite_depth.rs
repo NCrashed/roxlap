@@ -1,0 +1,185 @@
+//! Exercise the real sprite compute pass without a window or a terrain draw.
+use crate::{
+    HeadlessGpu, SpriteInstance, SpriteInstanceTransform, SpriteModelRegistry, SpriteModelUniform,
+    SpriteRegistryResident, build_sprite_model_with_materials, cached_bind_group, material_palette,
+    sprite_model::ViewFrustum,
+};
+use bytemuck::Zeroable;
+use roxlap_formats::{
+    VoxColor,
+    kv6::Kv6,
+    material::{Material, MaterialTable},
+    sprite::Sprite,
+};
+use wgpu::{BufferUsages, util::DeviceExt};
+
+const RED: VoxColor = VoxColor(0x80ff_0000);
+const BLUE: VoxColor = VoxColor(0x8000_00ff);
+const GLASS: VoxColor = VoxColor(0x8000_ff00);
+
+fn sample(
+    gpu: &HeadlessGpu,
+    pipeline: &wgpu::ComputePipeline,
+    objects: &[&Sprite],
+    terrain: f32,
+) -> [u8; 4] {
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut models = SpriteModelRegistry::new();
+    let mut instances = vec![];
+    for &sprite in objects {
+        let id = models.add(build_sprite_model_with_materials(
+            &sprite.kv6,
+            &sprite.material_map,
+        ));
+        let mut instance = SpriteInstance::new(id, SpriteInstanceTransform::from_sprite(sprite));
+        instance.material = sprite.material;
+        instances.push(instance);
+    }
+    let mut reg = SpriteRegistryResident::upload(device, &models, &instances);
+    let f = ViewFrustum {
+        pos: [0., 0., 0.],
+        right: [1., 0., 0.],
+        down: [0., 0., 1.],
+        forward: [0., 1., 0.],
+        half_w: 1.,
+        half_h: 1.,
+        far: 100.,
+    };
+    let (visible, tiles_x, _) = reg.cull_bin_upload(device, queue, &f, 1, 1, 16, 0., &[], None, 0);
+    assert_eq!(visible as usize, objects.len());
+    let mut palette = MaterialTable::default();
+    palette.set(1, Material::alpha_blend(128));
+    let (materials, translucent, _) = material_palette(&palette);
+    let uni = SpriteModelUniform {
+        cam_right: f.right,
+        cam_down: f.down,
+        cam_forward: f.forward,
+        screen_size: [1, 1],
+        tile_size: 16,
+        tiles_x,
+        instance_count: visible,
+        fov_y_rad: 1.,
+        fog_color: [0., 0., 0., 100.],
+        fog_far: 200.,
+        volume_distance: 100.,
+        has_translucent: u32::from(translucent),
+        ..SpriteModelUniform::zeroed()
+    };
+    let buf = |contents: &[u8], usage| {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents,
+            usage,
+        })
+    };
+    let storage = BufferUsages::STORAGE;
+    let output = buf(&[0, 0, 0, 255], storage | BufferUsages::COPY_SRC);
+    let buffers = vec![
+        (0, buf(bytemuck::bytes_of(&uni), BufferUsages::UNIFORM)),
+        (1, reg.occupancy),
+        (2, reg.colors),
+        (3, reg.color_offsets),
+        (4, reg.model_meta),
+        (5, reg.instances),
+        (6, buf(&terrain.to_ne_bytes(), storage)),
+        (7, output.clone()),
+        (8, reg.tile_ranges),
+        (9, reg.tile_instances),
+        (10, reg.dirs),
+        (11, reg.colmul),
+        (12, buf(bytemuck::cast_slice(materials.as_slice()), storage)),
+        (13, reg.materials_vox),
+        (15, buf(&[0; 64], storage)),
+    ];
+    let mut slot = None;
+    let bg = cached_bind_group(
+        &mut slot,
+        device,
+        "depth test",
+        &pipeline.get_bind_group_layout(0),
+        buffers,
+        vec![],
+        &[],
+    );
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bg, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    queue.submit([enc.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    wgpu::util::DownloadBuffer::read_buffer(device, queue, &output.slice(..), move |r| {
+        tx.send(r.unwrap()[..].try_into().unwrap()).unwrap();
+    });
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    rx.recv().unwrap()
+}
+
+#[test]
+fn material_mapped_sprites_obey_opaque_depth() {
+    let Ok(gpu) = HeadlessGpu::new_blocking(crate::GpuRendererSettings::default()) else {
+        eprintln!("[skip] no GPU adapter reachable");
+        return;
+    };
+    if gpu.device.limits().max_storage_buffers_per_shader_stage < 14 {
+        eprintln!("[skip] adapter cannot bind the sprite pass");
+        return;
+    }
+    eprintln!("sprite depth test on {}", gpu.adapter_info);
+    let shader = gpu
+        .device
+        .create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(super::sprite_shader_source(false).into()),
+        });
+    let pipeline = gpu
+        .device
+        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &shader,
+            entry_point: Some("march"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+    let draw = |objects: &[&Sprite]| sample(&gpu, &pipeline, objects, 100.);
+    let mapped = |kv6, y| {
+        let mut sprite = Sprite::axis_aligned(kv6, [0., y, 0.]);
+        sprite.material_map.push((GLASS.rgb_part(), 1));
+        sprite
+    };
+    let cube = |color, y| mapped(Kv6::solid_cube(2, color), y);
+    let ram = cube(RED, 10.);
+    let chip = cube(BLUE, 20.);
+    let near = draw(&[&ram]);
+    // RGB and the opaque depth encoded for the volume pass must agree.
+    assert_eq!(near, [255, 0, 0, 23]);
+    assert_eq!(draw(&[&chip, &ram]), near);
+    assert_eq!(draw(&[&ram, &chip]), near);
+    assert_eq!(sample(&gpu, &pipeline, &[&ram, &chip], 5.), [0, 0, 0, 255]);
+
+    let pane = cube(GLASS, 5.);
+    let behind = cube(GLASS, 15.);
+    assert_eq!(draw(&[&ram, &behind]), near);
+    let filtered = draw(&[&pane, &ram, &chip]);
+    assert_eq!(filtered, [127, 128, 0, near[3]]);
+    assert_eq!(draw(&[&chip, &ram, &pane]), filtered);
+
+    // Glass and the opaque backing share one model. Stopping at the first
+    // solid cell would miss that backing and show the more distant chip.
+    let mixed = mapped(
+        Kv6::from_fn(2, 2, 2, |_, y, _| Some(if y == 0 { GLASS } else { RED })),
+        9.,
+    );
+    assert_eq!(draw(&[&mixed, &chip]), filtered);
+    assert_eq!(draw(&[&chip, &mixed]), filtered);
+
+    // Per-instance glass uses the same opaque cutoff as per-voxel glass.
+    let mut uniform = pane;
+    uniform.material_map.clear();
+    uniform.material = 1;
+    assert_eq!(draw(&[&uniform, &ram, &chip]), filtered);
+    assert_eq!(draw(&[&uniform]), [0, 128, 0, 255]);
+}

@@ -1,12 +1,7 @@
 // GPU.10.1 — instanced KV6 sprites as DDA-marched voxel models.
 //
-// One thread per screen pixel. Build the world ray, then loop every
-// instance (naive — frustum cull + screen-tile binning come in 10.2 /
-// 10.3): transform the ray into that instance's model-local space,
-// AABB-clip to the model box, 3D-DDA-march to the first solid voxel,
-// and keep the nearest hit across all instances. Composite against the
-// terrain depth buffer so the world occludes / is occluded correctly.
-// Precise, no overdraw, no atomics.
+// Each pixel finds its nearest opaque voxel across all sprite models and
+// terrain. Only translucent layers in front of this surface contribute.
 
 struct ModelMeta {
     occupancy_offset: u32,
@@ -329,134 +324,20 @@ fn shade_sprite_lit(m: ModelMeta, vidx: u32, p: vec3<i32>, inst: Instance, ray_d
     return lit;
 }
 
-// March one instance; returns the hit t (or `limit` on miss) and
-// writes the colour into `out_color` when it improves on `limit`.
-struct Hit { t: f32, color: vec3<f32>, hit: bool };
-fn march_instance(inst: Instance, inst_idx: u32, ray_dir: vec3<f32>, limit: f32) -> Hit {
-    var res: Hit;
-    res.hit = false;
-    res.t = limit;
-    res.color = vec3<f32>(0.0);
-
+// Both passes use the same DDA, including the entry face and tie breaks.
+// The first pass finds an opaque surface even behind glass in the same
+// model. The second composites only layers closer than the global cutoff.
+struct SpriteRay {
+    rgb: vec3<f32>,
+    trans: f32,
+    opaque_t: f32,
+    layer_t: f32,
+};
+fn march_instance(inst: Instance, inst_idx: u32, ray_dir: vec3<f32>, limit: f32, layers: bool) -> SpriteRay {
+    var res = SpriteRay(vec3<f32>(0.0), 1.0, limit, limit);
     let m = models[inst.model_id];
     let inv = mat3x3<f32>(inst.inv_rot0.xyz, inst.inv_rot1.xyz, inst.inv_rot2.xyz);
-    // World → model-local voxel space. Dividing by voxel_world_size
-    // makes one voxel span that many world units (GPU.10.4 LOD: coarse
-    // mips have larger voxels) and keeps the ray parameter `t` in world
-    // units, so the depth composite stays correct. mip-0 has size 1.
-    let s = m.voxel_world_size;
-    let o = inv * (u.cam_pos - inst.pos) / s + m.pivot;
-    let d = inv * ray_dir / s;
-
-    let box_max = vec3<f32>(f32(m.dims.x), f32(m.dims.y), f32(m.dims.z));
-    let inv_d = 1.0 / d;
-    let t0 = (vec3<f32>(0.0) - o) * inv_d;
-    let t1 = (box_max - o) * inv_d;
-    let tlo = min(t0, t1);
-    let thi = max(t0, t1);
-    let t_enter = max(max(tlo.x, tlo.y), max(tlo.z, 0.0));
-    let t_exit = min(thi.x, min(thi.y, thi.z));
-    if (t_exit < t_enter || t_enter >= limit) { return res; }
-
-    let entry = o + t_enter * d;
-    let dim_i = vec3<i32>(i32(m.dims.x), i32(m.dims.y), i32(m.dims.z));
-    var p = clamp(vec3<i32>(floor(entry)), vec3<i32>(0), dim_i - vec3<i32>(1));
-    let step = vec3<i32>(sign(d));
-    let t_delta = abs(inv_d);
-    let next_b = vec3<f32>(
-        select(f32(p.x), f32(p.x + 1), step.x > 0),
-        select(f32(p.y), f32(p.y + 1), step.y > 0),
-        select(f32(p.z), f32(p.z + 1), step.z > 0),
-    );
-    var t_max = shield_parallel((next_b - o) * inv_d, d);
-    var t_hit = t_enter;
-    let max_steps = m.dims.x + m.dims.y + m.dims.z + 3u;
-    // DL.7 fix — face axis crossed to reach the current voxel (model-local).
-    // Seed with the AABB entry face (largest `tlo`); each DDA step overwrites
-    // it. Used for the lit surface normal instead of the per-voxel `dir` LUT.
-    var hit_axis: i32 = 2;
-    if (tlo.x > tlo.y && tlo.x > tlo.z) {
-        hit_axis = 0;
-    } else if (tlo.y > tlo.z) {
-        hit_axis = 1;
-    }
-
-    for (var i: u32 = 0u; i < max_steps; i = i + 1u) {
-        if (model_solid(m, p)) {
-            if (t_hit < limit) {
-                res.hit = true;
-                res.t = t_hit;
-                let vidx = voxel_index(m, p); // PF.3 — one rank scan per hit
-                // EV — sprite emissive: the hit voxel's material outranks
-                // both the lit and flat/kv6colmul paths, mirroring the
-                // terrain hit order. The palette fetch is gated on the
-                // uniform so an emissive-free palette stays untouched.
-                var mm_emissive = 0.0;
-                if (u.has_emissive != 0u) {
-                    mm_emissive = materials[voxel_material(m, vidx, inst.material)].emissive;
-                }
-                if (mm_emissive > 0.0) {
-                    let packed = colors[vidx];
-                    let albedo = vec3<f32>(
-                        f32((packed >> 16u) & 0xffu),
-                        f32((packed >> 8u) & 0xffu),
-                        f32(packed & 0xffu),
-                    ) / 255.0;
-                    res.color = min(albedo * mm_emissive, vec3<f32>(1.0));
-                } else if ((u.sun_flags & 4u) != 0u) {
-                    // DL.4/DL.7 — lit path when dynamic lighting is active;
-                    // else the unchanged flat/kv6colmul colour. The model-local
-                    // face normal points back toward the ray on the crossed axis.
-                    var n_model = vec3<f32>(0.0);
-                    if (hit_axis == 0) { n_model.x = -f32(step.x); }
-                    else if (hit_axis == 1) { n_model.y = -f32(step.y); }
-                    else { n_model.z = -f32(step.z); }
-                    res.color = shade_sprite_lit(m, vidx, p, inst, ray_dir, t_hit, n_model);
-                } else {
-                    res.color = model_color(m, vidx, inst_idx);
-                }
-                res.color = apply_tint(res.color, inst.tint);
-            }
-            return res;
-        }
-        if (t_max.x < t_max.y && t_max.x < t_max.z) {
-            t_hit = t_max.x; p.x = p.x + step.x; t_max.x = t_max.x + t_delta.x;
-            hit_axis = 0;
-            if (p.x < 0 || p.x >= dim_i.x) { return res; }
-        } else if (t_max.y < t_max.z) {
-            t_hit = t_max.y; p.y = p.y + step.y; t_max.y = t_max.y + t_delta.y;
-            hit_axis = 1;
-            if (p.y < 0 || p.y >= dim_i.y) { return res; }
-        } else {
-            t_hit = t_max.z; p.z = p.z + step.z; t_max.z = t_max.z + t_delta.z;
-            hit_axis = 2;
-            if (p.z < 0 || p.z >= dim_i.z) { return res; }
-        }
-        if (t_hit >= limit) { return res; }
-    }
-    return res;
-}
-
-// TV: march one translucent / mixed instance front-to-back, accumulating
-// its solid voxels (the GPU mirror of the CPU `cast_local_layers`). Per
-// voxel the material is per-voxel (TV.3 mixed models) or the instance's
-// uniform material (TV.2). AlphaBlend does premultiplied `over` and decays
-// transmittance; Additive contributes `a·colour` without occluding; an
-// Opaque voxel is the model's own surface — it stops the ray and becomes the
-// background the front layers composite over (`has_opaque`/`opaque_color`).
-// Per-span: one alpha layer per contiguous solid run or material change.
-// `limit` is the terrain / nearest-opaque-sprite depth cutoff.
-struct Layers { rgb: vec3<f32>, trans: f32, touched: bool, has_opaque: bool, opaque_t: f32, opaque_color: vec3<f32> };
-fn march_instance_layers(inst: Instance, inst_idx: u32, ray_dir: vec3<f32>, limit: f32) -> Layers {
-    var res: Layers;
-    res.rgb = vec3<f32>(0.0);
-    res.trans = 1.0;
-    res.touched = false;
-    res.has_opaque = false;
-    res.opaque_color = vec3<f32>(0.0);
-
-    let m = models[inst.model_id];
-    let inv = mat3x3<f32>(inst.inv_rot0.xyz, inst.inv_rot1.xyz, inst.inv_rot2.xyz);
+    // Scale both origin and direction so t stays in world units at any LOD.
     let s = m.voxel_world_size;
     let o = inv * (u.cam_pos - inst.pos) / s + m.pivot;
     let d = inv * ray_dir / s;
@@ -487,9 +368,7 @@ fn march_instance_layers(inst: Instance, inst_idx: u32, ray_dir: vec3<f32>, limi
     var t_max = shield_parallel((next_b - o) * inv_d, d);
     var t_hit = t_enter;
     let max_steps = m.dims.x + m.dims.y + m.dims.z + 3u;
-    // XS.0 — face axis crossed to reach the current voxel (model-local), for
-    // the lit layer normal (mirror of `march_instance`). Seeded from the AABB
-    // entry face; each step overwrites it.
+    // Seed the lit face normal with the AABB entry axis.
     var hit_axis: i32 = 2;
     if (tlo.x > tlo.y && tlo.x > tlo.z) {
         hit_axis = 0;
@@ -505,62 +384,62 @@ fn march_instance_layers(inst: Instance, inst_idx: u32, ray_dir: vec3<f32>, limi
         let solid_here = model_solid(m, p);
         if (solid_here) {
             let vidx = voxel_index(m, p);
-            let mat_id = voxel_material(m, vidx, inst.material);
-            let mm = materials[mat_id];
-            // XS.0 — each layer is lit when dynamic lighting is active (the
-            // flat-per-voxel `shade_sprite_lit`, model-local face normal on the
-            // crossed axis), else the baked `model_color`. Mirror of the opaque
-            // `march_instance` path so translucent sprite layers shade too.
-            // EV — an emissive layer outranks both (`mm` is already fetched
-            // here; `emissive == 0.0` keeps the pre-EV branches).
-            var lc: vec3<f32>;
-            if (mm.emissive > 0.0) {
-                let packed = colors[vidx];
-                let albedo = vec3<f32>(
-                    f32((packed >> 16u) & 0xffu),
-                    f32((packed >> 8u) & 0xffu),
-                    f32(packed & 0xffu),
-                ) / 255.0;
-                lc = min(albedo * mm.emissive, vec3<f32>(1.0));
-            } else if ((u.sun_flags & 4u) != 0u) {
-                var n_model = vec3<f32>(0.0);
-                if (hit_axis == 0) { n_model.x = -f32(step.x); }
-                else if (hit_axis == 1) { n_model.y = -f32(step.y); }
-                else { n_model.z = -f32(step.z); }
-                lc = shade_sprite_lit(m, vidx, p, inst, ray_dir, t_hit, n_model);
+            // A plain opaque palette needs no material lookup.
+            var mat_id = 0u;
+            var mm: Mat;
+            if (u.has_translucent != 0u || u.has_emissive != 0u) {
+                mat_id = voxel_material(m, vidx, inst.material);
+                mm = materials[mat_id];
+            }
+            if (!layers && mm.mode != 0u) {
+                res.layer_t = min(res.layer_t, t_hit);
+                // Only a per-voxel map can hide an opaque hit farther in.
+                if (m.has_vox_materials == 0u) { break; }
             } else {
-                lc = model_color(m, vidx, inst_idx);
-            }
-            lc = apply_tint(lc, inst.tint);
-            if (mm.mode == 0u) {
-                // Opaque voxel: the model's own surface — stop, it backs the
-                // translucent layers in front of it within this instance.
-                res.has_opaque = true;
-                res.opaque_t = t_hit;
-                res.opaque_color = lc;
-                res.touched = true;
-                break;
-            }
-            let a = clamp(mm.alpha * inst.alpha_mul, 0.0, 1.0);
-            if (mm.mode == 3u) {
-                // Volumetric (Beer–Lambert): per-cell opacity weighted by the
-                // ray's path length (voxel units) through this voxel; occludes.
-                let t_exit = min(t_max.x, min(t_max.y, t_max.z));
-                let seg_len = max(t_exit - t_hit, 0.0) * d_len;
-                let eff_a = 1.0 - pow(1.0 - a, seg_len);
-                res.rgb = res.rgb + res.trans * eff_a * lc;
-                res.trans = res.trans * (1.0 - eff_a);
-                res.touched = true;
-                prev_mat = mat_id;
-                if (res.trans < (1.0 / 256.0)) { break; }
-            } else if (!prev_solid || mat_id != prev_mat) {
-                res.rgb = res.rgb + res.trans * a * lc;
-                if (mm.mode != 2u) { // AlphaBlend occludes; Additive does not.
-                    res.trans = res.trans * (1.0 - a);
+                if (layers && mm.mode == 0u) { break; }
+                var lc: vec3<f32>;
+                if (mm.emissive > 0.0) {
+                    let packed = colors[vidx];
+                    let albedo = vec3<f32>(
+                        f32((packed >> 16u) & 0xffu),
+                        f32((packed >> 8u) & 0xffu),
+                        f32(packed & 0xffu),
+                    ) / 255.0;
+                    lc = min(albedo * mm.emissive, vec3<f32>(1.0));
+                } else if ((u.sun_flags & 4u) != 0u) {
+                    var n_model = vec3<f32>(0.0);
+                    if (hit_axis == 0) { n_model.x = -f32(step.x); }
+                    else if (hit_axis == 1) { n_model.y = -f32(step.y); }
+                    else { n_model.z = -f32(step.z); }
+                    lc = shade_sprite_lit(m, vidx, p, inst, ray_dir, t_hit, n_model);
+                } else {
+                    lc = model_color(m, vidx, inst_idx);
                 }
-                res.touched = true;
-                prev_mat = mat_id;
-                if (res.trans < (1.0 / 256.0)) { break; }
+                lc = apply_tint(lc, inst.tint);
+                if (!layers) {
+                    res.opaque_t = t_hit;
+                    res.rgb = lc;
+                    break;
+                }
+                let a = clamp(mm.alpha * inst.alpha_mul, 0.0, 1.0);
+                if (mm.mode == 3u) {
+                    // Volumetric (Beer–Lambert): per-cell opacity weighted by the
+                    // ray's path length (voxel units) through this voxel; occludes.
+                    let t_exit = min(t_max.x, min(t_max.y, t_max.z));
+                    let seg_len = max(min(t_exit, limit) - t_hit, 0.0) * d_len;
+                    let eff_a = 1.0 - pow(1.0 - a, seg_len);
+                    res.rgb = res.rgb + res.trans * eff_a * lc;
+                    res.trans = res.trans * (1.0 - eff_a);
+                    prev_mat = mat_id;
+                    if (res.trans < (1.0 / 256.0)) { break; }
+                } else if (!prev_solid || mat_id != prev_mat) {
+                    res.rgb = res.rgb + res.trans * a * lc;
+                    if (mm.mode != 2u) { // AlphaBlend occludes; Additive does not.
+                        res.trans = res.trans * (1.0 - a);
+                    }
+                    prev_mat = mat_id;
+                    if (res.trans < (1.0 / 256.0)) { break; }
+                }
             }
         }
         prev_solid = solid_here;
@@ -607,90 +486,46 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
     let offset = tile_ranges[2u * tile];
     let count = tile_ranges[2u * tile + 1u];
 
-    // Start the nearest-hit search at the terrain depth; only sprites
-    // closer than the world matter.
+    // A material map does not make the entire model translucent. Resolve
+    // colour and depth together, independent of the order in the tile.
     let terrain_t = bitcast<f32>(depth_buffer[pix]);
-
-    if (u.has_translucent == 0u) {
-        // ---- opaque fast-path: unchanged nearest-hit (no material reads) ----
-        var best_t = terrain_t;
-        var best_color = vec3<f32>(0.0);
-        var any = false;
-        for (var k: u32 = 0u; k < count; k = k + 1u) {
-            let inst_idx = tile_instances[offset + k];
-            let h = march_instance(instances[inst_idx], inst_idx, ray_dir, best_t);
-            if (h.hit) {
-                best_t = h.t;
-                best_color = h.color;
-                any = true;
-            }
-        }
-        if (any) {
-            let col = apply_fog(best_color, best_t);
-            output[pix] = pack4x8unorm(vec4<f32>(col, sprite_depth_alpha(best_t)));
-        }
-        return;
-    }
-
-    // ---- TV translucent path ----
-    // Sweep 1: nearest *wholly opaque* sprite (seeded at terrain depth) →
-    // background. A mixed model (per-voxel materials) is handled in sweep 2,
-    // where its own opaque voxels back its translucent layers.
     var best_t = terrain_t;
     var best_color = vec3<f32>(0.0);
-    var any_opaque = false;
+    var layer_t = terrain_t;
     for (var k: u32 = 0u; k < count; k = k + 1u) {
-        let inst_idx = tile_instances[offset + k];
-        let inst = instances[inst_idx];
-        let wholly_opaque = models[inst.model_id].has_vox_materials == 0u
-            && materials[inst.material].mode == 0u;
-        if (wholly_opaque) {
-            let h = march_instance(inst, inst_idx, ray_dir, best_t);
-            if (h.hit) {
-                best_t = h.t;
-                best_color = h.color;
-                any_opaque = true;
-            }
+        let idx = tile_instances[offset + k];
+        let h = march_instance(instances[idx], idx, ray_dir, best_t, false);
+        layer_t = min(layer_t, h.layer_t);
+        if (h.opaque_t < best_t) {
+            best_t = h.opaque_t;
+            best_color = h.rgb;
         }
     }
 
-    // Background colour the translucent layers composite over: the nearest
-    // opaque sprite (fogged), else whatever is already in the framebuffer
-    // (terrain / sky written by the scene pass).
+    let opaque = best_t < terrain_t;
+    if (!opaque && layer_t >= best_t) { return; }
     var comp: vec3<f32>;
-    if (any_opaque) {
+    if (opaque) {
         comp = apply_fog(best_color, best_t);
     } else {
         comp = unpack4x8unorm(output[pix]).rgb;
     }
 
-    // Sweep 2: composite translucent + mixed instances over `comp`, clipped
-    // to `best_t`. A mixed instance's own opaque voxel backs its front layers
-    // (`has_opaque`/`opaque_color`); a purely translucent instance composites
-    // over the running `comp`. Tile order (not depth-sorted) — additive is
-    // order-independent; alpha-over among overlapping translucents is
-    // draw-order (the documented v1 limitation).
-    var any_trans = false;
-    // With only transparent layers, the volume pass reads terrain depth
-    // directly. Do not quantize that depth into sprite alpha.
-    var opaque_t = select(u.volume_distance, best_t, any_opaque);
-    for (var k: u32 = 0u; k < count; k = k + 1u) {
-        let inst_idx = tile_instances[offset + k];
-        let inst = instances[inst_idx];
-        let translucent_or_mixed = models[inst.model_id].has_vox_materials == 1u
-            || materials[inst.material].mode != 0u;
-        if (translucent_or_mixed) {
-            let lyr = march_instance_layers(inst, inst_idx, ray_dir, best_t);
-            if (lyr.touched) {
-                if (lyr.has_opaque) { opaque_t = min(opaque_t, lyr.opaque_t); }
-                let bg = select(comp, lyr.opaque_color, lyr.has_opaque);
-                comp = lyr.rgb + lyr.trans * bg;
-                any_trans = true;
+    // Skip the second sweep for opaque pixels, including glass hidden
+    // behind a nearer surface. Overlapping translucent models still blend
+    // in tile order, but none can overwrite a nearer opaque voxel.
+    if (layer_t < best_t) {
+        for (var k: u32 = 0u; k < count; k = k + 1u) {
+            let idx = tile_instances[offset + k];
+            let inst = instances[idx];
+            if (models[inst.model_id].has_vox_materials != 0u || materials[inst.material].mode != 0u) {
+                let lyr = march_instance(inst, idx, ray_dir, best_t, true);
+                comp = lyr.rgb + lyr.trans * comp;
             }
         }
     }
 
-    if (any_opaque || any_trans) {
-        output[pix] = pack4x8unorm(vec4<f32>(comp, sprite_depth_alpha(opaque_t)));
-    }
+    // Transparent-only pixels leave the terrain depth to the volume pass.
+    let opaque_t = select(u.volume_distance, best_t, opaque);
+    output[pix] = pack4x8unorm(vec4<f32>(comp, sprite_depth_alpha(opaque_t)));
 }

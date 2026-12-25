@@ -208,7 +208,16 @@ visible on a translucent box face). Per-span makes a wall contribute
 exactly one alpha regardless of how many of its voxels the ray grazes;
 **thickness no longer affects opacity** (a surface model, ideal for
 glass/shells). Implemented identically in `cast_local_layers` (CPU) and
-`march_instance_layers` (GPU); pinned by `per_span_thickness_independent`.
+`march_instance` (GPU). The `per_span_thickness_independent` test covers
+this behaviour.
+
+The GPU sprite pass first finds the closest opaque voxel across all models,
+including models with per-voxel materials. That hit supplies both the colour
+and the depth used for volumetric lighting. If a translucent voxel lies in
+front of it, a second sweep blends only the layers up to that depth. Two
+transparent models still blend in tile order. The headless GPU test
+`material_mapped_sprites_obey_opaque_depth` exercises both submission orders,
+a terrain occluder, and a model with glass in front of an opaque backing.
 
 **`BlendMode::Volumetric`** (Beer–Lambert) is the thickness-aware mode for true
 smoke/fog on *filled* volumes: it weights each voxel's opacity by the ray's
@@ -218,7 +227,7 @@ segment length through it — per-cell effective opacity `1 - (1-a)^seg_len`
 **per-cell, not per-span** (every traversed cell accumulates), and it occludes.
 **Landed** (post-stage follow-up) on both backends + both passes — CPU
 `cast_local_layers`/terrain `cell_walk_skip` compute `seg_len` from the cell's
-`t` span × ray length (÷ voxel size for terrain); GPU `march_instance_layers` /
+`t` span × ray length (÷ voxel size for terrain); GPU `march_instance` /
 `march_grid` mirror it. Pinned by `volumetric_thickness_deepens_opacity`
 (sprite) + `terrain_volumetric_thickness_deepens_opacity`. Per-span `AlphaBlend`
 stays the default for shell-based effects (glass/water surfaces).
@@ -280,8 +289,8 @@ method is added in `lib.rs` and mirrored by hand in `cpu.rs` + `gpu.rs`.
 |---|---|---|
 | **TV.0** ✅ | `BlendMode`/`Material`/`MaterialTable` (global 256-entry palette, id 0 locked `Opaque`) in `roxlap-formats::material`; held authoritatively on both backends; facade `define_material`/`material`. Per-voxel `materials` arrays + GPU upload deferred to TV.1/TV.2 (land with the march that consumes them, keeping each stage symmetric). No render change. | **Done** — builds + clippy clean; formats unit tests; opaque path untouched (table inert until a translucent material is defined). |
 | **TV.1** ✅ | **CPU** sprite/clip transparency: `dda_sprite.rs` accumulate-and-continue march (`cast_local_layers` + `draw_sprite_dense_shaded`/`draw_sprite_dda_shaded`/`draw_frame_shaded`); `Additive` + `AlphaBlend`; `SpriteShade {materials, material, alpha_mul}` ctx; per-sprite opaque gate keeps the opaque path byte-identical; `SpriteDense.mat` per-voxel array (empty in TV.1, used in TV.3). Plumbed: `Sprite.material`/`alpha_mul`, CPU draw sites, facade `set_sprite_instance_material`/`set_sprite_instance_alpha` (GPU retains on `sprite_basis` for TV.2). | **Done** — 5 march unit tests (additive/alpha/alpha_mul/opaque-bit-identical/terrain-occlusion); workspace clippy+test green. Visual goldens deferred to the TV.7 demo. |
-| **TV.2** ✅ | **GPU** sprite/clip transparency: `sprite_model_dda.wgsl` gains a material palette (binding 12) + per-instance `material`/`alpha_mul` on the `Instance` (std430 64→80); `has_translucent` uniform gates a two-sweep path (nearest-opaque → background, then `march_instance_layers` translucent-over in tile order) — opaque path byte-identical when the flag is off. `GpuRenderer::set_sprite_materials` uploads the palette; the per-instance setters mark dirty + re-upload. | **Done (code)** — builds + clippy clean; **naga WGSL validation passes** + real GPU device tests green. **Visual correctness on a GPU is user-verified** (no display in CI). Headless wgpu *does* run here (revises the old "no headless wgpu" note) — a full sprite-pass pixel test is a good follow-up. |
-| **TV.3** ✅ | Per-voxel **mixed-material** models on both backends (opaque frame + glass). Authoring = colour→material map (`add_sprite_model_with_materials`); `material_for_color`; CPU `from_kv6_with_materials` + per-span material-change in `cast_local_layers`; GPU per-voxel `materials_vox` buffer (binding 13) + `ModelMeta.has_vox_materials` + two-sweep handles mixed (own opaque voxels back its layers); demo window. **Deferred** (would change sprite shading semantics): `side_shades`/lighting + per-layer fog + tint on translucent — sprites stay flat-lit/unfogged as before. | **Done** — CPU mixed tests (classify + homogeneous==uniform); GPU naga + device tests; workspace clippy + 23 binaries green. GPU visual = user-verified. |
+| **TV.2** ✅ | GPU sprite and clip transparency uses a material palette on binding 12 and per-instance `material` and `alpha_mul`. `march_instance` resolves opaque depth and blends visible translucent layers. | **Done**. Naga validates both shader variants. The headless test reads pixels back from the sprite pass. |
+| **TV.3** ✅ | Per-voxel **mixed-material** models on both backends (opaque frame + glass). Authoring = colour→material map (`add_sprite_model_with_materials`); `material_for_color`; CPU `from_kv6_with_materials` + per-span material-change in `cast_local_layers`; GPU per-voxel `materials_vox` buffer (binding 13) + `ModelMeta.has_vox_materials` + both sweeps use the nearest opaque depth across models; demo window. **Deferred** (would change sprite shading semantics): `side_shades`/lighting + per-layer fog + tint on translucent — sprites stay flat-lit/unfogged as before. | **Done** — CPU mixed tests (classify + homogeneous==uniform); GPU naga + device tests; workspace clippy + 23 binaries green. GPU visual = user-verified. |
 | **TV.4+5** ✅ | **CPU terrain transparency via colour→material LUT** (decision: LUT over Vxl per-voxel storage — zero format/edit/mip/serde change, consistent with sprites). `DdaEnv.materials` + `terrain_materials`; `cell_walk_skip` accumulates front-to-back (per-hit `terrain_material` lookup, per-span by run-entry/material-change, opaque/sky/fog finalize); **empty map ⇒ first-hit verbatim, bit-identical**. Facade `set_terrain_materials`; CPU backend + `render_scene_composed_with_materials`. | **Done** — `terrain_glass_tints_floor_behind` test; all DDA goldens unchanged; workspace clippy + 23 binaries green. |
 | **TV.6** ✅ | **GPU** terrain transparency: `scene_dda.wgsl` `march_grid` accumulates front-to-back (gated on `terrain_has_translucent`; off ⇒ byte-identical first-hit), `voxel_packed_in` + `terrain_material_id` colour→material lookup, opaque/sky finalize, per-span. Material-palette (binding 16) + terrain colour→material map (binding 17, fixed 256 rows) buffers on `SceneDdaResources` + the headless renderer; `GpuRenderer::set_scene_terrain_materials`; render-layer pushes each frame. Demo grid (glass wall + opaque wall) for both backends. | **Done (code)** — builds + clippy clean; naga + GPU device tests pass (pipeline/bind-group validated on a real device). **Visual GPU = user-verified.** |
 | **TV.7** ✅ | Demo "Transparency" scene (glass pane, additive glow, pulsing smoke, mixed opaque-frame+glass window, world glass wall); README transparency feature; CHANGELOG `[0.16.0]`; workspace + internal-dep version bump 0.15→0.16. | **Done** — build + clippy clean, 23 binaries green, Cargo.lock at 0.16.0. Tag/publish left to the maintainer. |
