@@ -38,11 +38,37 @@ impl SceneRenderer {
     /// Register a [`PreparedSpriteModel`] and upload it on the active backend.
     /// If the backend changed after preparation, fall back to normal registration.
     pub fn add_prepared_sprite_model(&mut self, model: PreparedSpriteModel) -> SpriteModelId {
-        if let (BackendImpl::Gpu(g), Some(levels)) = (&mut self.inner, model.levels) {
-            let index = g.add_model_chain(levels, &model.kv6);
-            return self.model_map.alloc(index as u32);
+        self.add_prepared_sprite_models(vec![model])[0]
+    }
+
+    /// Register a batch of worker-prepared models. Returned handles follow
+    /// input order. The GPU backend publishes the complete batch together,
+    /// including models prepared for a different backend.
+    pub fn add_prepared_sprite_models(
+        &mut self,
+        models: Vec<PreparedSpriteModel>,
+    ) -> Vec<SpriteModelId> {
+        if models.is_empty() {
+            return Vec::new();
         }
-        self.add_sprite_model_with_materials(&model.kv6, &model.materials)
+        match &mut self.inner {
+            BackendImpl::Cpu(cpu) => models
+                .into_iter()
+                .map(|m| {
+                    let idx = cpu.add_model_with_materials(&m.kv6, &m.materials);
+                    self.model_map.alloc(idx as u32)
+                })
+                .collect(),
+            BackendImpl::Gpu(gpu) => {
+                let chains = models.into_iter().map(|m| {
+                    let levels = m.levels.unwrap_or_else(|| lod(&m.kv6, &m.materials));
+                    (levels, m.kv6)
+                });
+                gpu.add_model_chains(chains)
+                    .map(|idx| self.model_map.alloc(idx as u32))
+                    .collect()
+            }
+        }
     }
 }
 

@@ -2877,8 +2877,15 @@ impl GpuRenderer {
         registry: &sprite_model::SpriteModelRegistry,
         chain_id: u32,
     ) {
+        debug_assert!(self.sprite_registry.is_none() || chain_id as usize + 1 == registry.len());
+        self.add_sprite_models(registry);
+    }
+
+    /// Publish the complete suffix appended to the resident registry, or
+    /// establish initial residency with zero instances on the first call.
+    pub fn add_sprite_models(&mut self, registry: &sprite_model::SpriteModelRegistry) {
         match self.sprite_registry.as_mut() {
-            Some(reg) => reg.add_model(&self.device, &self.queue, registry, chain_id),
+            Some(reg) => reg.add_models(&self.device, &self.queue, registry),
             None => {
                 self.sprite_registry = Some(sprite_model::SpriteRegistryResident::upload(
                     &self.device,

@@ -513,17 +513,26 @@ impl GpuBackend {
     /// add the model's LOD chain to the resident registry + mirror the host
     /// template.
     pub(crate) fn add_model_chain(&mut self, model: SpriteLod, kv6: &Kv6) -> usize {
-        let mut registry = self.sprite_registry.take().unwrap_or_default();
-        let chain_id = registry.add_prepared_lod(model);
-        // `gpu.add_sprite_model` establishes residency (zero-instance
-        // upload) if none yet, else appends just this chain's volume.
-        self.gpu.add_sprite_model(&registry, chain_id);
-        let host_idx = self.sprite_model_ids.len();
-        self.sprite_model_ids.push(chain_id);
-        self.sprite_models_tpl
-            .push(Sprite::axis_aligned(kv6.clone(), [0.0, 0.0, 0.0]));
-        self.sprite_registry = Some(registry);
-        host_idx
+        self.add_model_chains(std::iter::once((model, kv6.clone())))
+            .start
+    }
+
+    /// Keep host templates in input order. The registry owns the LODs,
+    /// while the host takes ownership of the original KV6 data.
+    pub(crate) fn add_model_chains(
+        &mut self,
+        models: impl IntoIterator<Item = (SpriteLod, Kv6)>,
+    ) -> std::ops::Range<usize> {
+        let start = self.sprite_model_ids.len();
+        let registry = self.sprite_registry.get_or_insert_default();
+        for (levels, kv6) in models {
+            self.sprite_model_ids
+                .push(registry.add_prepared_lod(levels));
+            self.sprite_models_tpl
+                .push(Sprite::axis_aligned(kv6, [0.; 3]));
+        }
+        self.gpu.add_sprite_models(registry);
+        start..self.sprite_model_ids.len()
     }
 
     /// Remove host model `host_idx`: tombstone its chain on the GPU

@@ -1353,6 +1353,33 @@ fn concat_data(m: &SpriteModel, which: ConcatBuf) -> &[u32] {
     }
 }
 
+// These three buffers share the same allocator. A run may include slot
+// padding, but must never span a live model belonging to an older batch.
+struct PackedColors {
+    colors: Vec<u32>,
+    dirs: Vec<u32>,
+    materials: Vec<u32>,
+}
+
+impl PackedColors {
+    fn new(words: u32) -> Self {
+        Self {
+            colors: vec![0; words as usize],
+            dirs: vec![0; words as usize],
+            materials: vec![0; words as usize],
+        }
+    }
+
+    fn put(&mut self, offset: u32, model: &SpriteModel) {
+        let start = offset as usize;
+        self.colors[start..start + model.colors.len()].copy_from_slice(&model.colors);
+        self.dirs[start..start + model.dirs.len()].copy_from_slice(&model.dirs);
+        for (i, &mat) in model.materials.iter().enumerate() {
+            self.materials[start + i] = u32::from(mat);
+        }
+    }
+}
+
 impl SpriteRegistryResident {
     /// Concatenate `registry`'s models into shared buffers and prepare
     /// `instances` for per-frame culling. Model-relative indices stay
@@ -1378,9 +1405,7 @@ impl SpriteRegistryResident {
 
         let mut all_occ: Vec<u32> = Vec::new();
         let mut all_offsets: Vec<u32> = Vec::new();
-        let mut all_colors: Vec<u32> = vec![0; cap_total as usize];
-        let mut all_dirs: Vec<u32> = vec![0; cap_total as usize];
-        let mut all_materials: Vec<u32> = vec![0; cap_total as usize];
+        let mut packed = PackedColors::new(cap_total);
         let mut meta: Vec<SpriteModelMeta> = Vec::with_capacity(registry.entries.len());
         let mut occ_lens: Vec<u32> = Vec::with_capacity(registry.entries.len());
         let mut coloff_lens: Vec<u32> = Vec::with_capacity(registry.entries.len());
@@ -1402,12 +1427,7 @@ impl SpriteRegistryResident {
             coloff_lens.push(m.color_offsets.len() as u32);
             all_occ.extend_from_slice(&m.occupancy);
             all_offsets.extend_from_slice(&m.color_offsets);
-            let off = slot.off as usize;
-            all_colors[off..off + m.colors.len()].copy_from_slice(&m.colors);
-            all_dirs[off..off + m.dirs.len()].copy_from_slice(&m.dirs);
-            for (i, &mat) in m.materials.iter().enumerate() {
-                all_materials[off + i] = u32::from(mat);
-            }
+            packed.put(slot.off, m);
         }
 
         // Per-instance cull records: sphere centred at the instance
@@ -1446,14 +1466,19 @@ impl SpriteRegistryResident {
             colors: storage_dst_u32_cap(
                 device,
                 "roxlap-gpu sprite_reg.colors",
-                &all_colors,
+                &packed.colors,
                 cap_total,
             ),
-            dirs: storage_dst_u32_cap(device, "roxlap-gpu sprite_reg.dirs", &all_dirs, cap_total),
+            dirs: storage_dst_u32_cap(
+                device,
+                "roxlap-gpu sprite_reg.dirs",
+                &packed.dirs,
+                cap_total,
+            ),
             materials_vox: storage_dst_u32_cap(
                 device,
                 "roxlap-gpu sprite_reg.materials_vox",
-                &all_materials,
+                &packed.materials,
                 cap_total,
             ),
             color_offsets: storage_dst_u32_cap(
@@ -1795,33 +1820,32 @@ impl SpriteRegistryResident {
         self.colors_alloc.repack(&new_lens);
         let cap_total = self.colors_alloc.cap_total();
 
-        let mut all_colors = vec![0u32; cap_total as usize];
-        let mut all_dirs = vec![0u32; cap_total as usize];
-        let mut all_materials = vec![0u32; cap_total as usize];
+        let mut packed = PackedColors::new(cap_total);
         for (e, m) in registry.entries.iter().enumerate() {
             if self.dead[e] {
                 self.meta[e].colors_offset = 0;
                 continue;
             }
-            let off = self.colors_alloc.slot(e).off as usize;
-            all_colors[off..off + m.colors.len()].copy_from_slice(&m.colors);
-            all_dirs[off..off + m.dirs.len()].copy_from_slice(&m.dirs);
-            for (i, &mat) in m.materials.iter().enumerate() {
-                all_materials[off + i] = u32::from(mat);
-            }
-            self.meta[e].colors_offset = off as u32;
+            let off = self.colors_alloc.slot(e).off;
+            packed.put(off, m);
+            self.meta[e].colors_offset = off;
         }
         self.colors = storage_dst_u32_cap(
             device,
             "roxlap-gpu sprite_reg.colors",
-            &all_colors,
+            &packed.colors,
             cap_total,
         );
-        self.dirs = storage_dst_u32_cap(device, "roxlap-gpu sprite_reg.dirs", &all_dirs, cap_total);
+        self.dirs = storage_dst_u32_cap(
+            device,
+            "roxlap-gpu sprite_reg.dirs",
+            &packed.dirs,
+            cap_total,
+        );
         self.materials_vox = storage_dst_u32_cap(
             device,
             "roxlap-gpu sprite_reg.materials_vox",
-            &all_materials,
+            &packed.materials,
             cap_total,
         );
         eprintln!(
@@ -1840,12 +1864,7 @@ impl SpriteRegistryResident {
     /// `chain_id`. The chain's entries must be the registry's newest (ids
     /// `>= ` the resident entry count) — entries are append-only.
     ///
-    /// The large `colors`/`dirs`/`occupancy`/`color_offsets` buffers carry
-    /// slack and bump-append the new entries in place; a buffer that
-    /// overflows is grown (with slack) and rebuilt once from the registry
-    /// (amortised O(1) per add). The small `model_meta` table is rewritten
-    /// each call. After this, [`Self::append_instances`] can reference the
-    /// new `chain_id`.
+    /// Instances may reference the new chain immediately after this call.
     pub fn add_model(
         &mut self,
         device: &wgpu::Device,
@@ -1853,77 +1872,87 @@ impl SpriteRegistryResident {
         registry: &SpriteModelRegistry,
         chain_id: u32,
     ) {
-        self.last_cull = None; // PF.10 — chain set changed
-        let entries = registry.chains[chain_id as usize].clone();
-        debug_assert_eq!(
-            chain_id as usize,
-            self.chains.len(),
-            "add_model: chains must be appended in order"
-        );
+        debug_assert_eq!(chain_id as usize, self.chains.len());
+        self.add_models(device, queue, registry);
+    }
 
-        // CPU bookkeeping: assign each new entry a tight occ/coloff offset
-        // and an allocator slot for colors/dirs. `need_colors_grow` marks
-        // a slot that didn't fit → a colors/dirs repack below.
-        let mut need_colors_grow = false;
-        for &e in &entries {
-            let e = e as usize;
-            debug_assert_eq!(
-                e,
-                self.meta.len(),
-                "add_model: entries must be appended in order"
-            );
-            let m = &registry.entries[e];
-            let occ_off = self.occ_used;
-            let coloff_off = self.coloff_used;
-            self.occ_used += m.occupancy.len() as u32;
-            self.coloff_used += m.color_offsets.len() as u32;
-            let colors_off = match self.colors_alloc.push(m.colors.len() as u32) {
-                Some(off) => off,
-                None => {
-                    need_colors_grow = true;
-                    0 // placeholder; repack assigns the real offset
-                }
-            };
-            self.meta.push(SpriteModelMeta {
-                occupancy_offset: occ_off,
-                colors_offset: colors_off,
-                color_offsets_offset: coloff_off,
-                occ_words_per_col: m.occ_words_per_col,
-                dims: m.dims,
-                has_vox_materials: u32::from(!m.materials.is_empty()),
-                pivot: m.pivot,
-                voxel_world_size: m.voxel_world_size,
-            });
-            self.occ_lens.push(m.occupancy.len() as u32);
-            self.coloff_lens.push(m.color_offsets.len() as u32);
-            self.dead.push(false);
+    /// Publish all chains appended since the previous upload, in registry
+    /// order. The registry must be the resident one, with the old prefix
+    /// unchanged. Each buffer grows at most once for the entire batch.
+    pub fn add_models(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        registry: &SpriteModelRegistry,
+    ) {
+        let first = self.meta.len();
+        if first == registry.entries.len() {
+            return;
         }
-        self.chains.push(entries.clone());
-
-        // occupancy + color_offsets: grow+rebuild on overflow, else write
-        // the new tails in place.
-        self.sync_concat(device, queue, registry, &entries, ConcatBuf::Occupancy);
-        self.sync_concat(device, queue, registry, &entries, ConcatBuf::ColorOffsets);
-
-        // colors/dirs: repack on overflow (rebuilds both + every CPU
-        // colors_offset), else write the new entries at their slots.
-        if need_colors_grow {
+        self.last_cull = None;
+        self.chains
+            .extend_from_slice(&registry.chains[self.chains.len()..]);
+        let mut repack = false;
+        for model in &registry.entries[first..] {
+            repack |= self.append_entry(model);
+        }
+        // Compaction can move older entries past tombstones. In that case
+        // their metadata must reach the GPU alongside the appended records.
+        let moved = repack || self.occ_used > self.occ_cap || self.coloff_used > self.coloff_cap;
+        self.sync_concat(device, queue, registry, first, ConcatBuf::Occupancy);
+        self.sync_concat(device, queue, registry, first, ConcatBuf::ColorOffsets);
+        if repack {
             self.repack_colors_dirs(device, registry);
         } else {
-            for &e in &entries {
-                let e = e as usize;
-                let m = &registry.entries[e];
-                let off = u64::from(self.meta[e].colors_offset) * 4;
-                queue.write_buffer(&self.colors, off, bytemuck::cast_slice(&m.colors));
-                queue.write_buffer(&self.dirs, off, bytemuck::cast_slice(&m.dirs));
-                let mats: Vec<u32> = m.materials.iter().map(|&x| u32::from(x)).collect();
-                queue.write_buffer(&self.materials_vox, off, bytemuck::cast_slice(&mats));
-            }
+            self.write_color_runs(queue, registry, first);
         }
+        self.sync_meta(device, queue, if moved { 0 } else { first });
+    }
 
-        // model_meta: grow the record buffer if needed, then rewrite the
-        // whole (small) table — covers both new records and any
-        // colors_offset relocations from a repack.
+    // Returns true if the allocator needs a repack. Keep appending metadata
+    // even after overflow, since the repack assigns every slot from scratch.
+    fn append_entry(&mut self, m: &SpriteModel) -> bool {
+        let colors = self.colors_alloc.push(m.colors.len() as u32);
+        self.meta.push(SpriteModelMeta {
+            occupancy_offset: self.occ_used,
+            colors_offset: colors.unwrap_or(0),
+            color_offsets_offset: self.coloff_used,
+            occ_words_per_col: m.occ_words_per_col,
+            dims: m.dims,
+            has_vox_materials: u32::from(!m.materials.is_empty()),
+            pivot: m.pivot,
+            voxel_world_size: m.voxel_world_size,
+        });
+        self.occ_used += m.occupancy.len() as u32;
+        self.coloff_used += m.color_offsets.len() as u32;
+        self.occ_lens.push(m.occupancy.len() as u32);
+        self.coloff_lens.push(m.color_offsets.len() as u32);
+        self.dead.push(false);
+        colors.is_none()
+    }
+
+    fn write_color_runs(&self, queue: &wgpu::Queue, registry: &SpriteModelRegistry, first: usize) {
+        let mut models = registry.entries[first..].iter();
+        // Recycled slots may be interleaved with bump allocations.
+        for run in self.colors_alloc.upload_runs(first) {
+            let start = run[0].off;
+            let last = run[run.len() - 1];
+            let mut packed = PackedColors::new(last.off + last.len - start);
+            for (slot, model) in run.iter().zip(&mut models) {
+                packed.put(slot.off - start, model);
+            }
+            let off = u64::from(start) * 4;
+            queue.write_buffer(&self.colors, off, bytemuck::cast_slice(&packed.colors));
+            queue.write_buffer(&self.dirs, off, bytemuck::cast_slice(&packed.dirs));
+            queue.write_buffer(
+                &self.materials_vox,
+                off,
+                bytemuck::cast_slice(&packed.materials),
+            );
+        }
+    }
+
+    fn sync_meta(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, first: usize) {
         let count = self.meta.len() as u32;
         if count > self.meta_cap {
             self.meta_cap = grow_records(count);
@@ -1934,60 +1963,46 @@ impl SpriteRegistryResident {
                 self.meta_cap,
             );
         } else {
-            queue.write_buffer(&self.model_meta, 0, bytemuck::cast_slice(&self.meta));
+            let off = std::mem::size_of_val(&self.meta[..first]) as u64;
+            queue.write_buffer(
+                &self.model_meta,
+                off,
+                bytemuck::cast_slice(&self.meta[first..]),
+            );
         }
     }
 
-    /// Sync one tightly-concatenated buffer (`occupancy` or
-    /// `color_offsets`) after `add_model` appended `new_entries`: if the
-    /// used length now exceeds capacity, grow (with slack) and rebuild the
-    /// whole buffer from the registry; otherwise write just the appended
-    /// tails at their offsets.
     fn sync_concat(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         registry: &SpriteModelRegistry,
-        new_entries: &[u32],
+        first: usize,
         which: ConcatBuf,
     ) {
-        let (used, cap) = match which {
-            ConcatBuf::Occupancy => (self.occ_used, self.occ_cap),
-            ConcatBuf::ColorOffsets => (self.coloff_used, self.coloff_cap),
+        let (used, cap, target, off) = match which {
+            ConcatBuf::Occupancy => (
+                self.occ_used,
+                self.occ_cap,
+                &self.occupancy,
+                self.meta[first].occupancy_offset,
+            ),
+            ConcatBuf::ColorOffsets => (
+                self.coloff_used,
+                self.coloff_cap,
+                &self.color_offsets,
+                self.meta[first].color_offsets_offset,
+            ),
         };
         if used > cap {
-            // The bump layout overflowed: rebuild through the COMPACTOR,
-            // which re-packs live entries tightly AND rewrites their
-            // meta offsets (`add_model` re-uploads the whole model_meta
-            // table right after this, so the recomputed offsets reach
-            // the GPU for free) — and reclaiming tombstone holes may
-            // absorb the growth outright.
-            //
-            // The previous code here rebuilt tightly but kept the STALE
-            // bump offsets in `meta`: after any `remove_model` hole,
-            // every live model behind it read its volume at a shifted
-            // offset — permanent "black stripe" corruption, repaired
-            // per-model only by an `update_model` rewrite. Root-caused
-            // by the roxlap-game-demo author (0.27.0).
             self.compact_concat(device, registry, which);
-        } else {
-            let target = match which {
-                ConcatBuf::Occupancy => &self.occupancy,
-                ConcatBuf::ColorOffsets => &self.color_offsets,
-            };
-            for &e in new_entries {
-                let e = e as usize;
-                let off = match which {
-                    ConcatBuf::Occupancy => self.meta[e].occupancy_offset,
-                    ConcatBuf::ColorOffsets => self.meta[e].color_offsets_offset,
-                };
-                queue.write_buffer(
-                    target,
-                    u64::from(off) * 4,
-                    bytemuck::cast_slice(concat_data(&registry.entries[e], which)),
-                );
-            }
+            return;
         }
+        let mut tail = Vec::with_capacity((used - off) as usize);
+        for model in &registry.entries[first..] {
+            tail.extend_from_slice(concat_data(model, which));
+        }
+        queue.write_buffer(target, u64::from(off) * 4, bytemuck::cast_slice(&tail));
     }
 
     /// Number of removed-but-not-yet-compacted models (tombstoned chains).
@@ -2349,6 +2364,12 @@ impl ColorsAllocator {
 
     fn slot(&self, entry: usize) -> ColorSlot {
         self.slots[entry]
+    }
+
+    // A recycled block may be much bigger than its new contents.
+    // End the write there rather than staging its old capacity as padding.
+    fn upload_runs(&self, first: usize) -> impl Iterator<Item = &[ColorSlot]> {
+        self.slots[first..].chunk_by(|a, b| a.off + a.cap == b.off && a.cap <= slot_cap(a.len))
     }
 
     fn cap_total(&self) -> u32 {
@@ -3207,6 +3228,81 @@ mod tests {
             xlen: vec![2],
             ylen: vec![vec![2]],
             palette: None,
+        }
+    }
+
+    #[test]
+    fn batch_upload_groups_neighbours_without_copying_oversized_holes() {
+        let mut alloc = ColorsAllocator::new(&[8, 8, 5000, 8, 8, 8]);
+        // Reuse two neighbours, skip a live slot, then reuse a large
+        // block for a tiny entry immediately before another new one.
+        for e in [0, 1, 4, 2, 3] {
+            alloc.free(e);
+        }
+        let first = alloc.slots.len();
+        for _ in 0..7 {
+            alloc.push(8).unwrap();
+        }
+        let runs: Vec<_> = alloc.upload_runs(first).map(<[_]>::len).collect();
+        assert_eq!(runs, [2, 1, 1, 1, 2]);
+    }
+
+    #[test]
+    fn batch_upload_preserves_live_models_across_reuse_and_growth() {
+        let Some(h) = headless() else { return };
+        let (mut reg, a) = one_model_registry();
+        let mut res = SpriteRegistryResident::upload(&h.device, &reg, &[inst(a, [0.; 3])]);
+        for count in [0, 40, 3, 1, 120] {
+            if count == 3 {
+                for id in [2, 5] {
+                    res.remove_model(id);
+                    reg.remove(id);
+                }
+            }
+            // Force a concat compaction without growing the metadata
+            // buffer. Older entries after the holes must move on-device.
+            if count == 1 {
+                let wide = Kv6::from_fn(32, 32, 1, |x, y, _| {
+                    (x == y).then_some(roxlap_formats::VoxColor(0x8012_3456))
+                });
+                reg.add(build_sprite_model(&wide));
+            }
+            for i in 0..count {
+                let mut m = build_sprite_model(&kv6_other());
+                m.colors[0] += reg.len() as u32;
+                if i % 2 == 0 {
+                    m.materials = vec![7; m.colors.len()];
+                }
+                reg.add_lod(m, if count == 3 { 1 } else { 4 });
+            }
+            res.add_models(&h.device, &h.queue, &reg);
+            assert_eq!(res.chains, reg.chains);
+            assert_eq!(res.instance_count(), 1);
+            let meta = bytemuck::cast_slice::<_, u32>(&res.meta);
+            assert_eq!(read_u32(&h, &res.model_meta, meta.len() as u64), meta);
+            let read = |b: &wgpu::Buffer| read_u32(&h, b, b.size() / 4);
+            let occ = read(&res.occupancy);
+            let offsets = read(&res.color_offsets);
+            let colors = read(&res.colors);
+            let dirs = read(&res.dirs);
+            let materials = read(&res.materials_vox);
+            for (e, m) in reg.entries.iter().enumerate() {
+                if res.dead[e] {
+                    assert!(m.colors.is_empty());
+                    continue;
+                }
+                let md = res.meta[e];
+                assert_eq!(md.has_vox_materials, u32::from(!m.materials.is_empty()));
+                let o = md.occupancy_offset as usize;
+                let b = md.color_offsets_offset as usize;
+                let c = md.colors_offset as usize;
+                assert_eq!(&occ[o..o + m.occupancy.len()], &m.occupancy);
+                assert_eq!(&offsets[b..b + m.color_offsets.len()], &m.color_offsets);
+                assert_eq!(&colors[c..c + m.colors.len()], &m.colors);
+                assert_eq!(&dirs[c..c + m.dirs.len()], &m.dirs);
+                let mats: Vec<_> = m.materials.iter().copied().map(u32::from).collect();
+                assert_eq!(&materials[c..c + mats.len()], &mats);
+            }
         }
     }
 
