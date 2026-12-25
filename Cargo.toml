@@ -11,6 +11,7 @@ members = [
     "crates/roxlap-host",
     "crates/roxlap-render",
     "crates/roxlap-scene",
+    "crates/roxlap-physics",
     "crates/roxlap-scene-demo",
     "crates/roxlap-sdl-demo",
     "crates/roxlap-web",
@@ -31,6 +32,7 @@ default-members = [
     "crates/roxlap-host",
     "crates/roxlap-render",
     "crates/roxlap-scene",
+    "crates/roxlap-physics",
     "crates/roxlap-scene-demo",
     "crates/roxlap-web",
 ]

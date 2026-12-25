@@ -1,0 +1,25 @@
+[package]
+name = "roxlap-physics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+description = "Fixed-step rigid bodies and asynchronous local terrain collision for Roxlap voxel scenes."
+keywords = ["voxels", "physics", "rapier", "streaming"]
+categories = ["game-development", "simulation"]
+
+[dependencies]
+glam.workspace = true
+rapier3d-f64 = "0.36.1"
+roxlap-core = { path = "../roxlap-core", version = "0.33" }
+roxlap-formats = { path = "../roxlap-formats", version = "0.33" }
+roxlap-scene = { path = "../roxlap-scene", version = "0.33" }
+
+[dev-dependencies]
+gif.workspace = true
+
+[lints]
+workspace = true

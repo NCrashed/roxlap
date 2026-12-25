@@ -1,0 +1,303 @@
+//! Optional native rigid-body simulation in Roxlap world coordinates (+Z down).
+//!
+//! Pass the current player and any other active regions to [`PhysicsWorld::step`].
+//! A dedicated CPU worker cooks only the requested chunks. [`PhysicsWorld::pump`]
+//! can prepare the same regions without advancing time, including before a teleport.
+//! See the `physics_lab` and `newtons_cradle` examples.
+
+mod geometry;
+mod terrain;
+
+use glam::{DQuat, DVec3};
+use rapier3d_f64::prelude as rp;
+use roxlap_scene::{Scene, Solidity};
+use std::io;
+use terrain::Terrain;
+pub use terrain::TerrainStatus;
+
+/// Fixed duration of one successful step, in seconds.
+pub const DT: f64 = 1.0 / 60.0;
+
+/// One world-space sphere. Overlapping anchors share terrain and bodies.
+/// A zero radius requests the point and any chunks touching it.
+#[derive(Clone, Copy, Debug)]
+pub struct Anchor {
+    /// Centre in scene coordinates.
+    pub center: DVec3,
+    /// Radius in world units, independent of each grid's voxel scale.
+    pub radius: f64,
+}
+
+impl Anchor {
+    fn contains(self, point: DVec3) -> bool {
+        self.center.distance_squared(point) <= self.radius * self.radius
+    }
+}
+
+/// World settings. Use the same solidity policy as the character controller.
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    /// World units per metre. Gravity and contact tolerances scale together.
+    pub units_per_meter: f64,
+    /// Maximum queued, running and undrained chunk builds combined.
+    pub max_in_flight: usize,
+    /// Exposed colour filter and bedrock policy. Runs on the worker thread.
+    pub solidity: Solidity,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            units_per_meter: 1.,
+            max_in_flight: 2,
+            solidity: Solidity::default(),
+        }
+    }
+}
+
+/// Generational handle scoped to the world that created it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BodyId(rp::RigidBodyHandle);
+
+/// Shape dimensions in world units.
+#[derive(Clone, Copy, Debug)]
+pub enum Shape {
+    /// Half extents along the three local axes.
+    Cuboid(DVec3),
+    /// Sphere radius.
+    Ball(f64),
+}
+
+/// Initial state of a freely moving solid.
+#[derive(Clone, Copy, Debug)]
+pub struct Body {
+    /// Centre of mass.
+    pub position: DVec3,
+    /// Unit quaternion, local to world.
+    pub rotation: DQuat,
+    /// World units per second.
+    pub velocity: DVec3,
+    /// Collision geometry.
+    pub shape: Shape,
+    /// Kilograms.
+    pub mass: f64,
+}
+
+impl Body {
+    /// A box initially at rest. Dimensions are half extents.
+    #[must_use]
+    pub fn cuboid(position: DVec3, half_extents: DVec3, mass: f64) -> Self {
+        Self {
+            position,
+            rotation: DQuat::IDENTITY,
+            velocity: DVec3::ZERO,
+            shape: Shape::Cuboid(half_extents),
+            mass,
+        }
+    }
+
+    /// A sphere initially at rest.
+    #[must_use]
+    pub fn ball(position: DVec3, radius: f64, mass: f64) -> Self {
+        Self {
+            shape: Shape::Ball(radius),
+            ..Self::cuboid(position, DVec3::ONE, mass)
+        }
+    }
+
+    fn collider(self) -> io::Result<rp::ColliderBuilder> {
+        let shape = match self.shape {
+            Shape::Cuboid(h) if h.is_finite() && h.min_element() > 0. => {
+                rp::ColliderBuilder::cuboid(h.x, h.y, h.z)
+            }
+            Shape::Ball(r) if positive(r) => rp::ColliderBuilder::ball(r),
+            _ => return Err(invalid("expected finite positive shape dimensions")),
+        };
+        Ok(shape.mass(self.mass).friction(0.7))
+    }
+}
+
+/// Current simulation pose, directly usable for sprite transforms.
+#[derive(Clone, Copy, Debug)]
+pub struct BodyState {
+    /// World-space centre.
+    pub position: DVec3,
+    /// Local to world orientation.
+    pub rotation: DQuat,
+    /// Linear velocity in world units per second.
+    pub velocity: DVec3,
+    /// At rest in the solver.
+    pub sleeping: bool,
+    /// Outside every active anchor on the last completed tick.
+    pub suspended: bool,
+}
+
+/// Result of requesting one fixed tick.
+#[derive(Clone, Copy, Debug)]
+pub struct Step {
+    /// False while terrain needed for the next movement is cold. No time elapsed.
+    pub advanced: bool,
+    /// Streaming progress after this call.
+    pub terrain: TerrainStatus,
+}
+
+fn positive(v: f64) -> bool {
+    v.is_finite() && v > 0.
+}
+fn invalid(reason: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, reason.to_owned())
+}
+fn vec(v: rp::Vector) -> DVec3 {
+    DVec3::from_array(v.to_array())
+}
+fn raw(v: DVec3) -> rp::Vector {
+    rp::Vector::from_array(v.to_array())
+}
+fn pose(pos: DVec3, rot: DQuat) -> rp::Pose {
+    rp::Pose::from_parts(raw(pos), rp::Rotation::from_array(rot.to_array()))
+}
+
+/// One independent simulation, with no renderer or window dependency.
+pub struct PhysicsWorld {
+    sim: rp::PhysicsWorld,
+    terrain: Terrain,
+}
+
+impl PhysicsWorld {
+    /// Start a dedicated terrain worker. The world owns the worker's input channel.
+    ///
+    /// # Errors
+    /// Invalid scale or job limit, or the operating system could not start a thread.
+    pub fn new(config: Config) -> io::Result<Self> {
+        if !positive(config.units_per_meter) || config.max_in_flight == 0 {
+            return Err(invalid("expected positive world scale and job limit"));
+        }
+        let mut sim = rp::PhysicsWorld::new();
+        sim.gravity = rp::Vector::Z * (9.81 * config.units_per_meter);
+        sim.integration_parameters.dt = DT;
+        sim.integration_parameters.length_unit = config.units_per_meter;
+        sim.integration_parameters.num_solver_iterations = 8;
+        Ok(Self {
+            sim,
+            terrain: Terrain::new(config)?,
+        })
+    }
+
+    /// Insert a dynamic solid. Its centre determines whether an anchor activates it.
+    ///
+    /// # Errors
+    /// Rejects invalid dimensions, mass, pose or velocity.
+    pub fn spawn(&mut self, body: Body) -> io::Result<BodyId> {
+        if !body.position.is_finite()
+            || !body.velocity.is_finite()
+            || !body.rotation.is_normalized()
+            || !positive(body.mass)
+        {
+            return Err(invalid(
+                "expected a finite pose and velocity, unit rotation and positive mass",
+            ));
+        }
+        let rb = rp::RigidBodyBuilder::dynamic()
+            .pose(pose(body.position, body.rotation))
+            .linvel(raw(body.velocity))
+            .ccd_enabled(true);
+        Ok(BodyId(self.sim.insert(rb, body.collider()?).0))
+    }
+
+    /// Read the last solved pose. Removed handles return `None`.
+    #[must_use]
+    pub fn body(&self, id: BodyId) -> Option<BodyState> {
+        let b = self.sim.bodies.get(id.0)?;
+        Some(BodyState {
+            position: vec(b.translation()),
+            rotation: DQuat::from_array(b.rotation().to_array()),
+            velocity: vec(b.linvel()),
+            sleeping: b.is_sleeping(),
+            suspended: !b.is_enabled(),
+        })
+    }
+
+    /// Apply a centre-of-mass impulse in kg × world units / second.
+    /// Wakes the target. Returns false if the handle has expired.
+    ///
+    /// # Errors
+    /// Rejects non-finite impulses without changing the body.
+    pub fn apply_impulse(&mut self, id: BodyId, impulse: DVec3) -> io::Result<bool> {
+        if !impulse.is_finite() {
+            return Err(invalid("expected a finite impulse"));
+        }
+        let Some(body) = self.sim.bodies.get_mut(id.0) else {
+            return Ok(false);
+        };
+        body.apply_impulse(raw(impulse), true);
+        Ok(true)
+    }
+
+    /// Delete a body and its shape. Returns false for an expired handle.
+    pub fn remove(&mut self, id: BodyId) -> bool {
+        self.sim.remove_body(id.0).is_some()
+    }
+
+    /// Refresh terrain without advancing time. Retry until `is_ready()` before teleporting.
+    /// Keep the current anchors in the list while adding a destination.
+    ///
+    /// # Errors
+    /// Reports invalid inputs, worker failure or unreadable archive data.
+    pub fn pump(&mut self, scene: &Scene, anchors: &[Anchor]) -> io::Result<TerrainStatus> {
+        self.terrain.pump(&mut self.sim, scene, anchors)
+    }
+
+    /// Attempt exactly one [`DT`] tick. Use a fixed-step accumulator and cap catch-up.
+    /// Bodies outside all spheres stay frozen, preserving their velocities.
+    ///
+    /// # Errors
+    /// Propagates [`Self::pump`] errors without stepping.
+    pub fn step(&mut self, scene: &Scene, anchors: &[Anchor]) -> io::Result<Step> {
+        let terrain = self.pump(scene, anchors)?;
+        let advanced = terrain.blocking == 0;
+        if advanced {
+            self.activate(anchors);
+            self.sim.step();
+        }
+        Ok(Step { advanced, terrain })
+    }
+
+    fn activate(&mut self, anchors: &[Anchor]) {
+        let changes: Vec<_> = self
+            .sim
+            .bodies
+            .iter()
+            .filter_map(|(id, b)| {
+                let enabled = anchors.iter().any(|a| a.contains(vec(b.translation())));
+                (enabled != b.is_enabled()).then_some((id, enabled))
+            })
+            .collect();
+        for (id, enabled) in changes {
+            let b = &mut self.sim.bodies[id];
+            b.set_enabled(enabled);
+            if enabled {
+                b.wake_up(true);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reentering_the_active_region_resets_sleep_and_keeps_ccd() {
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let id = world.spawn(Body::ball(DVec3::ZERO, 0.2, 1.)).unwrap();
+        world.sim.bodies[id.0].sleep();
+        world.activate(&[]);
+        world.activate(&[Anchor {
+            center: DVec3::ZERO,
+            radius: 1.,
+        }]);
+        let b = &world.sim.bodies[id.0];
+        assert!(!b.is_sleeping());
+        assert_eq!(b.activation().time_since_can_sleep, 0.);
+        assert!(b.is_ccd_enabled());
+    }
+}
