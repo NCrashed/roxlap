@@ -148,7 +148,7 @@ fn aqueduct_title(count: usize) -> String {
         "Solar Aqueduct     •     Collapse complete     R  Reset".into()
     } else {
         let noun = if count == 1 { "pier" } else { "piers" };
-        format!("Solar Aqueduct     •     {count} {noun}     •     Load / capacity")
+        format!("Solar Aqueduct     •     {count} {noun}     •     Peak stress")
     }
 }
 
@@ -161,14 +161,8 @@ fn pier_gauges(
 ) {
     let mut previous: Option<Pos2> = None;
     for (point, state) in arcade.piers() {
-        let roxlap_physics::MemberState::Carrying {
-            utilization,
-            damage,
-            ..
-        } = state
-        else {
-            continue;
-        };
+        let utilization = state.utilization;
+        let damage = state.damage();
         let Some((x, y)) = renderer.project_point(&p.camera(), point.as_vec3().to_array()) else {
             continue;
         };

@@ -33,7 +33,7 @@ fn report_commit(
         *standing = Some(n);
     }
     if arcade.pending() {
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(4));
     }
     changed
 }

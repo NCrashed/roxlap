@@ -1,113 +1,119 @@
-//! An opt-in structural scene. Only geometry changes resample masonry.
-//! A single background job publishes one wave of failing piers at a time.
+//! The geometry and the HUD have pier positions. The solver gets only solid
+//! cells, material properties and a foundation, with no authored load paths.
 mod masonry;
 
 use super::{
     Works,
-    stonework::{PreparedChips, SANDSTONE},
+    stonework::{GRANITE, PreparedChips, SANDSTONE},
 };
 use crate::edit::DEBRIS_KG_PER_CELL;
 use glam::{DVec3, IVec3};
 use roxlap_physics::{
-    AsyncDemolition, ChipLimits, FractureAction, LoadGraph, MemberLoad, MemberState, PhysicsWorld,
-    TerrainChipping, TerrainDemolition,
+    AsyncDemolition, AsyncMasonry, Bearing, ChipLimits, FractureAction, Masonry, MasonryMaterial,
+    PhysicsWorld, TerrainChipping, TerrainDemolition, TerrainFragments,
 };
-use roxlap_scene::{Grid, GridId, Scene};
+use roxlap_scene::{Grid, GridId, Scene, voxel_split};
 use std::io;
 
 const PIERS: usize = 7;
 const X: i32 = -70;
 const CAP: i32 = 108;
 const FOOT: i32 = 152;
-const WAVE: usize = 2;
+const BASE: i32 = 159;
+const GRANITE_BLOCK: MasonryMaterial = MasonryMaterial {
+    mass_kg: DEBRIS_KG_PER_CELL,
+    compression_n: 105.,
+    tension_n: 64.,
+};
+const STONE: MasonryMaterial = MasonryMaterial {
+    mass_kg: DEBRIS_KG_PER_CELL,
+    compression_n: 46.,
+    tension_n: 36.,
+};
 
 fn center(i: usize) -> i32 {
     (i as i32 - (PIERS / 2) as i32) * 20
 }
 
-fn course(i: usize, z: i32) -> impl Iterator<Item = IVec3> {
-    let (width, radius) = if (CAP + 5..FOOT).contains(&z) {
-        (3, 3)
-    } else {
-        (6, 5)
-    };
-    (X - width..X + width)
-        .flat_map(move |x| (-radius..=radius).map(move |d| IVec3::new(x, center(i) + d, z)))
+// Granite lintels sit on sandstone capitals. The interface transmits
+// force while supported, but the two stones can slide apart when released.
+fn material(z: i32) -> u8 {
+    if z < CAP { GRANITE } else { SANDSTONE }
 }
 
-// If several courses tie, start at a mortar joint. Stagger the joints so
-// adjacent intact piers need not buckle at exactly the same height.
-fn seam(i: usize) -> i32 {
-    126 + (i * 3 % 4) as i32 * 7
+fn foundation(p: IVec3) -> bool {
+    p.z == BASE
 }
 
-fn pier_load(g: &Grid, i: usize) -> (Option<MemberLoad>, Option<i32>) {
-    let mut total = 0;
-    let mut weakest = (usize::MAX, 0, 0);
-    for z in CAP..160 {
-        let n = course(i, z).filter(|&p| g.voxel_solid(p)).count();
-        if z == CAP && n == 0 {
-            return (None, None); // Nothing above the stump can carry a span.
-        }
-        // Include the plinth in the load path, but its own weight
-        // rests on the paving below the shaft.
-        if z < FOOT {
-            total += n;
-        }
-        weakest = weakest.min((n, z.abs_diff(seam(i)), z));
-    }
-    let (area, _, z) = weakest;
-    // A through cut can leave the capital attached to both decks.
-    let strength = if i == 0 || i == PIERS - 1 { 20.5 } else { 27. };
-    let load = (area > 0).then_some(MemberLoad {
-        mass_kg: total as f64 * DEBRIS_KG_PER_CELL,
-        capacity_n: area as f64 * strength,
-    });
-    (load, Some(z))
-}
-
-fn span_load(g: &Grid, i: usize) -> Option<MemberLoad> {
-    let mut count = 0;
+// The vertical range fits in one chunk. Borrow it once per column and
+// resample only on edits. Connectivity and stresses are solved off-thread.
+fn snapshot(g: &Grid) -> Vec<(IVec3, MasonryMaterial)> {
+    let mut cells = Vec::new();
     for x in X - 7..X + 7 {
-        for y in center(i) + 1..center(i + 1) {
-            for z in 87..CAP {
-                count += usize::from(g.voxel_solid(IVec3::new(x, y, z)));
+        for y in center(0) - 5..=center(PIERS - 1) + 5 {
+            let (chunk, mut local) = voxel_split(IVec3::new(x, y, 87));
+            let Some(vxl) = g.chunk(chunk) else { continue };
+            for z in 87..=BASE {
+                if Grid::chunk_voxel_solid(vxl, local) {
+                    let stone = if material(z) == GRANITE {
+                        GRANITE_BLOCK
+                    } else {
+                        STONE
+                    };
+                    cells.push((IVec3::new(x, y, z), stone));
+                }
+                local.z += 1;
             }
         }
     }
-    (count > 0).then_some(MemberLoad {
-        mass_kg: count as f64 * DEBRIS_KG_PER_CELL,
-        capacity_n: f64::MAX,
-    })
+    cells
 }
 
-fn split(p: IVec3, end: i32) -> FractureAction {
-    if p.z >= end - 1 || matches!(p.z, CAP | 112 | 126 | 140) {
-        FractureAction::Crush
-    } else {
-        FractureAction::Detach(u16::from(p.x >= X))
+fn notch(g: &mut Grid) {
+    let cells: Vec<_> = (133..=137)
+        .flat_map(|z| (-3..=3).flat_map(move |y| [X - 3, X - 2].map(|x| IVec3::new(x, y, z))))
+        .filter(|&p| g.voxel_solid(p))
+        .collect();
+    if !cells.is_empty() {
+        g.carve_cells_with_colfunc(&cells, |_| crate::architecture::paint(0xb9_67_43));
     }
 }
 
-fn break_mask((i, z): (usize, i32)) -> impl Iterator<Item = (IVec3, FractureAction)> {
-    let end = (z + 2).min(FOOT - 1);
-    (CAP..=end)
-        .flat_map(move |z| course(i, z))
-        .map(move |p| (p, split(p, end)))
-}
-
-fn launch(at: IVec3) -> (DVec3, DVec3) {
-    let out = if at.x < X { -1. } else { 1. };
-    let side = f64::from((at.y * 7 + at.z * 3).rem_euclid(17) - 8) * 0.06;
-    (at.as_dvec3(), DVec3::new(out, side, 0.).normalize())
+// A compressed edge sheds a wedge. When the remaining joint opens,
+// the last few stones at the heel can roll under the falling course.
+fn spall<'a>(b: &'a Bearing, g: &'a Grid) -> impl Iterator<Item = (IVec3, FractureAction)> + 'a {
+    let n = b.contacts().len();
+    b.crack().enumerate().flat_map(move |(rank, p)| {
+        let grain = (p.x * 31 + p.y * 13 + p.z * 7).rem_euclid(5);
+        let heel = b.utilization >= 6.
+            && if b.tension {
+                rank < n.div_ceil(4)
+            } else {
+                rank >= n * 3 / 4
+            };
+        let depth = if heel {
+            2
+        } else if b.tension {
+            2 + grain / 2
+        } else {
+            4 + grain
+        };
+        let action = if heel {
+            FractureAction::Detach(1)
+        } else {
+            FractureAction::Crush
+        };
+        (0..depth)
+            .map(move |d| (p - IVec3::Z * d, action))
+            .take_while(move |(q, _)| material(q.z) == material(p.z) && g.voxel_solid(*q))
+    })
 }
 
 pub(crate) struct Arcade {
     grid: GridId,
-    graph: LoadGraph,
-    loads: [Option<MemberLoad>; PIERS * 2 - 1],
-    sections: [Option<i32>; PIERS],
+    model: Masonry,
     revision: u64,
+    analysis: Option<AsyncMasonry>,
     job: Option<AsyncDemolition<PreparedChips>>,
 }
 
@@ -121,91 +127,126 @@ impl Arcade {
         chips
             .materials
             .set_interior(SANDSTONE, crate::architecture::paint(0xef_af_74));
-        let mut graph = LoadGraph::new(0.135)?;
-        for i in 0..PIERS {
-            graph.add_member(&[])?;
+        chips
+            .materials
+            .set_interior(GRANITE, crate::architecture::paint(0x91_b9_be));
+        for (start, end) in [(87, CAP - 1), (CAP, BASE)] {
             chips.materials.paint(
                 grid,
-                IVec3::new(X - 3, center(i) - 3, CAP + 5),
-                IVec3::new(X + 2, center(i) + 3, FOOT - 1),
-                SANDSTONE,
+                IVec3::new(X - 7, center(0) - 5, start),
+                IVec3::new(X + 6, center(PIERS - 1) + 5, end),
+                material(start),
             );
         }
-        for i in 0..PIERS - 1 {
-            graph.add_member(&[i, i + 1])?;
-        }
-        let mut arcade = Self {
+        let g = scene.grid(grid).unwrap();
+        let arcade = Self {
             grid,
-            graph,
-            loads: [None; PIERS * 2 - 1],
-            sections: [None; PIERS],
-            revision: 0,
+            model: Masonry::solve(snapshot(g), foundation)?,
+            revision: g.mutation_counter(),
+            analysis: None,
             job: None,
         };
-        arcade.measure(scene.grid(grid).unwrap());
         Ok((scene, chips, arcade))
     }
 
-    fn measure(&mut self, g: &Grid) {
-        self.revision = g.mutation_counter();
-        for i in 0..PIERS {
-            (self.loads[i], self.sections[i]) = pier_load(g, i);
+    // Only the readout uses the original column locations. A pier is still
+    // standing if its capital retains a load path to the plinth.
+    fn gauge(&self, i: usize) -> Option<&Bearing> {
+        let shaft = self.model.bearings().iter().filter(|b| {
+            (b.peak.y - center(i)).abs() <= 5 && (CAP + 4..FOOT + 1).contains(&b.peak.z)
+        });
+        if !self
+            .model
+            .bearings()
+            .iter()
+            .any(|b| b.peak.z == CAP && (b.peak.y - center(i)).abs() <= 5)
+        {
+            return None;
         }
-        for i in 0..PIERS - 1 {
-            self.loads[PIERS + i] = span_load(g, i);
-        }
+        shaft.max_by(|a, b| a.utilization.total_cmp(&b.utilization))
     }
 
-    pub fn piers(&self) -> impl Iterator<Item = (DVec3, MemberState)> + '_ {
-        self.graph.states()[..PIERS]
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| self.loads[*i].is_some())
-            .map(|(i, &s)| {
-                (
-                    DVec3::new(f64::from(X - 4), f64::from(center(i)) + 0.5, 121.),
-                    s,
-                )
-            })
+    pub fn piers(&self) -> impl Iterator<Item = (DVec3, &Bearing)> {
+        (0..PIERS).filter_map(|i| {
+            let b = self.gauge(i)?;
+            Some((
+                DVec3::new(f64::from(X - 4), f64::from(center(i)) + 0.5, 121.),
+                b,
+            ))
+        })
     }
 
     pub fn standing(&self) -> usize {
-        self.loads[..PIERS].iter().flatten().count()
+        self.piers().count()
     }
 
     pub fn pending(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || self.analysis.is_some()
     }
 
-    // Only notch two of the six layers. No other support is targeted.
-    fn notch(&self, scene: &mut Scene) {
-        let grid = scene.grid_mut(self.grid).unwrap();
-        let cells: Vec<_> = (133..=137)
-            .flat_map(|z| course(PIERS / 2, z))
-            .filter(|p| p.x < X - 1 && grid.voxel_solid(*p))
-            .collect();
-        if !cells.is_empty() {
-            grid.carve_cells_with_colfunc(&cells, |_| crate::architecture::paint(0xb9_67_43));
+    fn fracture(&self, grid: &Grid) -> Vec<(IVec3, FractureAction)> {
+        let loose = self.model.loose();
+        if !loose.is_empty() {
+            return loose
+                .iter()
+                .map(|&p| (p, FractureAction::Detach(u16::from(material(p.z)))))
+                .collect();
         }
+        let mut failed: Vec<_> = self
+            .model
+            .bearings()
+            .iter()
+            .filter(|b| b.damage() >= 1.)
+            .collect();
+        failed.sort_by(|a, b| b.utilization.total_cmp(&a.utilization));
+        let Some(first) = failed.first() else {
+            return Vec::new();
+        };
+        // At most two spatially distinct cracks in one pass. Stacked
+        // sections of the same column must see the previous edit first.
+        let other = failed
+            .iter()
+            .find(|b| (b.peak - first.peak).truncate().length_squared() > 144);
+        spall(first, grid)
+            .chain(other.into_iter().flat_map(|b| spall(b, grid)))
+            .collect()
     }
 
-    fn schedule(&mut self, scene: &Scene, works: &Works, limits: ChipLimits) -> io::Result<()> {
-        let mut failures = (0..PIERS)
-            .filter(|&i| self.loads[i].is_none() || self.graph.states()[i].failed())
-            .filter_map(|i| self.sections[i].map(|z| (i, z)))
-            .take(WAVE)
-            .peekable();
-        if failures.peek().is_none() {
+    fn update(&mut self, world: &mut PhysicsWorld, g: &Grid) -> io::Result<bool> {
+        if self.revision != g.mutation_counter() {
+            self.job = None;
+            self.revision = g.mutation_counter();
+            self.analysis = Some(Masonry::prepare(snapshot(g), foundation));
+        }
+        if let Some(task) = &mut self.analysis {
+            let Some(mut model) = task.poll(world)? else {
+                return Ok(false);
+            };
+            model.resume(&self.model);
+            self.analysis = None;
+            self.model = model;
+        }
+        Ok(true)
+    }
+
+    fn schedule(&mut self, scene: &Scene, works: &Works) -> io::Result<()> {
+        if self.job.is_some() {
             return Ok(());
         }
+        let mask = self.fracture(scene.grid(self.grid).unwrap());
+        if mask.is_empty() {
+            return Ok(());
+        }
+        // The solver already classified detached cells. A terrain flood here
+        // would weld them to adjacent pieces hanging from the course above.
         let limits = ChipLimits {
-            cells: WAVE * 2400,
-            ..limits
+            cells: mask.len(),
+            loose: 0,
+            ..ChipLimits::default()
         };
-        let plan = TerrainDemolition::new(scene, self.grid, failures.flat_map(break_mask), limits)?
-            .with_support(|p| p.z >= 160);
+        let plan = TerrainDemolition::new(scene, self.grid, mask, limits)?;
         let batch = works.chip_batch(works.backend);
-        self.job = Some(plan.prepare_async(move |cut, t| batch.prepare(&cut.pieces, t, 2.)));
+        self.job = Some(plan.prepare_async(move |cut, t| batch.falling(&cut.pieces, t)));
         Ok(())
     }
 
@@ -218,18 +259,13 @@ impl Arcade {
         trigger: bool,
     ) -> io::Result<()> {
         if trigger {
-            self.notch(scene);
+            notch(scene.grid_mut(self.grid).unwrap());
         }
-        let g = scene.grid(self.grid).unwrap();
-        if g.mutation_counter() != self.revision {
-            // Even changes outside a pending mask can unload its supports.
-            self.job = None;
-            self.measure(g);
+        if !self.update(world, scene.grid(self.grid).unwrap())? {
+            return Ok(());
         }
-        self.graph.step(&self.loads)?;
-        if self.job.is_none() {
-            self.schedule(scene, works, chips.limits)?;
-        }
+        self.model.step(0.47)?;
+        self.schedule(scene, works)?;
         let Some(job) = &mut self.job else {
             return Ok(());
         };
@@ -238,17 +274,26 @@ impl Arcade {
         };
         self.job = None;
         let grid = scene.grid(self.grid).unwrap();
-        if let Some(dust) = &mut works.dust {
-            dust.emit(
-                &cut.dust,
-                DVec3::new(f64::from(X), 0., 135.),
-                grid.transform,
-                false,
-            );
-        }
-        works.eject(world, grid.transform, cut.pieces, prepared, launch)?;
-        self.measure(grid);
+        Self::publish(world, works, grid, cut, prepared)?;
+        self.update(world, grid)?;
         Ok(())
+    }
+
+    fn publish(
+        world: &mut PhysicsWorld,
+        works: &mut Works,
+        grid: &Grid,
+        cut: TerrainFragments,
+        prepared: PreparedChips,
+    ) -> io::Result<()> {
+        if let Some(dust) = &mut works.dust
+            && let Some(first) = cut.dust.first()
+        {
+            dust.emit(&cut.dust, first.at.as_dvec3(), grid.transform, false);
+        }
+        works.eject(world, grid.transform, cut.pieces, prepared, |p| {
+            (p.as_dvec3(), DVec3::ZERO)
+        })
     }
 }
 

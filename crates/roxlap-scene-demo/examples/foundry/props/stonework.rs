@@ -226,7 +226,20 @@ impl ChipBatch {
     ) -> io::Result<PreparedChips> {
         pieces
             .iter()
-            .map(|piece| self.piece(piece, t, speed))
+            .map(|piece| self.piece(piece, t, speed, false))
+            .collect()
+    }
+
+    // Loss of support creates structural bodies even if decorative chips
+    // are disabled. They acquire motion from gravity and contact alone.
+    pub(super) fn falling(
+        mut self,
+        pieces: &[TerrainPiece],
+        t: GridTransform,
+    ) -> io::Result<PreparedChips> {
+        pieces
+            .iter()
+            .map(|piece| self.piece(piece, t, 0., true))
             .collect()
     }
 
@@ -235,10 +248,16 @@ impl ChipBatch {
         piece: &TerrainPiece,
         t: GridTransform,
         speed: f64,
+        structural: bool,
     ) -> io::Result<Option<PreparedChip>> {
         let pinned = piece.cells.iter().any(|v| self.pins.contains(&v.at));
-        let Some(speed) = launch_speed(piece.cells.len(), piece.loose, pinned, self.slots, speed)
-        else {
+        let Some(speed) = launch_speed(
+            piece.cells.len(),
+            piece.loose || structural,
+            pinned,
+            self.slots,
+            speed,
+        ) else {
             return Ok(None);
         };
         self.slots = self.slots.saturating_sub(1);
@@ -251,7 +270,7 @@ impl ChipBatch {
             origin,
             volume,
             speed,
-            free: !piece.loose && !pinned,
+            free: !piece.loose && !pinned && !structural,
         }))
     }
 }

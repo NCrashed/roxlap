@@ -487,35 +487,44 @@ mod tests {
         run(&mut p, &mut c, 1);
         assert_eq!(standing(&p), 7);
         let mut stages = vec![7];
-        for _ in 0..600 {
+        let mut tipped = false;
+        let mut fallen = false;
+        let mut spans = std::collections::HashSet::new();
+        let start = std::time::Instant::now();
+        let mut active = 0;
+        while active < 600 {
             run(&mut p, &mut c, 1);
             let count = standing(&p);
             if Some(&count) != stages.last() {
                 stages.push(count);
             }
-            if count == 0 {
+            // Watch actual deck bodies, excluding loose chips and shafts.
+            for id in p.works.bodies(Kind::DEBRIS) {
+                let body = p.world.body(id).unwrap();
+                if p.works.count(id) > 2000 && body.position.z < 108. {
+                    spans.insert(id);
+                }
+                if spans.contains(&id) {
+                    tipped |= body.rotation.to_axis_angle().1.abs() > 0.3;
+                    fallen |= body.position.z > 120.;
+                }
+            }
+            if count == 0 && spans.len() >= 6 && tipped && fallen {
                 break;
             }
             if p.arcade.as_ref().unwrap().pending() {
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            } else {
+                active += 1;
             }
+            assert!(start.elapsed().as_secs() < 30);
         }
-        assert_eq!(stages, [7, 6, 4, 2, 0]);
-        assert_eq!(
-            p.works.fragments(),
-            6,
-            "load-bearing spans bypass chip budget"
-        );
-        let bodies = p.works.bodies(Kind::DEBRIS);
-        let z = |p: &Playground| {
-            bodies
-                .iter()
-                .map(|&id| p.world.body(id).unwrap().position.z)
-                .sum::<f64>()
-        };
-        let before = z(&p);
-        run(&mut p, &mut c, 65);
-        assert!(z(&p) > before + 50., "new slabs should fall under gravity");
+        assert_eq!(stages.first(), Some(&7));
+        assert_eq!(stages.get(1), Some(&6));
+        assert_eq!(stages.last(), Some(&0));
+        assert!(stages.len() >= 5, "distinct failures: {stages:?}");
+        assert_eq!(spans.len(), 6, "all spans bypass the chip budget");
+        assert!(tipped && fallen, "the masonry must visibly rotate and drop");
     }
 
     #[test]
@@ -546,14 +555,20 @@ mod tests {
     }
 
     fn expect_pier_failure(p: &mut Playground, c: &mut Controls) {
-        for _ in 0..180 {
+        let start = std::time::Instant::now();
+        let mut active = 0;
+        while active < 600 {
             run(p, c, 1);
             let arcade = p.arcade.as_ref().unwrap();
             if arcade.standing() < 7 {
                 return;
             }
             if arcade.pending() {
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                // A poll of the background solver is not an overload step.
+                assert!(start.elapsed().as_secs() < 30, "masonry worker stalled");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            } else {
+                active += 1;
             }
         }
         panic!("damaged central pier never failed");

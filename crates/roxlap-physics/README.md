@@ -370,12 +370,13 @@ cargo run --release -p roxlap-scene-demo --example foundry -- --cascade
 ```
 
 Press **B** once. It takes two layers out of the six-layer centre pier.
-Watch the percentages over the seven piers. Each shows the force on that
-pier as a fraction of its capacity. Above 100% the label turns red and a
-bar shows how close it is to failure. Once the centre pier breaks, its
-neighbours go from about 90% to 116%. The remaining piers fail in pairs
-as the load moves outwards. Spans that lose both supports drop as rigid
-bodies, even with `--max-debris=0`.
+Each gauge shows the highest local stress relative to material strength
+in the shaft. Above 100% it turns red and a bar tracks sustained overload.
+Watch the first chip come off the compressed edge. As the remaining
+contact shrinks, the opposite edge can pull away. The next pier takes
+an eccentric load and may fail even if its own shaft is intact. Granite
+spans can slide off the sandstone capitals. Detached masonry starts at
+rest and acquires motion from gravity and contact.
 
 Press **R** to rebuild. Try **V** and two left clicks at the starting
 reticle with the default 7×7 brush. A small nick can leave a pier
@@ -387,7 +388,74 @@ Append `--bench-demolition` to print the waves and step times without
 a renderer, or `--tour NEW_DIRECTORY` to capture a silent sequence of
 PNGs at 30 frames per simulated second.
 
-### Using a load graph
+### Deriving load paths from voxels
+
+The [aqueduct host](../roxlap-scene-demo/examples/foundry/props/cascade.rs)
+uses `Masonry`. Supply solid cells, their materials and a predicate for
+fixed cells. Grid coordinates use +Z down. The example below places a
+beam on two piers. The solver discovers both contacts from the shape.
+
+```rust
+use glam::IVec3;
+use roxlap_physics::{Masonry, MasonryMaterial};
+
+let stone = MasonryMaterial {
+    mass_kg: 0.02,
+    compression_n: 46.0,
+    tension_n: 36.0,
+};
+let mut cells = Vec::new();
+for x in -5..=5 {
+    cells.push((IVec3::new(x, 0, 0), stone));
+}
+for x in [-4, 4] {
+    for z in 1..=8 {
+        cells.push((IVec3::new(x, 0, z), stone));
+    }
+}
+let mut structure = Masonry::solve(cells, |p| p.z == 8)?;
+structure.step(0.47)?;
+assert!(structure.loose().is_empty());
+# Ok::<(), std::io::Error>(())
+```
+
+A horizontal course consists of cells connected by side faces at the
+same height. Each course needs a downward path to a fixed course.
+The solver balances weight and bending moments over the actual contact
+footprint, including holes. It evaluates compression and tension at the
+edges of each face using the weaker of the two materials. The strength
+parameters are forces per voxel face. Scale them with area and the mass
+with volume when changing voxel size.
+
+- Use a bounded snapshot of an entire local structure. Omitted neighbours
+  count as air. Include foundations and load-bearing neighbours across
+  chunk boundaries. For an intentional floating structure, the predicate
+  can also fix an arbitrary cell and thereby anchor its horizontal course.
+- For background evaluation call `Masonry::prepare` and poll the handle
+  with the same world. Cancel stale calculations and cuts when the input
+  changes. Call `new_model.resume(&old_model)` to retain accumulated
+  damage at surviving overloaded contacts.
+- Call `step` once per completed tick. At double the rated stress the
+  argument is the time to failure in seconds. Use `Bearing::damage()` to
+  trigger a cut, `crack()` for a suggested patch or `contacts()` for your
+  own pattern. Re-evaluate after edits. Convert `loose()` cells to bodies
+  using the same staged demolition and debris pipeline as other terrain.
+- The example samples the selected box on the host after edits. The
+  worker analyses it and prepares fragments. Each batch starts at most
+  two spatially separated cracks. The HUD uses the known pier locations
+  only to place and group gauges.
+
+This is a quasi-static model of rigid horizontal courses. It approximates
+bending at contacts. It does not simulate elastic sag, shear, hanging
+members or live contact loads from Rapier. Once detached, pieces use
+ordinary rigid-body dynamics and can fracture on impact.
+
+### Authoring a load graph
+
+Use `LoadGraph` when a structure should follow designer-defined paths
+independently of voxel adjacency. The two solvers can coexist in a scene.
+Choose one source of loads for each structure to avoid counting its weight
+twice.
 
 Register members in `LoadGraph` from the foundation upwards. For example,
 call `add_member(&[])` twice for two grounded piers and then
@@ -404,15 +472,9 @@ safe load clears that progress. Use `MemberState::failed()` to request
 a cut. Keep an overloaded member in the graph until the cut commits so
 neighbours only take its weight when it actually breaks.
 
-The [aqueduct host](../roxlap-scene-demo/examples/foundry/props/cascade.rs)
-samples solid voxels after terrain edits. It uses the weakest horizontal
-section to set pier capacity and the fracture height. Each wave prepares
-up to two cuts together in the background. A terrain edit cancels the
-pending plan and triggers a new measurement, so removing weight can save
-a pier. The graph itself takes linear time in members and bearings, with
-no per-tick allocation or world scan. The host defines the load paths.
-This model covers vertical compression and omits bending, torque and
-dynamic impact forces. Rapier takes over when pieces detach.
+The authored graph takes linear time in members and bearings with no
+per-tick allocation or world scan. It models vertical load sharing.
+The host supplies capacities and decides which geometry to release.
 
 ## Chipping static terrain
 

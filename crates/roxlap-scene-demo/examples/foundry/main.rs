@@ -440,7 +440,7 @@ impl Viewer {
             self.capture(&dir.join(format!("{index:04}.png")));
             if self.play.arcade.as_ref().unwrap().standing() == 0 {
                 settled += 1;
-                if settled == 60 {
+                if settled == 120 {
                     return;
                 }
             }
