@@ -114,6 +114,8 @@ pub struct Body {
     pub mass: f64,
 }
 
+const SOLID_FRICTION: f64 = 0.7;
+
 impl Body {
     /// A box initially at rest. Dimensions are half extents.
     #[must_use]
@@ -157,7 +159,7 @@ impl Body {
                 ));
             }
         };
-        Ok(shape.mass(self.mass).friction(0.7))
+        Ok(shape.mass(self.mass).friction(SOLID_FRICTION))
     }
 }
 
@@ -251,25 +253,59 @@ impl PhysicsWorld {
     /// # Errors
     /// Rejects invalid dimensions, mass, pose or velocity.
     pub fn spawn(&mut self, body: Body) -> io::Result<BodyId> {
-        if !body.position.is_finite()
-            || !body.velocity.is_finite()
-            || !body.rotation.is_normalized()
-            || !positive(body.mass)
-        {
-            return Err(invalid(
-                "expected a finite pose and velocity, unit rotation and positive mass",
-            ));
-        }
-        let rb = rp::RigidBodyBuilder::dynamic()
-            .pose(pose(body.position, body.rotation))
-            .linvel(raw(body.velocity))
-            .ccd_enabled(true);
+        let rb = Self::dynamic(body.position, body.rotation, body.velocity, body.mass)?;
         let rb = if matches!(body.shape, Shape::UprightCapsule { .. }) {
             rb.lock_rotations()
         } else {
             rb
         };
         Ok(BodyId(self.sim.insert(rb, body.collider()?).0))
+    }
+
+    /// Spawn a dynamic body directly from baked voxel pages, using the
+    /// same friction and continuous collision detection as a solid box.
+    /// The position is the world position of the shape's bake pivot.
+    ///
+    /// # Errors
+    /// Rejects invalid poses, velocities and non-positive or non-finite mass.
+    pub fn spawn_voxels(
+        &mut self,
+        position: DVec3,
+        rotation: DQuat,
+        velocity: DVec3,
+        shape: &VoxelShape,
+        kg_per_cell: f64,
+    ) -> io::Result<BodyId> {
+        let mass = kg_per_cell * f64::from(shape.count());
+        let rb = Self::dynamic(position, rotation, velocity, mass)?;
+        let id = BodyId(self.sim.insert_body(rb));
+        let material = rp::ColliderMaterial {
+            friction: SOLID_FRICTION,
+            ..Default::default()
+        };
+        self.install_parts(id, shape, kg_per_cell, material);
+        Ok(id)
+    }
+
+    fn dynamic(
+        position: DVec3,
+        rotation: DQuat,
+        velocity: DVec3,
+        mass: f64,
+    ) -> io::Result<rp::RigidBodyBuilder> {
+        if !position.is_finite()
+            || !velocity.is_finite()
+            || !rotation.is_normalized()
+            || !positive(mass)
+        {
+            return Err(invalid(
+                "expected a finite pose and velocity, unit rotation and positive mass",
+            ));
+        }
+        Ok(rp::RigidBodyBuilder::dynamic()
+            .pose(pose(position, rotation))
+            .linvel(raw(velocity))
+            .ccd_enabled(true))
     }
 
     /// Read the last solved pose. Removed handles return `None`.

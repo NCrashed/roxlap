@@ -192,6 +192,26 @@ impl VoxelVolume {
             .map(|(&(y, x, z), &c)| (IVec3::new(x, y, z), c.color))
     }
 
+    /// Occupied cells in an inclusive local box, in the same order as
+    /// [`Self::cells`]. Intended for small dirty regions such as render
+    /// tiles. Performs one range lookup per XY column, regardless of depth.
+    /// A box with any inverted axis is empty.
+    pub fn cells_in_box(
+        &self,
+        min: IVec3,
+        max: IVec3,
+    ) -> impl Iterator<Item = (IVec3, VoxColor)> + '_ {
+        let rows = min.cmple(max).all().then_some(min.y..=max.y);
+        rows.into_iter().flatten().flat_map(move |y| {
+            (min.x..=max.x).flat_map(move |x| {
+                self.data
+                    .cells
+                    .range((y, x, min.z)..=(y, x, max.z))
+                    .map(|(&(y, x, z), cell)| (IVec3::new(x, y, z), cell.color))
+            })
+        })
+    }
+
     /// Bake a rigid snapshot for picking or attaching with `PhysicsWorld::set_voxel_shape`.
     /// Use [`crate::PhysicsWorld::rebuild_volume`] to separate disconnected parts.
     ///

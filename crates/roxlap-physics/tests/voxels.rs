@@ -377,3 +377,68 @@ fn a_sleeping_load_wakes_when_its_support_is_cut() {
     w.step(&scene, &[HERE]).unwrap();
     assert!(w.body(load).unwrap().velocity.z > 0.1);
 }
+
+#[test]
+fn spawn_voxels_preserves_pose_and_all_page_masses() {
+    let mut world = PhysicsWorld::new(Config::default()).unwrap();
+    let mut grid = roxlap_physics::VoxelVolume::default();
+    for x in [-1, 0, 32] {
+        grid.set_voxel(IVec3::X * x, PAINT);
+    }
+    let shape = grid.bake(DVec3::ZERO, 0.1).unwrap().unwrap();
+    let rot = DQuat::from_rotation_z(1.2);
+    let pos = DVec3::X;
+    let vel = DVec3::Y;
+    for kg in [0., -1., f64::MAX, f64::NAN] {
+        assert!(world.spawn_voxels(pos, rot, vel, &shape, kg).is_err());
+    }
+    assert!(
+        world
+            .spawn_voxels(DVec3::NAN, rot, vel, &shape, 1.)
+            .is_err()
+    );
+    assert!(
+        world
+            .spawn_voxels(pos, DQuat::NAN, vel, &shape, 1.)
+            .is_err()
+    );
+    assert!(
+        world
+            .spawn_voxels(pos, rot, DVec3::NAN, &shape, 1.)
+            .is_err()
+    );
+    let id = world.spawn_voxels(pos, rot, vel, &shape, 2.).unwrap();
+    world.apply_impulse(id, DVec3::Z * 6.).unwrap();
+    let body = world.body(id).unwrap();
+    assert_eq!(body.position, pos);
+    assert!(body.rotation.abs_diff_eq(rot, 1e-10));
+    assert!(body.velocity.abs_diff_eq(vel + DVec3::Z, 1e-10));
+}
+
+#[test]
+fn cells_in_box_selects_only_the_requested_voxels_in_storage_order() {
+    let mut grid = roxlap_physics::VoxelVolume::default();
+    for x in -2..=2 {
+        for y in -2..=2 {
+            for z in -2..=2 {
+                grid.set_voxel(
+                    IVec3::new(x, y, z),
+                    Some(VoxColor((x + 5 * y + 25 * z + 64) as u32)),
+                );
+            }
+        }
+    }
+    let inside: Vec<_> = grid
+        .cells()
+        .filter(|(p, _)| p.abs().max_element() <= 1)
+        .collect();
+    assert_eq!(
+        grid.cells_in_box(-IVec3::ONE, IVec3::ONE)
+            .collect::<Vec<_>>(),
+        inside
+    );
+    for axis in [IVec3::X, IVec3::Y, IVec3::Z] {
+        assert_eq!(grid.cells_in_box(axis, IVec3::ZERO).count(), 0);
+        assert_eq!(grid.cells_in_box(axis, axis).count(), 1);
+    }
+}
