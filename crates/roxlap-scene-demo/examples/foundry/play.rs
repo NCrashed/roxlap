@@ -7,7 +7,7 @@ use crate::{
 use glam::DVec3;
 use roxlap_core::Camera;
 use roxlap_physics::{
-    Anchor, Attachment, Body, BodyId, Config, DT, Hit, Joint, JointId, PhysicsWorld, Shape,
+    Anchor, Attachment, Body, BodyId, Config, DT, Hit, Impacts, Joint, JointId, PhysicsWorld, Shape,
 };
 use roxlap_scene::Scene;
 use std::io;
@@ -30,8 +30,6 @@ pub struct Controls {
 #[derive(Clone, Copy)]
 struct Drag {
     joint: JointId,
-    body: BodyId,
-    local: DVec3,
     depth: f64,
 }
 
@@ -43,6 +41,7 @@ pub struct Strike {
 
 pub struct Playground {
     strike: Option<Strike>,
+    impacts: Impacts,
     cooldown: u8,
     touching: bool,
     pub editing: bool,
@@ -81,6 +80,7 @@ impl Playground {
             editing: false,
             brush: 0,
             strike: None,
+            impacts: Impacts::default(),
             cooldown: 0,
             touching: false,
             scene,
@@ -116,6 +116,23 @@ impl Playground {
     }
     pub fn aimed(&self) -> Option<Kind> {
         self.works.kind(self.target()?.0)
+    }
+
+    pub fn fire(&mut self, heavy: bool) -> io::Result<()> {
+        let cam = self.camera();
+        let eye = DVec3::from_array(cam.pos);
+        let dir = DVec3::from_array(cam.forward);
+        // Keep the muzzle beyond the player's capsule and on this side of walls.
+        let distance = 9. / dir.truncate().length().max(0.35);
+        if self
+            .world
+            .ray(eye, dir, distance + 3., Some(self.walker))
+            .is_none()
+        {
+            self.works
+                .fire(&mut self.world, eye + dir * distance, dir, heavy)?;
+        }
+        Ok(())
     }
 
     pub fn selection(&self) -> Option<Selection> {
@@ -192,12 +209,7 @@ impl Playground {
             },
         )?;
         let depth = hit.point.distance(self.camera().pos.into());
-        self.drag = Some(Drag {
-            joint,
-            body: id,
-            local,
-            depth,
-        });
+        self.drag = Some(Drag { joint, depth });
         Ok(())
     }
 
@@ -215,8 +227,11 @@ impl Playground {
 
     pub fn drag_point(&self) -> Option<DVec3> {
         let drag = self.drag?;
-        let body = self.world.body(drag.body)?;
-        Some(body.position + body.rotation * drag.local)
+        let [_, Attachment::Local(id, local)] = self.world.joint_attachments(drag.joint)? else {
+            return None;
+        };
+        let body = self.world.body(id)?;
+        Some(body.position + body.rotation * local)
     }
 
     fn update_drag(&mut self) -> io::Result<()> {
@@ -297,10 +312,16 @@ impl Playground {
             center: self.centre(),
             radius: 115.,
         };
-        if !self.world.step(&self.scene, &[nearby])?.advanced {
+        if !self
+            .world
+            .step_with_impacts(&self.scene, &[nearby], &mut self.impacts)?
+            .advanced
+        {
             return Ok(false);
         }
         self.listen();
+        self.works
+            .fractures(&mut self.world, self.impacts.as_slice())?;
         self.driven = false;
         if self.centre().z > 212. {
             self.end_drag();
@@ -652,5 +673,55 @@ mod tests {
         assert!(!hits.is_empty() && hits.len() < 16);
         assert!(hits[0].0 > 0 && hits[0].0 < 60 && hits[0].1 > 0.);
         assert!(hits.last().unwrap().0 < 480);
+    }
+
+    #[test]
+    fn stones_need_a_heavier_shot_than_glass() {
+        for (kind, heavy, breaks) in [
+            (Kind::GLASS, false, true),
+            (Kind::STONE, false, false),
+            (Kind::STONE, true, true),
+        ] {
+            let mut play = Playground::new().unwrap();
+            let mut controls = Controls::default();
+            run(&mut play, &mut controls, 150);
+            let bodies = play.works.bodies(kind);
+            assert_eq!(bodies.len(), 1);
+            let start = play.world.body(bodies[0]).unwrap().position;
+            play.yaw = start.y.atan2(start.x - START.x);
+            play.pitch = 0.11;
+            assert_eq!(play.aimed(), Some(kind));
+            play.fire(heavy).unwrap();
+            let mut first = None;
+            for _ in 0..30 {
+                run(&mut play, &mut controls, 1);
+                let mut hits = play
+                    .impacts
+                    .as_slice()
+                    .iter()
+                    .filter(|h| h.body == bodies[0]);
+                if first.is_none()
+                    && let Some(hit) = hits.next()
+                {
+                    assert!(
+                        hits.next().is_none(),
+                        "seam split the contact at {:?}",
+                        play.impacts.as_slice()
+                    );
+                    first = Some(*hit);
+                }
+            }
+            let hit = first.expect("the shot should hit the panel");
+            assert!(hit.normal.y < -0.99);
+            assert!((if heavy { 25.0..45.0 } else { 9.0..16.0 }).contains(&hit.impulse));
+            let parts = play.works.bodies(kind);
+            let sizes: Vec<_> = parts.iter().map(|&id| play.works.count(id)).collect();
+            assert_eq!(parts.len() > 1, breaks, "{kind:?}, {sizes:?}");
+            if !breaks {
+                assert_eq!(sizes, [22 * 8 * 28]);
+            }
+            run(&mut play, &mut controls, 150);
+            assert!(play.works.bodies(kind).len() < 40);
+        }
     }
 }

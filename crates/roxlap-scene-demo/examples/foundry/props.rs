@@ -10,6 +10,8 @@ use roxlap_render::{DynSpriteTransform, SceneRenderer, SpriteInstanceId};
 use roxlap_scene::{Grid, GridTransform, SpanOp};
 use std::io;
 
+mod targets;
+
 const PIN: DVec3 = DVec3::new(-80., -44., 100.);
 const BELL_SCALE: f64 = 0.8;
 const PLANKS: usize = 12;
@@ -23,10 +25,16 @@ impl Kind {
         Self { name, half }
     }
 
+    fn needs_voxel_shape(self) -> bool {
+        self.fragile() || matches!(self, Self::BELL | Self::GATE)
+    }
+
     pub const DECK: Self = Self::new("Bridge", [4, 18, 3]);
     pub const GATE: Self = Self::new("Copper gate", [6, 16, 21]);
     pub const BELL: Self = Self::new("Foundry bell", [12, 12, 15]);
     pub const CLAPPER: Self = Self::new("Clapper", [4, 4, 10]);
+    pub const GLASS: Self = Self::new("Cast glass", [11, 1, 14]);
+    pub const STONE: Self = Self::new("Sandstone", [11, 4, 14]);
     pub const CARGO: Self = Self::new("Cargo", [7, 7, 7]);
     pub const BALANCE: Self = Self::new("Balance beam", [11, 30, 2]);
     pub const CHAIN: Self = Self::new("Chain", [3, 3, 4]);
@@ -48,6 +56,8 @@ enum OnCut {
 #[derive(Default)]
 pub struct Works {
     props: Vec<Prop>,
+    shot: Option<BodyId>,
+    shot_sprite: Option<SpriteInstanceId>,
     cables: Vec<JointId>,
     cable_instances: Vec<SpriteInstanceId>,
     spare_tiles: Vec<roxlap_render::SpriteModelId>,
@@ -264,8 +274,11 @@ impl Works {
             world.set_damping(id, 0., 1.6)?;
         }
         let scale = if kind == Kind::BELL { BELL_SCALE } else { 1. };
-        let volume = Volume::new(kind.half, scale, body.mass, paint_grid)?;
-        if matches!(kind, Kind::BELL | Kind::GATE) {
+        let mut volume = Volume::new(kind.half, scale, body.mass, paint_grid)?;
+        if let Some(material) = kind.fracture_material() {
+            volume.grid.fill_material(material);
+        }
+        if kind.needs_voxel_shape() {
             world.set_voxel_shape(id, &volume.shape, volume.kg_per_cell)?;
         }
         self.props.push(Prop { id, volume, kind });
@@ -453,6 +466,27 @@ impl Works {
         Ok(())
     }
 
+    fn install_balance(&mut self, world: &mut PhysicsWorld) -> io::Result<()> {
+        let pivot = DVec3::new(f64::from(crate::architecture::HAMMER_X), 0., 150.);
+        let id = self.prop(
+            world,
+            Body::cuboid(pivot, DVec3::new(11., 30., 2.), 26.),
+            Kind::BALANCE,
+            balance,
+        )?;
+        let hinge = world.connect(
+            World(pivot),
+            Local(id, DVec3::ZERO),
+            Joint::Hinge {
+                axis: DVec3::X,
+                limits: [-0.26, 0.26],
+            },
+        )?;
+        self.supports
+            .push((hinge, pivot.as_ivec3() + IVec3::Z * 3, OnCut::Release));
+        Ok(())
+    }
+
     pub fn install(world: &mut PhysicsWorld) -> io::Result<Self> {
         let mut works = Self::default();
         works.bridge(world)?;
@@ -473,25 +507,9 @@ impl Works {
                 cargo,
             )?;
         }
-        let pivot = DVec3::new(f64::from(crate::architecture::HAMMER_X), 0., 150.);
-        let id = works.prop(
-            world,
-            Body::cuboid(pivot, DVec3::new(11., 30., 2.), 26.),
-            Kind::BALANCE,
-            balance,
-        )?;
-        let hinge = world.connect(
-            World(pivot),
-            Local(id, DVec3::ZERO),
-            Joint::Hinge {
-                axis: DVec3::X,
-                limits: [-0.26, 0.26],
-            },
-        )?;
-        works
-            .supports
-            .push((hinge, pivot.as_ivec3() + IVec3::Z * 3, OnCut::Release));
+        works.install_balance(world)?;
         works.drop_hammer(world)?;
+        works.install_targets(world)?;
         Ok(works)
     }
 
@@ -566,6 +584,14 @@ impl Works {
         Ok(())
     }
 
+    fn add_fragments(&mut self, kind: Kind, fragments: Vec<(BodyId, Volume)>) {
+        self.props.extend(
+            fragments
+                .into_iter()
+                .map(|(id, volume)| Prop { id, volume, kind }),
+        );
+    }
+
     pub fn edit(
         &mut self,
         world: &mut PhysicsWorld,
@@ -578,11 +604,7 @@ impl Works {
         let Some(fragments) = p.volume.edit(world, target, add, radius)? else {
             return Ok(false);
         };
-        self.props.extend(
-            fragments
-                .into_iter()
-                .map(|(id, volume)| Prop { id, volume, kind }),
-        );
+        self.add_fragments(kind, fragments);
         if kind == Kind::DECK && !add {
             self.check_hinges(world);
         }
@@ -656,6 +678,7 @@ impl Works {
 
     pub fn sync(&mut self, world: &PhysicsWorld, r: &mut SceneRenderer) {
         self.sync_cables(world, r);
+        self.sync_shot(world, r);
         for p in &mut self.props {
             let body = world.body(p.id).unwrap();
             p.volume.tiles.sync(

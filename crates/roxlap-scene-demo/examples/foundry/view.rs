@@ -57,6 +57,7 @@ pub fn setup(renderer: &mut SceneRenderer) -> Sky {
     }
     renderer.set_sky_panorama(&rgba, w, h);
     renderer.define_material(1, Material::glow(175));
+    renderer.define_material(2, Material::alpha_blend(155));
     renderer.set_terrain_materials(&[(paint(EMBER).rgb_part(), 1), (paint(JADE).rgb_part(), 1)]);
     Sky::from_pixels(pixels, w, h)
 }
@@ -184,9 +185,10 @@ pub fn overlay(
     } else if let Some(point) = held {
         drag_line(renderer, p, &pen, point, center, mint);
     } else if let Some(kind) = aimed {
+        let actions = actions(kind);
         label(
             center + Vec2::new(0., 34.),
-            &format!("{}     Hold LMB  Drag     E  Push     Q  Pull", kind.name),
+            &format!("{}     {actions}", kind.name),
             mint,
         );
     }
@@ -205,6 +207,14 @@ pub fn overlay(
     let jobs = ctx.tessellate(full.shapes, ppp);
     renderer.paint_egui(&jobs, &full.textures_delta, ppp);
     full.textures_delta.clear();
+}
+
+fn actions(kind: crate::props::Kind) -> &'static str {
+    if kind.fragile() {
+        "RMB  Shoot     Shift + RMB  Heavy shot"
+    } else {
+        "Hold LMB  Drag     E  Push     Q  Pull"
+    }
 }
 
 fn hint(
@@ -229,9 +239,9 @@ fn hint(
         return ("Wheel  Distance      Release LMB  Drop".into(), true);
     }
     let text = if width <= 700. {
-        "WASD    LMB  Drag    V  Edit    E / Q    Space    R    H"
+        "WASD    LMB  Drag    RMB  Shoot    V  Edit    E / Q    Space    R    H"
     } else if mouse {
-        "WASD  Walk     Space  Jump     LMB  Drag     E / Q  Push / Pull     V  Edit     R  Reset     H  Hide"
+        "WASD  Walk     Space  Jump     LMB  Drag     RMB  Shoot     E / Q  Push / Pull     V  Edit     R  Reset     H  Hide"
     } else {
         "Click to look around       WASD  Walk       Arrows  Look       E / Q  Push / Pull       R  Reset       H  Hide"
     };

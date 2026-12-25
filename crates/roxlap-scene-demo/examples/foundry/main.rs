@@ -204,25 +204,35 @@ impl Viewer {
         }
     }
 
+    fn brush_button(&mut self, button: MouseButton, pressed: bool) {
+        if pressed && matches!(button, MouseButton::Left | MouseButton::Right) {
+            self.play
+                .edit(button == MouseButton::Right)
+                .expect("edit prop");
+            self.painting = Some((button, Instant::now() + Duration::from_millis(330)));
+        } else if self.painting.is_some_and(|(active, _)| active == button) {
+            self.painting = None;
+        }
+    }
+
     fn button(&mut self, button: MouseButton, down: bool) {
         if down && !self.mouse {
             self.grab(true);
         }
+        let pressed = down && self.mouse;
         if self.play.editing {
-            if down && self.mouse && matches!(button, MouseButton::Left | MouseButton::Right) {
-                self.play
-                    .edit(button == MouseButton::Right)
-                    .expect("edit prop");
-                self.painting = Some((button, Instant::now() + Duration::from_millis(330)));
-            } else if self.painting.is_some_and(|(active, _)| active == button) {
-                self.painting = None;
+            return self.brush_button(button, pressed);
+        }
+        match (button, pressed) {
+            (MouseButton::Right, true) => {
+                let heavy = [KeyCode::ShiftLeft, KeyCode::ShiftRight]
+                    .iter()
+                    .any(|key| self.keys.contains(key));
+                self.play.fire(heavy).expect("fire iron shot");
             }
-        } else if button == MouseButton::Left {
-            if down && self.mouse {
-                self.play.begin_drag().expect("attach spring");
-            } else {
-                self.play.end_drag();
-            }
+            (MouseButton::Left, true) => self.play.begin_drag().expect("attach spring"),
+            (MouseButton::Left, false) => self.play.end_drag(),
+            _ => {}
         }
     }
 

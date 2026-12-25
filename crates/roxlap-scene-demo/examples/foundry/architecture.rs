@@ -2,6 +2,9 @@
 use glam::IVec3;
 use roxlap_scene::{Grid, GridTransform, Scene, SpanOp, VoxColor};
 
+pub const GLASS_RGB: u32 = 0x54_cc_e4;
+pub const GLASS_X: i32 = -143;
+pub const STONE_X: i32 = -115;
 pub const HAMMER_X: i32 = 174;
 pub const GOLD: u32 = 0xf3_b7_54;
 pub const TEAL: u32 = 0x21_86_87;
@@ -20,6 +23,42 @@ pub fn block(g: &mut Grid, a: [i32; 3], b: [i32; 3], rgb: u32) {
     g.set_rect(a.into(), b.into(), Some(paint(rgb)));
 }
 
+fn range_tile(x: i32, y: i32) -> Option<u32> {
+    for (center, enamel) in [(GLASS_X, JADE), (STONE_X, EMBER)] {
+        let u = (2 * (x - center) + 1).abs();
+        match (u, y) {
+            (0..=11, 55) => return Some(enamel),
+            (0..=23, 55..=68) => return Some(IRON),
+            (0..=25, 54..=69) => return Some(GOLD),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn floor_tile(x: i32, y: i32) -> VoxColor {
+    let hash = (x * 71 + y * 43 + x * y * 3).rem_euclid(9) as u32;
+    let seam = [x, y].into_iter().any(|i| i.rem_euclid(16) == 0);
+    let edge = matches!(y, -18 | 17);
+    let diamond = (x.rem_euclid(32) - 16).abs() + y.abs();
+    let tile = if edge || matches!(diamond, 0..=2 | 10) {
+        GOLD
+    } else if seam {
+        0x83_62_62
+    } else if (-16..16).contains(&y) {
+        if (x / 8).rem_euclid(2) == 0 {
+            0x45_76_79
+        } else {
+            0x49_7e_7b
+        }
+    } else if (x.div_euclid(16) + y.div_euclid(16)).rem_euclid(2) == 0 {
+        STONE
+    } else {
+        0xc8_99_74
+    };
+    paint(tile + hash * 0x01_01_01)
+}
+
 fn bank(g: &mut Grid, x0: i32, x1: i32) {
     block(g, [x0, -80, 161], [x1, 79, 167], CLIFF);
     block(g, [x0, -80, 163], [x1, 79, 164], GOLD);
@@ -28,26 +67,10 @@ fn bank(g: &mut Grid, x0: i32, x1: i32) {
         IVec3::new(x1, 79, 160),
         SpanOp::Insert,
         |x, y, _| {
-            let hash = (x * 71 + y * 43 + x * y * 3).rem_euclid(9) as u32;
-            let seam = x.rem_euclid(16) == 0 || y.rem_euclid(16) == 0;
-            let edge = matches!(y, -18 | 17);
-            let diamond = (x.rem_euclid(32) - 16).abs() + y.abs();
-            let tile = if edge || diamond == 10 || diamond < 3 {
-                GOLD
-            } else if seam {
-                0x83_62_62
-            } else if (-16..16).contains(&y) {
-                if (x / 8).rem_euclid(2) == 0 {
-                    0x45_76_79
-                } else {
-                    0x49_7e_7b
-                }
-            } else if (x.div_euclid(16) + y.div_euclid(16)).rem_euclid(2) == 0 {
-                STONE
-            } else {
-                0xc8_99_74
-            };
-            paint(tile + hash * 0x01_01_01)
+            if let Some(rgb) = range_tile(x, y) {
+                return paint(rgb);
+            }
+            floor_tile(x, y)
         },
     );
     for x in (x0..=x1 - 15).step_by(16) {

@@ -17,7 +17,10 @@ cargo run --release -p roxlap-scene-demo --example foundry
 Click to look around. Aim at the bell on the left and press **Q**.
 The clapper swings inside the hollow shell. Each impact produces a
 synthesized strike with a strength-dependent volume.
-Grab the top crate on the right by a corner, lift it and let it drop.
+Turn right at spawn to find the blue glass and sandstone panels. Aim
+near the centre. A light iron ball shatters the glass and bounces off
+the stone. Try a heavy shot at the stone, then grab one of the pieces.
+Grab the top crate by a corner, lift it and let it drop.
 Walk across the twelve planks and aim near the brass handle to open the gate.
 In the courtyard beyond, press **F** to release the weight from
 the last link. The beam throws the crate on its opposite end. Every movement
@@ -27,6 +30,7 @@ comes from the same collision world, including the 72 kg walker.
 |---|---|
 | WASD, mouse or arrows, Space | Walk, look, jump |
 | Hold left mouse | Grab a point up to 5 m away and drag it with a spring. Release to drop |
+| Right mouse, Shift + right mouse | Fire a light or heavy ball outside edit mode. Each shot replaces the last ball |
 | Mouse wheel | Scroll up to pull closer, down to extend the spring target |
 | E, Q | Push or pull once at the point under the reticle |
 | V | Switch between handling props and cutting terrain or editing props |
@@ -116,8 +120,8 @@ leaves the pivot, existing cells and joint coordinates in place.
 Bake the initial shape with `volume.bake(pivot, scale)`. Aim with
 `shape.pick`, then call `volume.set_voxel(hit.cell, None)` to carve or
 `volume.set_voxel(hit.cell + hit.normal, Some(color))` to build. Foundry
-keeps at least one voxel. Reset or exit discards edits. The gate and hollow
-bell start with detailed colliders. Other props switch from simple colliders
+keeps at least one voxel. Reset or exit discards edits. The gate, hollow bell and
+breakable panels start with detailed colliders. Other props switch from simple colliders
 on the first edit.
 
 Untouched crates share a compact model. After the first edit, the CPU and
@@ -170,6 +174,61 @@ For a fixed single VXL chunk, `PhysicsWorld::rebuild_voxels` and
 `PhysicsWorld::set_voxel_shape` remains available for an intentionally
 rigid compound with fixed attachments. Scene queries update
 on the next completed physics step.
+
+## Breaking a prop on impact
+
+A solid cell has a physical material ID (a `u8`) independent of its colour
+and render material. New cells and imported grids start at 0. Assign
+`volume.fill_material(id)` to tag the whole solid, including buried cells,
+or use `volume.set_material(cell, id)` to mix materials. Repainting and
+`piece.to_volume` preserve IDs. A lookup returning `None` protects that
+material. Foundry leaves new jade brush strokes unbreakable.
+
+Keep an `Impacts::default()` buffer and use `world.step_with_impacts(&scene,
+&anchors, &mut impacts)` in place of `step`. After each successful step,
+call `fracture_volume` once per breakable body with its current shape,
+original density and `impacts.as_slice()`. The ordinary `step` path skips
+contact sampling. A streaming stall clears the buffer.
+
+```rust
+use glam::IVec3;
+use roxlap_physics::{Crack, FractureMaterial, patterns};
+
+// A straight slot through the struck face, widening on harder impacts.
+fn slot(crack: &Crack, d: IVec3) -> bool {
+    d.x == 0 || (crack.hit.impulse >= 2. * crack.threshold && d.x.abs() == 1)
+}
+
+fn rule(id: u8) -> Option<FractureMaterial<'static>> {
+    let (threshold, pattern): (f64, &'static dyn Fn(&Crack, IVec3) -> bool) = match id {
+        1 => (2., &patterns::glass),
+        2 => (18., &patterns::stone),
+        3 => (6., &slot),
+        _ => return None,
+    };
+    Some(FractureMaterial { threshold, radius: 32, pattern })
+}
+```
+
+The contact normal points out of the body. Mask coordinates start at
+the struck cell, with X and Y in the face and +Z going into the solid.
+The callback can also capture a stencil or use the local hit point and
+impulse. A true result removes a matching cell within the radius on each
+axis. A protected vein can keep the sides connected. Empty cuts and cuts
+that would erase the whole body are ignored.
+
+Thresholds use normal impulse **per contact point** in N·s. The strongest
+point meeting its own threshold wins for each body in a tick. The default
+minimum approach speed of 0.5 m/s filters resting loads. Use `Impacts::new`
+to tune it. A moving pair yields an event on each body. Terrain can hit a
+prop but the terrain itself is unchanged.
+
+`world.fracture_volume(id, &mut volume, &shape, kg_per_cell,
+impacts.as_slice(), rule)?` returns `None` or the contact, removed cells
+and live pieces. Apply the same volume and sprite update as after a manual
+cut. The [Foundry example](../roxlap-scene-demo/examples/foundry/props/targets.rs)
+lets pieces break again and skips automatic cuts below 96 cells. The
+[contact tests](tests/impact.rs) also show how to capture a custom mask.
 
 ## Joints and picking
 

@@ -1,7 +1,9 @@
 //! Prop-local solids survive a KV6 surface rebuild, including buried voxels.
-use crate::architecture::{EMBER, JADE, paint};
+use crate::architecture::{EMBER, GLASS_RGB, JADE, paint};
 use glam::{DVec3, IVec3};
-use roxlap_physics::{BodyId, BodyState, PhysicsWorld, VoxelHit, VoxelShape, VoxelVolume};
+use roxlap_physics::{
+    BodyId, BodyState, PhysicsWorld, VoxelHit, VoxelPiece, VoxelShape, VoxelVolume,
+};
 use roxlap_render::{Kv6, SceneRenderer, SpriteModelId};
 use roxlap_scene::{Grid, GridTransform};
 use std::io;
@@ -53,8 +55,12 @@ pub fn crop(g: &VoxelVolume, [a, b, c]: [u32; 3]) -> Kv6 {
     })
 }
 
-pub fn materials() -> [(roxlap_render::Rgb, u8); 2] {
-    [(paint(EMBER).rgb_part(), 1), (paint(JADE).rgb_part(), 1)]
+pub fn materials() -> [(roxlap_render::Rgb, u8); 3] {
+    [
+        (paint(EMBER).rgb_part(), 1),
+        (paint(JADE).rgb_part(), 1),
+        (paint(GLASS_RGB).rgb_part(), 2),
+    ]
 }
 
 impl Volume {
@@ -120,20 +126,27 @@ impl Volume {
         for &p in &changes {
             self.grid.set_voxel(p, add.then_some(paint(JADE)));
         }
-        let mut pieces = world
-            .rebuild_volume(
-                target.body,
-                &self.grid,
-                PIVOT.as_dvec3(),
-                self.scale,
-                self.kg_per_cell,
-            )?
-            .into_iter();
+        let pieces = world.rebuild_volume(
+            target.body,
+            &self.grid,
+            PIVOT.as_dvec3(),
+            self.scale,
+            self.kg_per_cell,
+        )?;
+        Ok(Some(self.accept_pieces(pieces, &changes)))
+    }
+
+    pub fn accept_pieces(
+        &mut self,
+        pieces: Vec<VoxelPiece>,
+        changes: &[IVec3],
+    ) -> Vec<(BodyId, Self)> {
+        let mut pieces = pieces.into_iter();
         let main = pieces.next().unwrap();
         if pieces.len() == 0 {
             self.shape = main.shape;
-            self.tiles.changed(&self.grid, &changes);
-            return Ok(Some(Vec::new()));
+            self.tiles.changed(&self.grid, changes);
+            return Vec::new();
         }
 
         // Every piece must read the pre-split colours before replacing the source.
@@ -158,7 +171,7 @@ impl Volume {
         self.grid = main.to_volume(&self.grid);
         self.shape = main.shape;
         self.tiles.rebuild(&self.grid);
-        Ok(Some(fragments))
+        fragments
     }
 
     pub fn register(&self, r: &mut SceneRenderer) -> SpriteModelId {
@@ -185,7 +198,11 @@ mod tests {
         assert!(volume.tiles.take_changes().is_empty());
         assert_eq!(
             materials(),
-            [(paint(EMBER).rgb_part(), 1), (paint(JADE).rgb_part(), 1)]
+            [
+                (paint(EMBER).rgb_part(), 1),
+                (paint(JADE).rgb_part(), 1),
+                (paint(GLASS_RGB).rgb_part(), 2)
+            ]
         );
         let model = crop(&volume.grid, volume.half);
         assert_eq!((model.xsiz, model.ysiz, model.zsiz), (4, 6, 8));
