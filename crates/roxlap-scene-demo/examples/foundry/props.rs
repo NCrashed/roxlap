@@ -213,7 +213,7 @@ impl Works {
         };
         let scale = if kind == Kind::Bell { BELL_SCALE } else { 1. };
         let volume = Volume::new(half, scale, body.mass, paint_grid)?;
-        if kind == Kind::Bell {
+        if matches!(kind, Kind::Bell | Kind::Gate) {
             world.set_voxel_shape(id, &volume.shape, volume.kg_per_cell)?;
         }
         self.props.push(Prop { id, volume, kind });
@@ -340,10 +340,12 @@ impl Works {
             Kind::Gate,
             gate,
         )?;
-        let half = DVec3::Y * 16.;
+        // At the old edge pivot the 3-voxel iron trim swept through the jamb.
+        // Inset the axis so the entire corner clears it in either direction.
+        let hinge_offset = -DVec3::Y * 13.;
         world.connect(
-            World(door - half),
-            Local(id, -half),
+            World(door + hinge_offset),
+            Local(id, hinge_offset),
             Joint::Hinge {
                 axis: DVec3::Z,
                 limits: [-1.6, 1.6],
@@ -517,5 +519,101 @@ impl Works {
             .filter(|p| p.kind == kind)
             .map(|p| p.id)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roxlap_physics::{Anchor, Config, VoxelHit};
+
+    fn step(world: &mut PhysicsWorld, scene: &roxlap_scene::Scene, center: DVec3) {
+        while !world
+            .step(
+                scene,
+                &[Anchor {
+                    center,
+                    radius: 55.,
+                }],
+            )
+            .unwrap()
+            .advanced
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn stroke(
+        works: &mut Works,
+        world: &mut PhysicsWorld,
+        body: BodyId,
+        cell: IVec3,
+        normal: IVec3,
+        add: bool,
+    ) {
+        let hit = VoxelHit {
+            cell,
+            normal,
+            distance: 0.,
+        };
+        assert!(
+            works
+                .edit(
+                    world,
+                    Target {
+                        body,
+                        hit,
+                        corners: [DVec3::ZERO; 4]
+                    },
+                    add,
+                    0
+                )
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn built_up_gate_opens_without_a_spurious_reversal() {
+        let scene = crate::architecture::build();
+        for direction in [-1., 1.] {
+            let mut world = PhysicsWorld::new(Config {
+                units_per_meter: 16.,
+                ..Config::default()
+            })
+            .unwrap();
+            let mut works = Works::install(&mut world).unwrap();
+            let id = works.bodies(Kind::Gate)[0];
+            let center = world.body(id).unwrap().position;
+            for _ in 0..30 {
+                step(&mut world, &scene, center);
+            }
+            for i in 0..10 {
+                stroke(
+                    &mut works,
+                    &mut world,
+                    id,
+                    IVec3::new(30 - i, 43, 25),
+                    IVec3::NEG_X,
+                    true,
+                );
+            }
+            step(&mut world, &scene, center);
+            world
+                .apply_impulse_at(id, DVec3::X * 1248. * direction, center + DVec3::Y * 11.)
+                .unwrap();
+            let mut previous = 0.;
+            for _ in 0..180 {
+                step(&mut world, &scene, center);
+                let b = world.body(id).unwrap();
+                let angle = -b.rotation.to_scaled_axis().z * direction;
+                assert!(
+                    angle >= previous - 0.002 && angle <= 1.61,
+                    "gate bounced at {previous} to {angle}"
+                );
+                previous = angle;
+            }
+            assert!((previous - 1.6).abs() < 0.01);
+            assert!(world.body(id).unwrap().velocity.length() < 0.01);
+        }
     }
 }
