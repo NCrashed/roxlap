@@ -419,8 +419,9 @@ pieces kept solid. Audio stays off during benchmarks.
 ### Particle effects for secondary stone fragments
 
 When an impact or sustained compression splits detached masonry, Foundry
-turns free sandstone and granite chips smaller than 32 voxels into short-lived
-particles. Set `--min-shard-cells=N` to change this threshold. A chip of
+turns small, free sandstone and granite chips into short-lived particles.
+The default cutoff is 32 voxels in the workshop and aqueduct, and 1,024
+in the Court of the Sun, where a whole wing can fall at once. Set `--min-shard-cells=N` to change this threshold. A chip of
 exactly N voxels stays solid. This is independent of the `--max-debris`
 budget for new terrain chips.
 
@@ -502,12 +503,21 @@ Once detached, pieces use ordinary rigid-body dynamics.
 
 ```sh
 cargo run --release -p roxlap-scene-demo --example foundry -- --temple
+cargo run --release -p roxlap-scene-demo --example foundry -- --colonnade
 ```
 
 Climb the stairs outside either colonnade to reach the three crossings.
-The gauges show the most stressed joint on each storey. The HUD counts
-supported crossings, live load in newtons and committed debris impacts.
-Try each experiment from a fresh scene with **R**.
+Both commands open the same court. `--colonnade` starts facing the right
+wing and shows its ground-floor gauges. The HUD counts three crossings
+and 20 ground-floor columns, then shows the live load in newtons and the
+number of secondary hits. A gauge shows the most stressed joint as a
+percentage of its strength. Above 100% the bar fills until the stone fails.
+Reset with **R** between experiments.
+
+- **C** cuts through one ground-floor column in the right wing. Watch the
+  adjacent capitals take the weight of the spans above the gap. If a
+  neighbour fails, its load moves again. The opposite wing has its own
+  supports. Falling blocks can still damage it through physical contact.
 
 - **B** cuts the tips of the four upper brackets. The disconnected deck
   falls under gravity. Its impact can chip the next floor. Debris resting
@@ -516,9 +526,22 @@ Try each experiment from a fresh scene with **R**.
 - **F** releases a 180 kg weight just above the top floor. The small gap
   keeps the landing below the impact threshold. Watch the load rise to
   about 1,766 N and the overload bars fill before the brackets break.
-- **V** lets you cut an individual support. Only the crossings and their
-  brackets participate in structural analysis. The surrounding temple
-  and the embedded roots of the brackets serve as fixed masonry.
+- **V** lets you cut a column or bracket of your choice. Try a shallow
+  notch first and watch which side of the joint carries the extra load.
+
+The [frame](../roxlap-scene-demo/examples/foundry/props/cascade/temple/frame.rs)
+includes the two colonnades, the portals under the crown, and the beams
+carrying the brackets. Only their bottom course at the paving is fixed.
+The stairs, rear sanctuary and decorative relief have no part in the load
+calculation. Gaps between bays are expansion joints. Each bay can transfer
+weight across the remaining contact faces of a shared capital.
+
+After an edit the host passes copies of the participating chunks to
+`Masonry::prepare_with`. Sampling and the new structural solve happen on
+the demolition worker. A later edit invalidates stale work. Between edits,
+moving loads reuse the contact geometry. A large release is published in
+batches of whole members, starting at the bottom. The batch size is a
+target, so a single long beam can exceed it.
 
 The [temple host](../roxlap-scene-demo/examples/foundry/props/cascade/temple.rs)
 allows a debris body to chip marked terrain if it still has at least 96
@@ -528,6 +551,8 @@ still apply. Dust and smaller chips cannot start a cascade. Use
 `--temple --bench-demolition` to inspect the sequence without a window.
 Use `--temple --tour court-frames` with a new directory to record a
 30 fps image sequence following the fall down the courtyard steps.
+Replace `--temple` with `--colonnade` in either command to run the column
+cut instead. `--colonnade --bench` measures rendered frames for ten seconds.
 
 ### Applying live loads
 
