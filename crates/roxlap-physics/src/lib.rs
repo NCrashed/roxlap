@@ -247,6 +247,26 @@ impl PhysicsWorld {
         })
     }
 
+    /// Set linear and angular damping rates in inverse seconds. Zero leaves
+    /// that motion undamped. Returns false for an expired body.
+    ///
+    /// # Errors
+    /// Both rates must be finite and nonnegative.
+    pub fn set_damping(&mut self, id: BodyId, linear: f64, angular: f64) -> io::Result<bool> {
+        if ![linear, angular]
+            .into_iter()
+            .all(|v| v.is_finite() && v >= 0.)
+        {
+            return Err(invalid("expected finite nonnegative damping rates"));
+        }
+        let Some(b) = self.sim.bodies.get_mut(id.0) else {
+            return Ok(false);
+        };
+        b.set_linear_damping(linear);
+        b.set_angular_damping(angular);
+        Ok(true)
+    }
+
     /// Apply a centre-of-mass impulse in kg × world units / second.
     /// Wakes the target. Returns false if the handle has expired.
     ///

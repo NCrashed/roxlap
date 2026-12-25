@@ -256,3 +256,79 @@ fn off_centre_impulse_wakes_a_sleeping_pendulum() {
     }
     assert!(w.body(b).unwrap().position.x > 0.15);
 }
+
+#[test]
+fn damping_slows_rotation_and_translation_and_rejects_bad_rates() {
+    let mut w = world();
+    let scene = Scene::new();
+    let b = w.spawn(Body::ball(DVec3::ZERO, 1., 1.)).unwrap();
+    for (linear, angular) in [(-0.1, 0.), (0., -0.1), (f64::NAN, 1.), (1., f64::INFINITY)] {
+        assert!(w.set_damping(b, linear, angular).is_err());
+    }
+    assert!(w.set_damping(b, 0., 0.).unwrap());
+    assert!(w.set_damping(b, 2., 5.).unwrap());
+    w.apply_impulse_at(b, DVec3::X, DVec3::Y).unwrap();
+    for _ in 0..30 {
+        w.step(&scene, &[HERE]).unwrap();
+    }
+    let state = w.body(b).unwrap();
+    assert!((0.34..0.40).contains(&state.velocity.x));
+    assert!((0.4..0.54).contains(&state.rotation.to_scaled_axis().length()));
+    assert!(w.remove(b));
+    assert!(!w.set_damping(b, 2., 5.).unwrap());
+}
+
+#[test]
+fn movable_spring_tracks_a_world_target_with_limited_force_and_releases() {
+    let mut w = world();
+    let scene = Scene::new();
+    let id = w.spawn(Body::ball(DVec3::ZERO, 0.2, 1.)).unwrap();
+    let local = Local(id, DVec3::ZERO);
+    let spring = Joint::PointSpring {
+        stiffness: 300.,
+        damping: 30.,
+        max_force: 60.,
+    };
+    let tether = w.connect(World(DVec3::ZERO), local, spring).unwrap();
+    assert!(w.move_pin(tether, DVec3::NAN).is_err());
+    let goal = DVec3::new(1.2, -0.6, 0.45);
+    assert!(w.move_pin(tether, goal).unwrap());
+    w.step(&scene, &[HERE]).unwrap();
+    let b = w.body(id).unwrap();
+    assert!((0.9..=1.001).contains(&b.velocity.x));
+    for _ in 0..100 {
+        w.step(&scene, &[HERE]).unwrap();
+    }
+    let b = w.body(id).unwrap();
+    assert!(b.position.distance(goal) < 0.05, "{b:?}");
+    assert!(b.velocity.length() < 0.01);
+    for _ in 0..180 {
+        w.step(&scene, &[HERE]).unwrap();
+    }
+    assert!(w.body(id).unwrap().sleeping);
+    assert!(w.move_pin(tether, goal + DVec3::X).unwrap());
+    w.step(&scene, &[HERE]).unwrap();
+    assert!(w.body(id).unwrap().velocity.x > 0.9);
+    assert!(w.disconnect(tether));
+    assert!(!w.move_pin(tether, goal).unwrap());
+    for _ in 0..20 {
+        w.step(&scene, &[HERE]).unwrap();
+    }
+    assert!(w.body(id).unwrap().position.z > 0.9);
+    for (stiffness, damping, max_force) in [(0., 1., 1.), (1., 0., 1.), (1., 1., 0.)] {
+        assert!(
+            w.connect(
+                World(goal),
+                local,
+                Joint::PointSpring {
+                    stiffness,
+                    damping,
+                    max_force
+                }
+            )
+            .is_err()
+        );
+    }
+    let reversed = w.connect(local, World(goal), spring).unwrap();
+    assert!(w.move_pin(reversed, goal).is_err());
+}

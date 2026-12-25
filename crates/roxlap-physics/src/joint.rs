@@ -17,6 +17,16 @@ pub enum Attachment {
 pub enum Joint {
     /// Coincident anchors with free relative rotation.
     Ball,
+    /// A damped spring between two points. Rotation is unconstrained.
+    /// The three linear drives use the first attachment's frame.
+    PointSpring {
+        /// Acceleration per unit of error, in inverse seconds squared.
+        stiffness: f64,
+        /// Velocity feedback, in inverse seconds.
+        damping: f64,
+        /// Force limit on each axis, in kg × world units / second squared.
+        max_force: f64,
+    },
     /// Unilateral tether. Has no collision geometry along the line.
     Rope {
         /// Maximum separation of the two attachment points.
@@ -46,24 +56,45 @@ pub struct Hit {
     pub normal: DVec3,
 }
 
+fn spring(stiffness: f64, damping: f64, max_force: f64) -> io::Result<rp::GenericJoint> {
+    if ![stiffness, damping, max_force].into_iter().all(positive) {
+        return Err(invalid(
+            "expected positive finite stiffness, damping and force limit",
+        ));
+    }
+    use rp::JointAxis::{LinX, LinY, LinZ};
+    let mut joint = rp::GenericJoint::new(rp::JointAxesMask::empty());
+    for axis in [LinX, LinY, LinZ] {
+        joint
+            .set_motor_position(axis, 0., stiffness, damping)
+            .set_motor_max_force(axis, max_force);
+    }
+    Ok(joint)
+}
+
+fn hinge(axis: DVec3, [lo, hi]: [f64; 2]) -> io::Result<rp::GenericJoint> {
+    if !axis.is_normalized() || !lo.is_finite() || !hi.is_finite() || lo >= hi {
+        return Err(invalid(
+            "expected a unit hinge axis and ordered finite limits",
+        ));
+    }
+    Ok(rp::RevoluteJointBuilder::new(raw(axis))
+        .limits([lo, hi])
+        .into())
+}
+
 impl Joint {
     fn build(self, a: DVec3, b: DVec3) -> io::Result<rp::GenericJoint> {
         let mut joint: rp::GenericJoint = match self {
+            Self::PointSpring {
+                stiffness,
+                damping,
+                max_force,
+            } => spring(stiffness, damping, max_force)?,
             Self::Ball => rp::SphericalJointBuilder::new().into(),
             Self::Rope { length } if positive(length) => rp::RopeJointBuilder::new(length).into(),
-            Self::Hinge {
-                axis,
-                limits: [lo, hi],
-            } if axis.is_normalized() && lo.is_finite() && hi.is_finite() && lo < hi => {
-                rp::RevoluteJointBuilder::new(raw(axis))
-                    .limits([lo, hi])
-                    .into()
-            }
-            _ => {
-                return Err(invalid(
-                    "expected a positive length or a unit hinge axis and ordered finite limits",
-                ));
-            }
+            Self::Hinge { axis, limits } => hinge(axis, limits)?,
+            Self::Rope { .. } => return Err(invalid("expected a positive finite rope length")),
         };
         joint
             .set_local_anchor1(raw(a))
@@ -103,6 +134,30 @@ impl PhysicsWorld {
             b,
             joint.build(p, q)?,
         )))
+    }
+
+    /// Change the first, world-space attachment of a joint. Wakes its body.
+    /// Returns false for an expired joint. Use small steps for rigid constraints.
+    ///
+    /// # Errors
+    /// Requires a finite point and a joint created with `Attachment::World` first.
+    pub fn move_pin(&mut self, id: JointId, point: DVec3) -> io::Result<bool> {
+        if !point.is_finite() {
+            return Err(invalid("expected a finite point"));
+        }
+        let Some(link) = self.sim.impulse_joints.get(id.0) else {
+            return Ok(false);
+        };
+        if link.body1() != self.fixed {
+            return Err(invalid("the first attachment is not a world pin"));
+        }
+        self.sim
+            .impulse_joints
+            .get_mut(id.0, true)
+            .unwrap()
+            .data
+            .set_local_anchor1(raw(point));
+        Ok(true)
     }
 
     /// Break a connection, waking the attached bodies. False for an expired handle.
