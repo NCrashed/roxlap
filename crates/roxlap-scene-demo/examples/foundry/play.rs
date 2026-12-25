@@ -2,6 +2,7 @@
 use crate::{
     architecture,
     props::{Kind, Works},
+    quarry::Selection,
 };
 use glam::DVec3;
 use roxlap_core::Camera;
@@ -117,21 +118,37 @@ impl Playground {
         self.works.kind(self.target()?.0)
     }
 
-    pub fn voxel_target(&self) -> Option<crate::edit::Target> {
+    pub fn selection(&self) -> Option<Selection> {
         let cam = self.camera();
         let eye = cam.pos.into();
         let dir = cam.forward.into();
-        let limit = self
-            .scene
-            .raycast(eye, dir, REACH)
-            .map_or(REACH, |hit| hit.t);
-        self.works.pick(&self.world, eye, dir, limit, self.brush)
+        let ground = self.scene.raycast(eye, dir, REACH);
+        let limit = ground.map_or(REACH, |hit| hit.t);
+        if let Some(target) = self.works.pick(&self.world, eye, dir, limit, self.brush) {
+            return Some(Selection::Prop(target));
+        }
+        let ray = ground?;
+        Some(Selection::ground(
+            ray,
+            dir,
+            self.scene.grid(ray.grid)?.transform,
+            self.brush,
+        ))
     }
+
     pub fn edit(&mut self, add: bool) -> io::Result<bool> {
-        let Some(target) = self.voxel_target() else {
-            return Ok(false);
-        };
-        self.works.edit(&mut self.world, target, add, self.brush)
+        match self.selection() {
+            Some(Selection::Prop(target)) => {
+                self.works.edit(&mut self.world, target, add, self.brush)
+            }
+            Some(Selection::Ground(id, hit, _)) if !add => self.works.carve(
+                &mut self.world,
+                self.scene.grid_mut(id).unwrap(),
+                hit,
+                self.brush,
+            ),
+            _ => Ok(false),
+        }
     }
 
     fn listen(&mut self) {
@@ -319,7 +336,7 @@ mod tests {
                 .unwrap()
         };
         let rest = ground(&p);
-        assert_eq!(p.works.kind(rest.body.unwrap()), Some(Kind::Deck));
+        assert_eq!(p.works.kind(rest.body.unwrap()), Some(Kind::DECK));
         c.forward = 1.;
         run(&mut p, &mut c, 155);
         let loaded = ground(&p);
@@ -327,7 +344,7 @@ mod tests {
         assert!(loaded.point.z > rest.point.z + 0.12);
         run(&mut p, &mut c, 80);
         assert!(p.centre().x > 65., "{:?}", p.centre());
-        assert_eq!(p.aimed(), Some(Kind::Gate));
+        assert_eq!(p.aimed(), Some(Kind::GATE));
         c.push = 1.;
         let door = p.target().unwrap().0;
         run(&mut p, &mut c, 54);
@@ -335,7 +352,7 @@ mod tests {
         assert!(p.centre().x > 107., "{:?}", p.centre());
         p.yaw = 0.0;
         p.pitch = 0.30;
-        assert_eq!(p.aimed(), Some(Kind::Balance));
+        assert_eq!(p.aimed(), Some(Kind::BALANCE));
         let beam = p.target().unwrap().0;
         c.forward = 0.;
         assert!(p.can_release());
@@ -350,7 +367,7 @@ mod tests {
             .unwrap()
             .body
             .unwrap();
-        assert_eq!(p.works.kind(cargo), Some(Kind::Cargo));
+        assert_eq!(p.works.kind(cargo), Some(Kind::CARGO));
         let initial = p.world.body(cargo).unwrap().position.z;
         let mut peak = initial;
         let mut angle = 0_f64;
@@ -369,15 +386,15 @@ mod tests {
         let mut p = Playground::new().unwrap();
         let mut c = Controls::default();
         run(&mut p, &mut c, 90);
-        for (yaw, kind) in [(-0.61, Kind::Bell), (0.51, Kind::Cargo)] {
+        for (yaw, kind) in [(-0.61, Kind::BELL), (0.51, Kind::CARGO)] {
             p.yaw = yaw;
             assert_eq!(p.aimed(), Some(kind));
             let (id, _) = p.target().unwrap();
             let start = p.world.body(id).unwrap().position;
-            c.push = if kind == Kind::Bell { -1. } else { 1. };
+            c.push = if kind == Kind::BELL { -1. } else { 1. };
             run(&mut p, &mut c, 18);
             let dx = p.world.body(id).unwrap().position.x - start.x;
-            if kind == Kind::Bell {
+            if kind == Kind::BELL {
                 assert!(dx < -2.);
             } else {
                 assert!(dx > 2.);
@@ -410,7 +427,7 @@ mod tests {
     fn bridge_settles_and_bends_gradually_under_a_walker() {
         let mut p = Playground::new().unwrap();
         let mut c = Controls::default();
-        let deck = p.works.bodies(Kind::Deck);
+        let deck = p.works.bodies(Kind::DECK);
         assert_eq!(deck.len(), 12);
         let settled = |p: &Playground| deck.iter().all(|&id| p.world.body(id).unwrap().sleeping);
         run(&mut p, &mut c, 240);
@@ -442,7 +459,7 @@ mod tests {
         c.forward = 0.;
         run(&mut p, &mut c, 40);
         p.pitch = 0.49;
-        assert_eq!(p.aimed(), Some(Kind::Deck));
+        assert_eq!(p.aimed(), Some(Kind::DECK));
         p.begin_drag().unwrap();
         let rest = p.drag_point().unwrap();
         p.pitch = -0.5;
@@ -453,7 +470,7 @@ mod tests {
         run(&mut p, &mut c, 240);
         assert!(
             p.works
-                .bodies(Kind::Deck)
+                .bodies(Kind::DECK)
                 .into_iter()
                 .all(|id| p.world.body(id).unwrap().sleeping)
         );
@@ -494,7 +511,7 @@ mod tests {
         p.yaw = 0.58;
         p.pitch = -0.13;
         let (id, hit) = p.target().unwrap();
-        assert_eq!(p.works.kind(id), Some(Kind::Cargo));
+        assert_eq!(p.works.kind(id), Some(Kind::CARGO));
         let start = p.world.body(id).unwrap().position;
         p.begin_drag().unwrap();
         assert!(p.drag_point().unwrap().distance(hit.point) < 1e-6);
@@ -548,32 +565,67 @@ mod tests {
     }
 
     #[test]
+    fn carving_the_ground_updates_the_ray_and_the_walker_collision() {
+        let mut p = Playground::new().unwrap();
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 60);
+        let before = p.centre();
+        p.pitch = 1.45;
+        p.brush = 2;
+        let cam = p.camera();
+        let cast = |p: &Playground| {
+            p.scene
+                .raycast(cam.pos.into(), cam.forward.into(), REACH)
+                .unwrap()
+        };
+        let ground = cast(&p);
+        let Some(Selection::Ground(_, hit, _)) = p.selection() else {
+            panic!("missed the floor")
+        };
+        assert_eq!(hit.normal, glam::IVec3::NEG_Z, "{ground:?}");
+        assert!(!p.edit(true).unwrap());
+        assert!(p.edit(false).unwrap());
+        assert_eq!(cast(&p).voxel.z, ground.voxel.z + 1);
+        run(&mut p, &mut c, 4);
+        let at = p
+            .world
+            .ray(cam.pos.into(), cam.forward.into(), REACH, Some(p.walker))
+            .unwrap();
+        assert!((at.point.z - cast(&p).world.z).abs() < 0.01);
+        assert!(p.centre().distance(before) < 1.);
+    }
+
+    #[test]
     fn carving_and_building_change_only_the_picked_crate() {
         let mut p = Playground::new().unwrap();
         let mut c = Controls::default();
         run(&mut p, &mut c, 120);
         p.yaw = 0.58;
         p.pitch = -0.13;
-        let hit = p.voxel_target().unwrap();
+        let prop = |p: &Playground| match p.selection().unwrap() {
+            Selection::Prop(hit) => hit,
+            _ => panic!("crate occluded"),
+        };
+        let hit = prop(&p);
         let other = p
             .works
-            .bodies(Kind::Cargo)
+            .bodies(Kind::CARGO)
             .into_iter()
             .find(|&id| id != hit.body)
             .unwrap();
         let original = p.works.count(hit.body);
         assert_eq!(original, 14 * 14 * 14);
         assert!(p.edit(true).unwrap());
-        let next = p.voxel_target().unwrap();
+        let next = prop(&p);
         assert_eq!(next.hit.cell, hit.hit.cell + hit.hit.normal);
         assert_eq!(p.works.count(hit.body), original + 1);
         assert!(p.edit(false).unwrap());
-        assert_eq!(p.voxel_target().unwrap().hit.cell, hit.hit.cell);
+        assert_eq!(prop(&p).hit.cell, hit.hit.cell);
         p.brush = 1;
         assert!(p.edit(false).unwrap());
         assert_eq!(p.works.count(hit.body), original - 9);
         assert_eq!(p.works.count(other), original);
-        assert!(p.voxel_target().unwrap().hit.distance > hit.hit.distance);
+        assert!(prop(&p).hit.distance > hit.hit.distance);
         run(&mut p, &mut c, 2);
         let (id, face) = p.target().unwrap();
         assert_eq!(id, hit.body);

@@ -20,6 +20,18 @@ fn face_axes(normal: IVec3) -> (IVec3, IVec3) {
     (a, normal.cross(a))
 }
 
+pub fn outline(hit: VoxelHit, radius: i32) -> [DVec3; 4] {
+    let (u, v) = face_axes(hit.normal);
+    let center = hit.cell.as_dvec3() + DVec3::splat(0.5) + hit.normal.as_dvec3() * 0.5;
+    [-u - v, u - v, u + v, -u + v].map(|d| center + d.as_dvec3() * (f64::from(radius) + 0.5))
+}
+
+pub fn brush(hit: VoxelHit, add: bool, radius: i32) -> impl Iterator<Item = IVec3> {
+    let (u, v) = face_axes(hit.normal);
+    let center = if add { hit.cell + hit.normal } else { hit.cell };
+    (-radius..=radius).flat_map(move |i| (-radius..=radius).map(move |j| center + u * i + v * j))
+}
+
 pub struct Volume {
     pub grid: VoxelVolume,
     half: [u32; 3],
@@ -70,29 +82,25 @@ impl Volume {
     }
 
     pub fn target(&self, body: BodyId, pose: BodyState, hit: VoxelHit, radius: i32) -> Target {
-        let (u, v) = face_axes(hit.normal);
-        let center =
-            (hit.cell - PIVOT).as_dvec3() + DVec3::splat(0.5) + hit.normal.as_dvec3() * 0.5;
-        let corners = [-u - v, u - v, u + v, -u + v].map(|d| {
-            let at = center + d.as_dvec3() * (f64::from(radius) + 0.5);
-            pose.position + pose.rotation * (at * self.scale)
-        });
+        let corners = outline(hit, radius)
+            .map(|p| pose.position + pose.rotation * ((p - PIVOT.as_dvec3()) * self.scale));
         Target { body, hit, corners }
     }
 
-    fn brush_cells(&self, hit: VoxelHit, add: bool, radius: i32) -> Vec<IVec3> {
-        let (u, v) = face_axes(hit.normal);
-        let center = if add { hit.cell + hit.normal } else { hit.cell };
-        let mut changes = Vec::new();
-        for i in -radius..=radius {
-            for j in -radius..=radius {
-                let p = center + u * i + v * j;
-                if self.grid.voxel_solid(p) != add {
-                    changes.push(p);
-                }
-            }
-        }
-        changes
+    pub fn debris(grid: VoxelVolume, scale: f64) -> io::Result<Self> {
+        let shape = grid
+            .bake(PIVOT.as_dvec3(), scale)?
+            .expect("nonempty island");
+        let mut tiles = crate::tiles::Tiles::default();
+        tiles.rebuild(&grid);
+        Ok(Self {
+            grid,
+            half: [0; 3],
+            shape,
+            scale,
+            kg_per_cell: 0.02,
+            tiles,
+        })
     }
 
     pub fn edit(
@@ -102,7 +110,9 @@ impl Volume {
         add: bool,
         radius: i32,
     ) -> io::Result<Option<Vec<(BodyId, Self)>>> {
-        let changes = self.brush_cells(target.hit, add, radius);
+        let changes: Vec<_> = brush(target.hit, add, radius)
+            .filter(|&p| self.grid.voxel_solid(p) != add)
+            .collect();
         // Keep the last piece of a mechanism alive for its joints.
         if changes.is_empty() || (!add && changes.len() >= self.shape.count() as usize) {
             return Ok(None);

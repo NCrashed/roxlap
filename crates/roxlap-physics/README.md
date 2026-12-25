@@ -29,8 +29,8 @@ comes from the same collision world, including the 72 kg walker.
 | Hold left mouse | Grab a point up to 5 m away and drag it with a spring. Release to drop |
 | Mouse wheel | Scroll up to pull closer, down to extend the spring target |
 | E, Q | Push or pull once at the point under the reticle |
-| V | Switch between handling props and editing their voxels |
-| Left / right mouse in edit mode | Carve / build one layer. Hold to repeat |
+| V | Switch between handling props and cutting terrain or editing props |
+| Left / right mouse in edit mode | Carve / build one layer. Building applies to props only. Hold to repeat |
 | Wheel in edit mode | Select a 1×1, 3×3 or 5×5 brush |
 | F, R | Release the weight in the rear courtyard, reset all mechanisms |
 | − / +, L | Change render resolution, toggle sun shadows |
@@ -65,8 +65,25 @@ Press **V** and aim at a crate. The outline shows the selected face and
 brush size. Build a jade handle, carve through the wood, then switch back
 with **V** and drag the new handle. The other crates keep their original
 geometry. **R** restores the scene. The brush acts on solid props, including
-the bell and its clapper. The stone environment and drawn rope lines are
-outside this editor.
+the bell and its clapper. Aim at the landscape to carve it with the left
+button. The drawn ropes have no voxels of their own.
+
+### Cutting the bridge supports
+
+Stand on the bank near one of the four wooden posts. Aim below its cable
+and above its iron foot. Press **V**, scroll up to the 5×5 brush and hold
+the left button. Move across the post to cut the remaining fibres. Each
+end hinge needs both posts and both bearing seats. Severing a post
+releases its rope and that end hinge. The other rope catches the deck.
+Cut the second post on the same bank to drop the deck farther.
+
+Foundry checks the six face neighbours of the removed cells. A detached
+island of up to 4096 solid voxels becomes an editable body. Larger
+components stay in the terrain to bound the search per component. This is
+a budget for this example. The underlying scene edits still cross chunk
+boundaries. Terrain cuts invalidate rendering and physics through the
+grid's normal edit API. The example tracks the mounting cells of the
+bridge, bell, gate, hammer and balance in its single landscape grid.
 
 Try cutting all the way across a plank in the middle of the bridge.
 The last connecting voxel matters. Once the wood separates, each piece

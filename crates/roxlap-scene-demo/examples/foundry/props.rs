@@ -14,41 +14,25 @@ const PIN: DVec3 = DVec3::new(-80., -44., 100.);
 const BELL_SCALE: f64 = 0.8;
 const PLANKS: usize = 12;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kind {
-    Deck,
-    Gate,
-    Bell,
-    Clapper,
-    Cargo,
-    Balance,
-    Chain,
-    Weight,
+pub struct Kind {
+    pub name: &'static str,
+    half: [u32; 3],
 }
 impl Kind {
-    fn half(self) -> [u32; 3] {
-        match self {
-            Self::Deck => [4, 18, 3],
-            Self::Bell => [12, 12, 15],
-            Self::Clapper => [4, 4, 10],
-            Self::Cargo => [7, 7, 7],
-            Self::Balance => [11, 30, 2],
-            Self::Gate => [6, 16, 21],
-            Self::Chain => [3, 3, 4],
-            Self::Weight => [10, 10, 10],
-        }
+    const fn new(name: &'static str, half: [u32; 3]) -> Self {
+        Self { name, half }
     }
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Deck => "Bridge",
-            Self::Gate => "Copper gate",
-            Self::Bell => "Foundry bell",
-            Self::Clapper => "Clapper",
-            Self::Cargo => "Cargo",
-            Self::Balance => "Balance beam",
-            Self::Chain => "Chain",
-            Self::Weight => "Counterweight",
-        }
-    }
+
+    pub const DECK: Self = Self::new("Bridge", [4, 18, 3]);
+    pub const GATE: Self = Self::new("Copper gate", [6, 16, 21]);
+    pub const BELL: Self = Self::new("Foundry bell", [12, 12, 15]);
+    pub const CLAPPER: Self = Self::new("Clapper", [4, 4, 10]);
+    pub const CARGO: Self = Self::new("Cargo", [7, 7, 7]);
+    pub const BALANCE: Self = Self::new("Balance beam", [11, 30, 2]);
+    pub const CHAIN: Self = Self::new("Chain", [3, 3, 4]);
+    pub const WEIGHT: Self = Self::new("Counterweight", [10, 10, 10]);
+    // Extracted solids use tiles immediately and have no original model.
+    const DEBRIS: Self = Self::new("Debris", [0; 3]);
 }
 struct Prop {
     id: BodyId,
@@ -62,6 +46,7 @@ pub struct Works {
     cable_instances: Vec<SpriteInstanceId>,
     spare_tiles: Vec<roxlap_render::SpriteModelId>,
     hinges: Vec<JointId>,
+    supports: Vec<(JointId, IVec3)>,
     pub latch: Option<JointId>,
     pub bell: Option<JointId>,
 }
@@ -198,6 +183,29 @@ fn clapper(g: &mut Grid) {
     block(g, [30, 30, 36], [33, 33, 37], GOLD);
 }
 
+fn link(g: &mut Grid, i: i32) {
+    let point = |u, v, z| if i % 2 == 0 { [u, v, z] } else { [v, u, z] };
+    for x in [29, 33] {
+        block(g, point(x, 31, 28), point(x + 1, 32, 35), GOLD);
+    }
+    for z in [28, 35] {
+        block(g, point(29, 31, z), point(34, 32, z), IRON);
+    }
+}
+
+fn weight_mesh(g: &mut Grid) {
+    g.set_sphere_with_colfunc(IVec3::splat(32), 9, SpanOp::Insert, |x, y, z| {
+        let d = (z - 32).abs();
+        paint(if d == 2 {
+            GOLD
+        } else if d < 2 || (x + y) % 11 == 0 {
+            EMBER
+        } else {
+            IRON
+        })
+    });
+}
+
 fn cargo(g: &mut Grid) {
     g.set_rect_with_colfunc(
         IVec3::splat(25),
@@ -245,12 +253,12 @@ impl Works {
         paint_grid: impl FnOnce(&mut Grid),
     ) -> io::Result<BodyId> {
         let id = world.spawn(body)?;
-        if kind == Kind::Cargo {
+        if kind == Kind::CARGO {
             world.set_damping(id, 0., 1.6)?;
         }
-        let scale = if kind == Kind::Bell { BELL_SCALE } else { 1. };
-        let volume = Volume::new(kind.half(), scale, body.mass, paint_grid)?;
-        if matches!(kind, Kind::Bell | Kind::Gate) {
+        let scale = if kind == Kind::BELL { BELL_SCALE } else { 1. };
+        let volume = Volume::new(kind.half, scale, body.mass, paint_grid)?;
+        if matches!(kind, Kind::BELL | Kind::GATE) {
             world.set_voxel_shape(id, &volume.shape, volume.kg_per_cell)?;
         }
         self.props.push(Prop { id, volume, kind });
@@ -265,8 +273,9 @@ impl Works {
         offset: DVec3,
         length: f64,
     ) -> io::Result<()> {
-        self.cables
-            .push(world.connect(World(from), Local(to, offset), Joint::Rope { length })?);
+        let joint = world.connect(World(from), Local(to, offset), Joint::Rope { length })?;
+        self.cables.push(joint);
+        self.supports.push((joint, from.as_ivec3()));
         Ok(())
     }
 
@@ -309,7 +318,7 @@ impl Works {
             let slope = (right - left) / 8.;
             let reach = DVec3::X * 4. * slope.hypot(1.);
             let board = deck_body(i, p, slope);
-            let id = self.prop(world, board, Kind::Deck, |g| plank(g, i))?;
+            let id = self.prop(world, board, Kind::DECK, |g| plank(g, i))?;
             world.set_damping(id, 3.5, 9.)?;
             let limit = if i == 0 { 0.42 } else { 0.115 };
             self.hinges
@@ -319,7 +328,21 @@ impl Works {
         }
         self.hinges
             .push(world.connect(previous, World(DVec3::new(48., 0., 162.)), hinge(0.42))?);
+        self.bridge_supports();
         Ok(())
+    }
+
+    fn bridge_supports(&mut self) {
+        // Each end spans two posts and two bearing seats in the bank.
+        for (end, sign, bank) in [(0, -1, -49), (PLANKS, 1, 48)] {
+            let hinge = self.hinges[end];
+            for side in [-1, 1] {
+                self.supports
+                    .push((hinge, IVec3::new(54 * sign, 22 * side, 122)));
+                self.supports
+                    .push((hinge, IVec3::new(bank, 16 * side, 162)));
+            }
+        }
     }
 
     // A real chain supports the hammer. Release the last joint and let
@@ -333,36 +356,20 @@ impl Works {
             let id = self.prop(
                 world,
                 Body::cuboid(at, DVec3::new(1.6, 1.6, 3.8), 6.),
-                Kind::Chain,
-                |g| {
-                    let point = |u, v, z| if i % 2 == 0 { [u, v, z] } else { [v, u, z] };
-                    for x in [29, 33] {
-                        block(g, point(x, 31, 28), point(x + 1, 32, 35), GOLD);
-                    }
-                    for z in [28, 35] {
-                        block(g, point(29, 31, z), point(34, 32, z), IRON);
-                    }
-                },
+                Kind::CHAIN,
+                |g| link(g, i),
             )?;
-            world.connect(last, Local(id, -half), Joint::Ball)?;
+            let joint = world.connect(last, Local(id, -half), Joint::Ball)?;
+            if i == 0 {
+                self.supports.push((joint, pin.as_ivec3() - IVec3::Z));
+            }
             last = Local(id, half);
         }
         let weight = self.prop(
             world,
             Body::ball(pin + DVec3::Z * 33., 9., 75.),
-            Kind::Weight,
-            |g| {
-                g.set_sphere_with_colfunc(IVec3::splat(32), 9, SpanOp::Insert, |x, y, z| {
-                    let d = (z - 32).abs();
-                    paint(if d == 2 {
-                        GOLD
-                    } else if d < 2 || (x + y) % 11 == 0 {
-                        EMBER
-                    } else {
-                        IRON
-                    })
-                });
-            },
+            Kind::WEIGHT,
+            weight_mesh,
         )?;
         self.latch = Some(world.connect(last, Local(weight, -DVec3::Z * 9.), Joint::Ball)?);
         self.prop(
@@ -372,7 +379,7 @@ impl Works {
                 DVec3::splat(6.95),
                 6.,
             ),
-            Kind::Cargo,
+            Kind::CARGO,
             cargo,
         )?;
         Ok(())
@@ -383,13 +390,13 @@ impl Works {
         let id = self.prop(
             world,
             Body::cuboid(door, DVec3::new(2., 16., 21.), 38.),
-            Kind::Gate,
+            Kind::GATE,
             gate,
         )?;
         // At the old edge pivot the 3-voxel iron trim swept through the jamb.
         // Inset the axis so the entire corner clears it in either direction.
         let hinge_offset = -DVec3::Y * 13.;
-        world.connect(
+        let hinge = world.connect(
             World(door + hinge_offset),
             Local(id, hinge_offset),
             Joint::Hinge {
@@ -397,6 +404,7 @@ impl Works {
                 limits: [-1.6, 1.6],
             },
         )?;
+        self.supports.push((hinge, IVec3::new(101, -19, 137)));
         Ok(())
     }
 
@@ -405,7 +413,7 @@ impl Works {
         let id = self.prop(
             world,
             Body::ball(PIN + DVec3::Z * 37., radius, 32.),
-            Kind::Bell,
+            Kind::BELL,
             bell,
         )?;
         world.set_damping(id, 0.8, 1.6)?;
@@ -413,7 +421,7 @@ impl Works {
         let tongue = self.prop(
             world,
             Body::ball(PIN + DVec3::Z * 44., 3., 2.4),
-            Kind::Clapper,
+            Kind::CLAPPER,
             clapper,
         )?;
         world.set_damping(tongue, 0.22, 0.4)?;
@@ -443,7 +451,7 @@ impl Works {
             works.prop(
                 world,
                 Body::cuboid(DVec3::new(x, y, z), DVec3::splat(6.95), 14.),
-                Kind::Cargo,
+                Kind::CARGO,
                 cargo,
             )?;
         }
@@ -451,10 +459,10 @@ impl Works {
         let id = works.prop(
             world,
             Body::cuboid(pivot, DVec3::new(11., 30., 2.), 26.),
-            Kind::Balance,
+            Kind::BALANCE,
             balance,
         )?;
-        world.connect(
+        let hinge = world.connect(
             World(pivot),
             Local(id, DVec3::ZERO),
             Joint::Hinge {
@@ -462,6 +470,9 @@ impl Works {
                 limits: [-0.26, 0.26],
             },
         )?;
+        works
+            .supports
+            .push((hinge, pivot.as_ivec3() + IVec3::Z * 3));
         works.drop_hammer(world)?;
         Ok(works)
     }
@@ -484,6 +495,42 @@ impl Works {
             .min_by(|a, b| a.hit.distance.total_cmp(&b.hit.distance))
     }
 
+    pub fn carve(
+        &mut self,
+        world: &mut PhysicsWorld,
+        grid: &mut Grid,
+        hit: roxlap_physics::VoxelHit,
+        radius: i32,
+    ) -> io::Result<bool> {
+        if !grid.voxel_solid(hit.cell) {
+            return Ok(false);
+        }
+        let transform = grid.transform;
+        let scale = transform.voxel_world_size;
+        for (origin, cells) in crate::quarry::carve(grid, hit, radius) {
+            let volume = Volume::debris(cells, scale)?;
+            let pos = transform.origin + transform.rotation * (origin.as_dvec3() * scale);
+            let mut body = Body::ball(pos, scale, 1.);
+            body.rotation = transform.rotation;
+            let id = world.spawn(body)?;
+            world.set_voxel_shape(id, &volume.shape, volume.kg_per_cell)?;
+            self.props.push(Prop {
+                id,
+                volume,
+                kind: Kind::DEBRIS,
+            });
+        }
+        self.supports.retain(|&(joint, cell)| {
+            if !grid.voxel_solid(cell) {
+                world.disconnect(joint);
+            }
+            world.joint_attachments(joint).is_some()
+        });
+        self.hinges
+            .retain(|&j| world.joint_attachments(j).is_some());
+        Ok(true)
+    }
+
     pub fn edit(
         &mut self,
         world: &mut PhysicsWorld,
@@ -501,7 +548,7 @@ impl Works {
                 .into_iter()
                 .map(|(id, volume)| Prop { id, volume, kind }),
         );
-        if kind == Kind::Deck && !add {
+        if kind == Kind::DECK && !add {
             self.check_hinges(world);
         }
         self.latch = self.latch.filter(|&j| world.joint_attachments(j).is_some());
@@ -548,7 +595,10 @@ impl Works {
             .collect();
         let mut crate_model = None;
         for p in &mut self.props {
-            let model = if p.kind == Kind::Cargo {
+            if p.kind == Kind::DEBRIS {
+                continue;
+            }
+            let model = if p.kind == Kind::CARGO {
                 *crate_model.get_or_insert_with(|| p.volume.register(r))
             } else {
                 p.volume.register(r)
@@ -655,6 +705,52 @@ mod tests {
     }
 
     #[test]
+    fn one_last_fibre_keeps_the_pylon_and_bridge_end_anchored() {
+        let mut scene = crate::architecture::build();
+        let grid_id = scene.query_grids().next().unwrap().0;
+        let mut world = PhysicsWorld::new(Config {
+            units_per_meter: 16.,
+            ..Config::default()
+        })
+        .unwrap();
+        let mut works = Works::install(&mut world).unwrap();
+        let deck = works.bodies(Kind::DECK);
+        let hinge = works.hinges[0];
+        let far = works.hinges[PLANKS];
+        let cable = works.cables[0];
+        let center = DVec3::new(-50., 0., 153.);
+        for _ in 0..100 {
+            step(&mut world, &scene, center);
+        }
+        let grid = scene.grid_mut(grid_id).unwrap();
+        for x in -57..=-51 {
+            for y in -25..=-19 {
+                assert!(world.joint_attachments(hinge).is_some());
+                assert!(world.joint_attachments(cable).is_some());
+                let hit = VoxelHit {
+                    cell: IVec3::new(x, y, 145),
+                    normal: IVec3::NEG_Z,
+                    distance: 0.,
+                };
+                assert!(works.carve(&mut world, grid, hit, 0).unwrap());
+            }
+        }
+        assert!(!grid.voxel_solid(IVec3::new(-54, -22, 122)));
+        assert!(grid.voxel_solid(IVec3::new(-54, -22, 146)));
+        assert_eq!(works.bodies(Kind::DEBRIS).len(), 1);
+        assert!(world.joint_attachments(hinge).is_none());
+        assert!(world.joint_attachments(cable).is_none());
+        assert!(world.joint_attachments(far).is_some());
+        assert!(world.joint_attachments(works.cables[1]).is_some());
+        for _ in 0..160 {
+            step(&mut world, &scene, center);
+        }
+        let near = world.body(deck[0]).unwrap().position;
+        assert!(near.z > 178., "still supported at {near}");
+        assert!(world.body(deck[PLANKS - 1]).unwrap().position.z < 167.);
+    }
+
+    #[test]
     fn built_up_gate_opens_without_a_spurious_reversal() {
         let scene = crate::architecture::build();
         for direction in [-1., 1.] {
@@ -664,7 +760,7 @@ mod tests {
             })
             .unwrap();
             let mut works = Works::install(&mut world).unwrap();
-            let id = works.bodies(Kind::Gate)[0];
+            let id = works.bodies(Kind::GATE)[0];
             let center = world.body(id).unwrap().position;
             for _ in 0..30 {
                 step(&mut world, &scene, center);
@@ -717,14 +813,14 @@ mod tests {
         })
         .unwrap();
         let mut works = Works::install(&mut world).unwrap();
-        let id = works.bodies(Kind::Deck)[5];
+        let id = works.bodies(Kind::DECK)[5];
         let center = world.body(id).unwrap().position;
         for _ in 0..60 {
             step(&mut world, &scene, center);
         }
         for z in 30..=33 {
             for x in 28..=35 {
-                assert_eq!(works.bodies(Kind::Deck).len(), PLANKS);
+                assert_eq!(works.bodies(Kind::DECK).len(), PLANKS);
                 assert_eq!(works.hinges.len(), PLANKS + 1);
                 stroke(
                     &mut works,
@@ -736,7 +832,7 @@ mod tests {
                 );
             }
         }
-        let deck = works.bodies(Kind::Deck);
+        let deck = works.bodies(Kind::DECK);
         assert_eq!(deck.len(), PLANKS + 1);
         let other = deck[PLANKS];
         assert_eq!(works.count(id) + works.count(other), 8 * 35 * 4 + 4);
@@ -754,7 +850,7 @@ mod tests {
         let mut world = PhysicsWorld::new(Config::default()).unwrap();
         let mut works = Works::default();
         works.bridge(&mut world).unwrap();
-        let id = works.bodies(Kind::Deck)[4];
+        let id = works.bodies(Kind::DECK)[4];
         for z in 30..=33 {
             for x in 28..=35 {
                 stroke(
@@ -767,7 +863,7 @@ mod tests {
                 );
             }
         }
-        let piece = works.bodies(Kind::Deck)[PLANKS];
+        let piece = works.bodies(Kind::DECK)[PLANKS];
         let to = |w: &PhysicsWorld, i| match w.joint_attachments(works.cables[i]) {
             Some([World(_), Local(b, _)]) => b,
             _ => panic!("expected a live cable"),
@@ -807,7 +903,7 @@ mod tests {
         let mut world = PhysicsWorld::new(Config::default()).unwrap();
         let mut works = Works::default();
         works.bridge(&mut world).unwrap();
-        let id = works.bodies(Kind::Deck)[5];
+        let id = works.bodies(Kind::DECK)[5];
         let left = works.hinges[5];
         let right = works.hinges[6];
         for y in 14..=49 {
@@ -822,7 +918,7 @@ mod tests {
                 );
             }
         }
-        let piece = works.bodies(Kind::Deck)[PLANKS];
+        let piece = works.bodies(Kind::DECK)[PLANKS];
         assert!(matches!(world.joint_attachments(left),Some([_,Local(b,_)]) if b==piece));
         assert!(matches!(world.joint_attachments(right),Some([Local(b,_),_]) if b==id));
         assert_eq!(works.hinges.len(), PLANKS + 1);
@@ -834,7 +930,7 @@ mod tests {
         let mut world = PhysicsWorld::new(Config::default()).unwrap();
         let mut works = Works::default();
         works.bridge(&mut world).unwrap();
-        let id = works.bodies(Kind::Deck)[3];
+        let id = works.bodies(Kind::DECK)[3];
         let hinge = works.hinges[3];
         let target = Target {
             body: id,

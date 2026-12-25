@@ -4,6 +4,7 @@ mod architecture;
 mod edit;
 mod play;
 mod props;
+mod quarry;
 mod sound;
 mod tiles;
 mod view;

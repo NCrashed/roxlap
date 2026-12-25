@@ -1,0 +1,175 @@
+//! A cut can isolate small solid islands even across a terrain chunk boundary.
+use crate::edit::{PIVOT, Target, brush, outline};
+use glam::{DVec3, IVec3};
+use roxlap_physics::{VoxelHit, VoxelVolume};
+use roxlap_scene::{Grid, GridId, GridTransform, RayHit, VoxColor};
+use std::collections::HashSet;
+
+#[derive(Clone, Copy)]
+pub enum Selection {
+    Prop(Target),
+    Ground(GridId, VoxelHit, [DVec3; 4]),
+}
+
+impl Selection {
+    pub fn ground(ray: RayHit, dir: DVec3, transform: GridTransform, radius: i32) -> Self {
+        let local = transform.world_to_local(ray.world);
+        let offset = local - ray.voxel.as_dvec3() - DVec3::splat(0.5);
+        // Step back along the ray so grazing a parallel grid plane cannot win a tie.
+        let axis = (offset - transform.world_dir_to_local(dir) * 1e-7)
+            .abs()
+            .max_position();
+        let normal = IVec3::AXES[axis] * offset[axis].signum() as i32;
+        let hit = VoxelHit {
+            cell: ray.voxel,
+            normal,
+            distance: ray.t,
+        };
+        let corners = outline(hit, radius)
+            .map(|p| transform.origin + transform.rotation * (p * transform.voxel_world_size));
+        Self::Ground(ray.grid, hit, corners)
+    }
+    pub fn corners(self) -> [DVec3; 4] {
+        match self {
+            Self::Prop(t) => t.corners,
+            Self::Ground(_, _, c) => c,
+        }
+    }
+}
+
+// Bound the search per adjacent component. A large bank stays in the scene.
+// A cell visited by an earlier unfinished search also leads to that bank.
+const MAX_LOOSE: usize = 4096;
+const FACES: [IVec3; 6] = [
+    IVec3::X,
+    IVec3::NEG_X,
+    IVec3::Y,
+    IVec3::NEG_Y,
+    IVec3::Z,
+    IVec3::NEG_Z,
+];
+
+fn island(g: &Grid, seed: IVec3, fixed: &HashSet<IVec3>) -> (Vec<IVec3>, bool) {
+    let mut cells = vec![seed];
+    let mut seen = HashSet::from([seed]);
+    let mut cursor = 0;
+    while cursor < cells.len() {
+        let p = cells[cursor];
+        cursor += 1;
+        for q in FACES.map(|d| p + d) {
+            if !seen.insert(q) || !g.voxel_solid(q) {
+                continue;
+            }
+            if fixed.contains(&q) || cells.len() == MAX_LOOSE {
+                return (cells, false);
+            }
+            cells.push(q);
+        }
+    }
+    (cells, true)
+}
+
+fn extract(g: &mut Grid, mut cells: Vec<IVec3>) -> (IVec3, VoxelVolume) {
+    let origin = cells[0];
+    let mut v = VoxelVolume::default();
+    for &p in &cells {
+        let color = g.voxel_color(p).unwrap_or(VoxColor::BEDROCK_FALLBACK);
+        v.set_voxel(PIVOT + p - origin, Some(color));
+    }
+    // Erase whole vertical runs. Never clear unrelated material inside a concavity.
+    cells.sort_unstable_by_key(|p| (p.y, p.x, p.z));
+    for run in cells.chunk_by(|a, b| *a + IVec3::Z == *b) {
+        g.set_rect(run[0], *run.last().unwrap(), None);
+    }
+    (origin, v)
+}
+
+pub fn carve(g: &mut Grid, hit: VoxelHit, radius: i32) -> Vec<(IVec3, VoxelVolume)> {
+    let removed: Vec<_> = brush(hit, false, radius)
+        .filter(|&p| g.voxel_solid(p))
+        .collect();
+    for &p in &removed {
+        g.set_voxel(p, None);
+    }
+    let mut fixed = HashSet::new();
+    let mut debris = Vec::new();
+    for seed in removed.into_iter().flat_map(|p| FACES.map(|d| p + d)) {
+        if !fixed.contains(&seed) && g.voxel_solid(seed) {
+            let (cells, loose) = island(g, seed, &fixed);
+            if loose {
+                debris.push(extract(g, cells));
+            } else {
+                fixed.extend(cells);
+            }
+        }
+    }
+    debris
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::architecture::{JADE, paint};
+
+    #[test]
+    fn side_hit_on_a_rotated_scaled_grid_outlines_the_actual_face() {
+        let t = GridTransform {
+            origin: DVec3::new(1., 2., 3.),
+            rotation: glam::DQuat::from_rotation_x(0.5),
+            voxel_world_size: 2.,
+        };
+        let mut scene = roxlap_scene::Scene::new();
+        let id = scene.add_grid(t);
+        let cell = IVec3::new(2, 1, 0);
+        scene
+            .grid_mut(id)
+            .unwrap()
+            .set_voxel(cell, Some(paint(JADE)));
+        let center = t.origin + t.rotation * DVec3::new(4., 3., 1.);
+        let dir = t.rotation * DVec3::new(1., 2., 0.).normalize();
+        let ray = scene.raycast(center - dir, dir, 4.).unwrap();
+        let selection = Selection::ground(ray, dir, t, 1);
+        let Selection::Ground(_, hit, _) = selection else {
+            unreachable!()
+        };
+        assert_eq!(hit.normal, IVec3::NEG_X);
+        let corners = selection.corners();
+        assert!((corners.iter().sum::<DVec3>() / 4.).distance(center) < 1e-8);
+        assert!((corners[1].distance(corners[0]) - 6.).abs() < 1e-8);
+    }
+
+    #[test]
+    fn extraction_batches_columns_without_erasing_the_gap() {
+        let mut g = Grid::new(GridTransform::identity());
+        g.set_rect(IVec3::ZERO, IVec3::splat(3), Some(paint(JADE)));
+        let version = g.chunk_version(IVec3::ZERO);
+        extract(&mut g, vec![IVec3::ZERO, IVec3::Z, IVec3::Z * 3]);
+        assert_eq!(g.chunk_version(IVec3::ZERO) - version, 2);
+        assert!(g.voxel_solid(IVec3::Z * 2));
+        assert!(!g.voxel_solid(IVec3::Z));
+    }
+
+    #[test]
+    fn cutting_splits_at_chunk_seams_without_joining_corners_or_losing_colour() {
+        let mut g = Grid::new(GridTransform::identity());
+        let p = IVec3::new(0, -1, 255);
+        let hit = VoxelHit {
+            cell: p,
+            normal: IVec3::Y,
+            distance: 0.,
+        };
+        g.set_rect(p - IVec3::X, p + IVec3::X, Some(paint(JADE)));
+        g.set_rect(p + IVec3::Z, p + 2 * IVec3::Z, Some(paint(JADE)));
+        let mut parts = carve(&mut g, hit, 0);
+        parts.sort_by_key(|(_, v)| v.cells().len());
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[2].1.cells().len(), 2);
+        assert_eq!(parts[2].1.voxel_color(PIVOT + IVec3::Z), Some(paint(JADE)));
+        for (root, v) in parts {
+            for (p, _) in v.cells() {
+                assert!(!g.voxel_solid(root + p - PIVOT));
+            }
+        }
+        assert!(carve(&mut g, hit, 0).is_empty());
+    }
+}

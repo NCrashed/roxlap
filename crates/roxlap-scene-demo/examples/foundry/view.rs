@@ -107,6 +107,41 @@ pub fn render(renderer: &mut SceneRenderer, sky: &Sky, p: &mut Playground, shado
     renderer.render(&mut p.scene, &camera, &frame);
 }
 
+fn outline(
+    renderer: &SceneRenderer,
+    p: &Playground,
+    target: crate::quarry::Selection,
+    pen: &egui::Painter,
+    mint: Color32,
+) {
+    let corners = target.corners().map(|at| {
+        renderer
+            .project_point(&p.camera(), at.as_vec3().to_array())
+            .map(|(x, y)| Pos2::new(x, y))
+    });
+    if let [Some(a), Some(b), Some(c), Some(d)] = corners {
+        pen.add(egui::Shape::closed_line(
+            vec![a, b, c, d],
+            Stroke::new(1.7, mint),
+        ));
+    }
+}
+
+fn drag_line(
+    renderer: &SceneRenderer,
+    p: &Playground,
+    pen: &egui::Painter,
+    point: glam::DVec3,
+    center: Pos2,
+    mint: Color32,
+) {
+    if let Some((x, y)) = renderer.project_point(&p.camera(), point.as_vec3().to_array()) {
+        let at = Pos2::new(x, y);
+        pen.line_segment([center, at], Stroke::new(1.5, mint));
+        pen.circle_filled(at, 3., mint);
+    }
+}
+
 pub fn overlay(
     ctx: &egui::Context,
     renderer: &mut SceneRenderer,
@@ -123,15 +158,9 @@ pub fn overlay(
     let ivory = Color32::from_rgb(255, 244, 215);
     let mint = Color32::from_rgb(117, 255, 215);
     let center = area.center();
+    let target = p.editing.then(|| p.selection()).flatten();
     let held = p.drag_point();
-    let target = p.editing.then(|| p.voxel_target()).flatten();
-    let aimed = if p.editing {
-        target.and_then(|t| p.works.kind(t.body))
-    } else if held.is_none() {
-        p.aimed()
-    } else {
-        None
-    };
+    let aimed = (!p.editing && held.is_none()).then(|| p.aimed()).flatten();
     let label = |at: Pos2, text: &str, color| {
         let galley = pen.layout_no_wrap(text.to_owned(), FontId::proportional(15.), color);
         let rect = Align2::CENTER_CENTER.anchor_size(at, galley.size());
@@ -142,41 +171,22 @@ pub fn overlay(
         );
         pen.galley(rect.min, galley, color);
     };
+    let active = [target.is_some(), held.is_some(), aimed.is_some()].contains(&true);
     pen.circle_filled(center, 2., ivory);
-    pen.circle_stroke(
-        center,
-        6.,
-        Stroke::new(
-            1.6,
-            if held.is_some() || aimed.is_some() {
-                mint
-            } else {
-                Color32::from_white_alpha(175)
-            },
-        ),
-    );
+    let rim = if active {
+        mint
+    } else {
+        Color32::from_white_alpha(175)
+    };
+    pen.circle_stroke(center, 6., Stroke::new(1.6, rim));
     if let Some(target) = target {
-        let corners = target.corners.map(|at| {
-            renderer
-                .project_point(&p.camera(), at.as_vec3().to_array())
-                .map(|(x, y)| Pos2::new(x, y))
-        });
-        if let [Some(a), Some(b), Some(c), Some(d)] = corners {
-            pen.add(egui::Shape::closed_line(
-                vec![a, b, c, d],
-                Stroke::new(1.7, mint),
-            ));
-        }
+        outline(renderer, p, target, &pen, mint);
     } else if let Some(point) = held {
-        if let Some((x, y)) = renderer.project_point(&p.camera(), point.as_vec3().to_array()) {
-            let at = Pos2::new(x, y);
-            pen.line_segment([center, at], Stroke::new(1.5, mint));
-            pen.circle_filled(at, 3., mint);
-        }
+        drag_line(renderer, p, &pen, point, center, mint);
     } else if let Some(kind) = aimed {
         label(
             center + Vec2::new(0., 34.),
-            &format!("{}     Hold LMB  Drag     E  Push     Q  Pull", kind.name()),
+            &format!("{}     Hold LMB  Drag     E  Push     Q  Pull", kind.name),
             mint,
         );
     }
@@ -188,37 +198,42 @@ pub fn overlay(
         );
     }
     let bottom = Pos2::new(center.x, area.bottom() - 29.);
-    if p.editing {
-        let width = p.brush * 2 + 1;
-        label(
-            bottom,
-            &format!(
-                "V  Exit edit     LMB  Carve     RMB  Build     Wheel  Brush  {width} × {width}"
-            ),
-            mint,
-        );
-    } else if held.is_some() {
-        label(bottom, "Wheel  Distance      Release LMB  Drop", mint);
-    } else if area.width() > 700. {
-        label(
-            bottom,
-            if mouse {
-                "WASD  Walk     Space  Jump     LMB  Drag     E / Q  Push / Pull     V  Edit     R  Reset     H  Hide"
-            } else {
-                "Click to look around       WASD  Walk       Arrows  Look       E / Q  Push / Pull       R  Reset       H  Hide"
-            },
-            ivory,
-        );
-    } else {
-        label(
-            bottom,
-            "WASD    LMB  Drag    V  Edit    E / Q    Space    R    H",
-            ivory,
-        );
-    }
+    let (text, highlighted) = hint(p, target, mouse, area.width());
+    label(bottom, &text, if highlighted { mint } else { ivory });
     let mut full = ctx.end_pass();
     let ppp = ctx.pixels_per_point();
     let jobs = ctx.tessellate(full.shapes, ppp);
     renderer.paint_egui(&jobs, &full.textures_delta, ppp);
     full.textures_delta.clear();
+}
+
+fn hint(
+    p: &Playground,
+    target: Option<crate::quarry::Selection>,
+    mouse: bool,
+    width: f32,
+) -> (String, bool) {
+    if p.editing {
+        let side = p.brush * 2 + 1;
+        let mode = if matches!(target, Some(crate::quarry::Selection::Ground(..))) {
+            "LMB  Cut terrain"
+        } else {
+            "LMB  Carve     RMB  Build"
+        };
+        return (
+            format!("V  Exit edit     {mode}     Wheel  Brush  {side} × {side}"),
+            true,
+        );
+    }
+    if p.drag_point().is_some() {
+        return ("Wheel  Distance      Release LMB  Drop".into(), true);
+    }
+    let text = if width <= 700. {
+        "WASD    LMB  Drag    V  Edit    E / Q    Space    R    H"
+    } else if mouse {
+        "WASD  Walk     Space  Jump     LMB  Drag     E / Q  Push / Pull     V  Edit     R  Reset     H  Hide"
+    } else {
+        "Click to look around       WASD  Walk       Arrows  Look       E / Q  Push / Pull       R  Reset       H  Hide"
+    };
+    (text.into(), false)
 }
