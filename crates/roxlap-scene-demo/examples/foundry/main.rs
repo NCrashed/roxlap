@@ -100,8 +100,12 @@ struct Viewer {
 
 impl Viewer {
     fn new(events: &ActiveEventLoop) -> Self {
-        let interactive =
-            !std::env::args().any(|a| matches!(a.as_str(), "--bench" | "--tour" | "--capture"));
+        let interactive = !std::env::args().any(|a| {
+            matches!(
+                a.as_str(),
+                "--bench" | "--bench-fragments" | "--tour" | "--capture"
+            )
+        });
         let audible = sound::wants_playback(interactive, std::env::args());
         #[cfg(not(feature = "foundry-audio"))]
         if audible {
@@ -313,6 +317,54 @@ impl Viewer {
         }
     }
 
+    // Keep rendering and device waits outside the host publication timer.
+    fn fragment_frame(&mut self) {
+        view::render(&mut self.renderer, &self.sky, &mut self.play, self.shadows);
+        self.renderer.present();
+        self.renderer.wait_idle();
+    }
+
+    fn bench_fragments(&mut self) {
+        self.advance(180);
+        self.play.sync(&mut self.renderer);
+        self.renderer
+            .set_render_resolution(roxlap_render::RenderResolution::Scale(0.35));
+        for _ in 0..3 {
+            self.fragment_frame();
+        }
+        self.controls.demolish = true;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let (count, step, first) = loop {
+            let start = Instant::now();
+            self.advance(1);
+            let step = start.elapsed();
+            let start = Instant::now();
+            self.play.sync(&mut self.renderer);
+            let sync = start.elapsed();
+            let count = self.play.works.fragments();
+            if count > 0 {
+                break (count, step, sync);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "demolition produced no fragments"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        self.fragment_frame();
+        let mut peak = Duration::ZERO;
+        for _ in 0..24 {
+            self.advance(1);
+            let start = Instant::now();
+            self.play.sync(&mut self.renderer);
+            peak = peak.max(start.elapsed());
+            self.fragment_frame();
+        }
+        eprintln!(
+            "fragments={count} step={step:?} first_sync={first:?} next_24_peak_sync={peak:?}"
+        );
+    }
+
     fn bench(&mut self) {
         self.advance(180);
         let mut times = Vec::new();
@@ -433,14 +485,14 @@ impl ApplicationHandler for App {
             return;
         }
         let mut v = Viewer::new(events);
-        if std::env::args().any(|a| a == "--bench") {
+        let mut args = std::env::args_os();
+        if std::env::args().any(|a| a == "--bench-fragments") {
+            v.bench_fragments();
+            events.exit();
+        } else if std::env::args().any(|a| a == "--bench") {
             v.bench();
             events.exit();
-            self.0 = Some(v);
-            return;
-        }
-        let mut args = std::env::args_os();
-        if args.any(|a| a == "--tour") {
+        } else if args.any(|a| a == "--tour") {
             let dir = args.next().expect("--tour requires a new output directory");
             v.tour(std::path::Path::new(&dir));
             events.exit();

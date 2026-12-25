@@ -586,11 +586,13 @@ impl Works {
     ) -> io::Result<()> {
         let scale = transform.voxel_world_size;
         let pos = transform.origin + transform.rotation * (origin.as_dvec3() * scale);
-        let mut body = Body::ball(pos, scale, 1.);
-        body.rotation = transform.rotation;
-        body.velocity = velocity;
-        let id = world.spawn(body)?;
-        world.set_voxel_shape(id, &volume.shape, volume.kg_per_cell)?;
+        let id = world.spawn_voxels(
+            pos,
+            transform.rotation,
+            velocity,
+            &volume.shape,
+            volume.kg_per_cell,
+        )?;
         self.transfer_mounts(world, id, origin, &volume)?;
         self.props.push(Prop {
             id,
@@ -724,6 +726,28 @@ impl Works {
         }
     }
 
+    // Claim recycled slots first. Publish the remaining pages in one
+    // registry update, then attach every instance before posing the frame.
+    fn publish_fragments(&mut self, r: &mut SceneRenderer) {
+        let mut sites = Vec::new();
+        let mut models = Vec::new();
+        for (index, p) in self.props.iter_mut().enumerate() {
+            let tiles = &mut p.volume.tiles;
+            for (key, prepared) in tiles.take_fresh(&p.volume.grid, r.backend()) {
+                if self.spare_tiles.is_empty() {
+                    sites.push((index, key));
+                    models.push(prepared);
+                } else {
+                    tiles.upload(key, prepared.kv6(), r, &mut self.spare_tiles);
+                }
+            }
+        }
+        let ids = r.add_prepared_sprite_models(models);
+        for ((index, key), id) in sites.into_iter().zip(ids) {
+            self.props[index].volume.tiles.instantiate(key, id, r);
+        }
+    }
+
     pub fn sync(&mut self, world: &PhysicsWorld, r: &mut SceneRenderer) {
         for tiles in self.retired.drain(..) {
             self.removed_models += tiles.release(r);
@@ -738,6 +762,7 @@ impl Works {
         if let Some(dust) = &mut self.dust {
             dust.pool.sync(r);
         }
+        self.publish_fragments(r);
         for p in &mut self.props {
             let body = world.body(p.id).unwrap();
             p.volume.tiles.sync(

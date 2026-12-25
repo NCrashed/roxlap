@@ -332,7 +332,12 @@ match job.poll(&mut world, &prop.grid, &prop.shape)? {
 - The intact body moves and collides until publication. Rapier gets the
   latest pose, velocity field and joint endpoints in one simulation tick.
   The largest piece keeps the source ID. Installation, joint reassignment
-  and renderer uploads still run on the host.
+  and renderer uploads still run on the host. Foundry collects the new
+  tiles from all fragments before drawing. It reuses spare slots first
+  and registers the rest in one
+  [`SceneRenderer::add_prepared_sprite_models`](../roxlap-render/src/prepared_sprite.rs)
+  call. Handles follow input order. Each GPU buffer can grow once per
+  batch, and edits refresh only the affected tiles.
 - A volume snapshot shares storage until the first write. Editing a shared
   volume can copy the source. A changed volume, rebaked shape, replaced
   collider, unloaded body or newer job on the same body invalidates the
@@ -521,7 +526,8 @@ A failed preparation or stale read leaves the terrain untouched.
 clears space above and below each splinter so it cannot wedge under a beam.
 It visits at most 2,048 support cells per fixed tick. The worker bakes
 collision shapes, KV6 tiles and, on GPU, their material data and mip chains.
-The main thread rechecks the free-chip budget, installs bodies and joints,
+The main thread rechecks the free-chip budget, installs the baked pages
+directly with [`PhysicsWorld::spawn_voxels`](src/lib.rs), transfers joints,
 emits dust and uploads models. Mounted parts and detached supports always
 fall. An intervening terrain edit restarts the batch. A reset drops it.
 Run the same collapse without a display, sound device or renderer using
@@ -540,6 +546,21 @@ fragment count and step time percentiles. Try `--max-debris=0` or
 particle emission, visual model preparation and GPU uploads.
 See [the transaction tests](tests/demolition.rs) for cancellation, seams,
 stale masks and search limits.
+
+To measure the cost of publishing the collapse to a renderer, run
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --bench-fragments
+```
+
+This needs a display. It uses a hidden window, warms up the renderer,
+then triggers the same collapse. Add `--cpu` to exercise the CPU backend.
+Compare runs with the same backend and fragment count. `step` measures
+the first simulation tick with debris, `first_sync` measures the host
+time to register and pose models and queue uploads, and
+`next_24_peak_sync` is the largest sync time over the next 24 ticks.
+Rendering and device waits are outside the timers. These numbers do
+not measure GPU execution or total frame time.
 
 ## Streaming debris
 

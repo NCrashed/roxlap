@@ -26,12 +26,33 @@ fn offset(key: Key) -> I64Vec3 {
     IVec3::from_array(key).as_i64vec3() * SIDE
 }
 
+fn tile_origin(key: Key) -> I64Vec3 {
+    PIVOT.as_i64vec3() + offset(key) - I64Vec3::splat(SIDE / 2)
+}
+
+fn index([x, y, z]: [u32; 3]) -> usize {
+    let side = SIDE as u32;
+    ((x * side + y) * side + z) as usize
+}
+
+fn dense_model(cells: &[Option<roxlap_render::VoxColor>]) -> Kv6 {
+    let side = SIDE as u32;
+    Kv6::from_fn(side, side, side, |x, y, z| cells[index([x, y, z])])
+}
+
 pub fn tile_model(grid: &VoxelVolume, key: Key) -> Kv6 {
-    let origin = PIVOT.as_i64vec3() + offset(key) - I64Vec3::splat(SIDE / 2);
-    Kv6::from_fn(SIDE as u32, SIDE as u32, SIDE as u32, |x, y, z| {
-        let p = origin + I64Vec3::new(x.into(), y.into(), z.into());
-        grid.voxel_color(IVec3::try_from(p).ok()?)
-    })
+    let origin = tile_origin(key);
+    // Edge tiles can straddle i32 limits. Clip the query only, keeping
+    // the original tile origin for the local voxel coordinates.
+    let lo = origin.max(IVec3::MIN.as_i64vec3()).as_ivec3();
+    let hi = (origin + I64Vec3::splat(SIDE - 1))
+        .min(IVec3::MAX.as_i64vec3())
+        .as_ivec3();
+    let mut dense = vec![None; SIDE.pow(3) as usize];
+    for (p, color) in grid.cells_in_box(lo, hi) {
+        dense[index((p.as_i64vec3() - origin).as_uvec3().to_array())] = Some(color);
+    }
+    dense_model(&dense)
 }
 
 fn center(body: BodyState, scale: f64, key: Key) -> DVec3 {
@@ -89,32 +110,49 @@ impl Tiles {
     // once, then reuse one dense tile for constant-time KV6 neighbour reads.
     pub fn prepare(&mut self, grid: &VoxelVolume, backend: Backend) {
         let mut pages = BTreeMap::<Key, Vec<_>>::new();
-        let side = SIDE as u32;
-        let index = |x, y, z| ((x * side + y) * side + z) as usize;
         for (p, color) in grid.cells() {
             let key = tile(p);
-            let local =
-                p.as_i64vec3() - PIVOT.as_i64vec3() - offset(key) + I64Vec3::splat(SIDE / 2);
-            let [x, y, z] = local.as_uvec3().to_array();
-            pages.entry(key).or_default().push((index(x, y, z), color));
+            let local = (p.as_i64vec3() - tile_origin(key)).as_uvec3().to_array();
+            pages.entry(key).or_default().push((index(local), color));
         }
-        let mut dense = vec![None; side.pow(3) as usize];
+        let mut dense = vec![None; SIDE.pow(3) as usize];
         for (key, cells) in pages {
             dense.fill(None);
             for (i, color) in cells {
                 dense[i] = Some(color);
             }
-            let kv6 = Kv6::from_fn(side, side, side, |x, y, z| dense[index(x, y, z)]);
+            let kv6 = dense_model(&dense);
             self.prepared
                 .insert(key, PreparedSpriteModel::new(backend, kv6, &materials()));
         }
+    }
+
+    // Only new fragments can bypass the refresh path. Edits made after
+    // worker preparation have already invalidated their own pages and
+    // must stay dirty for sync(), including newly empty ones.
+    pub fn take_fresh(
+        &mut self,
+        grid: &VoxelVolume,
+        backend: Backend,
+    ) -> BTreeMap<Key, PreparedSpriteModel> {
+        if self.is_registered() || self.dirty.is_empty() {
+            return BTreeMap::new();
+        }
+        if self.prepared.is_empty() {
+            self.prepare(grid, backend);
+        }
+        let ready = std::mem::take(&mut self.prepared);
+        for key in ready.keys() {
+            self.dirty.remove(key);
+        }
+        ready
     }
 
     pub fn take_changes(&mut self) -> Vec<Key> {
         std::mem::take(&mut self.dirty).into_iter().collect()
     }
 
-    fn upload(
+    pub fn upload(
         &mut self,
         key: Key,
         kv6: &Kv6,
@@ -142,7 +180,7 @@ impl Tiles {
         self.instantiate(key, model, r);
     }
 
-    fn instantiate(&mut self, key: Key, model: SpriteModelId, r: &mut SceneRenderer) {
+    pub fn instantiate(&mut self, key: Key, model: SpriteModelId, r: &mut SceneRenderer) {
         let instance = r
             .add_sprite_instance_posed(model, DynSpriteTransform::default())
             .unwrap();
@@ -169,14 +207,7 @@ impl Tiles {
             self.original = None;
         }
         for key in self.take_changes() {
-            match self.prepared.remove(&key) {
-                Some(model) if pool.is_empty() => {
-                    let id = r.add_prepared_sprite_model(model);
-                    self.instantiate(key, id, r);
-                }
-                Some(model) => self.upload(key, model.kv6(), r, pool),
-                None => self.upload(key, &tile_model(grid, key), r, pool),
-            }
+            self.upload(key, &tile_model(grid, key), r, pool);
         }
         for (&key, &(_, instance)) in &self.live {
             r.set_sprite_instance_transform(
@@ -192,6 +223,27 @@ mod tests {
     use super::*;
     use crate::architecture::{JADE, paint};
     use glam::DQuat;
+
+    #[test]
+    fn fresh_batch_consumes_ready_tiles_once_and_keeps_late_edits_dirty() {
+        let mut tiles = Tiles::default();
+        let mut grid = VoxelVolume::default();
+        let far = PIVOT + IVec3::X * 32;
+        grid.set_voxel(PIVOT, Some(paint(JADE)));
+        grid.set_voxel(far, Some(paint(JADE)));
+        tiles.rebuild(&grid);
+        tiles.prepare(&grid, Backend::Cpu);
+        grid.set_voxel(far, None);
+        tiles.changed(&grid, &[far]);
+        let batch = tiles.take_fresh(&grid, Backend::Cpu);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[&tile(PIVOT)].kv6().voxels.len(), 1);
+        assert_eq!(tiles.take_changes(), [tile(far)]);
+        assert!(tiles.take_fresh(&grid, Backend::Cpu).is_empty());
+        tiles.rebuild(&grid);
+        assert_eq!(tiles.take_fresh(&grid, Backend::Cpu).len(), 1);
+        assert!(tiles.take_changes().is_empty());
+    }
 
     #[test]
     fn edits_before_first_upload_invalidate_only_affected_prepared_tiles() {
@@ -211,6 +263,20 @@ mod tests {
         assert!(tiles.dirty.contains(&tile(far)));
         tiles.rebuild(&grid);
         assert!(tiles.prepared.is_empty());
+    }
+
+    #[test]
+    fn tile_reads_do_not_wrap_at_signed_coordinate_limits() {
+        let mut grid = VoxelVolume::default();
+        for n in [i32::MIN + 1, i32::MAX - 1] {
+            grid.set_voxel(IVec3::splat(n), Some(paint(JADE)));
+        }
+        for (n, index) in [(i32::MIN + 1, 17), (i32::MAX - 1, 14)] {
+            let kv6 = tile_model(&grid, tile(IVec3::splat(n)));
+            assert_eq!(kv6.voxels.len(), 1);
+            assert_eq!(kv6.ylen[index][index], 1);
+            assert_eq!(kv6.voxels[0].z as usize, index);
+        }
     }
 
     #[test]
