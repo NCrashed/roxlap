@@ -129,13 +129,13 @@ fn requests(
     }
     for &id in active {
         let b = &sim.bodies[id];
-        let center = vec(b.translation());
-        // Bounding sphere covers arbitrary rotations. Include travel for this tick
+        let center = vec(b.center_of_mass());
+        // A sphere around the centre of mass covers arbitrary rotations. Include travel for this tick
         // even if the body is about to leave the last anchor.
         let shape = sim.colliders[b.colliders()[0]].shape();
         let bounds = shape.compute_local_bounding_sphere();
-        // An edited object's geometry can extend well beyond its old pivot.
-        let radius = bounds.center.length()
+        // A detached fragment can be arbitrarily far from its old pivot.
+        let radius = bounds.center.distance(b.local_center_of_mass())
             + bounds.radius
             + DT * (b.linvel().length() + sim.gravity.length() * DT)
             + sim.integration_parameters.length_unit * 0.01;

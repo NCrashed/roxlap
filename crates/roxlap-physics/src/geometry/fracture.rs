@@ -1,6 +1,6 @@
 //! Walk solid column runs, including their buried interiors. Only a shared face
 //! transmits loads. A diagonal or corner touch never joins two pieces.
-use super::{Block, VoxelShape, runs};
+use super::{Block, VoxelShape, VoxelVolume, runs};
 use crate::{BodyId, PhysicsWorld, invalid, positive, rp};
 use glam::{DVec3, IVec2};
 use roxlap_core::GridView;
@@ -11,24 +11,40 @@ use roxlap_formats::{
 use roxlap_scene::{Solidity, VoxColor};
 use std::{collections::HashMap, io};
 
-/// One connected solid after [`PhysicsWorld::rebuild_voxels`].
+/// One connected solid after [`PhysicsWorld::rebuild_voxels`] or [`PhysicsWorld::rebuild_volume`].
 /// All parts keep the same local coordinates, including the original pivot.
 pub struct VoxelPiece {
     /// Live body. The largest piece keeps the original handle.
     pub body: BodyId,
     /// Collider and picking geometry of this piece alone.
     pub shape: VoxelShape,
-    spans: Vec<Vspan>,
+    runs: Vec<Block>,
 }
 
 impl VoxelPiece {
-    /// Copy the piece from the edited source, retaining its surface colours.
+    /// Copy only this piece from the original sparse source. Preserve the local
+    /// coordinates so the pivot, joints and picking rays need no translation.
+    #[must_use]
+    pub fn to_volume(&self, source: &VoxelVolume) -> VoxelVolume {
+        let mut out = VoxelVolume::default();
+        for p in self.runs.iter().flat_map(|b| b.cells()) {
+            out.set_voxel(p, source.voxel_color(p));
+        }
+        out
+    }
+
+    /// Copy a piece returned by [`PhysicsWorld::rebuild_voxels`] from its original chunk.
+    /// For signed volumes use [`Self::to_volume`] instead.
     /// If there is only one piece, keep using the input chunk instead.
+    ///
+    /// # Panics
+    /// If the piece extends outside the source chunk.
     #[must_use]
     pub fn to_chunk(&self, source: &Vxl) -> Vxl {
         let view = GridView::from_single_vxl(source);
         let mut out = Vxl::empty(source.vsid);
-        set_spans_with_colfunc(&mut out, &self.spans, SpanOp::Insert, |x, y, z| {
+        let spans: Vec<_> = self.runs.iter().map(|b| span(b, source.vsid)).collect();
+        set_spans_with_colfunc(&mut out, &spans, SpanOp::Insert, |x, y, z| {
             view.surface_color(x as u32, y as u32, z as u32)
                 .unwrap_or(VoxColor::BEDROCK_FALLBACK)
         });
@@ -36,10 +52,13 @@ impl VoxelPiece {
     }
 }
 
-fn span(b: &Block) -> Vspan {
+fn span(b: &Block, side: u32) -> Vspan {
+    let xy = b.lo.truncate().as_uvec2();
+    // Negative signed coordinates also lie outside this unsigned chunk.
+    assert!(xy.max_element() < side, "piece outside the source chunk");
     Vspan {
-        x: b.lo.x as u32,
-        y: b.lo.y as u32,
+        x: xy.x,
+        y: xy.y,
         z0: u8::try_from(b.lo.z).unwrap(),
         z1: u8::try_from(b.hi.z - 1).unwrap(),
     }
@@ -88,17 +107,15 @@ fn components(blocks: &[Block]) -> Vec<Vec<Block>> {
     result
 }
 
-fn bake_parts(id: BodyId, source: &Vxl, pivot: DVec3, scale: f64) -> Vec<VoxelPiece> {
-    let blocks = runs(source, Solidity::default());
+fn bake_parts(id: BodyId, blocks: &[Block], pivot: DVec3, scale: f64) -> Vec<VoxelPiece> {
     let mut pieces = Vec::new();
-    for mut group in components(&blocks) {
+    for mut group in components(blocks) {
         group.sort_unstable_by_key(|b| (b.lo.y, b.lo.x, b.lo.z));
-        let spans = group.iter().map(span).collect();
-        let shape = VoxelShape::from_runs(group, pivot, scale).unwrap();
+        let shape = VoxelShape::from_runs(group.clone(), pivot, scale).unwrap();
         pieces.push(VoxelPiece {
             body: id,
             shape,
-            spans,
+            runs: group,
         });
     }
     // A tie goes to the first solid in (y,x,z) order.
@@ -134,6 +151,41 @@ impl PhysicsWorld {
         &mut self,
         id: BodyId,
         source: &Vxl,
+        pivot: DVec3,
+        scale: f64,
+        kg_per_cell: f64,
+    ) -> io::Result<Vec<VoxelPiece>> {
+        self.rebuild_runs(
+            id,
+            &runs(source, Solidity::default()),
+            pivot,
+            scale,
+            kg_per_cell,
+        )
+    }
+
+    /// Rebuild a growing prop with a fixed local pivot, including cells outside
+    /// the original chunk. The largest piece keeps `id`. If this returns more
+    /// than one piece, use [`VoxelPiece::to_volume`] on each before replacing
+    /// the source. Joints and velocities follow [`Self::rebuild_voxels`].
+    ///
+    /// # Errors
+    /// Rejects expired handles, empty input, invalid pivot, scale or mass.
+    pub fn rebuild_volume(
+        &mut self,
+        id: BodyId,
+        source: &VoxelVolume,
+        pivot: DVec3,
+        scale: f64,
+        kg_per_cell: f64,
+    ) -> io::Result<Vec<VoxelPiece>> {
+        self.rebuild_runs(id, &source.runs(), pivot, scale, kg_per_cell)
+    }
+
+    fn rebuild_runs(
+        &mut self,
+        id: BodyId,
+        source: &[Block],
         pivot: DVec3,
         scale: f64,
         kg_per_cell: f64,

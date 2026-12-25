@@ -6,7 +6,7 @@
 //! See the `physics_lab` and `newtons_cradle` examples.
 
 mod geometry;
-pub use geometry::{VoxelHit, VoxelPiece, VoxelShape};
+pub use geometry::{VoxelHit, VoxelPiece, VoxelShape, VoxelVolume};
 mod joint;
 pub use joint::{Attachment, Hit, Joint, JointId};
 mod terrain;
@@ -209,7 +209,7 @@ impl PhysicsWorld {
         })
     }
 
-    /// Insert a dynamic solid. Its centre determines whether an anchor activates it.
+    /// Insert a dynamic solid. An anchor touching its bounds activates it.
     ///
     /// # Errors
     /// Rejects invalid dimensions, mass, pose or velocity.
@@ -331,7 +331,7 @@ impl PhysicsWorld {
     }
 
     /// Attempt exactly one [`DT`] tick. Use a fixed-step accumulator and cap catch-up.
-    /// A joint-connected group freezes only when all its centres leave the spheres.
+    /// A joint-connected group freezes only when all its bounds leave the spheres.
     ///
     /// # Errors
     /// Propagates [`Self::pump`] errors without stepping.

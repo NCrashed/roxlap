@@ -253,12 +253,22 @@ impl PhysicsWorld {
         })
     }
 
+    // A long prop or a freshly separated tip may be near the player
+    // while the original pivot is several chunks away.
+    fn near_anchor(&self, b: &rp::RigidBody, anchors: &[Anchor]) -> bool {
+        let shape = self.sim.colliders[b.colliders()[0]].shape();
+        let bounds = shape.compute_aabb(b.position());
+        anchors
+            .iter()
+            .any(|a| a.contains(a.center.clamp(vec(bounds.mins), vec(bounds.maxs))))
+    }
+
     // Traverse disabled links too. The shared fixed pin must never connect unrelated mechanisms.
     pub(super) fn active(&self, anchors: &[Anchor]) -> Active {
         let mut active = Active::new();
         let mut stack = Vec::new();
         for (id, b) in self.sim.bodies.iter() {
-            if b.is_dynamic() && anchors.iter().any(|a| a.contains(vec(b.translation()))) {
+            if b.is_dynamic() && self.near_anchor(b, anchors) {
                 active.insert(id);
                 stack.push(id);
             }

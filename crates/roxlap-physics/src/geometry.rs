@@ -1,6 +1,8 @@
 //! Build one compound per populated chunk. Keep exact run interiors and cavities.
 mod fracture;
+mod volume;
 pub use fracture::VoxelPiece;
+pub use volume::VoxelVolume;
 
 use crate::rp;
 use glam::{DVec3, IVec2, IVec3};
@@ -18,9 +20,14 @@ struct Block {
 }
 
 impl Block {
+    // Before box merging each block is a single vertical run.
+    fn cells(self) -> impl Iterator<Item = IVec3> {
+        (self.lo.z..self.hi.z).map(move |z| self.lo.with_z(z))
+    }
+
     fn part(self, scale: f64, pivot: DVec3) -> (rp::Pose, rp::SharedShape) {
         let half = (self.hi - self.lo).as_dvec3() * (0.5 * scale);
-        let center = ((self.hi + self.lo).as_dvec3() * 0.5 - pivot) * scale;
+        let center = ((self.hi.as_dvec3() + self.lo.as_dvec3()) * 0.5 - pivot) * scale;
         (
             rp::Pose::from_translation(crate::raw(center)),
             rp::SharedShape::cuboid(half.x, half.y, half.z),
@@ -99,7 +106,7 @@ pub struct VoxelShape {
     count: u32,
 }
 
-/// Surface hit in the source chunk's coordinates.
+/// Surface hit in the source volume's local voxel coordinates.
 #[derive(Debug, Clone, Copy)]
 pub struct VoxelHit {
     /// Occupied cell to remove.
