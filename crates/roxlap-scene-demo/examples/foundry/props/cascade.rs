@@ -1,5 +1,6 @@
 //! The geometry and the HUD have pier positions. The solver gets only solid
 //! cells, material properties and a foundation, with no authored load paths.
+mod crushing;
 mod masonry;
 mod sandstone;
 
@@ -8,6 +9,7 @@ use super::{
     stonework::{GRANITE, PreparedChips, SANDSTONE},
 };
 use crate::edit::DEBRIS_KG_PER_CELL;
+use crushing::Crushing;
 use glam::{DVec3, IVec3};
 use roxlap_physics::{
     AsyncDemolition, AsyncMasonry, Bearing, ChipLimits, FractureAction, Masonry, MasonryMaterial,
@@ -18,6 +20,7 @@ use sandstone::Sandstone;
 use std::io;
 
 const PIERS: usize = 7;
+const OVERLOAD_SECONDS: f64 = 0.47;
 const X: i32 = -70;
 const CAP: i32 = 108;
 const FOOT: i32 = 152;
@@ -111,6 +114,7 @@ fn spall<'a>(
 pub(crate) struct Arcade {
     grid: GridId,
     stone: Sandstone,
+    pub crushing: Crushing,
     model: Masonry,
     revision: u64,
     analysis: Option<AsyncMasonry>,
@@ -143,6 +147,7 @@ impl Arcade {
         let arcade = Self {
             grid,
             stone,
+            crushing: Crushing::default(),
             model: Masonry::solve(snapshot(g, stone), foundation)?,
             revision: g.mutation_counter(),
             analysis: None,
@@ -266,7 +271,7 @@ impl Arcade {
         if !self.update(world, scene.grid(self.grid).unwrap())? {
             return Ok(());
         }
-        self.model.step(0.47)?;
+        self.model.step(OVERLOAD_SECONDS)?;
         self.schedule(scene, works)?;
         let Some(job) = &mut self.job else {
             return Ok(());

@@ -378,6 +378,12 @@ an eccentric load and may fail even if its own shaft is intact. Granite
 spans can slide off the sandstone capitals. Detached masonry starts at
 rest and acquires motion from gravity and contact.
 
+After a pier breaks, the loose stones can still catch a span. Narrow
+sandstone contact patches continue to crumble under sustained compression.
+A broad enough piece can support the weight again. The HUD counts piers
+still connected to the foundations. Loose blocks can keep moving after
+the counter reaches zero.
+
 Sandstone strength varies by block and by grain. The same patch keeps
 its properties through edits and repairs. **R** rebuilds the interactive
 scene with a fresh seed. To repeat a layout in the same build, copy the
@@ -457,6 +463,30 @@ This is a quasi-static model of rigid horizontal courses. It approximates
 bending at contacts. It does not simulate elastic sag, shear, hanging
 members or live contact loads from Rapier. Once detached, pieces use
 ordinary rigid-body dynamics and can fracture on impact.
+
+### Crushing loose stone under sustained compression
+
+After a successful physics step and before editing any bodies, call
+`world.voxel_pressures(id, &grid, &shape)` for each body you want to monitor.
+The iterator includes contacts with terrain and other bodies even when
+their approach speed is zero. It leaves the impact stream unchanged.
+Each reading includes the body-local cell and outward face, normal force
+in newtons and a rectangular estimate of the contact area in voxel faces.
+A point contact uses at least one face. Slanted contacts and gaps inside
+a contact patch can make the area estimate less accurate.
+
+The [Foundry example](../roxlap-scene-demo/examples/foundry/props/cascade/crushing.rs)
+combines reactions on the same cell face across collider seams and tracks
+the most heavily loaded sandstone patch per fragment. A persistent overload
+keeps the body awake with `world.keep_awake(id)` until it unloads or breaks.
+A single impact cannot fill the damage meter. Cracked sandstone uses the
+minimum block strength of 46 N per face. Granite still fractures on impact.
+
+Pressure cuts take one free tick at a time, after impact work. The example
+limits this synchronous rebuild to bodies within `--fracture-cells`
+(default 4096). Larger bodies retain impact fracture. The pressure check
+runs on loose bodies and does not feed their weight into the static
+`Masonry` calculation.
 
 ### Authoring a load graph
 

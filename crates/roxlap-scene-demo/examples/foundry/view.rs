@@ -145,7 +145,7 @@ fn drag_line(
 
 fn aqueduct_title(count: usize) -> String {
     if count == 0 {
-        "Solar Aqueduct     •     Collapse complete     R  Reset".into()
+        "Solar Aqueduct     •     All piers broken     R  Reset".into()
     } else {
         let noun = if count == 1 { "pier" } else { "piers" };
         format!("Solar Aqueduct     •     {count} {noun}     •     Peak stress")

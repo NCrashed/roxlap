@@ -393,8 +393,14 @@ impl Playground {
 
     fn resolve_damage(&mut self, demolish: bool) -> io::Result<()> {
         self.listen();
-        self.works
-            .fractures(&mut self.world, self.impacts.as_slice())?;
+        let hits = self.impacts.as_slice();
+        if let Some(arcade) = &mut self.arcade {
+            arcade
+                .crushing
+                .contacts(&mut self.world, &mut self.works, hits)?;
+        } else {
+            self.works.fractures(&mut self.world, hits)?;
+        }
         self.works.strike_terrain(
             &mut self.world,
             &mut self.scene,

@@ -241,3 +241,82 @@ fn chips_taper_away_from_the_peak_with_local_variation() {
     }
     assert_eq!(depths, [7, 8, 9].into());
 }
+
+#[test]
+fn a_released_block_crushes_a_narrow_foot_but_spares_a_wide_one() {
+    use crate::{
+        edit::{PIVOT, Volume},
+        props::Kind,
+    };
+    use roxlap_physics::{Anchor, Impacts, VoxelVolume};
+    use roxlap_scene::{GridTransform, VoxColor};
+    let mut scene = Scene::new();
+    let t = GridTransform::identity();
+    let ground = scene.add_grid(t);
+    let stone = VoxColor::rgb(192, 154, 91);
+    scene.grid_mut(ground).unwrap().set_rect(
+        IVec3::new(-30, -30, 0),
+        IVec3::new(30, 30, 1),
+        Some(stone),
+    );
+    let mut world = PhysicsWorld::new(Config::default()).unwrap();
+    let mut works = Works::default();
+    // The last block is only 4% over capacity. Its contact must stay active
+    // longer than Rapier's normal sleep timer to finish crushing the foot.
+    for (x, height) in [(0, 7), (16, 7), (-16, 3)] {
+        let mut v = VoxelVolume::default();
+        for dx in -4..=4 {
+            for dy in -4..=4 {
+                let base = i32::from(x != 16 && (dx != 0 || dy != 0));
+                for z in -height..=-base {
+                    v.set_voxel(PIVOT + IVec3::new(dx, dy, z), Some(stone));
+                }
+            }
+        }
+        v.fill_material(SANDSTONE);
+        works
+            .detach(
+                &mut world,
+                t,
+                IVec3::new(x, 0, -1),
+                Volume::debris(v, 1.).unwrap(),
+                DVec3::ZERO,
+            )
+            .unwrap();
+    }
+    let ids = works.bodies(Kind::DEBRIS);
+    let mut crushing = Crushing::default();
+    let mut hits = Impacts::default();
+    let here = [Anchor {
+        center: DVec3::ZERO,
+        radius: 100.,
+    }];
+    let mut presses = 0;
+    for tick in 0..800 {
+        works.fracture_budget.bodies = usize::from(tick >= 36);
+        while !world
+            .step_with_impacts(&scene, &here, &mut hits)
+            .unwrap()
+            .advanced
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        crushing
+            .contacts(&mut world, &mut works, hits.as_slice())
+            .unwrap();
+        presses += works.fracture_load().0;
+        if tick < 36 {
+            assert_eq!(works.count(ids[0]), 568);
+        }
+    }
+    assert!(presses >= 2);
+    assert!(
+        works.count(ids[2]) < 244,
+        "weak overload {:?}",
+        world.body(ids[2])
+    );
+    assert!(works.count(ids[0]) < 568);
+    assert!(world.body(ids[0]).unwrap().position.z > -0.5);
+    assert_eq!(works.count(ids[1]), 648);
+    assert!((world.body(ids[1]).unwrap().position.z + 1.).abs() < 0.03);
+}
