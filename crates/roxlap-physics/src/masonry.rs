@@ -33,7 +33,7 @@ pub struct Bearing {
     pub utilization: f64,
     /// True if the peak is pulling away from the support.
     pub tension: bool,
-    contacts: Vec<IVec3>,
+    contacts: courses::Contacts,
     damage: f64,
 }
 
@@ -48,7 +48,7 @@ impl Bearing {
     /// A subset of the most stressed contacts, limited to a patch
     /// near the peak. The host can choose a different material-specific cut.
     pub fn crack(&self) -> impl Iterator<Item = IVec3> + '_ {
-        let n = self.contacts.len();
+        let n = self.contacts().len();
         // Beyond the initial edge chip the shrinking contact patch can
         // become catastrophically overloaded and unzip in a single step.
         let limit = if n <= 6 || self.utilization >= 6. {
@@ -56,7 +56,7 @@ impl Bearing {
         } else {
             n.div_ceil(3)
         };
-        self.contacts
+        self.contacts()
             .iter()
             .copied()
             .filter(move |p| (p.as_dvec3() - self.peak.as_dvec3()).length_squared() <= 100.)
@@ -67,7 +67,7 @@ impl Bearing {
     /// listed. A progressive crack can remove a small patch and solve again.
     #[must_use]
     pub fn contacts(&self) -> &[IVec3] {
-        &self.contacts
+        self.contacts.ranked()
     }
 }
 
@@ -107,7 +107,16 @@ impl Masonry {
         cells: Vec<(IVec3, MasonryMaterial)>,
         fixed: impl Fn(IVec3) -> bool + Send + 'static,
     ) -> AsyncMasonry {
-        AsyncMasonry(Task::new(move || Self::solve(cells, fixed)))
+        Self::prepare_with(move || Self::solve(cells, fixed))
+    }
+
+    /// Defer both voxel sampling and analysis to the demolition worker.
+    /// Capture an immutable snapshot of the contributing chunks. Cancel
+    /// the task if any of them change before publication. The closure runs
+    /// once, after the first poll that gets a worker slot.
+    #[must_use]
+    pub fn prepare_with(build: impl FnOnce() -> io::Result<Self> + Send + 'static) -> AsyncMasonry {
+        AsyncMasonry(Task::new(build))
     }
 
     /// Replace the external downward forces for this geometry. Each pair is

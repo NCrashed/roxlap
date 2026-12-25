@@ -283,3 +283,74 @@ fn live_load_ignores_foundations_and_loose_cells_and_rejects_overflow() {
     m.set_loads([(at(0, 0), 8.)]).unwrap();
     assert!((m.bearings()[0].force_n - 17.81).abs() < 1e-8);
 }
+
+#[test]
+fn floor_contacts_follow_a_moving_weight_and_keep_the_same_mass_across_stories() {
+    let mut m = solve(
+        (-2..=1)
+            .flat_map(|z| (-4..=4).map(move |x| at(x, z)))
+            .collect(),
+    );
+    for x in [-4, 4, -4] {
+        m.set_loads([(at(x, -2), 100.)]).unwrap();
+        for (i, b) in m.bearings().iter().enumerate() {
+            assert_eq!(b.contacts().len(), 9);
+            assert_eq!(b.contacts()[0], b.peak);
+            assert_eq!(b.peak.x, if b.tension { -x } else { x });
+            assert!((b.force_n - (100. + 9. * 9.81 * (i + 1) as f64)).abs() < 1e-8);
+        }
+    }
+}
+
+#[test]
+fn sparse_and_compact_masonry_preserve_disconnected_stacks_at_coordinate_limits() {
+    for xs in [[-2, 2], [i32::MIN, i32::MAX]] {
+        let mut m = solve(xs.into_iter().flat_map(|x| [at(x, 0), at(x, 1)]).collect());
+        m.set_loads([(at(xs[0], 0), 60.)]).unwrap();
+        assert_eq!(m.bearings().len(), 2);
+        let b = m.bearings().iter().find(|b| b.peak.x == xs[0]).unwrap();
+        assert!((b.force_n - 69.81).abs() < 1e-9);
+        assert!(m.loose().is_empty());
+    }
+}
+
+#[test]
+fn deferred_voxel_sampling_runs_on_the_world_worker() {
+    let main_thread = std::thread::current().id();
+    let mut task = Masonry::prepare_with(move || {
+        assert_ne!(std::thread::current().id(), main_thread);
+        Ok(solve(vec![at(0, 0), at(0, 1)]))
+    });
+    let mut world = roxlap_physics::PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(model) = task.poll(&mut world).unwrap() {
+            assert_eq!(model.bearings().len(), 1);
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 5);
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn weak_interior_face_can_fail_before_the_corners_of_a_square_support() {
+    let center = IVec3::ZERO;
+    let weak = MasonryMaterial {
+        compression_n: 4.,
+        ..STONE
+    };
+    let cells = (-2..=2).flat_map(|x| {
+        (-2..=2).flat_map(move |y| {
+            [0, 1].map(move |z| {
+                let p = IVec3::new(x, y, z);
+                (p, if p == center { weak } else { STONE })
+            })
+        })
+    });
+    let m = Masonry::solve(cells, |p| p.z == 1).unwrap();
+    let b = &m.bearings()[0];
+    assert_eq!(b.peak, center);
+    assert_eq!(b.contacts()[0], center);
+    assert!(b.utilization > 2.);
+}

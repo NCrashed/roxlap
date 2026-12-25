@@ -1,9 +1,11 @@
 use super::{Bearing, Masonry, MasonryMaterial, invalid, io};
 use crate::GRAVITY;
 use glam::{DVec2, IVec3, Vec2Swizzles};
-use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+mod index;
+use index::Index;
 
-type Solids = HashMap<IVec3, MasonryMaterial>;
+type Solids = [(IVec3, MasonryMaterial)];
 
 #[derive(Debug)]
 struct Face {
@@ -17,7 +19,8 @@ struct Face {
 struct Course {
     weight: f64,
     moment: DVec2,
-    faces: Vec<Face>,
+    faces: Arc<Vec<Face>>,
+    footprint: Footprint,
 }
 
 impl Course {
@@ -27,7 +30,7 @@ impl Course {
     }
 
     fn rest_on(&mut self, at: IVec3, index: usize, upper: MasonryMaterial, lower: MasonryMaterial) {
-        self.faces.push(Face {
+        Arc::get_mut(&mut self.faces).unwrap().push(Face {
             at,
             below: index,
             compression: upper.compression_n.min(lower.compression_n),
@@ -44,16 +47,19 @@ fn xy(p: IVec3, origin: DVec2) -> DVec2 {
 // Integrate a linear pressure field over the actual contact footprint.
 // Each face contributes its own second moment of area (1/12), so even a
 // single remaining voxel can carry a finite bending moment before cracking.
-struct Pressure {
+#[derive(Default, Debug)]
+struct Footprint {
     center: DVec2,
-    mean: f64,
-    slope: DVec2,
+    diagonal: DVec2,
+    cross: f64,
+    single: Option<usize>,
+    corners: Option<[usize; 4]>,
 }
 
-impl Pressure {
-    fn fit(course: &Course, origin: DVec2) -> Self {
-        let n = course.faces.len() as f64;
-        let points = course.faces.iter().map(|face| xy(face.at, origin));
+impl Footprint {
+    fn new(faces: &[Face], origin: DVec2) -> Self {
+        let n = faces.len() as f64;
+        let points = faces.iter().map(|f| xy(f.at, origin));
         let center = points.clone().sum::<DVec2>() / n;
         let mut diagonal = DVec2::splat(n / 12.);
         let mut cross = 0.;
@@ -62,132 +68,247 @@ impl Pressure {
             diagonal += d * d;
             cross += d.x * d.y;
         }
+        let below = faces[0].below;
+        Self {
+            center,
+            diagonal,
+            cross,
+            single: faces.iter().all(|f| f.below == below).then_some(below),
+            corners: corners(faces),
+        }
+    }
+}
+
+// A linear pressure field reaches both extrema at bounding corners. Gaps
+// inside that rectangle are fine if all four corners are present and every
+// face has the same strength. The fit itself always uses the actual faces.
+fn corners(faces: &[Face]) -> Option<[usize; 4]> {
+    let first = &faces[0];
+    let (mut lo, mut hi) = (first.at, first.at);
+    for f in faces {
+        if f.compression.to_bits() != first.compression.to_bits()
+            || f.tension.to_bits() != first.tension.to_bits()
+        {
+            return None;
+        }
+        lo = lo.min(f.at);
+        hi = hi.max(f.at);
+    }
+    let mut ids = [0; 4];
+    for (i, p) in [lo, lo.with_x(hi.x), hi.with_x(lo.x), hi]
+        .into_iter()
+        .enumerate()
+    {
+        ids[i] = faces.iter().position(|f| f.at == p)?;
+    }
+    ids.sort_unstable();
+    Some(ids)
+}
+
+#[derive(Debug)]
+struct Pressure {
+    origin: DVec2,
+    center: DVec2,
+    mean: f64,
+    slope: DVec2,
+}
+
+impl Pressure {
+    fn fit(course: &Course, origin: DVec2) -> Self {
+        let Footprint {
+            center,
+            diagonal,
+            cross,
+            ..
+        } = course.footprint;
         let m = course.moment - course.weight * center;
         let det = diagonal.x * diagonal.y - cross * cross;
         let slope = (diagonal.yx() * m - cross * m.yx()) / det;
         Self {
+            origin,
             center,
-            mean: course.weight / n,
+            mean: course.weight / course.faces.len() as f64,
             slope,
         }
     }
 
-    fn transfer(&self, face: &Face, origin: DVec2, lower: &mut Course) -> (f64, bool) {
-        let point = xy(face.at, origin);
-        let force = self.mean + self.slope.dot(point - self.center);
-        lower.add(force, force * point + self.slope / 12.);
-        // Compare both extrema of the pressure across the square face.
+    fn force(&self, point: DVec2) -> f64 {
+        self.mean + self.slope.dot(point - self.center)
+    }
+
+    fn stress(&self, face: &Face) -> (f64, bool) {
+        let force = self.force(xy(face.at, self.origin));
         let edge = self.slope.abs().element_sum() * 0.5;
         let push = (force + edge) / face.compression;
         let pull = (edge - force) / face.tension;
         (push.max(pull), pull > push)
     }
+
+    fn distribute(&self, course: &Course, lower: &mut [Course]) {
+        if let Some(i) = course.footprint.single {
+            // With one receiver the entire resultant and moment pass through.
+            lower[i].add(course.weight, course.moment);
+        } else {
+            for face in course.faces.iter() {
+                let p = xy(face.at, self.origin);
+                let force = self.force(p);
+                lower[face.below].add(force, force * p + self.slope / 12.);
+            }
+        }
+    }
+}
+
+// Only a crack or an explicit contacts() query needs the complete ranking.
+#[derive(Debug)]
+pub(super) struct Contacts {
+    faces: Arc<Vec<Face>>,
+    field: Pressure,
+    order: OnceLock<Vec<IVec3>>,
+}
+impl Contacts {
+    pub(super) fn ranked(&self) -> &[IVec3] {
+        self.order.get_or_init(|| {
+            let mut ranked: Vec<_> = self
+                .faces
+                .iter()
+                .map(|f| (self.field.stress(f).0, f.at))
+                .collect();
+            ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+            ranked.into_iter().map(|(_, p)| p).collect()
+        })
+    }
 }
 
 fn resolve(course: &Course, origin: DVec2, lower: &mut [Course]) -> io::Result<Bearing> {
     let field = Pressure::fit(course, origin);
-    let mut ranked = Vec::with_capacity(course.faces.len());
-    for face in &course.faces {
-        let (ratio, tension) = field.transfer(face, origin, &mut lower[face.below]);
+    let mut worst = (f64::NEG_INFINITY, false, IVec3::ZERO);
+    let mut consider = |face: &Face| -> io::Result<()> {
+        let (ratio, tension) = field.stress(face);
         if !ratio.is_finite() {
             return Err(invalid("nonfinite masonry reaction"));
         }
-        ranked.push((ratio, tension, face.at));
+        if ratio > worst.0 {
+            worst = (ratio, tension, face.at);
+        }
+        Ok(())
+    };
+    if let Some(ids) = course.footprint.corners {
+        for i in ids {
+            consider(&course.faces[i])?;
+        }
+    } else {
+        for face in course.faces.iter() {
+            consider(face)?;
+        }
     }
-    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let (utilization, tension, peak) = ranked[0];
+    field.distribute(course, lower);
+    let (utilization, tension, peak) = worst;
     Ok(Bearing {
         peak,
         damage: 0.,
         force_n: course.weight,
         utilization,
         tension,
-        contacts: ranked.into_iter().map(|(_, _, p)| p).collect(),
+        contacts: Contacts {
+            faces: course.faces.clone(),
+            field,
+            order: OnceLock::new(),
+        },
     })
 }
 
-fn flood(
-    start: IVec3,
-    cells: &Solids,
-    indices: &mut HashMap<IVec3, usize>,
-    id: usize,
-) -> Vec<IVec3> {
-    let mut queue = vec![start];
-    indices.insert(start, id);
-    let mut cursor = 0;
-    while cursor < queue.len() {
-        for dir in [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y] {
-            if let Some(q) = queue[cursor].checked_add(dir)
-                && cells.contains_key(&q)
-                && let std::collections::hash_map::Entry::Vacant(slot) = indices.entry(q)
-            {
-                slot.insert(id);
-                queue.push(q);
+const UNSEEN: usize = usize::MAX;
+const LOOSE: usize = usize::MAX - 1;
+
+#[derive(Default, Debug)]
+struct Assignments {
+    index: Index,
+    groups: Vec<usize>,
+}
+
+impl Assignments {
+    fn new(cells: &Solids) -> io::Result<Self> {
+        let mut index = Index::new(cells.iter().map(|(p, _)| *p));
+        for (i, &(p, m)) in cells.iter().enumerate() {
+            if !m.valid() || !index.insert(p, i) {
+                return Err(invalid(
+                    "expected distinct solid cells and valid masonry materials",
+                ));
             }
         }
-        cursor += 1;
+        Ok(Self {
+            index,
+            groups: vec![UNSEEN; cells.len()],
+        })
     }
-    queue
-}
 
-fn build_course(
-    points: &[IVec3],
-    cells: &Solids,
-    indices: &HashMap<IVec3, usize>,
-    origin: DVec2,
-) -> Course {
-    let mut course = Course::default();
-    for &p in points {
-        let m = cells[&p];
-        let force = GRAVITY * m.mass_kg;
-        course.add(force, force * xy(p, origin));
-        if let Some(q) = p.checked_add(IVec3::Z)
-            && let Some(&below) = indices.get(&q)
-            && below != usize::MAX
-        {
-            course.rest_on(p, below, m, cells[&q]);
+    fn flood(&mut self, cells: &Solids, start: usize, id: usize, queue: &mut Vec<usize>) {
+        queue.clear();
+        queue.push(start);
+        self.groups[start] = id;
+        let mut cursor = 0;
+        while cursor < queue.len() {
+            let p = cells[queue[cursor]].0;
+            for dir in [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y] {
+                if let Some(q) = p.checked_add(dir)
+                    && let Some(i) = self.index.get(q)
+                    && self.groups[i] == UNSEEN
+                {
+                    self.groups[i] = id;
+                    queue.push(i);
+                }
+            }
+            cursor += 1;
         }
     }
-    course
-}
 
-fn collect(cells: impl IntoIterator<Item = (IVec3, MasonryMaterial)>) -> io::Result<Solids> {
-    let mut map = HashMap::new();
-    for (p, material) in cells {
-        if !material.valid() || map.insert(p, material).is_some() {
-            return Err(invalid(
-                "expected distinct solid cells and valid masonry materials",
-            ));
+    fn course(&self, points: &[usize], cells: &Solids, origin: DVec2) -> Course {
+        let mut course = Course::default();
+        for &slot in points {
+            let (p, m) = cells[slot];
+            let force = GRAVITY * m.mass_kg;
+            course.add(force, force * xy(p, origin));
+            if let Some(q) = p.checked_add(IVec3::Z)
+                && let Some(i) = self.index.get(q)
+                && self.groups[i] != LOOSE
+            {
+                course.rest_on(p, self.groups[i], m, cells[i].1);
+            }
         }
+        if !course.faces.is_empty() {
+            course.footprint = Footprint::new(&course.faces, origin);
+        }
+        course
     }
-    Ok(map)
 }
 
 pub(super) fn solve(
     input: impl IntoIterator<Item = (IVec3, MasonryMaterial)>,
     fixed: impl Fn(IVec3) -> bool,
 ) -> io::Result<Masonry> {
-    let cells = collect(input)?;
-    let mut order: Vec<_> = cells.keys().copied().collect();
-    order.sort_unstable_by_key(|p| (std::cmp::Reverse(p.z), p.x, p.y));
+    let cells: Vec<_> = input.into_iter().collect();
+    let mut indices = Assignments::new(&cells)?;
+    let order = indices.index.bottom_up(cells.len());
     let origin = order
         .first()
-        .map_or(DVec2::ZERO, |p| p.as_dvec3().truncate());
-    let mut indices = HashMap::with_capacity(cells.len());
+        .map_or(DVec2::ZERO, |&i| cells[i].0.as_dvec3().truncate());
     let mut courses = Vec::new();
     let mut result = Masonry::default();
-    for p in order {
-        if indices.contains_key(&p) {
+    let mut group = Vec::new();
+    for i in order {
+        if indices.groups[i] != UNSEEN {
             continue;
         }
-        let group = flood(p, &cells, &mut indices, courses.len());
-        let course = build_course(&group, &cells, &indices, origin);
-        if group.iter().copied().any(&fixed) {
+        indices.flood(&cells, i, courses.len(), &mut group);
+        if group.iter().any(|&i| fixed(cells[i].0)) {
             courses.push(Course::default());
-        } else if course.faces.is_empty() {
-            for q in group {
-                indices.insert(q, usize::MAX);
-                result.loose.push(q);
+            continue;
+        }
+        let course = indices.course(&group, &cells, origin);
+        if course.faces.is_empty() {
+            for &q in &group {
+                indices.groups[q] = LOOSE;
+                result.loose.push(cells[q].0);
             }
         } else {
             courses.push(course);
@@ -211,7 +332,7 @@ pub(super) fn solve(
 pub(super) struct Stack {
     pub(super) live_load_n: f64,
     courses: Vec<Course>,
-    indices: HashMap<IVec3, usize>,
+    indices: Assignments,
     origin: DVec2,
     dead: Vec<(f64, DVec2)>,
     applied: Vec<(usize, IVec3, f64)>,
@@ -220,7 +341,7 @@ pub(super) struct Stack {
 
 impl Stack {
     fn bearing_course(&self, p: IVec3) -> Option<usize> {
-        let &id = self.indices.get(&p)?;
+        let id = self.indices.groups[self.indices.index.get(p)?];
         // Loose cells have a sentinel index. Foundations have no faces below.
         (!self.courses.get(id)?.faces.is_empty()).then_some(id)
     }
@@ -276,4 +397,29 @@ impl Stack {
         }
         Ok(bearings)
     }
+}
+
+#[test]
+fn only_uniform_joints_with_every_bounding_corner_can_skip_interior_stress_checks() {
+    let mut faces = Vec::new();
+    for x in 0..=2 {
+        for y in 0..=2 {
+            faces.push(Face {
+                at: IVec3::new(x, y, 0),
+                below: 0,
+                compression: 40.,
+                tension: 25.,
+            });
+        }
+    }
+    assert_eq!(corners(&faces), Some([0, 2, 6, 8]));
+    faces[4].compression = 12.;
+    assert_eq!(corners(&faces), None);
+    faces[4].compression = 40.;
+    faces[4].tension = 10.;
+    assert_eq!(corners(&faces), None);
+    faces.remove(4);
+    assert_eq!(corners(&faces), Some([0, 2, 5, 7]));
+    faces.pop();
+    assert_eq!(corners(&faces), None);
 }
