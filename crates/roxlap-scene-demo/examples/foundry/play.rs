@@ -44,6 +44,7 @@ pub struct Playground {
     impacts: Impacts,
     chips: roxlap_physics::TerrainChipping,
     debris: roxlap_physics::DebrisStream<Kind>,
+    physics_radius: f64,
     cooldown: u8,
     touching: bool,
     pub editing: bool,
@@ -67,8 +68,20 @@ fn walker(world: &mut PhysicsWorld, at: DVec3) -> io::Result<BodyId> {
     })
 }
 
+fn physics_radius(mut args: impl Iterator<Item = String>) -> io::Result<f64> {
+    match args.find_map(|arg| arg.strip_prefix("--physics-radius=").map(str::parse::<f64>)) {
+        None => Ok(230.),
+        Some(Ok(radius)) if radius.is_finite() && radius > 0. => Ok(radius),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected --physics-radius=N with a positive finite radius in scene units",
+        )),
+    }
+}
+
 impl Playground {
     pub fn new() -> io::Result<Self> {
+        let physics_radius = physics_radius(std::env::args())?;
         let scene = architecture::build();
         let chips = crate::props::stonework::configure(scene.grids().next().unwrap().0);
         let mut world = PhysicsWorld::with_paged_terrain(Config {
@@ -91,6 +104,7 @@ impl Playground {
             strike: None,
             impacts: Impacts::default(),
             chips,
+            physics_radius,
             debris: roxlap_physics::DebrisStream::new(roxlap_physics::DebrisConfig {
                 prefetch: 2. * SCALE,
                 retain: 4. * SCALE,
@@ -346,7 +360,7 @@ impl Playground {
     pub fn tick(&mut self, input: &mut Controls) -> io::Result<bool> {
         let nearby = Anchor {
             center: self.centre(),
-            radius: 115.,
+            radius: self.physics_radius,
         };
         if !self
             .works
@@ -387,6 +401,17 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn physics_radius_defaults_to_230_and_accepts_positive_scene_units() {
+        let parse =
+            |value: &str| physics_radius(std::iter::once(format!("--physics-radius={value}")));
+        assert_eq!(physics_radius(std::iter::empty()).unwrap(), 230.);
+        assert_eq!(parse("115.5").unwrap(), 115.5);
+        for bad in ["", "abc", "-1", "0", "NaN", "inf"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn walk_across_loaded_planks_push_gate_and_find_balance_beam() {
         let mut p = Playground::new().unwrap();
@@ -858,7 +883,15 @@ mod tests {
             assert!(p.world.remove(p.walker));
             p.walker = walker(&mut p.world, pos).unwrap();
         };
-        relocate(&mut p, DVec3::new(145., 0., 146.));
+        // Watch a tossed flake from the opposite bank, beyond the old 115-unit radius.
+        let chip = ids[0];
+        let start = p.world.body(chip).unwrap().position;
+        p.world.apply_impulse(chip, -DVec3::Z * 10.).unwrap();
+        relocate(&mut p, DVec3::new(65., 0., 146.));
+        run(&mut p, &mut c, 3);
+        assert!(p.world.body(chip).expect("chip still in range").position.z < start.z);
+
+        relocate(&mut p, DVec3::new(168., -17., 146.));
         run(&mut p, &mut c, 10);
         assert!(p.works.bodies(Kind::DEBRIS).is_empty());
         assert!(ids.iter().all(|&id| p.world.body(id).is_none()));

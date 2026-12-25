@@ -321,14 +321,20 @@ archive tests](tests/terrain_chips.rs).
 ## Streaming debris
 
 In Foundry, break the orange pillar with a light shot. Wait for the flake
-to settle, walk across the bridge to the rear courtyard, then walk back.
+to settle, cross the bridge and walk to the far end of the rear
+courtyard by the hammer, then walk back.
 The window title counts live, static and cached fragments. The hole stays
 open and the flake returns to its own pose. You can grab, carve and split
 it again. The same cache handles shards from broken panels and offcuts
 from the edit brush.
 
+Foundry simulates a radius of 230 scene units (about 14.4 m) around the
+player by default. Set `--physics-radius=N` to a positive number of scene
+units to tune it without rebuilding. For example, to try the old radius
+with a smaller debris budget, run
+
 ```sh
-cargo run --release -p roxlap-scene-demo --example foundry -- --max-debris=32
+cargo run --release -p roxlap-scene-demo --example foundry -- --physics-radius=115 --max-debris=32
 ```
 
 [Foundry's host loop](../roxlap-scene-demo/examples/foundry/props/streaming.rs)
@@ -337,20 +343,21 @@ voxel bodies. The host can keep a permanent ID or asset key in the tag.
 Leave important mechanisms out of the stream. Any attached joint, including
 a drag spring or a world pin, also prevents eviction.
 
-| Distance to the nearest anchor in Foundry | Behaviour |
+| Distance to the nearest anchor with Foundry defaults | Behaviour |
 |---|---|
-| Inside the 115-unit physics radius | Ordinary dynamic bodies can move, sleep, collide and wake. |
-| Outside the radius, up to 179 units from the centre | A sleeping fragment becomes a fixed collider with its original transform and handle. Moving bodies follow normal suspension rules. |
-| Beyond 179 units from every centre | A free fragment can leave the solver, renderer and editable volume pool. The worker stores all occupied cells in a temporary file. |
-| Coming back within 147 units | The worker reads the volume and bakes its shape. Only missing pieces within the physics radius can stall a tick. |
+| Inside the 230-unit physics radius | Ordinary dynamic bodies can move, sleep, collide and wake. |
+| Outside the radius, up to 294 units from the centre | A sleeping fragment becomes a fixed collider with its original transform and handle. Moving bodies follow normal suspension rules. |
+| Beyond 294 units from every centre | A free fragment can leave the solver, renderer and editable volume pool. The worker stores all occupied cells in a temporary file. |
+| Coming back within 262 units | The worker reads the volume and bakes its shape. Only missing pieces within the physics radius can stall a tick. |
 
 Distances use the closest point of the rotated body's world bounding box.
-Foundry uses 16 units per metre. The two margins are relative to each
-anchor's own radius. The gap between them prevents repeated transfers
-during small movements. Returning to the physics region, applying an
-impulse, editing the shape or adding a joint makes a fixed body dynamic
-again. Motion resumes from the saved velocities. Time outside the region
-does not advance the piece. On return the solver checks the current terrain.
+Foundry uses 16 units per metre. Prefetch starts 32 units beyond
+`Anchor.radius` and eviction starts 64 units beyond it. The gap between
+them prevents repeated transfers during small movements. Returning to the
+physics region, applying an impulse, editing the shape or adding a joint
+makes a fixed body dynamic again. Motion resumes from the saved velocities.
+Time outside the region does not advance the piece. On return the solver
+checks the current terrain.
 
 ### Host integration
 
