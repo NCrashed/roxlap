@@ -117,6 +117,7 @@ impl Works {
             };
             let kind = p.kind;
             let pieces = v.accept_pieces(cut.pieces, &cut.removed);
+            p.fragment |= !pieces.is_empty();
             self.add_fragments(kind, pieces);
         }
         Ok(())

@@ -43,6 +43,22 @@ pub struct Tiles {
 }
 
 impl Tiles {
+    pub fn is_registered(&self) -> bool {
+        self.original.is_some() || !self.live.is_empty()
+    }
+
+    pub fn release(self, r: &mut SceneRenderer) -> usize {
+        if let Some(id) = self.original {
+            r.remove_sprite_instance(id);
+        }
+        let count = self.live.len();
+        for (model, instance) in self.live.into_values() {
+            r.remove_sprite_instance(instance);
+            r.remove_sprite_model(model);
+        }
+        count
+    }
+
     // All unedited crates can still share the compact original model.
     pub fn attach(&mut self, r: &mut SceneRenderer, model: SpriteModelId) {
         self.original = r.add_sprite_instance_posed(model, DynSpriteTransform::default());

@@ -257,8 +257,7 @@ impl Works {
         if let Some(dust) = &mut self.dust {
             dust.emit(&cut.dust, hit, t, false);
         }
-        let mut slots =
-            64usize.saturating_sub(self.props.iter().filter(|p| p.kind == Kind::DEBRIS).count());
+        let mut slots = self.chip_slots();
         let total = cut
             .pieces
             .iter()

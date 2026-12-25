@@ -98,16 +98,20 @@ impl Volume {
         let shape = grid
             .bake(PIVOT.as_dvec3(), scale)?
             .expect("nonempty island");
+        Ok(Self::fragment(grid, shape, scale, DEBRIS_KG_PER_CELL))
+    }
+
+    pub fn fragment(grid: VoxelVolume, shape: VoxelShape, scale: f64, kg_per_cell: f64) -> Self {
         let mut tiles = crate::tiles::Tiles::default();
         tiles.rebuild(&grid);
-        Ok(Self {
+        Self {
             grid,
             half: [0; 3],
             shape,
             scale,
-            kg_per_cell: DEBRIS_KG_PER_CELL,
+            kg_per_cell,
             tiles,
-        })
+        }
     }
 
     pub fn edit(
@@ -154,18 +158,9 @@ impl Volume {
         let fragments = pieces
             .map(|part| {
                 let grid = part.to_volume(&self.grid);
-                let mut tiles = crate::tiles::Tiles::default();
-                tiles.rebuild(&grid);
                 (
                     part.body,
-                    Self {
-                        grid,
-                        half: self.half,
-                        shape: part.shape,
-                        scale: self.scale,
-                        kg_per_cell: self.kg_per_cell,
-                        tiles,
-                    },
+                    Self::fragment(grid, part.shape, self.scale, self.kg_per_cell),
                 )
             })
             .collect();

@@ -43,6 +43,7 @@ pub struct Playground {
     strike: Option<Strike>,
     impacts: Impacts,
     chips: roxlap_physics::TerrainChipping,
+    debris: roxlap_physics::DebrisStream<Kind>,
     cooldown: u8,
     touching: bool,
     pub editing: bool,
@@ -56,13 +57,13 @@ pub struct Playground {
     pub pitch: f64,
     driven: bool,
 }
-fn walker(world: &mut PhysicsWorld) -> io::Result<BodyId> {
+fn walker(world: &mut PhysicsWorld, at: DVec3) -> io::Result<BodyId> {
     world.spawn(Body {
         shape: Shape::UprightCapsule {
             radius: 5.,
             half_segment: HALF_HEIGHT - 5.,
         },
-        ..Body::ball(START, 5., MASS)
+        ..Body::ball(at, 5., MASS)
     })
 }
 
@@ -75,8 +76,14 @@ impl Playground {
             max_in_flight: 4,
             ..Config::default()
         })?;
-        let works = Works::install(&mut world)?;
-        let walker = walker(&mut world)?;
+        let mut works = Works::install(&mut world)?;
+        if let Some(limit) =
+            std::env::args().find_map(|s| s.strip_prefix("--max-debris=").map(str::parse))
+        {
+            works
+                .set_debris_budget(limit.map_err(|_| io::Error::other("expected --max-debris=N"))?);
+        }
+        let walker = walker(&mut world, START)?;
         let p = Self {
             drag: None,
             editing: false,
@@ -84,6 +91,11 @@ impl Playground {
             strike: None,
             impacts: Impacts::default(),
             chips,
+            debris: roxlap_physics::DebrisStream::new(roxlap_physics::DebrisConfig {
+                prefetch: 2. * SCALE,
+                retain: 4. * SCALE,
+                max_in_flight: 4,
+            })?,
             cooldown: 0,
             touching: false,
             scene,
@@ -317,17 +329,32 @@ impl Playground {
         )
     }
 
-    pub fn tick(&mut self, input: &mut Controls) -> io::Result<bool> {
+    pub fn debris_summary(&self) -> String {
+        self.works.debris_summary(self.debris.archived())
+    }
+
+    fn prepare_input(&mut self, input: &mut Controls) -> io::Result<()> {
         // Never repeat a jump or a drive impulse on a stalled tick.
         if !self.driven {
             self.update_drag()?;
             self.drive(input)?;
             self.driven = true;
         }
+        Ok(())
+    }
+
+    pub fn tick(&mut self, input: &mut Controls) -> io::Result<bool> {
         let nearby = Anchor {
             center: self.centre(),
             radius: 115.,
         };
+        if !self
+            .works
+            .stream_debris(&mut self.debris, &mut self.world, &[nearby])?
+        {
+            return Ok(false);
+        }
+        self.prepare_input(input)?;
         if !self
             .world
             .step_with_impacts(&self.scene, &[nearby], &mut self.impacts)?
@@ -340,7 +367,7 @@ impl Playground {
         if self.centre().z > 212. {
             self.end_drag();
             self.world.remove(self.walker);
-            self.walker = walker(&mut self.world)?;
+            self.walker = walker(&mut self.world, START)?;
             self.yaw = 0.;
             self.pitch = 0.03;
         }
@@ -775,6 +802,84 @@ mod tests {
         assert!(after < original);
         run(&mut p, &mut c, 90);
         assert_eq!(section(&p), after);
+    }
+
+    #[test]
+    fn zero_chip_budget_still_carves_the_quarry() {
+        let mut p = Playground::new().unwrap();
+        p.works.set_debris_budget(0);
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 120);
+        p.yaw = -std::f64::consts::FRAC_PI_2;
+        p.pitch = 0.02;
+        p.fire(false).unwrap();
+        run(&mut p, &mut c, 40);
+        assert!(p.works.bodies(Kind::DEBRIS).is_empty());
+        assert!(
+            !p.scene
+                .grids()
+                .next()
+                .unwrap()
+                .1
+                .voxel_solid(glam::IVec3::new(-143, -53, 136))
+        );
+        assert!(p.debris_summary().is_empty());
+    }
+
+    #[test]
+    fn quarry_debris_leaves_and_returns_without_restoring_the_pillar() {
+        let mut p = Playground::new().unwrap();
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 120);
+        p.yaw = -std::f64::consts::FRAC_PI_2;
+        p.pitch = 0.02;
+        p.fire(false).unwrap();
+        run(&mut p, &mut c, 240);
+        let ids = p.works.bodies(Kind::DEBRIS);
+        assert!(!ids.is_empty());
+        let cells = |p: &Playground| {
+            p.works
+                .bodies(Kind::DEBRIS)
+                .iter()
+                .map(|&id| p.works.count(id))
+                .sum::<u32>()
+        };
+        let original = cells(&p);
+        let hole = |p: &Playground| {
+            p.scene
+                .grids()
+                .next()
+                .unwrap()
+                .1
+                .voxel_solid(glam::IVec3::new(-143, -53, 136))
+        };
+        assert!(!hole(&p));
+        let relocate = |p: &mut Playground, pos| {
+            assert!(p.world.remove(p.walker));
+            p.walker = walker(&mut p.world, pos).unwrap();
+        };
+        relocate(&mut p, DVec3::new(145., 0., 146.));
+        run(&mut p, &mut c, 10);
+        assert!(p.works.bodies(Kind::DEBRIS).is_empty());
+        assert!(ids.iter().all(|&id| p.world.body(id).is_none()));
+        assert_eq!(p.debris.archived(), ids.len());
+        assert!(p.debris_summary().contains("0 live"));
+        assert!(
+            p.works
+                .bell
+                .is_some_and(|j| p.world.joint_attachments(j).is_some())
+        );
+        relocate(&mut p, START);
+        run(&mut p, &mut c, 1);
+        assert_eq!(cells(&p), original);
+        assert_eq!(p.debris.archived(), 0);
+        assert!(!hole(&p));
+        assert!(
+            p.works
+                .bodies(Kind::DEBRIS)
+                .iter()
+                .all(|id| !ids.contains(id))
+        );
     }
 
     #[test]

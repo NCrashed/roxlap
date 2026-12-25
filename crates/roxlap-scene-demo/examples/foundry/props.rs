@@ -11,6 +11,7 @@ use roxlap_scene::{Grid, GridTransform, SpanOp};
 use std::io;
 
 pub(crate) mod stonework;
+mod streaming;
 mod targets;
 
 const PIN: DVec3 = DVec3::new(-80., -44., 100.);
@@ -48,6 +49,7 @@ struct Prop {
     id: BodyId,
     volume: Volume,
     kind: Kind,
+    fragment: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OnCut {
@@ -58,6 +60,10 @@ enum OnCut {
 #[derive(Default)]
 pub struct Works {
     props: Vec<Prop>,
+    budget: streaming::Budget,
+    fixed: usize,
+    retired: Vec<crate::tiles::Tiles>,
+    removed_models: usize,
     dust: Option<stonework::Dust>,
     shot: Option<BodyId>,
     shot_sprite: Option<SpriteInstanceId>,
@@ -284,7 +290,12 @@ impl Works {
         if kind.needs_voxel_shape() {
             world.set_voxel_shape(id, &volume.shape, volume.kg_per_cell)?;
         }
-        self.props.push(Prop { id, volume, kind });
+        self.props.push(Prop {
+            id,
+            volume,
+            kind,
+            fragment: false,
+        });
         Ok(id)
     }
 
@@ -578,6 +589,7 @@ impl Works {
             id,
             volume,
             kind: Kind::DEBRIS,
+            fragment: true,
         });
         Ok(())
     }
@@ -610,11 +622,13 @@ impl Works {
     }
 
     fn add_fragments(&mut self, kind: Kind, fragments: Vec<(BodyId, Volume)>) {
-        self.props.extend(
-            fragments
-                .into_iter()
-                .map(|(id, volume)| Prop { id, volume, kind }),
-        );
+        self.props
+            .extend(fragments.into_iter().map(|(id, volume)| Prop {
+                id,
+                volume,
+                kind,
+                fragment: true,
+            }));
     }
 
     pub fn edit(
@@ -703,6 +717,14 @@ impl Works {
     }
 
     pub fn sync(&mut self, world: &PhysicsWorld, r: &mut SceneRenderer) {
+        for tiles in self.retired.drain(..) {
+            self.removed_models += tiles.release(r);
+        }
+        // Repack in batches so every small chip does not copy the registry.
+        if self.removed_models >= 32 {
+            r.compact_sprite_models();
+            self.removed_models = 0;
+        }
         self.sync_cables(world, r);
         self.sync_shot(world, r);
         if let Some(dust) = &mut self.dust {

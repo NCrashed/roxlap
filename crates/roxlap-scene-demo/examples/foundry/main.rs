@@ -34,14 +34,20 @@ struct Meter {
     frames: u32,
 }
 impl Meter {
-    fn update(&mut self, window: &Window, renderer: &SceneRenderer, shadows: bool) {
+    fn update(
+        &mut self,
+        window: &Window,
+        renderer: &SceneRenderer,
+        shadows: bool,
+        play: &Playground,
+    ) {
         self.frames += 1;
         let elapsed = self.since.elapsed().as_secs_f64();
         if elapsed >= 1. {
             let (w, h) = renderer.logical_dims();
             let fps = f64::from(self.frames) / elapsed;
             let sun = if shadows { "on" } else { "off" };
-            window.set_title(&format!("The Sun Foundry   |   {:?}   {fps:.0} FPS   |   {w} × {h}  [− / +]    Shadows {sun}  [L]",renderer.backend()));
+            window.set_title(&format!("The Sun Foundry   |   {:?}   {fps:.0} FPS   |   {w} × {h}  [− / +]    Shadows {sun}  [L]{}",renderer.backend(), play.debris_summary()));
             self.frames = 0;
             self.since = Instant::now();
         }
@@ -274,7 +280,7 @@ impl Viewer {
             .set_render_resolution(roxlap_render::RenderResolution::Scale(scale));
         view::render(&mut self.renderer, &self.sky, &mut self.play, self.shadows);
         self.meter
-            .update(&self.window, &self.renderer, self.shadows);
+            .update(&self.window, &self.renderer, self.shadows, &self.play);
         if self.hud {
             view::overlay(
                 &self.gui,

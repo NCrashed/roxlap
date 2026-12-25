@@ -310,12 +310,83 @@ the interior colour. Unpainted interiors inherit the impact colour.
 uses thresholds of 6 N·s for sandstone, 17 for granite and 8 for timber.
 The two stones produce different flakes and timber splits along the grain.
 Free chips below 32 cells become particles. The example stops launching
-ordinary chips once 64 debris bodies are present. It excludes debris
-and the walker as impact sources.
+ordinary chips at 64 resident fragments. Change this soft budget with
+`--max-debris=N`. A value of zero still carves the terrain and emits
+particles. The demo excludes debris and the walker as impact sources.
 Unsupported structures and surviving mounts bypass the particle fallback.
 The demo raises the island and search limits to 12,288 and 24,576 so the
 whole arch can fall while carrying the ram. See the [contact, seam and
 archive tests](tests/terrain_chips.rs).
+
+## Streaming debris
+
+In Foundry, break the orange pillar with a light shot. Wait for the flake
+to settle, walk across the bridge to the rear courtyard, then walk back.
+The window title counts live, static and cached fragments. The hole stays
+open and the flake returns to its own pose. You can grab, carve and split
+it again. The same cache handles shards from broken panels and offcuts
+from the edit brush.
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --max-debris=32
+```
+
+[Foundry's host loop](../roxlap-scene-demo/examples/foundry/props/streaming.rs)
+uses one `DebrisStream<Kind>` per world. Only offer disposable handles for
+voxel bodies. The host can keep a permanent ID or asset key in the tag.
+Leave important mechanisms out of the stream. Any attached joint, including
+a drag spring or a world pin, also prevents eviction.
+
+| Distance to the nearest anchor in Foundry | Behaviour |
+|---|---|
+| Inside the 115-unit physics radius | Ordinary dynamic bodies can move, sleep, collide and wake. |
+| Outside the radius, up to 179 units from the centre | A sleeping fragment becomes a fixed collider with its original transform and handle. Moving bodies follow normal suspension rules. |
+| Beyond 179 units from every centre | A free fragment can leave the solver, renderer and editable volume pool. The worker stores all occupied cells in a temporary file. |
+| Coming back within 147 units | The worker reads the volume and bakes its shape. Only missing pieces within the physics radius can stall a tick. |
+
+Distances use the closest point of the rotated body's world bounding box.
+Foundry uses 16 units per metre. The two margins are relative to each
+anchor's own radius. The gap between them prevents repeated transfers
+during small movements. Returning to the physics region, applying an
+impulse, editing the shape or adding a joint makes a fixed body dynamic
+again. Motion resumes from the saved velocities. Time outside the region
+does not advance the piece. On return the solver checks the current terrain.
+
+### Host integration
+
+1. Construct `DebrisStream::new(DebrisConfig { prefetch, retain, max_in_flight })`.
+   Foundry uses 32, 64 and 4 respectively. Use `in_directory(config, path)`
+   for an existing cache directory on a specific disk. The system temporary
+   directory can be memory-backed.
+2. Before each attempted tick, call `stream.pump(&mut world, &anchors, restore)`.
+   It queries a spatial index, drains completed jobs and requests the nearest
+   pieces first. The callback receives `RestoredDebris` with a **new** body
+   handle, the previous handle, host tag, volume, baked collision shape,
+   density, pivot and scale. Update references and rebuild render tiles.
+   Keep the returned volume for further edits.
+3. Offer each live fragment with `stream.park(&mut world, Debris { body,
+   volume: &mut grid, shape: &shape, kg_per_cell, tag })`. On `Unloaded`,
+   the old handle is invalid and the volume has moved to the worker. Drop
+   the old shape and remove all visual instances and private models.
+   Other states keep the original resources. The job limit covers reads
+   and writes together. Full queues leave further candidates resident.
+4. Retry while `status.blocking > 0` without consuming gameplay input or
+   simulation time. Otherwise call the regular physics step with the same
+   anchors. For a teleport, pump both current and destination anchors until
+   debris and terrain are ready. Removing a speculative anchor cancels the
+   installation of its outstanding reads.
+
+The admission budget applies to new free chips. Existing pieces, manual
+splits, unsupported structures and mounted fragments can exceed it. The
+stream keeps an index, pose and small host metadata for each cold body.
+The worker owns temporary files for this session and removes them on
+restore or shutdown. Resetting the demo discards them. Save games need
+their own storage for world edits, materials and mechanisms.
+
+On a failed write the worker retains the volume in RAM. The stream
+reports `memory_fallbacks` and pauses further stores until those pieces
+return. Read errors leave the original entry available for retry. See
+the [round-trip and fault tests](tests/debris.rs).
 
 ## Joints and picking
 
@@ -450,7 +521,8 @@ fn setup() -> std::io::Result<()> {
   its centre of mass to cover the next tick, even after a distant cut. World
   pins never connect separate mechanisms. A group outside all spheres is
   suspended with poses and velocities preserved. Suspension keeps bodies in
-  memory. Use `remove` for permanent disposal. Leave room inside the anchors
+  memory. Use [debris streaming](#streaming-debris) for disposable voxel
+  fragments and `remove` for permanent disposal. Leave room inside the anchors
   for interactions between objects that touch without a joint.
 - Only `query_grids` contribute terrain. Mark visual twins `presentation_only`
   to avoid self-collision. Bind their transforms to solved body poses and
