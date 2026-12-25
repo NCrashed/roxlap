@@ -157,7 +157,7 @@ impl ArchivedChunk {
             .map_err(|e| io::Error::new(e.kind(), e.to_string()))
     }
 
-    fn exact(&self) -> &Vxl {
+    pub(super) fn exact(&self) -> &Vxl {
         self.load()
             .unwrap_or_else(|e| panic!("terrain chunk {}: {e}", self.at))
     }
@@ -365,6 +365,34 @@ mod tests {
         assert_eq!(page.backdrop().unwrap(), [7]);
         grid.retain_archive(|_| false);
         assert!(!grid.archived_chunk(IVec3::ZERO).unwrap().failed());
+        drop(grid);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn cpu_march_sees_archived_stone_alongside_live_edits() {
+        let path = std::env::temp_dir().join(format!("roxlap-roof-{}.rxp", std::process::id()));
+        let mut source = Grid::new(GridTransform::identity());
+        let stone = Some(VoxColor(0x8012_3456));
+        source.set_voxel(IVec3::new(1, 2, 7), stone);
+        source.compact_chunks();
+        write_archive(&path, &source, |_| vec![1]).unwrap();
+        let mut grid = Grid::new(GridTransform::identity());
+        let roof = IVec3::new(4, 0, -1);
+        grid.mount_archive(&path, roof).unwrap();
+        grid.set_voxel(IVec3::new(1, 2, 7), stone);
+        let occupied = |g: &Grid, at: IVec3| {
+            g.dda_brick_cache
+                .brick_occupied_at(at.to_array(), 0, [1, 2, 7])
+        };
+        assert_eq!(grid.ensure_dda_bricks(1), 0);
+        assert_eq!(occupied(&grid, IVec3::ZERO), Some(true));
+        assert_eq!(occupied(&grid, roof), Some(true));
+        grid.retain_archive(|_| false);
+        grid.set_voxel(IVec3::new(1, 2, 7), None);
+        grid.ensure_dda_bricks(0);
+        assert_eq!(occupied(&grid, roof), Some(true));
+        assert!(grid.archived_chunk(roof).is_some());
         drop(grid);
         fs::remove_file(path).unwrap();
     }

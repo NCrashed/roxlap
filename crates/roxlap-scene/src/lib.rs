@@ -788,23 +788,33 @@ impl Grid {
         let mutations = self.mutations;
         let Self {
             chunks,
+            archive,
             chunk_versions,
             dda_brick_cache,
             ..
         } = self;
+        // Match chunk_xyz_backing: a missing brick map makes the CPU
+        // marcher skip the entire page, even when its VXL is present.
+        // Borrow immutable pages without promoting them to editable chunks.
+        let all = chunks
+            .iter()
+            .chain(archive.pages.iter().map(|(idx, page)| (idx, page.exact())));
         // Effective uniform mip: min built mip across chunks, capped.
         let mut mip = requested_mip;
         if requested_mip > 0 {
-            for vxl in chunks.values() {
+            for (_, vxl) in all.clone() {
                 mip = mip.min(vxl.mip_count().saturating_sub(1));
             }
         }
-        for (idx, vxl) in chunks.iter() {
+        for (idx, vxl) in all {
             let version = chunk_versions.get(idx).copied().unwrap_or(0);
             let view = roxlap_core::GridView::from_single_vxl(vxl);
             dda_brick_cache.ensure([idx.x, idx.y, idx.z], mip, version, &view);
         }
-        dda_brick_cache.retain_chunks(|c| chunks.contains_key(&IVec3::new(c[0], c[1], c[2])));
+        dda_brick_cache.retain_chunks(|c| {
+            let at = IVec3::from_array(c);
+            chunks.contains_key(&at) || archive.pages.contains_key(&at)
+        });
         self.last_bricks = Some((mutations, requested_mip, mip));
         mip
     }

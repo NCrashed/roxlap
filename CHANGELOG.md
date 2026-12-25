@@ -26,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `normalize` gives NaN for a zero quaternion and `from_axis_angle` needs
   a unit axis. This also fixes `to_euler` at a pitch of ±90°.
 
+### Fixed
+
+- The CPU renderer now draws terrain from mounted archives alongside
+  editable voxels. Read-only chunks keep their original ownership.
+
 ## [0.33.0] — 2026-12-10
 
 **Strategy-map fog, view-plane billboards, actor previews** — the fog
