@@ -45,6 +45,8 @@ pub mod resident;
 pub mod scene;
 pub mod sprite_model;
 
+mod aerial;
+pub use aerial::AerialFog;
 mod lights;
 mod march;
 mod overlay;
@@ -329,14 +331,11 @@ pub struct GpuRenderer {
     dirty: FrameDirty,
     /// GPU.8 — sampled by the scene pass. Starts as a 1×1 mid-grey sky.
     sky: SkyPanorama,
-    /// GPU.8 fog state. `color` is BGRA-style premultiplied (each
-    /// channel in [0, 1]); `near` is the world-t distance at which
-    /// fog starts kicking in; `far` is the distance at which it's
-    /// fully opaque. The shader does
-    /// `mix(hit, fog, smoothstep(near, far, t))`.
+    /// Linear RGB distance fog unless a directional profile is set.
     fog_color: [f32; 3],
     fog_near: f32,
     fog_far: f32,
+    aerial: [[f32; 4]; 6],
     /// GPU.10 — sprites rendered as DDA-marched voxel models (the
     /// precise path; the GPU.9 compute splatter it replaced was
     /// retired in 10.5). Holds the concatenated model registry + the
@@ -804,6 +803,7 @@ struct SpriteModelUniform {
     shadow_strength: f32,
     _pad_xs: [u32; 3],
     caustics: [[f32; 4]; 2],
+    aerial: [[f32; 4]; 6],
 }
 
 /// GPU.10.3 — sprite screen-tile edge in pixels for instance binning.
@@ -1209,6 +1209,7 @@ struct SceneDdaUniform {
     /// host-side). Kept zeroed for the WGSL layout.
     cutout_b: [f32; 4],
     caustics: [[f32; 4]; 2],
+    aerial: [[f32; 4]; 6],
 }
 
 impl GpuRenderer {
@@ -1456,6 +1457,7 @@ impl GpuRenderer {
             fog_color: [0.66, 0.74, 0.88],
             fog_near: 0.0,
             fog_far: 1.0e30,
+            aerial: [[0.; 4]; 6],
             sprite_registry: None,
             sprite_model_dda: None,
             sprite_shadows_capable,
@@ -1567,11 +1569,9 @@ impl GpuRenderer {
             .upload(&self.device, &self.queue, rgba, width, height);
     }
 
-    /// GPU.8 — set the fog blend. `color` is per-channel [0, 1];
-    /// `near`/`far` are world-space ray distances in voxel units.
-    /// Hits with `t < near` show their full colour; hits with
-    /// `t > far` show `color` exclusively; in between is a
-    /// smoothstep blend.
+    /// Set fog RGB (each channel in 0..=1) and the near and far ray
+    /// distances in world voxels. The blend is linear by default.
+    /// See [`Self::set_aerial_fog`] for height and direction dependence.
     pub fn set_fog(&mut self, color: [f32; 3], near: f32, far: f32) {
         self.fog_color = color;
         self.fog_near = near;
@@ -2064,6 +2064,7 @@ impl GpuRenderer {
                 f32::from(u8::from(cut_on)),
             ],
             caustics: lights.caustics,
+            aerial: self.aerial,
             cutout_b: [0.0; 4],
         };
         self.queue
@@ -2228,6 +2229,7 @@ impl GpuRenderer {
                     shadow_strength: dl.shadow_strength,
                     _pad_xs: [0; 3],
                     caustics: dl.caustics,
+                    aerial: self.aerial,
                 };
                 self.queue
                     .write_buffer(&smd.uniform_buf, 0, bytemuck::bytes_of(&uni));
@@ -3598,6 +3600,7 @@ impl HeadlessSceneRenderer {
                 .map_or([0.0; 4], |c| [c.margin, c.tan_outer, c.tan_inner, 1.0]),
             cutout_b: [0.0; 4],
             caustics: dl.caustics,
+            aerial: [[0.; 4]; 6],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniform));
 

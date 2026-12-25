@@ -28,10 +28,27 @@ fn shield_parallel(t_max: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
 // smoothstep) to match the CPU / DDA fog
 // `clamp((t - near) / (far - near))` — smoothstep's S-curve gave
 // visibly weaker mid-distance fog than the DDA renderer.
-fn apply_fog(hit_color: vec3<f32>, t: f32) -> vec3<f32> {
+fn apply_fog(hit_color: vec3<f32>, t: f32, dir: vec3<f32>, eye_z: f32) -> vec3<f32> {
     let fog_near = u.fog_color.w;
     let factor = clamp((t - fog_near) / max(u.fog_far - fog_near, 1e-6), 0.0, 1.0);
-    return mix(hit_color, u.fog_color.rgb, factor);
+    if (u.aerial[3].w == 0.0) {
+        return mix(hit_color, u.fog_color.rgb, factor);
+    }
+    // The altitude belongs to the world hit, including on rotated grids.
+    // Thin air keeps the high masonry visible above a denser bank.
+    let height = (u.aerial[0].w - eye_z - t * dir.z) * u.aerial[1].w;
+    let bank = 1.0 - smoothstep(0.0, 1.0, height);
+    let path = min(1.0, factor * (1.0 + u.aerial[2].w * bank));
+    let opacity = path * (0.25 + 0.75 * path);
+    let h = -dir.z * 6.25;
+    var air = mix(u.fog_color.rgb, u.aerial[0].rgb, smoothstep(-0.65, 0.0, h));
+    air = mix(air, u.aerial[1].rgb, saturate(h));
+    air = mix(air, u.aerial[2].rgb, saturate(h - 1.0));
+    air = mix(air, u.aerial[3].rgb, saturate(h - 2.0));
+    // Broad forward scattering; the opaque limit recovers the diffuse sky.
+    let facing = max(0.0, dot(dir, u.aerial[4].xyz));
+    let halo = u.aerial[4].w * pow(facing, 8.0) * (1.0 - opacity);
+    return mix(hit_color, mix(air, u.aerial[5].rgb, halo), opacity);
 }
 
 // DL.4 — point-light distance falloff: smooth quadratic from 1 at the

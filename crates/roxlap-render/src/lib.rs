@@ -42,6 +42,8 @@
 #[doc = include_str!("../../../README.md")]
 struct ReadmeDoctests;
 
+mod aerial;
+pub use aerial::aerial_color;
 mod cpu;
 /// WebGL2 framebuffer presenter for the CPU backend on wasm (the
 /// browser has no `softbuffer`).
@@ -106,7 +108,8 @@ pub use roxlap_formats::voxel_clip::{
     DecodeError, DecodedClip, LoopMode, StreamingClip, VoxelClip, VoxelFrame,
 };
 pub use roxlap_gpu::{
-    GpuInitError, GpuRendererSettings, PowerPreference, SceneUploadProgress, VolumetricLight,
+    AerialFog, GpuInitError, GpuRendererSettings, PowerPreference, SceneUploadProgress,
+    VolumetricLight,
 };
 // Re-exported so hosts can name the [`SceneRenderer::new`] bounds
 // without adding a direct `raw-window-handle` dependency of their own.
@@ -1134,10 +1137,12 @@ pub struct FrameParams<'a> {
     pub sky_color: Rgb,
     /// Optional sky panorama for the CPU rasterizer's sky sampling.
     pub sky: Option<&'a Sky>,
-    /// CPU fog: the packed colour distant voxels fade toward.
+    /// Packed distance fog colour, also the downward colour of aerial fog.
     pub fog_color: Rgb,
-    /// CPU fog: full-fog distance (voxels). `0` disables CPU fog.
+    /// Full-fog distance (world voxels). Non-positive disables fog.
     pub fog_max_scan_dist: i32,
+    /// Optional sky and height profile. `None` preserves linear constant-colour fog.
+    pub aerial_fog: Option<AerialFog>,
     /// CPU: treat z=255 as air (avoids the S1.X bedrock path for
     /// out-of-bounds cameras).
     pub treat_z_max_as_air: bool,
@@ -1356,6 +1361,7 @@ impl<'a> FrameParams<'a> {
             sky: None,
             fog_color: default_sky,
             fog_max_scan_dist: 0,
+            aerial_fog: None,
             treat_z_max_as_air: true,
             draw_sprites: true,
             side_shades: [0; 6],

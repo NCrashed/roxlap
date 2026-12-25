@@ -77,6 +77,7 @@ struct Uniform {
     _pad_xs2: u32,
     water: vec4<f32>,
     caustic_color: vec4<f32>,
+    aerial: array<vec4<f32>, 6>,
 };
 // DL.4 — world-space point light (std430, 64 bytes — four vec4). Mirrors
 // GpuPointLight. SL added the spot (cone) fields; `cos_outer == -1.0` marks
@@ -505,7 +506,7 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!opaque && layer_t >= best_t) { return; }
     var comp: vec3<f32>;
     if (opaque) {
-        comp = apply_fog(best_color, best_t);
+        comp = apply_fog(best_color, best_t, ray_dir, u.cam_pos.z);
     } else {
         comp = unpack4x8unorm(output[pix]).rgb;
     }

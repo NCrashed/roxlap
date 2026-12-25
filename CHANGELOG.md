@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Optional `FrameParams::aerial_fog` on CPU and GPU. `AerialFog` varies the
+  haze with world height, viewing direction and light direction. Use
+  `roxlap_render::aerial_color` to match the horizon of a sky panorama.
+  `FrameParams::new` keeps uniform linear fog by default.
+
 - `GridTransform::world_to_local` and `GridTransform::world_dir_to_local`.
 - `roxlap_audio::listener_orientation`.
 

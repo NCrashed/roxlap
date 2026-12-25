@@ -45,7 +45,7 @@ use roxlap_scene::{GridId, Scene};
 
 /// Unpack a `0x00RRGGBB` packed colour (the framebuffer / `FrameParams`
 /// convention) into `[R, G, B]` bytes.
-fn unpack_rgb(packed: u32) -> [u8; 3] {
+pub(super) fn unpack_rgb(packed: u32) -> [u8; 3] {
     [
         ((packed >> 16) & 0xff) as u8,
         ((packed >> 8) & 0xff) as u8,
@@ -1166,6 +1166,8 @@ impl GpuBackend {
         // near = 0 + linear curve (matched in the shader) = the CPU LUT
         // / DDA `clamp(t / far)` blend.
         self.gpu.set_fog(color, 0.0, far);
+        self.gpu
+            .set_aerial_fog(frame.aerial_fog.filter(|_| frame.fog_max_scan_dist > 0));
     }
 
     pub(crate) fn render(

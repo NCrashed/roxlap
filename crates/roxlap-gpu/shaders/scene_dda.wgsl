@@ -186,6 +186,7 @@ struct Uniforms {
     cutout_b: vec4<f32>,
     water: vec4<f32>,
     caustic_color: vec4<f32>,
+    aerial: array<vec4<f32>, 6>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -1167,6 +1168,7 @@ fn march_grid(
     ray_origin: vec3<f32>,
     ray_dir: vec3<f32>,
     best_t: f32,
+    world_dir: vec3<f32>,
 ) -> GridHit {
     // PF.1 — hoist loop-invariant meta fields once per march; a whole-struct
     // `let m = grid_static_meta[g]` would make naga materialise both 6-word
@@ -1611,7 +1613,7 @@ fn march_grid(
                     // FW.3 — the memory / FOV-edge taper on the surface,
                     // before distance fog (identity for a full-visible cell).
                     base_color = fow_apply_style(base_color, fow.dim, fow.desat);
-                    let lit = apply_fog(base_color, t_hit);
+                    let lit = apply_fog(base_color, t_hit, world_dir, u.sky_cam.pos.z);
                     if (SIMPLE_MARCH || u.terrain_has_translucent == 0u) {
                         // Opaque fast-path: unchanged first hit.
                         out.hit = true;
@@ -1771,7 +1773,7 @@ fn render_scene(@builtin(global_invocation_id) gid: vec3<u32>) {
             + ndc_x * half_w * cam.right
             - ndc_y_top_pos * half_h * cam.down
         );
-        let hit = march_grid(g, cam.pos, ray_dir, best_t);
+        let hit = march_grid(g, cam.pos, ray_dir, best_t, sky_dir);
         if (hit.hit && hit.t < best_t) {
             best_t = hit.t;
             best_color = hit.color;

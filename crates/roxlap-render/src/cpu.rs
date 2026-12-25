@@ -1216,9 +1216,15 @@ impl CpuBackend {
         // off when `fog_max_scan_dist <= 0`; otherwise the DDA ramps each
         // hit toward `fog_color` over that distance. `side_shades` darkens
         // each voxel face (default `[0; 6]` = no side shading).
+        // The directional path uses world-space depth after sprite composition.
+        let aerial = frame.aerial_fog.filter(|_| frame.fog_max_scan_dist > 0);
         let fog = CpuFog {
             color: frame.fog_color.0,
-            max_scan_dist: frame.fog_max_scan_dist,
+            max_scan_dist: if aerial.is_some() {
+                0
+            } else {
+                frame.fog_max_scan_dist
+            },
             side_shades: frame.side_shades,
         };
 
@@ -1672,6 +1678,19 @@ impl CpuBackend {
                     );
                 }
             }
+        }
+
+        if let Some(profile) = aerial {
+            #[allow(clippy::cast_precision_loss)]
+            crate::aerial::composite(
+                fb,
+                &self.zbuffer[..pixel_count],
+                camera,
+                &settings,
+                profile,
+                frame.fog_color,
+                frame.fog_max_scan_dist as f32,
+            );
         }
 
         // No present here — the host calls `present` or `paint_egui`

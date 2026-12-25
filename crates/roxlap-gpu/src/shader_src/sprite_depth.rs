@@ -22,6 +22,7 @@ fn sample(
     pipeline: &wgpu::ComputePipeline,
     objects: &[&Sprite],
     terrain: f32,
+    air: Option<crate::AerialFog>,
 ) -> [u8; 4] {
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut models = SpriteModelRegistry::new();
@@ -59,8 +60,9 @@ fn sample(
         tiles_x,
         instance_count: visible,
         fov_y_rad: 1.,
-        fog_color: [0., 0., 0., 100.],
-        fog_far: 200.,
+        fog_color: [0., 0., 0., 0.],
+        fog_far: if air.is_some() { 8. } else { 1e30 },
+        aerial: crate::AerialFog::packed(air),
         volume_distance: 100.,
         has_translucent: u32::from(translucent),
         ..SpriteModelUniform::zeroed()
@@ -144,7 +146,7 @@ fn material_mapped_sprites_obey_opaque_depth() {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
-    let draw = |objects: &[&Sprite]| sample(&gpu, &pipeline, objects, 100.);
+    let draw = |objects: &[&Sprite]| sample(&gpu, &pipeline, objects, 100., None);
     let mapped = |kv6, y| {
         let mut sprite = Sprite::axis_aligned(kv6, [0., y, 0.]);
         sprite.material_map.push((GLASS.rgb_part(), 1));
@@ -170,7 +172,31 @@ fn material_mapped_sprites_obey_opaque_depth() {
 
     assert_eq!(draw(&[&chip, &ram]), near);
     assert_eq!(draw(&[&ram, &chip]), near);
-    assert_eq!(sample(&gpu, &pipeline, &[&ram, &chip], 5.), [0, 0, 0, 255]);
+    assert_eq!(
+        sample(&gpu, &pipeline, &[&ram, &chip], 5., None),
+        [0, 0, 0, 255]
+    );
+
+    // A red sprite beyond the fog range should see the green horizon,
+    // with the same depth as the clear view.
+    let air = crate::AerialFog {
+        sky: [
+            GLASS.rgb_part(),
+            BLUE.rgb_part(),
+            BLUE.rgb_part(),
+            BLUE.rgb_part(),
+        ],
+        base_z: 0.,
+        layer_height: 10.,
+        extra_density: 0.,
+        light_dir: [0.; 3],
+        light_color: RED.rgb_part(),
+        glow: 0.,
+    };
+    assert_eq!(
+        sample(&gpu, &pipeline, &[&ram], 100., Some(air)),
+        [0, 255, 0, near[3]]
+    );
 
     let pane = cube(GLASS, 5.);
     let behind = cube(GLASS, 15.);
