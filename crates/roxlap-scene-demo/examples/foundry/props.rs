@@ -10,6 +10,7 @@ use roxlap_render::{DynSpriteTransform, SceneRenderer, SpriteInstanceId};
 use roxlap_scene::{Grid, GridTransform, SpanOp};
 use std::io;
 
+pub(crate) mod cascade;
 mod demolition;
 pub(crate) mod stonework;
 mod streaming;

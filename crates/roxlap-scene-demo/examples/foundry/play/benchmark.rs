@@ -14,6 +14,30 @@ fn step(play: &mut Playground, input: &mut Controls, stalls: &mut usize) -> io::
     Ok(start.elapsed())
 }
 
+// Even with no chip budget, a broken pier counts as a commit before
+// the first unsupported span drops.
+fn report_commit(
+    play: &Playground,
+    standing: &mut Option<usize>,
+    tick: usize,
+    elapsed: Duration,
+    count: usize,
+) -> bool {
+    let Some(arcade) = &play.arcade else {
+        return count > 0;
+    };
+    let n = arcade.standing();
+    let changed = *standing != Some(n);
+    if changed {
+        println!("Tick {tick}, {n} piers left, {count} fragments, step {elapsed:?}");
+        *standing = Some(n);
+    }
+    if arcade.pending() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    changed
+}
+
 pub fn bench_demolition() -> io::Result<()> {
     let mut play = Playground::new()?;
     let mut input = Controls::default();
@@ -25,6 +49,7 @@ pub fn bench_demolition() -> io::Result<()> {
     input.demolish = true;
     let mut times = Vec::with_capacity(600);
     let mut peak = 0;
+    let mut standing = play.arcade.as_ref().map(super::Arcade::standing);
     let mut commit = None;
     let (mut attempts, mut peak_attempts, mut backlog) = (0, 0, 0);
     let trigger = Instant::now();
@@ -36,13 +61,14 @@ pub fn bench_demolition() -> io::Result<()> {
         peak_attempts = peak_attempts.max(processed);
         backlog = backlog.max(waiting);
         let count = play.works.fragments();
+        let committed = report_commit(&play, &mut standing, tick, elapsed, count);
         if commit.is_none() {
-            if count == 0 {
+            if committed {
+                commit = Some((tick, elapsed, count, trigger.elapsed()));
+            } else {
                 // Leave time for the worker, outside the step measurement.
                 let dt = Duration::from_secs_f64(roxlap_physics::DT);
                 std::thread::sleep(dt.saturating_sub(elapsed));
-            } else {
-                commit = Some((tick, elapsed, count, trigger.elapsed()));
             }
         }
         peak = peak.max(count);

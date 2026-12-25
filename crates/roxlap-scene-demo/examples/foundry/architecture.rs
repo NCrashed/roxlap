@@ -59,7 +59,7 @@ fn floor_tile(x: i32, y: i32) -> VoxColor {
     paint(tile + hash * 0x01_01_01)
 }
 
-fn bank(g: &mut Grid, x0: i32, x1: i32) {
+pub(crate) fn bank(g: &mut Grid, x0: i32, x1: i32) {
     block(g, [x0, -80, 161], [x1, 79, 167], CLIFF);
     block(g, [x0, -80, 163], [x1, 79, 164], GOLD);
     g.set_rect_with_colfunc(

@@ -15,6 +15,10 @@ use [paged terrain](#chipping-static-terrain). Empty results are cached too.
 cargo run --release -p roxlap-scene-demo --example foundry
 ```
 
+Press **F2** to switch between the Foundry and the
+[Solar Aqueduct](#cascading-failure-at-the-solar-aqueduct). Switching
+rebuilds the destination scene. **R** restarts the current one.
+
 Click to look around. Aim at the bell on the left and press **Q**.
 The clapper swings inside the hollow shell. Each impact produces a
 synthesized strike with a strength-dependent volume.
@@ -47,8 +51,8 @@ comes from the same collision world, including the 72 kg walker.
 | E, Q | Push or pull once at the point under the reticle |
 | V | Switch between handling props and cutting terrain or editing props |
 | Left / right mouse in edit mode | Carve / build one layer. Building applies to props only. Hold to repeat |
-| Wheel in edit mode | Select a 1×1, 3×3 or 5×5 brush |
-| B | Fire the eight demolition charges on the quarry, bell frame and bridge |
+| Wheel in edit mode | Select a 1×1, 3×3 or 5×5 brush. The aqueduct also offers 7×7 |
+| B | Blast the Foundry supports or notch the centre pier of the aqueduct |
 | F, R | Release the weight in the rear courtyard, reset all mechanisms |
 | − / +, L | Change render resolution, toggle sun shadows |
 | H, Tab, Esc | Toggle HUD, toggle pointer capture, quit |
@@ -358,6 +362,57 @@ It injects a hit directly, without solving contacts, rendering or audio.
 ```sh
 cargo test --release -p roxlap-scene-demo --example foundry benchmark_large_fracture -- --ignored --nocapture
 ```
+
+## Cascading failure at the Solar Aqueduct
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --cascade
+```
+
+Press **B** once. It takes two layers out of the six-layer centre pier.
+Watch the percentages over the seven piers. Each shows the force on that
+pier as a fraction of its capacity. Above 100% the label turns red and a
+bar shows how close it is to failure. Once the centre pier breaks, its
+neighbours go from about 90% to 116%. The remaining piers fail in pairs
+as the load moves outwards. Spans that lose both supports drop as rigid
+bodies, even with `--max-debris=0`.
+
+Press **R** to rebuild. Try **V** and two left clicks at the starting
+reticle with the default 7×7 brush. A small nick can leave a pier
+standing. For a different collapse, aim at the shaft of an end pier
+and fire a heavy shot with **Shift + right-click** outside edit mode.
+Watch the load travel down the row one pier at a time.
+**H** hides the gauges along with the rest of the HUD.
+Append `--bench-demolition` to print the waves and step times without
+a renderer, or `--tour NEW_DIRECTORY` to capture a silent sequence of
+PNGs at 30 frames per simulated second.
+
+### Using a load graph
+
+Register members in `LoadGraph` from the foundation upwards. For example,
+call `add_member(&[])` twice for two grounded piers and then
+`add_member(&[left, right])` for their span, using the returned indices.
+On each successful physics tick, pass `step` one `Option<MemberLoad>`
+per index. Supply each member's own mass in kilograms and its current
+capacity in newtons. Use `None` for a missing member.
+
+Each member splits its weight and the load from above equally among
+bearings that still have a path to ground. A member without such a path
+becomes `Unsupported`. At twice the rated force, sustained overload takes
+the interval passed to `LoadGraph::new` to break a member. Returning to a
+safe load clears that progress. Use `MemberState::failed()` to request
+a cut. Keep an overloaded member in the graph until the cut commits so
+neighbours only take its weight when it actually breaks.
+
+The [aqueduct host](../roxlap-scene-demo/examples/foundry/props/cascade.rs)
+samples solid voxels after terrain edits. It uses the weakest horizontal
+section to set pier capacity and the fracture height. Each wave prepares
+up to two cuts together in the background. A terrain edit cancels the
+pending plan and triggers a new measurement, so removing weight can save
+a pier. The graph itself takes linear time in members and bearings, with
+no per-tick allocation or world scan. The host defines the load paths.
+This model covers vertical compression and omits bending, torque and
+dynamic impact forces. Rapier takes over when pieces detach.
 
 ## Chipping static terrain
 

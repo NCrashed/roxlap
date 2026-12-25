@@ -195,6 +195,19 @@ impl Viewer {
         self.play.yaw += dx;
         self.play.pitch = (self.play.pitch + dy).clamp(-1.45, 1.45);
     }
+    fn keyboard(&mut self, events: &ActiveEventLoop, event: &winit::event::KeyEvent) {
+        let PhysicalKey::Code(key) = event.physical_key else {
+            return;
+        };
+        if !event.state.is_pressed() {
+            self.keys.remove(&key);
+        } else if key == KeyCode::Escape {
+            events.exit();
+        } else if self.keys.insert(key) {
+            self.press(key);
+        }
+    }
+
     fn press(&mut self, key: KeyCode) {
         if self.controls.action(key) {
             return;
@@ -205,9 +218,10 @@ impl Viewer {
                 self.painting = None;
                 self.play.editing = !self.play.editing;
             }
-            KeyCode::KeyR => {
+            KeyCode::KeyR | KeyCode::F2 => {
                 self.painting = None;
-                self.play = or_exit(Playground::new());
+                let cascade = self.play.arcade.is_some() ^ (key == KeyCode::F2);
+                self.play = or_exit(Playground::for_scene(cascade));
                 self.renderer.clear_sprites();
                 self.play.works.register(&mut self.renderer);
                 self.controls = Controls::default();
@@ -241,6 +255,16 @@ impl Viewer {
             self.painting = Some((button, Instant::now() + Duration::from_millis(330)));
         } else if self.painting.is_some_and(|(active, _)| active == button) {
             self.painting = None;
+        }
+    }
+
+    fn wheel(&mut self, delta: MouseScrollDelta) {
+        if self.mouse {
+            let lines = match delta {
+                MouseScrollDelta::LineDelta(_, y) => f64::from(y),
+                MouseScrollDelta::PixelDelta(point) => point.y / 40.,
+            };
+            self.play.scroll(lines);
         }
     }
 
@@ -408,11 +432,48 @@ impl Viewer {
         }
     }
 
+    fn cascade_tour(&mut self, dir: &std::path::Path) {
+        let mut settled = 0;
+        for index in 0..300 {
+            self.controls.demolish = index == 30;
+            self.advance(2);
+            self.capture(&dir.join(format!("{index:04}.png")));
+            if self.play.arcade.as_ref().unwrap().standing() == 0 {
+                settled += 1;
+                if settled == 60 {
+                    return;
+                }
+            }
+        }
+    }
+
     // Repeatable gallery run. Drive the real walker through the same controls
     // as the window. Only successful physics steps count towards a frame.
     fn tour(&mut self, dir: &std::path::Path) {
         std::fs::create_dir(dir).expect("choose a new directory for the tour");
         self.advance(180);
+        if self.play.arcade.is_some() {
+            self.cascade_tour(dir);
+        } else {
+            self.foundry_tour(dir);
+        }
+    }
+
+    fn tour_action(&mut self, index: i32) {
+        match index {
+            44 => self.controls.push = -1.,
+            118 | 122 | 126 | 130 | 134 | 146 | 150 | 154 | 158 => {
+                self.play.brush = 2;
+                self.play.edit(index < 140).unwrap();
+            }
+            174 => self.play.begin_drag().unwrap(),
+            198 => self.play.end_drag(),
+            343 => self.controls.push = 1.,
+            _ => {}
+        }
+    }
+
+    fn foundry_tour(&mut self, dir: &std::path::Path) {
         let mut recording = sound::Recording::new(470);
         for index in 0..470 {
             // Pause the camera to grow a boss on the top crate and cut it back.
@@ -428,17 +489,7 @@ impl Viewer {
             self.play.pitch = 0.03 - 0.16 * aim_crate - 0.27 * lift
                 + 0.29 * (ease(178., 28.) - ease(218., 31.))
                 - 0.045 * ease(300., 19.);
-            match index {
-                44 => self.controls.push = -1.,
-                118 | 122 | 126 | 130 | 134 | 146 | 150 | 154 | 158 => {
-                    self.play.brush = 2;
-                    self.play.edit(index < 140).unwrap();
-                }
-                174 => self.play.begin_drag().unwrap(),
-                198 => self.play.end_drag(),
-                343 => self.controls.push = 1.,
-                _ => {}
-            }
+            self.tour_action(index);
             self.controls.forward =
                 f64::from((166..280).contains(&frame) || (301..336).contains(&frame));
             self.controls.release = frame == 355;
@@ -528,29 +579,9 @@ impl ApplicationHandler for App {
             WindowEvent::MouseInput { button, state, .. } => {
                 v.button(button, state.is_pressed());
             }
-            WindowEvent::MouseWheel { delta, .. } if v.mouse => {
-                let lines = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => f64::from(y),
-                    MouseScrollDelta::PixelDelta(point) => point.y / 40.,
-                };
-                if v.play.editing {
-                    v.play.brush = (v.play.brush + lines.round().clamp(-1., 1.) as i32).clamp(0, 2);
-                } else {
-                    v.play.scroll(lines);
-                }
-            }
+            WindowEvent::MouseWheel { delta, .. } => v.wheel(delta),
             WindowEvent::KeyboardInput { event, .. } => {
-                if let PhysicalKey::Code(key) = event.physical_key {
-                    if event.state.is_pressed() {
-                        if key == KeyCode::Escape {
-                            events.exit();
-                        } else if v.keys.insert(key) {
-                            v.press(key);
-                        }
-                    } else {
-                        v.keys.remove(&key);
-                    }
-                }
+                v.keyboard(events, &event);
             }
             WindowEvent::RedrawRequested => {
                 v.draw();

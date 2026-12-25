@@ -143,6 +143,64 @@ fn drag_line(
     }
 }
 
+fn aqueduct_title(count: usize) -> String {
+    if count == 0 {
+        "Solar Aqueduct     •     Collapse complete     R  Reset".into()
+    } else {
+        let noun = if count == 1 { "pier" } else { "piers" };
+        format!("Solar Aqueduct     •     {count} {noun}     •     Load / capacity")
+    }
+}
+
+fn pier_gauges(
+    pen: &egui::Painter,
+    renderer: &SceneRenderer,
+    p: &Playground,
+    arcade: &crate::props::cascade::Arcade,
+    mint: Color32,
+) {
+    let mut previous: Option<Pos2> = None;
+    for (point, state) in arcade.piers() {
+        let roxlap_physics::MemberState::Carrying {
+            utilization,
+            damage,
+            ..
+        } = state
+        else {
+            continue;
+        };
+        let Some((x, y)) = renderer.project_point(&p.camera(), point.as_vec3().to_array()) else {
+            continue;
+        };
+        let at = Pos2::new(x, y);
+        if previous.is_some_and(|last| last.distance(at) < 60.) {
+            continue;
+        }
+        previous = Some(at);
+        let color = if utilization > 1. {
+            Color32::from_rgb(255, 118, 78)
+        } else {
+            mint
+        };
+        let rect = Rect::from_center_size(at, Vec2::new(54., 27.));
+        pen.rect_filled(rect, 4., Color32::from_black_alpha(202));
+        pen.text(
+            at,
+            Align2::CENTER_CENTER,
+            format!("{:.0}%", utilization * 100.),
+            FontId::monospace(14.),
+            color,
+        );
+        if damage > 0. {
+            let from = rect.left_bottom();
+            pen.line_segment(
+                [from, from + Vec2::new(rect.width() * damage as f32, 0.)],
+                Stroke::new(3., color),
+            );
+        }
+    }
+}
+
 pub fn overlay(
     ctx: &egui::Context,
     renderer: &mut SceneRenderer,
@@ -172,6 +230,11 @@ pub fn overlay(
         );
         pen.galley(rect.min, galley, color);
     };
+    if let Some(arcade) = &p.arcade {
+        pier_gauges(&pen, renderer, p, arcade, mint);
+        let title = aqueduct_title(arcade.standing());
+        label(Pos2::new(center.x, area.top() + 30.), &title, ivory);
+    }
     let active = [target.is_some(), held.is_some(), aimed.is_some()].contains(&true);
     pen.circle_filled(center, 2., ivory);
     let rim = if active {
@@ -240,12 +303,20 @@ fn hint(
     if p.drag_point().is_some() {
         return ("Wheel  Distance      Release LMB  Drop".into(), true);
     }
+    if p.arcade.is_some() {
+        let text = if width <= 700. {
+            "B  Notch     V  Cut     RMB  Shoot     R  Reset     F2  Foundry"
+        } else {
+            "B  Notch centre pier     V  Edit     Shift + RMB  Heavy shot     R  Reset     F2  Foundry     H  Hide"
+        };
+        return (text.into(), false);
+    }
     let text = if width <= 700. {
         "WASD    LMB  Drag    RMB  Shoot    V  Edit    B  Blast    R    H"
     } else if mouse {
         "WASD  Walk     Space  Jump     LMB  Drag     RMB  Shoot     E / Q  Push / Pull     V  Edit     B  Blast     R  Reset     H  Hide"
     } else {
-        "Click to look around       WASD  Walk       Arrows  Look       B  Blast supports       R  Reset       H  Hide"
+        "Click to look around       WASD  Walk       Arrows  Look       B  Blast       F2  Aqueduct       R  Reset       H  Hide"
     };
     (text.into(), false)
 }

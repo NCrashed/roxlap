@@ -4,13 +4,14 @@ pub use benchmark::bench_demolition;
 
 use crate::{
     architecture,
-    props::{Kind, Works},
+    props::{Kind, Works, cascade::Arcade},
     quarry::Selection,
 };
 use glam::DVec3;
 use roxlap_core::Camera;
 use roxlap_physics::{
-    Anchor, Attachment, Body, BodyId, Config, DT, Hit, Impacts, Joint, JointId, PhysicsWorld, Shape,
+    Anchor, Attachment, Body, BodyId, Config, DT, Hit, Impacts, Joint, JointId, PhysicsWorld,
+    Shape, TerrainChipping,
 };
 use roxlap_scene::Scene;
 use std::io;
@@ -46,7 +47,7 @@ pub struct Strike {
 pub struct Playground {
     strike: Option<Strike>,
     impacts: Impacts,
-    chips: roxlap_physics::TerrainChipping,
+    chips: TerrainChipping,
     debris: roxlap_physics::DebrisStream<Kind>,
     physics_radius: f64,
     cooldown: u8,
@@ -55,6 +56,7 @@ pub struct Playground {
     pub brush: i32,
     drag: Option<Drag>,
     pub scene: Scene,
+    pub arcade: Option<Arcade>,
     world: PhysicsWorld,
     pub works: Works,
     walker: BodyId,
@@ -109,30 +111,53 @@ fn fracture_budget(
     Ok(budget)
 }
 
-impl Playground {
-    pub fn new() -> io::Result<Self> {
-        let physics_radius = physics_radius(std::env::args())?;
-        let fracture_budget = fracture_budget(std::env::args())?;
+fn build_scene(
+    cascade: bool,
+    world: &mut PhysicsWorld,
+) -> io::Result<(Scene, TerrainChipping, Works, Option<Arcade>)> {
+    if cascade {
+        let (scene, chips, arcade) = Arcade::build()?;
+        Ok((scene, chips, Works::default(), Some(arcade)))
+    } else {
         let scene = architecture::build();
         let chips = crate::props::stonework::configure(scene.grids().next().unwrap().0);
+        Ok((scene, chips, Works::install(world)?, None))
+    }
+}
+
+fn apply_budgets(works: &mut Works) -> io::Result<()> {
+    works.fracture_budget = fracture_budget(std::env::args())?;
+    if let Some(limit) =
+        std::env::args().find_map(|s| s.strip_prefix("--max-debris=").map(str::parse))
+    {
+        works.set_debris_budget(limit.map_err(|_| io::Error::other("expected --max-debris=N"))?);
+    }
+    Ok(())
+}
+
+fn start_pitch(cascade: bool) -> f64 {
+    if cascade { -0.10 } else { 0.03 }
+}
+
+impl Playground {
+    pub fn new() -> io::Result<Self> {
+        Self::for_scene(std::env::args().any(|a| a == "--cascade"))
+    }
+
+    pub fn for_scene(cascade: bool) -> io::Result<Self> {
+        let physics_radius = physics_radius(std::env::args())?;
         let mut world = PhysicsWorld::with_paged_terrain(Config {
             units_per_meter: SCALE,
             max_in_flight: 4,
             ..Config::default()
         })?;
-        let mut works = Works::install(&mut world)?;
-        works.fracture_budget = fracture_budget;
-        if let Some(limit) =
-            std::env::args().find_map(|s| s.strip_prefix("--max-debris=").map(str::parse))
-        {
-            works
-                .set_debris_budget(limit.map_err(|_| io::Error::other("expected --max-debris=N"))?);
-        }
+        let (scene, chips, mut works, arcade) = build_scene(cascade, &mut world)?;
+        apply_budgets(&mut works)?;
         let walker = walker(&mut world, START)?;
         let p = Self {
             drag: None,
             editing: false,
-            brush: 0,
+            brush: if cascade { 3 } else { 0 },
             strike: None,
             impacts: Impacts::default(),
             chips,
@@ -145,11 +170,12 @@ impl Playground {
             cooldown: 0,
             touching: false,
             scene,
+            arcade,
             world,
             works,
             walker,
             yaw: 0.,
-            pitch: 0.03,
+            pitch: start_pitch(cascade),
             driven: false,
         };
         Ok(p)
@@ -281,7 +307,10 @@ impl Playground {
     }
 
     pub fn scroll(&mut self, lines: f64) {
-        if let Some(drag) = &mut self.drag {
+        if self.editing {
+            let max = if self.arcade.is_some() { 3 } else { 2 };
+            self.brush = (self.brush + lines.round().clamp(-1., 1.) as i32).clamp(0, max);
+        } else if let Some(drag) = &mut self.drag {
             drag.depth = (drag.depth - lines * SCALE * 0.25).clamp(SCALE, REACH);
         }
     }
@@ -373,6 +402,15 @@ impl Playground {
             self.impacts.terrain(),
             self.walker,
         )?;
+        if let Some(arcade) = &mut self.arcade {
+            return arcade.step(
+                &mut self.world,
+                &mut self.scene,
+                &mut self.works,
+                &self.chips,
+                demolish,
+            );
+        }
         self.works
             .demolish(&mut self.world, &mut self.scene, &self.chips, demolish)
     }
@@ -417,7 +455,7 @@ impl Playground {
             self.world.remove(self.walker);
             self.walker = walker(&mut self.world, START)?;
             self.yaw = 0.;
-            self.pitch = 0.03;
+            self.pitch = start_pitch(self.arcade.is_some());
         }
         Ok(true)
     }
@@ -435,6 +473,92 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn cascade_notch_breaks_only_after_overload_then_drops_every_span() {
+        let mut p = Playground::for_scene(true).unwrap();
+        let mut c = Controls::default();
+        p.works.set_debris_budget(0);
+        run(&mut p, &mut c, 120);
+        let standing = |p: &Playground| p.arcade.as_ref().unwrap().standing();
+        assert_eq!(standing(&p), 7);
+        assert_eq!(p.works.fragments(), 0);
+        c.demolish = true;
+        run(&mut p, &mut c, 1);
+        assert_eq!(standing(&p), 7);
+        let mut stages = vec![7];
+        for _ in 0..600 {
+            run(&mut p, &mut c, 1);
+            let count = standing(&p);
+            if Some(&count) != stages.last() {
+                stages.push(count);
+            }
+            if count == 0 {
+                break;
+            }
+            if p.arcade.as_ref().unwrap().pending() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        assert_eq!(stages, [7, 6, 4, 2, 0]);
+        assert_eq!(
+            p.works.fragments(),
+            6,
+            "load-bearing spans bypass chip budget"
+        );
+        let bodies = p.works.bodies(Kind::DEBRIS);
+        let z = |p: &Playground| {
+            bodies
+                .iter()
+                .map(|&id| p.world.body(id).unwrap().position.z)
+                .sum::<f64>()
+        };
+        let before = z(&p);
+        run(&mut p, &mut c, 65);
+        assert!(z(&p) > before + 50., "new slabs should fall under gravity");
+    }
+
+    #[test]
+    fn cascade_can_start_with_the_edit_brush_without_a_charge() {
+        let mut p = Playground::for_scene(true).unwrap();
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 60);
+        p.editing = true;
+        p.scroll(-1.);
+        assert_eq!(p.brush, 2);
+        p.scroll(1.);
+        p.scroll(1.);
+        assert_eq!(p.brush, 3);
+        assert!(p.edit(false).unwrap());
+        run(&mut p, &mut c, 10);
+        assert_eq!(p.arcade.as_ref().unwrap().standing(), 7);
+        assert!(p.edit(false).unwrap());
+        expect_pier_failure(&mut p, &mut c);
+    }
+
+    #[test]
+    fn cascade_starts_when_a_heavy_shot_chips_the_shaft() {
+        let mut p = Playground::for_scene(true).unwrap();
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 60);
+        p.fire(true).unwrap();
+        expect_pier_failure(&mut p, &mut c);
+    }
+
+    fn expect_pier_failure(p: &mut Playground, c: &mut Controls) {
+        for _ in 0..180 {
+            run(p, c, 1);
+            let arcade = p.arcade.as_ref().unwrap();
+            if arcade.standing() < 7 {
+                return;
+            }
+            if arcade.pending() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        panic!("damaged central pier never failed");
+    }
+
     #[test]
     fn cascade_limits_accept_positive_counts() {
         let limits =
