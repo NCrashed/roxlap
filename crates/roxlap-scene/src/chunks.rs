@@ -445,6 +445,14 @@ impl Grid {
         self.bake_bbox_u32(lo, hi, mode.lightmode(), mode.ao());
     }
 
+    /// Darken the existing per-voxel light by ambient occlusion in the
+    /// inclusive grid-local region `[lo, hi]`. Neighbours outside it still
+    /// cast shade, but only voxels inside it are written. Apply once after
+    /// painting or baking the base light. Repeating this compounds the shade.
+    pub fn modulate_ambient_occlusion(&mut self, lo: IVec3, hi: IVec3, ao: roxlap_core::AoParams) {
+        self.bake_bbox_u32(lo, hi, roxlap_core::world_lighting::MODULATE_AO, ao);
+    }
+
     /// QE-B6 — magic `u32` lightmode, and this variant silently baked
     /// AO with default params. Use [`Self::bake_bbox`] with a typed
     /// [`BakeMode`] (which honours `AmbientOcclusion`'s params).
@@ -460,11 +468,17 @@ impl Grid {
         }
         let cs_xy = CHUNK_SIZE_XY as i32;
         let cs_z = CHUNK_SIZE_Z as i32;
-        let pad = roxlap_core::ESTNORMRAD;
+        // A relight replaces the neighbours' light too. Multiplying twice
+        // across adjacent regions would leave a dark seam along their edge.
+        let pad = if lightmode == roxlap_core::world_lighting::MODULATE_AO {
+            0
+        } else {
+            roxlap_core::ESTNORMRAD
+        };
         // Padded half-open apply region in grid-local voxel coords.
         let a_lo = lo - IVec3::splat(pad);
         let a_hi = hi + IVec3::splat(pad + 1);
-        if a_lo.x >= a_hi.x || a_lo.y >= a_hi.y || a_lo.z >= a_hi.z {
+        if !a_lo.cmplt(a_hi).all() {
             return;
         }
         // Chunk range the padded region touches (inclusive).
@@ -486,9 +500,8 @@ impl Grid {
                     let lx1 = (a_hi.x - base.x).min(cs_xy);
                     let ly1 = (a_hi.y - base.y).min(cs_xy);
                     let lz1 = (a_hi.z - base.z).min(cs_z);
-                    if lx0 >= lx1 || ly0 >= ly1 || lz0 >= lz1 {
-                        continue;
-                    }
+                    // c_lo..=c_hi contains only intersecting chunks.
+                    debug_assert!(lx0 < lx1 && ly0 < ly1 && lz0 < lz1);
                     let cache = self.build_chunk_estnorm_cache(chunk_idx, lx0, ly0, lx1, ly1);
                     // EV.3 — carve relights keep their glow pools: the
                     // grid's baked lights flow into the bbox re-bake too.
@@ -984,6 +997,30 @@ pub(crate) mod tests {
         assert!(backing.chunks[0].is_some(), "chz=-2 → dz=0");
         assert!(backing.chunks[1].is_none(), "chz=-1 → dz=1 implicit-air");
         assert!(backing.chunks[2].is_some(), "chz=0 → dz=2");
+    }
+
+    #[test]
+    fn contact_shade_preserves_paint_and_reads_beyond_the_exact_region() {
+        let mut g = Grid::new(GridTransform::identity());
+        let paint = VoxColor(0xe7_31_72_95);
+        g.set_rect(IVec3::new(118, 0, 20), IVec3::new(132, 8, 24), Some(paint));
+        g.set_rect(IVec3::new(128, 0, 12), IVec3::new(132, 8, 19), Some(paint));
+        let left = IVec3::new(121, 4, 20);
+        let right = IVec3::new(127, 4, 20);
+        let params = roxlap_core::AoParams {
+            radius: 2,
+            strength: 0.46,
+            min_floor: 0.75,
+        };
+        g.modulate_ambient_occlusion(left, right, params);
+        assert_eq!(g.voxel_color(left), Some(paint));
+        assert_eq!(g.voxel_color(right + IVec3::Y), Some(paint));
+        let shaded = g.voxel_color(right).unwrap().0;
+        assert_eq!(shaded & 0x00ff_ffff, paint.0 & 0x00ff_ffff);
+        assert!((173..231).contains(&(shaded >> 24)));
+        g.bake_bbox(left, right, BakeMode::AmbientOcclusion(params));
+        let neutral = g.voxel_color(right).unwrap().0 >> 24;
+        assert_eq!(shaded >> 24, (231 * neutral + 64) / 128);
     }
 
     /// PF.11 — `bake_lightmode_bbox` around an edit must reproduce, byte

@@ -5,7 +5,7 @@
 //! the renderer multiplies into the RGB — see [`crate::dda`]'s `shade`)
 //! from the engine's current `LightSrc` set + lightmode.
 //!
-//! Two modes:
+//! Lighting modes:
 //! - `lightmode == 1`: cheap directional bake — every voxel gets
 //!   shading from a single fixed sun direction:
 //!   `(n.y * 0.5 + n.z) * 64 + 103.5` clamped to `[0, 255]`.
@@ -15,6 +15,8 @@
 //!   `h = surface_normal · light_delta` (front-lit faces contribute;
 //!   back faces are skipped). Subtracted from a base
 //!   `(n.y * 0.5 + n.z) * 16 + 47.5`.
+//! - `lightmode == 3`: bake ambient occlusion with a neutral level of 128.
+//! - [`MODULATE_AO`]: apply that occlusion to existing light once.
 //!
 //! The surface normal `n` comes from [`EstNormCache::estnorm`] — the
 //! occupancy gradient of a voxel's 5×5×5 neighbourhood.
@@ -62,6 +64,10 @@ const _: () = assert!(AO_RAD <= ESTNORMRAD);
 /// AO.0 — how dark a fully-occluded voxel gets, as a fraction removed from
 /// the open-voxel ambient. `0.8` ⇒ a deep crevice keeps 20% of the ambient.
 pub(crate) const AO_STRENGTH: f32 = 0.8;
+
+/// Like lightmode 3, but multiply the existing brightness by the AO
+/// factor. Apply once to a freshly lit surface, since this accumulates.
+pub const MODULATE_AO: u32 = 4;
 
 /// AO.2 — tunable ambient-occlusion bake parameters (the `lightmode == 3`
 /// knobs). [`Default`] matches the AO.0/AO.1 constants.
@@ -547,6 +553,8 @@ impl EstNormCache {
 ///   (the DL ambient/AO channel) — open voxels keep `128`, crevices /
 ///   inside corners darken (see [`EstNormCache::ambient_occlusion`]).
 ///   The retro stylized lighting reads this byte as its ambient fill.
+/// - [`MODULATE_AO`]: multiply the existing brightness by the AO factor.
+///   Start with the original light on every bake, including padded borders.
 ///
 /// The bbox is padded by `ESTNORMRAD` on each side internally
 /// to give estnorm enough neighbourhood; that's done here too.
@@ -894,7 +902,9 @@ fn shade_column(
     // ceiling-of-next-slab phase (bottom of current slab's solid
     // mass, visible from the air pocket below).
     let mut cstat = false;
-    loop {
+    while v_off + 2 < column.len() {
+        let v1 = i32::from(column[v_off + 1]);
+        let v2 = i32::from(column[v_off + 2]);
         let (sz0, sz1, voxel_byte_offset_signed): (i32, i32, isize);
         if !cstat {
             // Floor colours of the current slab. Voxel z=v[1]..=v[2].
@@ -902,11 +912,6 @@ fn shade_column(
             // (header is 4 bytes, voxel record is 4 bytes BGRA, +3
             // for alpha). The formula encodes this as
             // `(z << 2) + offs` with `offs = 7 - (v[1] << 2)`.
-            if v_off + 2 >= column.len() {
-                break;
-            }
-            let v1 = i32::from(column[v_off + 1]);
-            let v2 = i32::from(column[v_off + 2]);
             sz0 = v1;
             sz1 = v2 + 1;
             voxel_byte_offset_signed = (v_off as isize) + 7 - ((sz0 as isize) << 2);
@@ -914,12 +919,7 @@ fn shade_column(
         } else {
             // Ceiling colours of the next slab — must read v[0]
             // BEFORE advancing v_off.
-            if v_off + 2 >= column.len() {
-                break;
-            }
             let v0 = i32::from(column[v_off]);
-            let v1 = i32::from(column[v_off + 1]);
-            let v2 = i32::from(column[v_off + 2]);
             let prev_offset = v2 - v1 - v0 + 2; // ceilnum from getcube convention
             if v0 == 0 {
                 break;
@@ -938,21 +938,34 @@ fn shade_column(
         let lo = sz0.max(z_lo);
         let hi = sz1.min(z_hi);
         for z in lo..hi {
-            // AO.0 — `lightmode == 3` bakes ambient occlusion into the byte
-            // (the DL ambient/AO channel; normal-free); other modes use the
-            // estnorm surface normal for the directional / point-light bake.
-            let brightness = if lightmode == 3 {
-                ao_byte(cache, x, y, z, ao)
-            } else {
-                let normal = cache.estnorm(x, y, z);
-                compute_brightness(x, y, z, normal, lightmode, lights, lightsub)
-            };
             let byte_off = voxel_byte_offset_signed + ((z as isize) << 2);
-            if byte_off >= 0 && (byte_off as usize) < column.len() {
-                column[byte_off as usize] = brightness;
+            if let Some(byte) = column.get_mut(byte_off as usize) {
+                *byte = shade_byte(*byte, [x, y, z], lightmode, lights, lightsub, cache, ao);
             }
         }
     }
+}
+
+fn shade_byte(
+    paint: u8,
+    [x, y, z]: [i32; 3],
+    lightmode: u32,
+    lights: &[LightSrc],
+    lightsub: &[f32],
+    cache: &EstNormCache,
+    ao: AoParams,
+) -> u8 {
+    match lightmode {
+        3 => ao_byte(cache, x, y, z, ao),
+        MODULATE_AO => modulate_ao(paint, ao_byte(cache, x, y, z, ao)),
+        _ => compute_brightness(x, y, z, cache.estnorm(x, y, z), lightmode, lights, lightsub),
+    }
+}
+
+// The neutral AO byte is 128. Round to the nearest byte, preserving
+// highlights above 128 and never brightening even with invalid tuning.
+fn modulate_ao(paint: u8, ao: u8) -> u8 {
+    ((u16::from(paint) * u16::from(ao.min(128)) + 64) / 128) as u8
 }
 
 /// AO.0/AO.2 — map ambient occlusion to the brightness byte (the DL
@@ -1174,6 +1187,37 @@ mod tests {
             near > open + 0.1,
             "voxel beside the wall must be more occluded: near={near} open={open}",
         );
+    }
+
+    #[test]
+    fn incomplete_column_headers_do_not_touch_paint() {
+        let cache = EstNormCache::build_with_reader(|_, _| None, 0, 0, 1, 1);
+        for len in 0..4 {
+            let mut column = [1, 2, 3];
+            shade_column(
+                &mut column[..len],
+                0,
+                0,
+                0,
+                8,
+                MODULATE_AO,
+                &[],
+                &[],
+                &cache,
+                AoParams::default(),
+            );
+            assert_eq!(column, [1, 2, 3]);
+        }
+    }
+
+    #[test]
+    fn contact_shading_rounds_without_clipping_painted_highlights() {
+        for paint in 0..=u8::MAX {
+            for ao in 0..=u8::MAX {
+                let expected = (f32::from(paint) * (f32::from(ao) / 128.).min(1.)).round();
+                assert_eq!(modulate_ao(paint, ao), expected as u8);
+            }
+        }
     }
 
     /// AO.0 — `lightmode == 3` bakes occlusion into the alpha byte: the
