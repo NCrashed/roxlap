@@ -1,0 +1,320 @@
+//! A scripted cut is a single transaction, even when its supports share a chunk.
+use glam::{DVec3, IVec3};
+use roxlap_physics::{
+    Anchor, ChipLimits, Config,
+    FractureAction::{Crush, Detach, Keep},
+    PhysicsWorld, TerrainDemolition, TerrainMaterials,
+};
+use roxlap_scene::{GridId, GridTransform, Scene, VoxColor};
+use std::time::{Duration, Instant};
+
+const ROCK: VoxColor = VoxColor(0x80cc_8844);
+fn frame() -> (Scene, GridId, [IVec3; 2]) {
+    let mut scene = Scene::new();
+    let id = scene.add_grid(GridTransform::identity());
+    let g = scene.grid_mut(id).unwrap();
+    g.set_rect(IVec3::new(-8, 0, 17), IVec3::new(14, 8, 19), Some(ROCK));
+    let legs = [IVec3::new(2, 4, 14), IVec3::new(9, 4, 14)];
+    for leg in legs {
+        g.set_rect(leg - IVec3::Z, leg + IVec3::Z * 2, Some(ROCK));
+    }
+    g.set_rect(legs[0] - IVec3::Z * 2, legs[1] - IVec3::Z * 2, Some(ROCK));
+    (scene, id, legs)
+}
+
+fn limits() -> ChipLimits {
+    ChipLimits {
+        cells: 4,
+        loose: 12,
+        search: 80,
+        ..ChipLimits::default()
+    }
+}
+
+#[test]
+fn two_cuts_share_one_commit_and_drop_the_lintel_only_after_the_last_visit() {
+    let (mut scene, id, [a, b]) = frame();
+    let mut world = PhysicsWorld::with_paged_terrain(Config::default()).unwrap();
+    let anchor = Anchor {
+        center: a.as_dvec3(),
+        radius: 32.,
+    };
+    let start = Instant::now();
+    while !world.pump(&scene, &[anchor]).unwrap().is_ready() {
+        assert!(start.elapsed() < Duration::from_secs(8));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut materials = TerrainMaterials::default();
+    materials.paint(id, a, a, 7);
+    let version = scene.grid(id).unwrap().chunk_version(IVec3::ZERO);
+    let mut job = TerrainDemolition::new(
+        &scene,
+        id,
+        [
+            (a, Crush),
+            (b, Crush),
+            (a, Detach(0)),
+            (b + IVec3::X, Crush),
+        ],
+        limits(),
+    )
+    .unwrap();
+    let mut waits = 0;
+    let cut = loop {
+        if let Some(result) = job.poll(&mut world, &mut scene, &materials, 1).unwrap() {
+            break result;
+        }
+        waits += 1;
+        assert!(waits < 100);
+        assert!(scene.grid(id).unwrap().voxel_solid(a));
+        assert!(scene.grid(id).unwrap().voxel_solid(b));
+    };
+    assert!(waits >= 9);
+    assert_eq!(cut.rebuilt_pages, 1);
+    assert_eq!(cut.dust.len(), 1);
+    assert_eq!(cut.dust[0].at, b);
+    assert_eq!(cut.pieces.len(), 2);
+    assert_eq!(cut.pieces[0].cells[0].material, 7);
+    assert_eq!(cut.pieces[0].cells[0].color, ROCK);
+    assert!(!cut.pieces[0].loose);
+    assert!(cut.pieces[1].loose);
+    assert_eq!(cut.pieces[1].cells.len(), 10);
+    let g = scene.grid(id).unwrap();
+    assert_eq!(g.chunk_version(IVec3::ZERO), version + 1);
+    assert!(g.voxel_solid(a + IVec3::Z));
+    assert!(!g.voxel_solid(a - IVec3::Z));
+    assert!(!g.voxel_solid(b));
+    assert!(job.poll(&mut world, &mut scene, &materials, 1).is_err());
+    assert!(world.step(&scene, &[anchor]).unwrap().advanced);
+    let hit = world
+        .ray(DVec3::new(2.5, 4.5, 9.), DVec3::Z, 16., None)
+        .unwrap();
+    assert!((hit.point.z - 15.).abs() < 1e-6);
+}
+
+#[test]
+fn duplicate_keep_budget_and_insufficient_search_never_leave_a_partial_island() {
+    let (mut scene, id, [a, b]) = frame();
+    let mut world = PhysicsWorld::new(Config::default()).unwrap();
+    let materials = TerrainMaterials::default();
+    let over = [(a, Crush); 5];
+    assert!(TerrainDemolition::new(&scene, id, over, limits()).is_err());
+    let mut keep = TerrainDemolition::new(&scene, id, [(a, Crush), (a, Keep)], limits()).unwrap();
+    assert!(keep.poll(&mut world, &mut scene, &materials, 0).is_err());
+    let cut = keep
+        .poll(&mut world, &mut scene, &materials, 1)
+        .unwrap()
+        .unwrap();
+    assert!(cut.dust.is_empty());
+    assert!(scene.grid(id).unwrap().voxel_solid(a));
+    let mut job = TerrainDemolition::new(
+        &scene,
+        id,
+        [(a, Crush), (b, Crush)],
+        ChipLimits {
+            search: 3,
+            ..limits()
+        },
+    )
+    .unwrap();
+    let cut = job
+        .poll(&mut world, &mut scene, &materials, 100)
+        .unwrap()
+        .unwrap();
+    assert!(cut.pieces.is_empty());
+    assert_eq!(cut.dust.len(), 2);
+    assert!(scene.grid(id).unwrap().voxel_solid(b - IVec3::Z));
+}
+
+#[test]
+fn overlapping_labels_across_a_cold_seam_wait_for_disk_and_reject_stale_work() {
+    let (mut src, id, _) = frame();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame.rxp");
+    let g = src.grid_mut(id).unwrap();
+    g.compact_chunks();
+    roxlap_scene::archive::write_archive(&path, g, |_| vec![1]).unwrap();
+    for stale in [false, true] {
+        let mut scene = Scene::new();
+        let id = scene.add_grid(GridTransform::identity());
+        scene
+            .grid_mut(id)
+            .unwrap()
+            .mount_archive(&path, IVec3::ZERO)
+            .unwrap();
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let a = IVec3::new(-1, 4, 17);
+        let b = a + IVec3::X;
+        let mut job = TerrainDemolition::new(
+            &scene,
+            id,
+            [(a, Detach(1)), (b, Detach(1)), (b + IVec3::X, Detach(2))],
+            ChipLimits {
+                loose: 0,
+                ..limits()
+            },
+        )
+        .unwrap();
+        let materials = TerrainMaterials::default();
+        assert!(
+            job.poll(&mut world, &mut scene, &materials, 50)
+                .unwrap()
+                .is_none()
+        );
+        if stale {
+            scene.grid_mut(id).unwrap().set_voxel(b + IVec3::Y, None);
+        }
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(8));
+            scene.grid_mut(id).unwrap().retain_archive(|_| false);
+            match job.poll(&mut world, &mut scene, &materials, 50) {
+                Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+                Ok(Some(cut)) => {
+                    assert!(!stale);
+                    assert_eq!(cut.pieces.len(), 2);
+                    assert_eq!(cut.pieces[0].cells.len(), 2);
+                    assert_eq!(cut.pieces[1].cells.len(), 1);
+                    break;
+                }
+                Err(e) => {
+                    assert!(stale, "{e}");
+                    break;
+                }
+            }
+        }
+        for p in [a, b] {
+            assert_eq!(scene.grid(id).unwrap().voxel_solid(p), stale);
+        }
+    }
+}
+
+#[test]
+fn separate_notches_do_not_uproot_unrelated_intact_walls() {
+    let mut scene = Scene::new();
+    let id = scene.add_grid(GridTransform::identity());
+    let a = IVec3::new(0, 0, 9);
+    let b = a + IVec3::X * 8;
+    for at in [a, b] {
+        scene
+            .grid_mut(id)
+            .unwrap()
+            .set_rect(at, at + IVec3::new(2, 2, 0), Some(ROCK));
+    }
+    let mut world = PhysicsWorld::new(Config::default()).unwrap();
+    let mut job = TerrainDemolition::new(&scene, id, [(a, Crush), (b, Crush)], limits()).unwrap();
+    let cut = job
+        .poll(&mut world, &mut scene, &TerrainMaterials::default(), 100)
+        .unwrap()
+        .unwrap();
+    assert!(cut.pieces.is_empty());
+    assert_eq!(cut.dust.len(), 2);
+}
+
+#[test]
+fn foundation_stops_a_short_search_and_an_edited_plan_can_be_cancelled() {
+    let (mut scene, id, [a, b]) = frame();
+    let mut world = PhysicsWorld::new(Config::default()).unwrap();
+    let materials = TerrainMaterials::default();
+    let mask = [(a, Crush), (b, Crush)];
+    let mut first = TerrainDemolition::new(&scene, id, mask, limits()).unwrap();
+    assert!(
+        first
+            .poll(&mut world, &mut scene, &materials, 1)
+            .unwrap()
+            .is_none()
+    );
+    assert!(first.is_current(&scene));
+    let g = scene.grid_mut(id).unwrap();
+    g.set_voxel(a + IVec3::X, Some(ROCK));
+    assert!(!first.is_current(&scene));
+    assert!(first.poll(&mut world, &mut scene, &materials, 32).is_err());
+    assert!(scene.grid(id).unwrap().voxel_solid(b));
+    drop(first);
+    // Mark the lintel itself as a permanent bearing. Both bases are also fixed.
+    let mut job = TerrainDemolition::new(&scene, id, mask, limits())
+        .unwrap()
+        .with_support(|p| p.z == 12 || p.z >= 15);
+    let cut = job
+        .poll(&mut world, &mut scene, &materials, 80)
+        .unwrap()
+        .unwrap();
+    assert!(
+        cut.pieces
+            .iter()
+            .all(|p| !p.cells.iter().any(|c| c.at.z == 12))
+    );
+    assert!(scene.grid(id).unwrap().voxel_solid(a - IVec3::Z));
+    assert!(!job.is_current(&scene));
+}
+
+#[test]
+fn a_batch_belongs_to_one_scene_and_transform() {
+    let (mut scene, id, [a, _]) = frame();
+    let (other, _, _) = frame();
+    let job = TerrainDemolition::new(&scene, id, [(a, Crush)], limits()).unwrap();
+    assert!(!job.is_current(&other));
+    scene.grid_mut(id).unwrap().transform.origin += DVec3::Y;
+    assert!(!job.is_current(&scene));
+}
+
+#[test]
+fn a_cold_page_inside_the_flood_resumes_without_losing_the_far_end() {
+    // The mask and its entire rim are warm. Only the far end of the beam
+    // needs a read, after several successful one-voxel slices.
+    let mut source = Scene::new();
+    let grid = source.add_grid(GridTransform::identity());
+    let g = source.grid_mut(grid).unwrap();
+    let at = IVec3::new(4, 8, 10);
+    g.set_rect(at - IVec3::X * 8, at + IVec3::X * 2, Some(ROCK));
+    g.compact_chunks();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("beam.rxp");
+    roxlap_scene::archive::write_archive(&path, g, |_| vec![1]).unwrap();
+    let mut scene = Scene::new();
+    let id = scene.add_grid(GridTransform::identity());
+    let g = scene.grid_mut(id).unwrap();
+    g.mount_archive(&path, IVec3::ZERO).unwrap();
+    g.archived_chunk(IVec3::ZERO).unwrap().load().unwrap();
+    let mut job = TerrainDemolition::new(&scene, id, [(at, Crush)], limits())
+        .unwrap()
+        .with_support(|p| p.x >= 5);
+    let materials = TerrainMaterials::default();
+    let mut world = PhysicsWorld::new(Config::default()).unwrap();
+    for _ in 0..3 {
+        assert!(
+            job.poll(&mut world, &mut scene, &materials, 1)
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(
+        !scene
+            .grid(id)
+            .unwrap()
+            .archived_chunk(IVec3::NEG_X)
+            .unwrap()
+            .is_loaded()
+    );
+    assert!(
+        job.poll(&mut world, &mut scene, &materials, 100)
+            .unwrap()
+            .is_none()
+    );
+    assert!(scene.grid(id).unwrap().voxel_solid(at));
+    let start = Instant::now();
+    let cut = loop {
+        if let Some(cut) = job.poll(&mut world, &mut scene, &materials, 1).unwrap() {
+            break cut;
+        }
+        assert!(start.elapsed() < Duration::from_secs(8));
+        scene.grid_mut(id).unwrap().retain_archive(|_| false);
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(cut.pieces.len(), 1);
+    let beam = &cut.pieces[0];
+    assert!(beam.loose);
+    assert_eq!(beam.cells.len(), 8);
+    assert_eq!(beam.cells.last().unwrap().at, at - IVec3::X * 8);
+    assert!(scene.grid(id).unwrap().voxel_solid(at + IVec3::X));
+}

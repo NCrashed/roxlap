@@ -3,6 +3,7 @@
 mod plan;
 use crate::{PhysicsWorld, TerrainImpact, geometry::PAGE, positive};
 use glam::IVec3;
+pub use plan::TerrainDemolition;
 use roxlap_scene::{Grid, GridId, Scene, VoxColor, archive::ArchivedChunk, voxel_split};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
@@ -187,13 +188,35 @@ pub struct TerrainCut {
     pub rebuilt_pages: usize,
 }
 
-impl TerrainCut {
+/// All cells taken by one scripted demolition, grouped before the terrain edit.
+#[derive(Default)]
+pub struct TerrainFragments {
+    /// Cells marked for dust or particle effects.
+    pub dust: Vec<TerrainVoxel>,
+    /// Connected labelled fragments followed by detached structures.
+    pub pieces: Vec<TerrainPiece>,
+    /// Number of 16³ collision pages rebuilt in place.
+    pub rebuilt_pages: usize,
+}
+
+impl TerrainFragments {
     fn commit(
-        &self,
-        grid: &mut Grid,
+        &mut self,
+        world: &mut PhysicsWorld,
+        scene: &mut Scene,
+        id: GridId,
         materials: &TerrainMaterials,
-        color_sensitive: bool,
-    ) -> Changes {
+        fallback: VoxColor,
+    ) {
+        let grid = scene.grid_mut(id).unwrap();
+        let (cells, changes) = self.pages(grid, world.terrain.policy.passable.is_some());
+        grid.carve_cells_with_colfunc(&cells, |p| {
+            materials.interior(materials.at(id, p), fallback)
+        });
+        self.rebuilt_pages = world.terrain.patch(&mut world.sim, scene, id, &changes);
+    }
+
+    fn pages(&self, grid: &Grid, color_sensitive: bool) -> (Vec<IVec3>, Changes) {
         let cells: Vec<_> = self
             .dust
             .iter()
@@ -218,20 +241,63 @@ impl TerrainCut {
                 }
             }
         }
-        let face = grid
-            .voxel_color(self.hit.cell)
-            .unwrap_or(VoxColor::BEDROCK_FALLBACK);
-        grid.carve_cells_with_colfunc(&cells, |p| {
-            materials.interior(materials.at(self.hit.grid, p), face)
-        });
-        changes
+        (cells, changes)
+    }
+}
+
+// Pin all observed disk pages across retries, including the cold one.
+#[derive(Default)]
+struct Reads(HashMap<IVec3, (u64, Option<ArchivedChunk>)>);
+
+impl Reads {
+    fn observe(&mut self, grid: &Grid, chunk: IVec3) -> Option<&ArchivedChunk> {
+        self.0
+            .entry(chunk)
+            .or_insert_with(|| {
+                (
+                    grid.chunk_version(chunk),
+                    grid.archived_chunk(chunk).cloned(),
+                )
+            })
+            .1
+            .as_ref()
+    }
+
+    fn current(&self, grid: &Grid) -> bool {
+        self.0
+            .iter()
+            .all(|(at, (v, _))| grid.chunk_version(*at) == *v)
+    }
+}
+
+#[derive(Default)]
+struct Loading(Option<thread::JoinHandle<io::Result<()>>>);
+
+impl Loading {
+    fn start(&mut self, page: ArchivedChunk) -> io::Result<()> {
+        self.0 = Some(
+            thread::Builder::new()
+                .name("roxlap-chip".into())
+                .spawn(move || page.load().map(|_| ()))?,
+        );
+        Ok(())
+    }
+
+    fn ready(&mut self) -> io::Result<bool> {
+        if self.0.as_ref().is_some_and(|h| !h.is_finished()) {
+            return Ok(false);
+        }
+        if let Some(task) = self.0.take() {
+            task.join()
+                .map_err(|_| io::Error::other("terrain read worker panicked"))??;
+        }
+        Ok(true)
     }
 }
 
 struct Pending {
     hit: TerrainImpact,
-    // Pin all observed disk pages across retries, including the cold one.
-    reads: HashMap<IVec3, (u64, Option<ArchivedChunk>)>,
+    reads: Reads,
 }
 
 impl Pending {
@@ -241,10 +307,7 @@ impl Pending {
             && scene.grid(h.grid).is_some_and(|g| {
                 g.transform == h.transform
                     && g.chunk_version(h.chunk) == h.version
-                    && self
-                        .reads
-                        .iter()
-                        .all(|(at, (v, _))| g.chunk_version(*at) == *v)
+                    && self.reads.current(g)
             })
     }
 }
@@ -257,7 +320,7 @@ pub struct TerrainChipping {
     /// Processing limits.
     pub limits: ChipLimits,
     pending: VecDeque<Pending>,
-    loading: Option<thread::JoinHandle<io::Result<()>>>,
+    loading: Loading,
 }
 
 impl TerrainChipping {
@@ -265,22 +328,6 @@ impl TerrainChipping {
     #[must_use]
     pub fn pending(&self) -> usize {
         self.pending.len()
-    }
-
-    fn ready(&mut self) -> io::Result<bool> {
-        if self.loading.as_ref().is_some_and(|h| !h.is_finished()) {
-            return Ok(false);
-        }
-        if let Some(task) = self.loading.take() {
-            let result = task
-                .join()
-                .unwrap_or_else(|_| Err(io::Error::other("terrain read worker panicked")));
-            if result.is_err() {
-                self.pending.pop_front();
-            }
-            result?;
-        }
-        Ok(true)
     }
 
     fn enqueue<'a>(
@@ -302,7 +349,7 @@ impl TerrainChipping {
         {
             self.pending.push_back(Pending {
                 hit,
-                reads: HashMap::new(),
+                reads: Reads::default(),
             });
         }
     }
@@ -322,7 +369,9 @@ impl TerrainChipping {
         rules: impl Fn(u8) -> Option<ChipMaterial<'a>>,
     ) -> io::Result<Option<TerrainCut>> {
         self.enqueue(hits, &rules);
-        if !self.ready()? {
+        if !self.loading.ready().inspect_err(|_| {
+            self.pending.pop_front();
+        })? {
             return Ok(None);
         }
         while let Some(mut pending) = self.pending.pop_front() {
@@ -345,25 +394,22 @@ impl TerrainChipping {
                 Ok(None) => return Ok(None),
                 Err(page) => {
                     self.pending.push_front(pending);
-                    self.loading = Some(
-                        thread::Builder::new()
-                            .name("roxlap-chip".into())
-                            .spawn(move || page.load().map(|_| ()))?,
-                    );
+                    self.loading.start(page)?;
                     return Ok(None);
                 }
             };
             // Release archive pins so an edited VXL can move into the live grid.
             drop(pending);
-            let changes = cut.commit(
-                grid,
-                &self.materials,
-                world.terrain.policy.passable.is_some(),
-            );
-            cut.rebuilt_pages = world
-                .terrain
-                .patch(&mut world.sim, scene, hit.grid, &changes);
-            return Ok(Some(cut));
+            let face = grid
+                .voxel_color(hit.cell)
+                .unwrap_or(VoxColor::BEDROCK_FALLBACK);
+            cut.commit(world, scene, hit.grid, &self.materials, face);
+            return Ok(Some(TerrainCut {
+                hit,
+                dust: cut.dust,
+                pieces: cut.pieces,
+                rebuilt_pages: cut.rebuilt_pages,
+            }));
         }
         Ok(None)
     }

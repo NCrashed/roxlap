@@ -7,6 +7,7 @@
 //! for contact-driven cuts with per-voxel [`FractureMaterial`] rules.
 //! Use [`Impacts::terrain`] with [`TerrainChipping::apply`] to extract
 //! chips from marked regions of fixed terrain.
+//! Use [`TerrainDemolition`] for scripted cuts through several supports at once.
 //! Pass free fragments to [`DebrisStream`] for reversible sleep and disk paging.
 //! See the `foundry`, `physics_lab` and `newtons_cradle` examples.
 
@@ -16,8 +17,8 @@ mod geometry;
 pub use geometry::{VoxelHit, VoxelPiece, VoxelShape, VoxelVolume};
 mod chips;
 pub use chips::{
-    ChipLimits, ChipMaterial, FractureAction, TerrainChipping, TerrainCut, TerrainMaterials,
-    TerrainPiece, TerrainVoxel,
+    ChipLimits, ChipMaterial, FractureAction, TerrainChipping, TerrainCut, TerrainDemolition,
+    TerrainFragments, TerrainMaterials, TerrainPiece, TerrainVoxel,
 };
 mod impact;
 pub use impact::{Impact, Impacts, TerrainImpact};

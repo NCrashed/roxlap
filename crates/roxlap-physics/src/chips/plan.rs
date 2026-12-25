@@ -1,11 +1,15 @@
 //! Speculative cut in grid coordinates. No writes or synchronous page faults.
+mod demolition;
 use super::{
-    ChipLimits, ChipMaterial, FractureAction, Pending, TerrainCut, TerrainMaterials, TerrainPiece,
-    TerrainVoxel,
+    ChipLimits, ChipMaterial, FractureAction, Pending, Reads, TerrainFragments, TerrainMaterials,
+    TerrainPiece, TerrainVoxel,
 };
-use crate::damage::face_offset;
+use crate::{TerrainImpact, damage::face_offset};
+pub use demolition::TerrainDemolition;
 use glam::IVec3;
-use roxlap_scene::{CHUNK_SIZE_Z, Grid, Solidity, VoxColor, archive::ArchivedChunk, voxel_split};
+use roxlap_scene::{
+    CHUNK_SIZE_Z, Grid, GridId, Solidity, VoxColor, archive::ArchivedChunk, voxel_split,
+};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 const FACES: [IVec3; 6] = [
@@ -22,23 +26,20 @@ pub(super) fn neighbors(p: IVec3) -> impl Iterator<Item = IVec3> {
 type Read<T> = Result<T, ArchivedChunk>;
 
 struct Probe<'a> {
-    pending: &'a mut Pending,
+    reads: &'a mut Reads,
+    id: GridId,
+    face: Option<IVec3>,
     grid: &'a Grid,
     materials: &'a TerrainMaterials,
     solidity: Solidity,
+    support: fn(IVec3) -> bool,
 }
 
 impl Probe<'_> {
     fn solid(&mut self, p: IVec3) -> Read<bool> {
         let (chunk, local) = voxel_split(p);
         let grid = self.grid;
-        let (_, disk) = self.pending.reads.entry(chunk).or_insert_with(|| {
-            (
-                grid.chunk_version(chunk),
-                grid.archived_chunk(chunk).cloned(),
-            )
-        });
-        if let Some(page) = disk
+        if let Some(page) = self.reads.observe(grid, chunk)
             && !page.is_loaded()
         {
             return Err(page.clone());
@@ -56,12 +57,11 @@ impl Probe<'_> {
     }
 
     fn voxel(&self, at: IVec3) -> TerrainVoxel {
-        let hit = self.pending.hit;
-        let material = self.materials.at(hit.grid, at);
+        let material = self.materials.at(self.id, at);
         let color = self.grid.voxel_color(at).unwrap_or_else(|| {
             let face = self
-                .grid
-                .voxel_color(hit.cell)
+                .face
+                .and_then(|p| self.grid.voxel_color(p))
                 .unwrap_or(VoxColor::BEDROCK_FALLBACK);
             self.materials.interior(material, face)
         });
@@ -72,8 +72,12 @@ impl Probe<'_> {
         }
     }
 
-    fn mask(&mut self, rule: ChipMaterial<'_>, limit: usize) -> Read<Vec<(IVec3, FractureAction)>> {
-        let hit = self.pending.hit;
+    fn mask(
+        &mut self,
+        hit: TerrainImpact,
+        rule: ChipMaterial<'_>,
+        limit: usize,
+    ) -> Read<Vec<(IVec3, FractureAction)>> {
         let id = self.materials.at(hit.grid, hit.cell);
         let mut queue = VecDeque::from([hit.cell]);
         let mut seen = HashSet::from([hit.cell]);
@@ -110,86 +114,136 @@ impl Probe<'_> {
         Ok(rim)
     }
 
-    fn collapse(
-        &mut self,
-        cut: &mut TerrainCut,
-        removed: &[(IVec3, FractureAction)],
-        limits: ChipLimits,
-    ) -> Read<()> {
-        if limits.search == 0 {
-            return Ok(());
-        }
-        let removed = removed.iter().map(|(p, _)| *p).collect();
-        let mut search = Search {
-            rim: self.boundary(&removed)?,
-            removed,
+    fn plan(&mut self, removed: &[(IVec3, FractureAction)], limits: ChipLimits) -> Read<Plan> {
+        let cells = removed.iter().map(|(p, _)| *p).collect();
+        let rim = if limits.loose == 0 || limits.search == 0 {
+            BTreeSet::new()
+        } else {
+            self.boundary(&cells)?
+        };
+        Ok(Plan {
+            fragments: partition(self, removed),
+            links: HashMap::new(),
+            rim,
+            removed: cells,
             visited: HashSet::new(),
             budget: limits.search,
             max: limits.loose,
-        };
-        while let Some(seed) = search.next_seed() {
-            if let Some(cells) = search.island(self, seed)? {
-                cut.pieces.push(TerrainPiece { cells, loose: true });
-            }
-        }
-        Ok(())
+            flood: Flood::default(),
+        })
     }
 }
 
-struct Search {
+// One component can span several ticks. The frontier and full read set
+// survive both a slice boundary and a cold page in the middle of a face.
+#[derive(Default)]
+struct Flood {
+    queue: Vec<IVec3>,
+    cursor: usize,
+    seen: HashSet<IVec3>,
+}
+
+struct Plan {
+    fragments: TerrainFragments,
+    links: HashMap<IVec3, Vec<IVec3>>,
     rim: BTreeSet<[i32; 3]>,
     removed: HashSet<IVec3>,
     visited: HashSet<IVec3>,
     budget: usize,
     max: usize,
+    flood: Flood,
 }
 
-impl Search {
-    fn next_seed(&mut self) -> Option<IVec3> {
+impl Plan {
+    fn seed(&mut self) -> bool {
         if self.budget == 0 {
-            return None;
+            return false;
         }
-        self.rim.pop_first().map(IVec3::from_array)
-    }
-
-    fn intact(&self) -> bool {
-        self.visited.is_empty() && self.rim.is_empty()
-    }
-
-    fn blocked(&self, next: IVec3, len: usize) -> bool {
-        self.visited.contains(&next) || len == self.max || self.budget == 0
-    }
-
-    fn island(&mut self, probe: &mut Probe<'_>, seed: IVec3) -> Read<Option<Vec<TerrainVoxel>>> {
-        let mut queue = vec![seed];
-        let mut cursor = 0;
-        let mut local = HashSet::from([seed]);
+        let Some(at) = self.rim.pop_first() else {
+            return false;
+        };
+        let p = IVec3::from_array(at);
+        self.flood.seen.insert(p);
+        self.flood.queue.push(p);
         self.budget -= 1;
-        while cursor < queue.len() {
-            if self.intact() {
-                return Ok(None);
-            }
-            let p = queue[cursor];
-            cursor += 1;
-            for q in neighbors(p) {
-                if self.removed.contains(&q) || !local.insert(q) || !probe.solid(q)? {
-                    continue;
-                }
-                if self.blocked(q, queue.len()) {
-                    self.visited.extend(queue);
-                    return Ok(None);
-                }
-                self.rim.remove(&q.to_array());
-                self.budget -= 1;
-                queue.push(q);
-            }
+        true
+    }
+
+    // A contact mask is connected. For a batch, a cut must actually
+    // separate two sides of the same original solid before either falls.
+    fn severed(&self) -> bool {
+        self.links.is_empty()
+            || self.flood.queue.iter().any(|p| {
+                self.links
+                    .get(p)
+                    .is_some_and(|others| others.iter().any(|q| !self.flood.seen.contains(q)))
+            })
+    }
+
+    fn finish(&mut self, probe: &Probe<'_>, loose: bool) {
+        let loose = loose && self.severed();
+        let queue = &mut self.flood.queue;
+        if loose {
+            let cells = queue.iter().map(|&p| probe.voxel(p)).collect();
+            self.fragments
+                .pieces
+                .push(TerrainPiece { cells, loose: true });
         }
-        self.visited.extend(queue.iter().copied());
-        Ok(Some(queue.into_iter().map(|p| probe.voxel(p)).collect()))
+        self.visited.extend(queue.drain(..));
+        self.flood.cursor = 0;
+        self.flood.seen.clear();
+    }
+
+    fn blocked(&self, q: IVec3) -> bool {
+        self.visited.contains(&q) || self.flood.queue.len() == self.max || self.budget == 0
+    }
+
+    fn expand(&mut self, probe: &mut Probe<'_>) -> Read<()> {
+        let p = self.flood.queue[self.flood.cursor];
+        if (probe.support)(p) {
+            self.finish(probe, false);
+            return Ok(());
+        }
+        for q in neighbors(p) {
+            if self.removed.contains(&q) || self.flood.seen.contains(&q) {
+                continue;
+            }
+            let solid = probe.solid(q)?;
+            self.flood.seen.insert(q);
+            if !solid {
+                continue;
+            }
+            if self.blocked(q) {
+                self.finish(probe, false);
+                return Ok(());
+            }
+            self.rim.remove(&q.to_array());
+            self.budget -= 1;
+            self.flood.queue.push(q);
+        }
+        self.flood.cursor += 1;
+        if self.flood.cursor == self.flood.queue.len() {
+            self.finish(probe, true);
+        }
+        Ok(())
+    }
+
+    fn advance(&mut self, probe: &mut Probe<'_>, visits: usize) -> Read<bool> {
+        for _ in 0..visits {
+            if self.flood.queue.is_empty() && !self.seed() {
+                return Ok(true);
+            }
+            // All surviving faces still connect without crossing the cut.
+            if self.visited.is_empty() && self.rim.is_empty() {
+                return Ok(true);
+            }
+            self.expand(probe)?;
+        }
+        Ok(self.flood.queue.is_empty() && (self.rim.is_empty() || self.budget == 0))
     }
 }
 
-fn partition(probe: &Probe<'_>, removed: &[(IVec3, FractureAction)]) -> TerrainCut {
+fn partition(probe: &Probe<'_>, removed: &[(IVec3, FractureAction)]) -> TerrainFragments {
     let mut dust = Vec::new();
     let mut labels = HashMap::new();
     for &(p, action) in removed {
@@ -220,8 +274,7 @@ fn partition(probe: &Probe<'_>, removed: &[(IVec3, FractureAction)]) -> TerrainC
             loose: false,
         });
     }
-    TerrainCut {
-        hit: probe.pending.hit,
+    TerrainFragments {
         dust,
         pieces,
         rebuilt_pages: 0,
@@ -235,24 +288,25 @@ pub(super) fn cut(
     solidity: Solidity,
     limits: ChipLimits,
     rule: ChipMaterial<'_>,
-) -> Read<Option<TerrainCut>> {
+) -> Read<Option<TerrainFragments>> {
     let limit = rule.allowance(&pending.hit, limits.cells);
     if limit == 0 {
         return Ok(None);
     }
     let mut probe = Probe {
-        pending,
+        id: pending.hit.grid,
+        face: Some(pending.hit.cell),
+        reads: &mut pending.reads,
         grid,
         materials,
         solidity,
+        support: |_| false,
     };
-    let removed = probe.mask(rule, limit)?;
+    let removed = probe.mask(pending.hit, rule, limit)?;
     if removed.is_empty() {
         return Ok(None);
     }
-    let mut cut = partition(&probe, &removed);
-    if limits.loose > 0 {
-        probe.collapse(&mut cut, &removed, limits)?;
-    }
-    Ok(Some(cut))
+    let mut plan = probe.plan(&removed, limits)?;
+    plan.advance(&mut probe, usize::MAX)?;
+    Ok(Some(plan.fragments))
 }
