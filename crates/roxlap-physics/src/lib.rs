@@ -9,6 +9,7 @@
 //! Use [`Impacts::terrain`] with [`TerrainChipping::apply`] to extract
 //! chips from marked regions of fixed terrain.
 //! Use [`Masonry`] to derive compression and bending from a local voxel snapshot.
+//! Read [`PhysicsWorld::voxel_pressures`] for contact loads on loose bodies.
 //! Use [`LoadGraph`] for sustained overload and redistribution between supports.
 //! Use [`TerrainDemolition`] for scripted cuts through several supports at once.
 //! Pass free fragments to [`DebrisStream`] for reversible sleep and disk paging.
@@ -28,6 +29,8 @@ mod masonry;
 pub use masonry::{AsyncMasonry, Bearing, Masonry, MasonryMaterial};
 mod structure;
 pub use structure::{LoadGraph, MemberLoad, MemberState};
+mod pressure;
+pub use pressure::VoxelPressure;
 mod impact;
 pub use impact::{Impact, Impacts, TerrainImpact};
 mod damage;

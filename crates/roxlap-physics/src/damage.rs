@@ -54,11 +54,16 @@ pub struct Fracture<T = VoxelPiece> {
 }
 
 impl VoxelShape {
-    fn surface_cell(&self, grid: &VoxelVolume, hit: Impact) -> Option<(IVec3, IVec3)> {
-        let normal = hit.normal.try_normalize()?;
+    pub(crate) fn surface_cell(
+        &self,
+        grid: &VoxelVolume,
+        position: DVec3,
+        normal: DVec3,
+    ) -> Option<(IVec3, IVec3)> {
+        let normal = normal.try_normalize()?;
         let axis = normal.abs().max_position();
         let face = IVec3::AXES[axis] * normal[axis].signum() as i32;
-        let point = self.pivot + hit.point / self.scale - normal * 1e-5;
+        let point = self.pivot + position / self.scale - normal * 1e-5;
         if !point.is_finite() {
             return None;
         }
@@ -84,7 +89,7 @@ impl VoxelShape {
         hit: Impact,
         lookup: &impl Fn(u8) -> Option<FractureMaterial<'a>>,
     ) -> Option<(Crack, FractureMaterial<'a>)> {
-        let (cell, normal) = self.surface_cell(grid, hit)?;
+        let (cell, normal) = self.surface_cell(grid, hit.point, hit.normal)?;
         let material = grid.material(cell)?;
         let rule = lookup(material)?;
         let threshold = rule.threshold;
