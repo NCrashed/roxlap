@@ -8,6 +8,7 @@
 //! For large volumes, [`PhysicsWorld::fracture_async`] prepares the pieces off-thread.
 //! Use [`Impacts::terrain`] with [`TerrainChipping::apply`] to extract
 //! chips from marked regions of fixed terrain.
+//! Use [`Masonry`] to derive compression and bending from a local voxel snapshot.
 //! Use [`LoadGraph`] for sustained overload and redistribution between supports.
 //! Use [`TerrainDemolition`] for scripted cuts through several supports at once.
 //! Pass free fragments to [`DebrisStream`] for reversible sleep and disk paging.
@@ -23,6 +24,8 @@ pub use chips::{
     AsyncDemolition, ChipLimits, ChipMaterial, FractureAction, TerrainChipping, TerrainCut,
     TerrainDemolition, TerrainFragments, TerrainMaterials, TerrainPiece, TerrainVoxel,
 };
+mod masonry;
+pub use masonry::{AsyncMasonry, Bearing, Masonry, MasonryMaterial};
 mod structure;
 pub use structure::{LoadGraph, MemberLoad, MemberState};
 mod impact;

@@ -1,0 +1,224 @@
+//! Structural contacts are inferred from the voxel shape alone.
+use glam::IVec3;
+use roxlap_physics::{Masonry, MasonryMaterial};
+
+const STONE: MasonryMaterial = MasonryMaterial {
+    mass_kg: 1.,
+    compression_n: 100.,
+    tension_n: 10.,
+};
+
+fn solve(points: Vec<IVec3>) -> Masonry {
+    Masonry::solve(points.into_iter().map(|p| (p, STONE)), |p| p.z == 1).unwrap()
+}
+
+fn at(x: i32, z: i32) -> IVec3 {
+    IVec3::new(x, 0, z)
+}
+
+#[test]
+fn two_contacts_take_the_weight_until_one_side_is_cut() {
+    let deck = || (-3..=3).map(|x| at(x, -1)).collect::<Vec<_>>();
+    let mut left = deck();
+    left.extend([at(-3, 0), at(-2, 0), at(-3, 1), at(-2, 1)]);
+    let mut both = left.clone();
+    both.extend([at(2, 0), at(3, 0), at(2, 1), at(3, 1)]);
+    let intact = solve(both);
+    assert!(intact.loose().is_empty());
+    let feet = intact
+        .bearings()
+        .iter()
+        .filter(|b| b.peak.z == 0)
+        .collect::<Vec<_>>();
+    assert_eq!(feet.len(), 2);
+    for foot in feet {
+        assert!((foot.force_n - 5.5 * 9.81).abs() < 1e-9);
+        assert!(foot.utilization < 1.);
+    }
+    let cut = solve(left);
+    let joint = cut.bearings().iter().find(|b| b.peak.z == -1).unwrap();
+    assert!(joint.utilization > 1.);
+    assert_eq!(joint.peak, at(-3, -1));
+    assert!(joint.tension);
+    let unsupported = solve(deck());
+    assert_eq!(unsupported.loose().len(), 7);
+}
+
+#[test]
+fn same_area_off_centre_is_weaker_and_material_can_reinforce_it() {
+    let shape = |x: i32| {
+        let mut points = (-2..=2).map(|x| at(x, -1)).collect::<Vec<_>>();
+        for z in 0..=1 {
+            points.extend((x..=x + 2).map(|x| at(x, z)));
+        }
+        points
+    };
+    let peak = |m: &Masonry| {
+        m.bearings()
+            .iter()
+            .map(|b| b.utilization)
+            .fold(0., f64::max)
+    };
+    let centered = solve(shape(-1));
+    let offset = solve(shape(0));
+    assert!(peak(&offset) > peak(&centered) * 2.);
+    let strong = MasonryMaterial {
+        compression_n: 1000.,
+        tension_n: 100.,
+        ..STONE
+    };
+    let reinforced =
+        Masonry::solve(shape(0).into_iter().map(|p| (p, strong)), |p| p.z == 1).unwrap();
+    assert!((peak(&reinforced) * 10. - peak(&offset)).abs() < 1e-10);
+}
+
+#[test]
+fn diagonal_neighbours_and_hanging_sections_are_not_mortar_bonds() {
+    let m = solve(vec![at(0, 1), at(0, 0), at(1, -1), at(0, -1), at(2, 0)]);
+    assert_eq!(m.loose(), &[at(2, 0)]);
+    assert!(m.bearings().iter().any(|b| b.peak == at(0, 0)));
+}
+
+#[test]
+fn rejects_duplicate_voxels_bad_materials_and_overflow() {
+    let v = at(0, 0);
+    let a = (v, STONE);
+    assert!(Masonry::solve([a, a], |_| true).is_err());
+    for x in [0., -1., f64::NAN, f64::INFINITY] {
+        for m in [
+            MasonryMaterial {
+                mass_kg: x,
+                ..STONE
+            },
+            MasonryMaterial {
+                compression_n: x,
+                ..STONE
+            },
+            MasonryMaterial {
+                tension_n: x,
+                ..STONE
+            },
+        ] {
+            assert!(Masonry::solve([(v, m)], |_| false).is_err());
+        }
+        assert!(Masonry::default().step(x).is_err());
+    }
+    assert!(
+        Masonry::solve(
+            [
+                (
+                    v,
+                    MasonryMaterial {
+                        mass_kg: f64::MAX,
+                        ..STONE
+                    }
+                ),
+                (at(0, 1), STONE)
+            ],
+            |p| p.z == 1
+        )
+        .is_err()
+    );
+    assert!(solve(vec![]).bearings().is_empty());
+}
+
+#[test]
+fn cracks_follow_the_weaker_side_of_the_joint_and_stop_on_relief() {
+    let weak = MasonryMaterial {
+        compression_n: 9.81 / 2.,
+        ..STONE
+    };
+    let bearing =
+        |top, bottom| Masonry::solve([(at(0, 0), top), (at(0, 1), bottom)], |p| p.z == 1).unwrap();
+    let mut m = bearing(STONE, weak);
+    assert_eq!(m.bearings()[0].utilization, 2.);
+    m.step(2. * roxlap_physics::DT).unwrap();
+    assert_eq!(m.bearings()[0].damage(), 0.5);
+    let mut changed = bearing(weak, STONE);
+    changed.resume(&m);
+    changed.step(2. * roxlap_physics::DT).unwrap();
+    assert_eq!(changed.bearings()[0].damage(), 1.);
+    assert_eq!(
+        changed.bearings()[0].crack().collect::<Vec<_>>(),
+        [at(0, 0)]
+    );
+    let rated = MasonryMaterial {
+        compression_n: 9.81,
+        ..STONE
+    };
+    let mut safe = bearing(STONE, rated);
+    safe.resume(&changed);
+    assert_eq!(safe.bearings()[0].damage(), 0.);
+}
+
+#[test]
+fn rotating_an_asymmetric_footprint_and_reversing_input_preserves_stress() {
+    let mut shape = vec![];
+    for z in [0, 1] {
+        for (x, y) in [(0, 0), (1, 0), (0, 1), (0, 2)] {
+            shape.push(IVec3::new(x, y, z));
+        }
+    }
+    shape.extend((-4..=1).map(|x| at(x, -1)));
+    let rotated = shape
+        .iter()
+        .rev()
+        .map(|p| IVec3::new(1_000_000 - p.y, p.x - 7, p.z))
+        .collect();
+    let a = solve(shape);
+    let b = solve(rotated);
+    assert_eq!(a.bearings().len(), 2);
+    for (a, b) in a.bearings().iter().zip(b.bearings()) {
+        assert!((a.utilization - b.utilization).abs() < 1e-10);
+        assert_eq!(a.tension, b.tension);
+        assert!((a.force_n - b.force_n).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn one_cell_wide_support_conserves_bending_moment_down_the_stack() {
+    let m = solve(vec![at(0, 1), at(0, 0), at(0, -1), at(1, -1)]);
+    let top = &m.bearings()[0];
+    let foot = &m.bearings()[1];
+    // M = 9.81 N voxels. Stress at the outer fibre is F/A - 6M.
+    assert!((top.utilization - 4. * 9.81 / 10.).abs() < 1e-10);
+    assert!((foot.utilization - 3. * 9.81 / 10.).abs() < 1e-10);
+    assert!(foot.tension);
+}
+
+#[test]
+fn an_l_shaped_footprint_couples_the_two_bending_axes() {
+    // At the three face centres the second moment matrix has diagonal
+    // 11/12 and cross term -1/3. One extra mass rests on the long arm.
+    let m = MasonryMaterial {
+        tension_n: 100.,
+        ..STONE
+    };
+    let mut cells = vec![(at(2, -1), m)];
+    for z in -1..=1 {
+        for p in [at(0, z), at(1, z), IVec3::new(0, 1, z)] {
+            cells.push((p, m));
+        }
+    }
+    let report = Masonry::solve(cells, |p| p.z == 1).unwrap();
+    let top = &report.bearings()[0];
+    assert_eq!(top.peak, at(1, -1));
+    assert!(!top.tension);
+    let load = |b: &roxlap_physics::Bearing| b.utilization * 100. / 9.81;
+    assert!((load(top) - 128. / 35.).abs() < 1e-10);
+    // The next layer adds three unit weights centred on the same footprint.
+    assert!((load(&report.bearings()[1]) - load(top) - 1.).abs() < 1e-10);
+}
+
+#[test]
+fn an_authored_anchor_can_hold_a_floating_platform_in_the_same_scene() {
+    let tower = [at(0, 0), at(0, 1)];
+    let platform = [at(7, 0), at(8, 0), at(8, -1)];
+    let cells = tower.into_iter().chain(platform).map(|p| (p, STONE));
+    let free = Masonry::solve(cells.clone(), |p| p.z == 1).unwrap();
+    assert_eq!(free.loose().len(), 3);
+    let held = Masonry::solve(cells, |p| p.z == 1 || p == at(7, 0)).unwrap();
+    assert!(held.loose().is_empty());
+    assert_eq!(held.bearings().len(), 2);
+    assert_eq!(held.bearings()[0].peak, at(8, -1));
+}
