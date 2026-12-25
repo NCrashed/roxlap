@@ -1193,7 +1193,7 @@ struct SceneDdaUniform {
     shadow_tint: [f32; 4],
     /// DL.6 — cel band count; 0 = smooth (no banding / gradient map).
     style_bands: u32,
-    /// XS.4.3 — visible sprite-instance count for the scene pass's
+    /// XS.4.3 — BVH node count for the scene pass's
     /// sprite-cast shadow march (sprites cast onto terrain). `0` ⇒ no sprite
     /// casters (the loop is skipped); only consulted by the capable variant.
     sprite_cast_count: u32,
@@ -1898,6 +1898,19 @@ impl GpuRenderer {
         } else {
             None
         };
+        // A visible list may contain no casters. Build once per cull, and
+        // only for passes that actually sample sprite shadows.
+        let caster_tree = if self.sprite_shadows_capable
+            && sprite_pass.is_some()
+            && self.scene_lights.needs_shadows()
+        {
+            self.sprite_registry.as_mut().and_then(|reg| {
+                reg.shadow_nodes(&self.device, &self.queue)
+                    .map(|(buffer, count)| (buffer.clone(), count))
+            })
+        } else {
+            None
+        };
         let march = self.scene_march.get_or_insert_with(|| {
             MarchPipelines::scene(&self.device, self.sprite_shadows_capable)
         });
@@ -2041,14 +2054,8 @@ impl GpuRenderer {
                 0.0,
             ],
             style_bands: lights.style_bands,
-            // XS.4.3 — visible sprite casters for the scene-pass cast march
-            // (only when the device is sprite-shadow capable; else the cast
-            // bindings/loop are absent).
-            sprite_cast_count: if self.sprite_shadows_capable {
-                sprite_pass.map_or(0, |(visible, _)| visible)
-            } else {
-                0
-            },
+            // Number of BVH nodes in binding 23, independent of draw count.
+            sprite_cast_count: caster_tree.as_ref().map_or(0, |(_, count)| *count),
             _pad7: [0; 2],
             cutout_a: [
                 cut.margin,
@@ -2085,7 +2092,7 @@ impl GpuRenderer {
             (17, dda.terrain_map_buf.clone()),
             (18, fp.point_lights.clone()),
         ];
-        // XS.4.3 — sprite-cast bindings (19..21). On a capable device the BGL
+        // XS.4.3 — sprite-cast bindings (19..21, 23). On a capable device the BGL
         // has them, so bind the sprite registry when present (terrain shadow
         // rays test sprite volumes), else the dummy (sprite_cast_count == 0).
         if self.sprite_shadows_capable {
@@ -2100,6 +2107,10 @@ impl GpuRenderer {
             dda_bufs.push((19, insts.clone()));
             dda_bufs.push((20, models.clone()));
             dda_bufs.push((21, occ.clone()));
+            dda_bufs.push((
+                23,
+                caster_tree.map_or_else(|| dummy.clone(), |(buf, _)| buf),
+            ));
         }
         // FW.3 — fog-of-war mask (binding 22, always).
         dda_bufs.push((22, dda.fog_mask_buf.clone()));

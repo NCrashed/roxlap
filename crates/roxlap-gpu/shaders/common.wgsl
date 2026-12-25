@@ -95,3 +95,28 @@ fn caustic_light(world: vec3<f32>, normal_z: f32, albedo: vec3<f32>,
     let energy = facing * min(depth * water.y, 1.0) / (1.0 + depth * water.w);
     return color * (energy * folds * (0.74 + 0.26 * ripple)) * (albedo * 0.75 + vec3<f32>(0.2));
 }
+
+// The active sprite box can begin or end inside an editable page.
+// A ray parallel to one of its faces belongs to exactly one side of
+// the half-open interval. Avoid 0 * infinity on that face.
+struct SpriteInterval {
+    inv_d: vec3<f32>,
+    near: vec3<f32>,
+    enter: f32,
+    exit: f32,
+};
+
+fn sprite_interval(o: vec3<f32>, d: vec3<f32>, lo: vec3<u32>, hi: vec3<u32>) -> SpriteInterval {
+    let lower = vec3<f32>(lo);
+    let upper = vec3<f32>(hi);
+    let parallel = d == vec3<f32>(0.0);
+    let inv_d = 1.0 / select(d, vec3<f32>(1.0), parallel);
+    let t0 = (lower - o) * inv_d;
+    let t1 = (upper - o) * inv_d;
+    let near = select(min(t0, t1), vec3<f32>(-T_INF), parallel);
+    let far = select(max(t0, t1), vec3<f32>(T_INF), parallel);
+    let enter = max(max(near.x, near.y), max(near.z, 0.0));
+    let outside = any(parallel & ((o < lower) | (o >= upper)));
+    let exit = select(min(far.x, min(far.y, far.z)), -1.0, outside);
+    return SpriteInterval(inv_d, near, enter, exit);
+}

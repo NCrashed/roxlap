@@ -30,7 +30,10 @@ use roxlap_formats::material::material_for_color;
 use roxlap_formats::sprite::Sprite;
 use roxlap_formats::voxel_clip::{DecodedClip, VoxelFrame};
 
+mod casters;
+mod occupied;
 mod tile_bounds;
+use occupied::Occupied;
 
 /// CPU-built voxel volume for one KV6 model.
 #[derive(Debug, Clone)]
@@ -1164,7 +1167,7 @@ impl SpriteInstance {
 
 /// GPU per-model metadata: where this model's data starts in the
 /// shared registry buffers + its dims/pivot. Mirrors `ModelMeta` in
-/// the shader (std430, 48 bytes).
+/// the shader (std430, 80 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug)]
 struct SpriteModelMeta {
@@ -1179,6 +1182,7 @@ struct SpriteModelMeta {
     pivot: [f32; 3],
     /// GPU.10.4 — world size of one voxel of this (mip) entry.
     voxel_world_size: f32,
+    occupied: Occupied,
 }
 
 /// GPU per-instance record. Mirrors `Instance` in the shader (std430,
@@ -1255,7 +1259,7 @@ pub struct SpriteRegistryResident {
     /// `colors[offsets[col] .. offsets[col + 1]]` (offsets are local
     /// to the model's colour block).
     pub color_offsets: wgpu::Buffer,
-    /// Per-model metadata table (std430, 48 B each): buffer offsets,
+    /// Per-model metadata table (std430, 80 B each): occupied bounds, offsets,
     /// dims, pivot, per-voxel-materials flag, and the mip entry's
     /// `voxel_world_size`. Indexed by the instance's culled `model_id`.
     pub model_meta: wgpu::Buffer,
@@ -1309,6 +1313,7 @@ pub struct SpriteRegistryResident {
     colmul_identity: bool,
     /// PF.10 — reusable cull/bin workspace.
     scratch: CullScratch,
+    casters: casters::Casters,
     /// Per-entry word length of the dims-fixed `occupancy` and
     /// `color_offsets` arrays, kept so [`Self::update_model`] can assert a
     /// carve never changed dims (which would invalidate the in-place
@@ -1422,6 +1427,7 @@ impl SpriteRegistryResident {
                 has_vox_materials: u32::from(!m.materials.is_empty()),
                 pivot: m.pivot,
                 voxel_world_size: m.voxel_world_size,
+                occupied: Occupied::from_model(m),
             });
             occ_lens.push(m.occupancy.len() as u32);
             coloff_lens.push(m.color_offsets.len() as u32);
@@ -1502,6 +1508,7 @@ impl SpriteRegistryResident {
             any_colmul: false,
             colmul_identity: false,
             scratch: CullScratch::default(),
+            casters: casters::Casters::default(),
             occ_used: all_occ.len() as u32,
             occ_cap: all_occ.len() as u32,
             coloff_used: all_offsets.len() as u32,
@@ -1737,6 +1744,10 @@ impl SpriteRegistryResident {
                 bytemuck::cast_slice(&m.color_offsets),
             );
 
+            // A same-size edit can move the entire occupied box without
+            // changing the allocation or even the number of colours.
+            let previous = self.meta[e];
+            self.meta[e].occupied = Occupied::from_model(m);
             // Variable colors/dirs via the suballocator.
             let new_len = m.colors.len() as u32;
             match self.colors_alloc.place(e, new_len) {
@@ -1757,17 +1768,18 @@ impl SpriteRegistryResident {
                         u64::from(off) * 4,
                         bytemuck::cast_slice(&mats),
                     );
-                    if self.meta[e].colors_offset != off {
-                        // Relocated — rewrite this entry's meta record.
-                        self.meta[e].colors_offset = off;
-                        queue.write_buffer(
-                            &self.model_meta,
-                            (e * std::mem::size_of::<SpriteModelMeta>()) as u64,
-                            bytemuck::bytes_of(&self.meta[e]),
-                        );
-                    }
+                    self.meta[e].colors_offset = off;
                 }
                 None => grew = true,
+            }
+            if self.meta[e].occupied != previous.occupied
+                || self.meta[e].colors_offset != previous.colors_offset
+            {
+                queue.write_buffer(
+                    &self.model_meta,
+                    (e * std::mem::size_of::<SpriteModelMeta>()) as u64,
+                    bytemuck::bytes_of(&self.meta[e]),
+                );
             }
         }
 
@@ -1922,6 +1934,7 @@ impl SpriteRegistryResident {
             has_vox_materials: u32::from(!m.materials.is_empty()),
             pivot: m.pivot,
             voxel_world_size: m.voxel_world_size,
+            occupied: Occupied::from_model(m),
         });
         self.occ_used += m.occupancy.len() as u32;
         self.coloff_used += m.color_offsets.len() as u32;
@@ -2175,6 +2188,7 @@ impl SpriteRegistryResident {
 
         // PF.10 — reused workspace (was 6+ fresh Vecs per frame).
         let scratch = &mut self.scratch;
+        self.casters.invalidate();
         scratch.visible.clear();
         scratch.boxes.clear();
         scratch.colmul.clear();
@@ -2775,7 +2789,7 @@ mod tests {
 
     #[test]
     fn registry_gpu_structs_have_expected_sizes() {
-        assert_eq!(std::mem::size_of::<SpriteModelMeta>(), 48);
+        assert_eq!(std::mem::size_of::<SpriteModelMeta>(), 80);
         // TV — grew 64 → 80 with the per-instance material id + alpha_mul
         // (+ 8 bytes pad to keep the 16-byte std430 stride).
         assert_eq!(std::mem::size_of::<SpriteInstanceGpu>(), 80);
@@ -3653,6 +3667,12 @@ mod tests {
     fn tile_bounds_respect_mirrored_mip_pivot_and_eye_plane() {
         let model = SpriteModelMeta {
             dims: [8, 2, 2],
+            occupied: Occupied::from_model(&build_sprite_model(&Kv6::from_fn(
+                8,
+                2,
+                2,
+                |_, _, _| Some(roxlap_formats::VoxColor(0x80_ff_80_40)),
+            ))),
             pivot: [0., 1., 1.],
             voxel_world_size: 2.,
             ..SpriteModelMeta::zeroed()
@@ -3684,6 +3704,40 @@ mod tests {
         assert_eq!(tiles(&instance, screen), screen);
         instance.inv_rot2 = [0.; 4];
         assert_eq!(tiles(&instance, screen), screen);
+    }
+
+    #[test]
+    fn a_moving_voxel_only_occupies_its_own_screen_tiles_after_refresh() {
+        let Some(h) = headless() else { return };
+        let single = |x| {
+            build_sprite_model(&Kv6::from_fn(32, 32, 32, |i, j, k| {
+                (i == x && j == 17 && k == 16).then_some(roxlap_formats::VoxColor(0x80_ff_80_40))
+            }))
+        };
+        let mut reg = SpriteModelRegistry::new();
+        let id = reg.add(single(2));
+        let mut res = SpriteRegistryResident::upload(&h.device, &reg, &[inst(id, [0., 0., 32.])]);
+        let f = test_frustum();
+        let tiles = |r: &mut SpriteRegistryResident| {
+            r.cull_bin_upload(&h.device, &h.queue, &f, 256, 256, 16, 0., &[], None, 0);
+            r.scratch.boxes.clone()
+        };
+        assert_eq!(tiles(&mut res), [[4, 4, 8, 8]]);
+        let bounds = |r: &mut SpriteRegistryResident| {
+            let (buf, count) = r.shadow_nodes(&h.device, &h.queue).unwrap();
+            assert_eq!(count, 1);
+            let data = read_u32(&h, buf, 8);
+            (f32::from_bits(data[0]), f32::from_bits(data[4]))
+        };
+        let (lo, hi) = bounds(&mut res);
+        assert!(lo < -14. && hi > -13. && hi < -12.);
+        *reg.model_mut(id) = single(29);
+        res.update_model(&h.device, &h.queue, &reg, id);
+        assert_eq!(tiles(&mut res), [[11, 11, 8, 8]]);
+        let (lo, hi) = bounds(&mut res);
+        assert!(lo > 12. && lo < 13. && hi > 14.);
+        let words = bytemuck::cast_slice::<_, u32>(&res.meta);
+        assert_eq!(read_u32(&h, &res.model_meta, words.len() as u64), words);
     }
 
     #[test]

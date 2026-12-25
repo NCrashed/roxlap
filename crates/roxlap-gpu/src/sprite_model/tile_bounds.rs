@@ -2,43 +2,9 @@
 //! its tile range with a conservative camera-space box of the selected mip.
 //! Keep even an empty intersection in the visible list for shadow casting.
 
-use glam::{DMat3, DVec3, DVec4};
+use glam::{DMat3, DVec3};
 
 use super::{SpriteInstanceGpu, SpriteModelMeta, ViewFrustum};
-
-/// Invert the shader's ray transform. Taking the absolute value of the
-/// matrix before multiplying the half-extents encloses all eight corners,
-/// including for mirrored poses, non-uniform scale and off-centre pivots.
-fn camera_box(
-    instance: &SpriteInstanceGpu,
-    model: &SpriteModelMeta,
-    view: &ViewFrustum,
-) -> Option<(DVec3, DVec3)> {
-    let v = |p: [f32; 3]| DVec3::from(p.map(f64::from));
-    let col = |c: [f32; 4]| DVec4::from(c.map(f64::from)).truncate();
-    let inv = DMat3::from_cols(
-        col(instance.inv_rot0),
-        col(instance.inv_rot1),
-        col(instance.inv_rot2),
-    );
-    let basis = DMat3::from_cols(v(view.right), v(view.down), v(view.forward));
-    let to_model = inv * basis;
-    if to_model.determinant() == 0.0 {
-        return None;
-    }
-    let to_view = to_model.inverse();
-    let half = DVec3::from(model.dims.map(f64::from)) * 0.5;
-    let scale = f64::from(model.voxel_world_size);
-    let offset = v(view.pos) - v(instance.pos);
-    let center = to_view * ((half - v(model.pivot)) * scale - inv * offset);
-    // Expand for the f32 ray origin calculation, especially near the eye
-    // plane where even a tiny error can move a projected edge many tiles.
-    let extent = half * scale;
-    let error = (inv.abs() * offset.abs() + v(model.pivot).abs() * scale + extent)
-        * (16.0 * f64::from(f32::EPSILON));
-    let radius = to_view.abs() * (extent + error);
-    (center.is_finite() && radius.is_finite()).then_some((center, radius))
-}
 
 /// Minimum of x/z over the visible part of a box. A negative x is
 /// unbounded when near == 0. A face on the optical axis stays at zero
@@ -61,7 +27,9 @@ pub(super) fn tighten(
     if (right - left + 1) * (bottom - top + 1) <= 6 {
         return original;
     }
-    let Some((c, r)) = camera_box(instance, model, view) else {
+    let v = |p: [f32; 3]| DVec3::from(p.map(f64::from));
+    let basis = DMat3::from_cols(v(view.right), v(view.down), v(view.forward));
+    let Some((c, r)) = super::occupied::transformed_box(instance, model, view.pos, basis) else {
         return original;
     };
     let near = (c.z - r.z).max(0.0);

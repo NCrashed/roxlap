@@ -56,7 +56,7 @@ impl MarchPipelines {
     pub(super) fn scene(device: &wgpu::Device, capable: bool) -> Self {
         // XS.4.3 — on sprite-shadow-capable devices, splice the sprite-cast
         // snippet over the `sprites_occlude` stub (binds the sprite registry at
-        // 19..21 so terrain shadow rays test sprite volumes).
+        // 19..21 and the sprite shadow BVH at 23).
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene_dda.wgsl"),
             source: wgpu::ShaderSource::Wgsl(scene_shader_source(capable).into()),
@@ -112,6 +112,7 @@ impl MarchPipelines {
             entries.push(bgl_storage_entry(19, true)); // sprite_instances
             entries.push(bgl_storage_entry(20, true)); // sprite_models
             entries.push(bgl_storage_entry(21, true)); // sprite_occupancy
+            entries.push(bgl_storage_entry(23, true)); // sprite shadow BVH
         }
         // FW.3 — fog-of-war mask (22, always present; clears the
         // conditional sprite-cast slots).

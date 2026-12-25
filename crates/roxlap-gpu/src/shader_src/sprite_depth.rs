@@ -156,6 +156,18 @@ fn material_mapped_sprites_obey_opaque_depth() {
     let near = draw(&[&ram]);
     // RGB and the opaque depth encoded for the volume pass must agree.
     assert_eq!(near, [255, 0, 0, 23]);
+    // The centre ray is parallel to two faces of this lone voxel.
+    // Include the lower edge but never smear it across the upper one.
+    let mut sparse = mapped(
+        Kv6::from_fn(32, 32, 32, |x, y, z| {
+            (x == 16 && y == 15 && z == 16).then_some(RED)
+        }),
+        10.,
+    );
+    assert_eq!(draw(&[&sparse]), near);
+    sparse.p[0] = -1.;
+    assert_eq!(draw(&[&sparse]), [0, 0, 0, 255]);
+
     assert_eq!(draw(&[&chip, &ram]), near);
     assert_eq!(draw(&[&ram, &chip]), near);
     assert_eq!(sample(&gpu, &pipeline, &[&ram, &chip], 5.), [0, 0, 0, 255]);

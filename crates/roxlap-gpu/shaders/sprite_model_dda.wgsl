@@ -12,6 +12,8 @@ struct ModelMeta {
     has_vox_materials: u32, // TV.3: 1 ⇒ use per-voxel `materials_vox`
     pivot: vec3<f32>,
     voxel_world_size: f32, // GPU.10.4 LOD: world size of one voxel
+    occupied_min: vec3<u32>,
+    occupied_max: vec3<u32>, // exclusive, original dims remain the storage strides
 };
 struct Instance {
     inv_rot0: vec4<f32>,
@@ -345,19 +347,16 @@ fn march_instance(inst: Instance, inst_idx: u32, ray_dir: vec3<f32>, limit: f32,
     // length in voxel units for the Volumetric Beer–Lambert weight.
     let d_len = length(d);
 
-    let box_max = vec3<f32>(f32(m.dims.x), f32(m.dims.y), f32(m.dims.z));
-    let inv_d = 1.0 / d;
-    let t0 = (vec3<f32>(0.0) - o) * inv_d;
-    let t1 = (box_max - o) * inv_d;
-    let tlo = min(t0, t1);
-    let thi = max(t0, t1);
-    let t_enter = max(max(tlo.x, tlo.y), max(tlo.z, 0.0));
-    let t_exit = min(thi.x, min(thi.y, thi.z));
-    if (t_exit < t_enter || t_enter >= limit) { return res; }
+    let interval = sprite_interval(o, d, m.occupied_min, m.occupied_max);
+    let inv_d = interval.inv_d;
+    let tlo = interval.near;
+    let t_enter = interval.enter;
+    if (interval.exit < t_enter || t_enter >= limit) { return res; }
 
     let entry = o + t_enter * d;
-    let dim_i = vec3<i32>(i32(m.dims.x), i32(m.dims.y), i32(m.dims.z));
-    var p = clamp(vec3<i32>(floor(entry)), vec3<i32>(0), dim_i - vec3<i32>(1));
+    let lower = vec3<i32>(m.occupied_min);
+    let upper = vec3<i32>(m.occupied_max);
+    var p = clamp(vec3<i32>(floor(entry)), lower, upper - vec3<i32>(1));
     let step = vec3<i32>(sign(d));
     let t_delta = abs(inv_d);
     let next_b = vec3<f32>(
@@ -446,15 +445,15 @@ fn march_instance(inst: Instance, inst_idx: u32, ray_dir: vec3<f32>, limit: f32,
         if (t_max.x < t_max.y && t_max.x < t_max.z) {
             t_hit = t_max.x; p.x = p.x + step.x; t_max.x = t_max.x + t_delta.x;
             hit_axis = 0;
-            if (p.x < 0 || p.x >= dim_i.x) { break; }
+            if (p.x < lower.x || p.x >= upper.x) { break; }
         } else if (t_max.y < t_max.z) {
             t_hit = t_max.y; p.y = p.y + step.y; t_max.y = t_max.y + t_delta.y;
             hit_axis = 1;
-            if (p.y < 0 || p.y >= dim_i.y) { break; }
+            if (p.y < lower.y || p.y >= upper.y) { break; }
         } else {
             t_hit = t_max.z; p.z = p.z + step.z; t_max.z = t_max.z + t_delta.z;
             hit_axis = 2;
-            if (p.z < 0 || p.z >= dim_i.z) { break; }
+            if (p.z < lower.z || p.z >= upper.z) { break; }
         }
     }
     return res;
