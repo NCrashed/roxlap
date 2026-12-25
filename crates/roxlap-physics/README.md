@@ -378,7 +378,15 @@ an eccentric load and may fail even if its own shaft is intact. Granite
 spans can slide off the sandstone capitals. Detached masonry starts at
 rest and acquires motion from gravity and contact.
 
-Press **R** to rebuild. Try **V** and two left clicks at the starting
+Sandstone strength varies by block and by grain. The same patch keeps
+its properties through edits and repairs. **R** rebuilds the interactive
+scene with a fresh seed. To repeat a layout in the same build, copy the
+`--masonry-seed=N` printed on startup or reset, for example
+`--cascade --masonry-seed=1`. Captures, tours and benchmarks default to
+seed 0. The seed fixes the stone, while worker timing and rigid-body
+contacts can still change how debris settles.
+
+Try **V** and two left clicks at the starting
 reticle with the default 7×7 brush. A small nick can leave a pier
 standing. For a different collapse, aim at the shaft of an end pier
 and fire a heavy shot with **Shift + right-click** outside edit mode.

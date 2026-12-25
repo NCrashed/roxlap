@@ -1,6 +1,7 @@
 //! The geometry and the HUD have pier positions. The solver gets only solid
 //! cells, material properties and a foundation, with no authored load paths.
 mod masonry;
+mod sandstone;
 
 use super::{
     Works,
@@ -13,6 +14,7 @@ use roxlap_physics::{
     PhysicsWorld, TerrainChipping, TerrainDemolition, TerrainFragments,
 };
 use roxlap_scene::{Grid, GridId, Scene, voxel_split};
+use sandstone::Sandstone;
 use std::io;
 
 const PIERS: usize = 7;
@@ -47,7 +49,7 @@ fn foundation(p: IVec3) -> bool {
 
 // The vertical range fits in one chunk. Borrow it once per column and
 // resample only on edits. Connectivity and stresses are solved off-thread.
-fn snapshot(g: &Grid) -> Vec<(IVec3, MasonryMaterial)> {
+fn snapshot(g: &Grid, stone: Sandstone) -> Vec<(IVec3, MasonryMaterial)> {
     let mut cells = Vec::new();
     for x in X - 7..X + 7 {
         for y in center(0) - 5..=center(PIERS - 1) + 5 {
@@ -55,12 +57,8 @@ fn snapshot(g: &Grid) -> Vec<(IVec3, MasonryMaterial)> {
             let Some(vxl) = g.chunk(chunk) else { continue };
             for z in 87..=BASE {
                 if Grid::chunk_voxel_solid(vxl, local) {
-                    let stone = if material(z) == GRANITE {
-                        GRANITE_BLOCK
-                    } else {
-                        STONE
-                    };
-                    cells.push((IVec3::new(x, y, z), stone));
+                    let p = IVec3::new(x, y, z);
+                    cells.push((p, stone.at(p)));
                 }
                 local.z += 1;
             }
@@ -81,10 +79,13 @@ fn notch(g: &mut Grid) {
 
 // A compressed edge sheds a wedge. When the remaining joint opens,
 // the last few stones at the heel can roll under the falling course.
-fn spall<'a>(b: &'a Bearing, g: &'a Grid) -> impl Iterator<Item = (IVec3, FractureAction)> + 'a {
+fn spall<'a>(
+    b: &'a Bearing,
+    g: &'a Grid,
+    stone: Sandstone,
+) -> impl Iterator<Item = (IVec3, FractureAction)> + 'a {
     let n = b.contacts().len();
     b.crack().enumerate().flat_map(move |(rank, p)| {
-        let grain = (p.x * 31 + p.y * 13 + p.z * 7).rem_euclid(5);
         let heel = b.utilization >= 6.
             && if b.tension {
                 rank < n.div_ceil(4)
@@ -93,10 +94,8 @@ fn spall<'a>(b: &'a Bearing, g: &'a Grid) -> impl Iterator<Item = (IVec3, Fractu
             };
         let depth = if heel {
             2
-        } else if b.tension {
-            2 + grain / 2
         } else {
-            4 + grain
+            stone.depth(b.peak, p, b.tension)
         };
         let action = if heel {
             FractureAction::Detach(1)
@@ -111,6 +110,7 @@ fn spall<'a>(b: &'a Bearing, g: &'a Grid) -> impl Iterator<Item = (IVec3, Fractu
 
 pub(crate) struct Arcade {
     grid: GridId,
+    stone: Sandstone,
     model: Masonry,
     revision: u64,
     analysis: Option<AsyncMasonry>,
@@ -119,6 +119,7 @@ pub(crate) struct Arcade {
 
 impl Arcade {
     pub fn build() -> io::Result<(Scene, TerrainChipping, Self)> {
+        let stone = Sandstone::new()?;
         let scene = masonry::build();
         let grid = scene.grids().next().unwrap().0;
         let mut chips = TerrainChipping::default();
@@ -141,7 +142,8 @@ impl Arcade {
         let g = scene.grid(grid).unwrap();
         let arcade = Self {
             grid,
-            model: Masonry::solve(snapshot(g), foundation)?,
+            stone,
+            model: Masonry::solve(snapshot(g, stone), foundation)?,
             revision: g.mutation_counter(),
             analysis: None,
             job: None,
@@ -207,8 +209,8 @@ impl Arcade {
         let other = failed
             .iter()
             .find(|b| (b.peak - first.peak).truncate().length_squared() > 144);
-        spall(first, grid)
-            .chain(other.into_iter().flat_map(|b| spall(b, grid)))
+        spall(first, grid, self.stone)
+            .chain(other.into_iter().flat_map(|b| spall(b, grid, self.stone)))
             .collect()
     }
 
@@ -216,7 +218,7 @@ impl Arcade {
         if self.revision != g.mutation_counter() {
             self.job = None;
             self.revision = g.mutation_counter();
-            self.analysis = Some(Masonry::prepare(snapshot(g), foundation));
+            self.analysis = Some(Masonry::prepare(snapshot(g, self.stone), foundation));
         }
         if let Some(task) = &mut self.analysis {
             let Some(mut model) = task.poll(world)? else {

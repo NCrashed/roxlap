@@ -32,13 +32,13 @@ fn the_notch_grows_from_the_stressed_edge_and_keeps_the_stump() {
     assert!(arcade.model.loose().is_empty());
     assert!(arcade.model.bearings().iter().all(|b| b.utilization < 1.));
     g.set_rect(IVec3::new(X - 3, -3, 133), IVec3::new(X - 3, 3, 137), None);
-    let shallow = Masonry::solve(snapshot(g), foundation).unwrap();
+    let shallow = Masonry::solve(snapshot(g, arcade.stone), foundation).unwrap();
     assert!(shallow.bearings().iter().all(|b| b.utilization < 1.));
     notch(g);
     let revision = g.mutation_counter();
     notch(g);
     assert_eq!(revision, g.mutation_counter());
-    let cut = Masonry::solve(snapshot(g), foundation).unwrap();
+    let cut = Masonry::solve(snapshot(g, arcade.stone), foundation).unwrap();
     let worst = cut
         .bearings()
         .iter()
@@ -46,10 +46,20 @@ fn the_notch_grows_from_the_stressed_edge_and_keeps_the_stump() {
         .unwrap();
     assert!(worst.utilization > 1.);
     assert_eq!(worst.peak.x, X - 1);
-    assert!((133..=137).contains(&worst.peak.z));
+    // Contacts use the upper voxel. The top lip at 132 bears on row 133.
+    assert!((132..=137).contains(&worst.peak.z));
     assert_eq!(worst.contacts().len(), 28);
     assert!(worst.crack().count() < 28);
-    assert!(spall(worst, g).all(|(p, _)| p.z <= 137 && p.y.abs() <= 3));
+    assert!(spall(worst, g, arcade.stone).all(|(p, _)| p.z <= 137 && p.y.abs() <= 3));
+    // A chip must stop at a void, even when the same stone continues beyond it.
+    let gap = worst.peak - IVec3::Z;
+    g.set_rect(gap, gap, None);
+    assert!(g.voxel_solid(gap - IVec3::Z));
+    let mut edge = spall(worst, g, arcade.stone)
+        .map(|(p, _)| p)
+        .filter(|p| p.truncate() == gap.truncate());
+    assert_eq!(edge.next(), Some(worst.peak));
+    assert_eq!(edge.next(), None);
 }
 
 #[test]
@@ -62,7 +72,7 @@ fn an_off_centre_cut_loads_its_neighbours_and_a_cut_base_interrupts_the_path() {
         IVec3::new(X + 5, y + 5, 156),
         None,
     );
-    arcade.model = Masonry::solve(snapshot(g), foundation).unwrap();
+    arcade.model = Masonry::solve(snapshot(g, arcade.stone), foundation).unwrap();
     assert!(arcade.gauge(1).is_none());
     assert!(arcade.gauge(0).unwrap().utilization > 1.);
     assert!(arcade.gauge(2).unwrap().utilization > 1.);
@@ -118,4 +128,116 @@ fn a_repair_cancels_both_stale_measurements_and_uncommitted_cuts() {
         assert_eq!(arcade.gauge(3).unwrap().damage(), 0.);
     }
     assert_eq!(works.fragments(), 0);
+}
+
+#[test]
+fn the_same_cut_can_release_different_courses_of_the_same_piers() {
+    // Removing the centre shaft leaves a pair of equally loaded cantilevers.
+    let mut scene = masonry::build();
+    let grid = scene.grids().next().unwrap().0;
+    let g = scene.grid_mut(grid).unwrap();
+    g.set_rect(IVec3::new(X - 6, -5, CAP), IVec3::new(X + 5, 5, FOOT), None);
+    let mut heights = std::collections::BTreeSet::new();
+    let mut profiles = std::collections::BTreeSet::new();
+    for seed in 0..4 {
+        let stone = Sandstone(seed);
+        let model = Masonry::solve(snapshot(g, stone), foundation).unwrap();
+        for y in [-20, 20] {
+            let b = model
+                .bearings()
+                .iter()
+                .filter(|b| (b.peak.y - y).abs() <= 5 && (CAP..FOOT).contains(&b.peak.z))
+                .max_by(|a, b| a.utilization.total_cmp(&b.utilization))
+                .unwrap();
+            assert!(b.utilization > 1.);
+            assert_eq!(b.peak.y, y - 3 * y.signum());
+            heights.insert(b.peak.z);
+            let mut shape: Vec<_> = spall(b, g, stone)
+                .map(|(p, _)| (p.x - X, (p.y - y) * y.signum(), p.z - b.peak.z))
+                .collect();
+            shape.sort_unstable();
+            profiles.insert(shape);
+        }
+    }
+    assert!(heights.len() >= 3, "fracture heights {heights:?}");
+    assert!(
+        profiles.len() >= 5,
+        "distinct fracture shapes {}",
+        profiles.len()
+    );
+}
+
+#[test]
+fn reset_can_pin_the_stone_for_replays() {
+    assert_eq!(Sandstone::new().unwrap(), Sandstone(0));
+    assert_eq!(
+        Sandstone::choose(["--cascade"], || 42).unwrap(),
+        Sandstone(42)
+    );
+    assert_eq!(
+        Sandstone::choose(["--tour", "out"], || 42).unwrap(),
+        Sandstone(0)
+    );
+    assert_eq!(
+        Sandstone::choose(["--bench-demolition", "--masonry-seed=7"], || 42).unwrap(),
+        Sandstone(7)
+    );
+    for mode in [
+        "--capture",
+        "--bench",
+        "--bench-demolition",
+        "--bench-fragments",
+    ] {
+        assert_eq!(Sandstone::choose([mode], || 42).unwrap(), Sandstone(0));
+    }
+    assert!(Sandstone::choose(["--masonry-seed=abc"], || 42).is_err());
+}
+
+#[test]
+fn a_rebuilt_patch_keeps_its_strength_and_grain_until_reset() {
+    let patch = |stone: Sandstone| {
+        (113..152)
+            .map(|z| {
+                let at = IVec3::new(X, -20, z);
+                let block = stone.at(at);
+                assert_eq!(block.mass_kg, STONE.mass_kg);
+                assert!(
+                    (STONE.compression_n..=STONE.compression_n * 1.35)
+                        .contains(&block.compression_n)
+                );
+                assert!((STONE.tension_n..=STONE.tension_n * 1.35).contains(&block.tension_n));
+                (
+                    block.compression_n,
+                    block.tension_n,
+                    stone.depth(at, at, false),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let original = patch(Sandstone(11));
+    let other = patch(Sandstone(12));
+    assert!(
+        original
+            .iter()
+            .zip(other)
+            .any(|(a, b)| a.0 != b.0 && a.1 != b.1 && a.2 != b.2)
+    );
+    assert_eq!(original, patch(Sandstone(11)));
+    assert!(original.windows(2).any(|p| p[0].0 != p[1].0));
+}
+
+#[test]
+fn chips_taper_away_from_the_peak_with_local_variation() {
+    let stone = Sandstone(0);
+    let at = IVec3::new(X, 20, 125);
+    let mut depths = std::collections::BTreeSet::new();
+    for x in 0..64 {
+        let p = at + IVec3::Y * x;
+        let depth = stone.depth(p, p, false);
+        assert_eq!(stone.depth(p, p, true), depth / 2);
+        depths.insert(depth);
+        assert_eq!(stone.depth(p + IVec3::X * 4, p, false), depth - 2);
+        assert_eq!(stone.depth(p + IVec3::Y * 10, p, false), 4);
+    }
+    assert_eq!(depths, [7, 8, 9].into());
 }
