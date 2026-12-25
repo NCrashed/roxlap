@@ -124,7 +124,14 @@ pub fn overlay(
     let mint = Color32::from_rgb(117, 255, 215);
     let center = area.center();
     let held = p.drag_point();
-    let aimed = if held.is_none() { p.aimed() } else { None };
+    let target = p.editing.then(|| p.voxel_target()).flatten();
+    let aimed = if p.editing {
+        target.and_then(|t| p.works.kind(t.body))
+    } else if held.is_none() {
+        p.aimed()
+    } else {
+        None
+    };
     let label = |at: Pos2, text: &str, color| {
         let galley = pen.layout_no_wrap(text.to_owned(), FontId::proportional(15.), color);
         let rect = Align2::CENTER_CENTER.anchor_size(at, galley.size());
@@ -148,7 +155,19 @@ pub fn overlay(
             },
         ),
     );
-    if let Some(point) = held {
+    if let Some(target) = target {
+        let corners = target.corners.map(|at| {
+            renderer
+                .project_point(&p.camera(), at.as_vec3().to_array())
+                .map(|(x, y)| Pos2::new(x, y))
+        });
+        if let [Some(a), Some(b), Some(c), Some(d)] = corners {
+            pen.add(egui::Shape::closed_line(
+                vec![a, b, c, d],
+                Stroke::new(1.7, mint),
+            ));
+        }
+    } else if let Some(point) = held {
         if let Some((x, y)) = renderer.project_point(&p.camera(), point.as_vec3().to_array()) {
             let at = Pos2::new(x, y);
             pen.line_segment([center, at], Stroke::new(1.5, mint));
@@ -169,13 +188,22 @@ pub fn overlay(
         );
     }
     let bottom = Pos2::new(center.x, area.bottom() - 29.);
-    if held.is_some() {
+    if p.editing {
+        let width = p.brush * 2 + 1;
+        label(
+            bottom,
+            &format!(
+                "V  Exit edit     LMB  Carve     RMB  Build     Wheel  Brush  {width} × {width}"
+            ),
+            mint,
+        );
+    } else if held.is_some() {
         label(bottom, "Wheel  Distance      Release LMB  Drop", mint);
     } else if area.width() > 700. {
         label(
             bottom,
             if mouse {
-                "WASD  Walk     Space  Jump     Hold LMB  Drag     E / Q  Push / Pull     R  Reset     H  Hide     Tab  Cursor"
+                "WASD  Walk     Space  Jump     LMB  Drag     E / Q  Push / Pull     V  Edit     R  Reset     H  Hide"
             } else {
                 "Click to look around       WASD  Walk       Arrows  Look       E / Q  Push / Pull       R  Reset       H  Hide"
             },
@@ -184,7 +212,7 @@ pub fn overlay(
     } else {
         label(
             bottom,
-            "WASD    LMB  Drag    E / Q    Space    R    H",
+            "WASD    LMB  Drag    V  Edit    E / Q    Space    R    H",
             ivory,
         );
     }

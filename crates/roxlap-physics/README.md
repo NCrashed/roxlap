@@ -11,10 +11,12 @@ has one static compound collider. Empty results are cached too.
 ![The bell, suspended bridge and cargo in the Sun Foundry](../../docs/gallery/foundry.png)
 
 ```sh
-cargo run --release -p roxlap-scene-demo --example foundry
+cargo run --release -p roxlap-scene-demo --features audio --example foundry
 ```
 
-Click to look around. Swing the bell on the left and watch it slow down.
+Click to look around. Aim at the bell on the left and press **Q**.
+The clapper swings inside the hollow shell. Each impact produces a
+synthesized strike with a strength-dependent volume.
 Grab the top crate on the right by a corner, lift it and let it drop.
 Walk across the twelve planks and aim near the brass handle to open the gate.
 In the courtyard beyond, press **F** to release the weight from
@@ -27,9 +29,16 @@ comes from the same collision world, including the 72 kg walker.
 | Hold left mouse | Grab a point up to 5 m away and drag it with a spring. Release to drop |
 | Mouse wheel | Scroll up to pull closer, down to extend the spring target |
 | E, Q | Push or pull once at the point under the reticle |
+| V | Switch between handling props and editing their voxels |
+| Left / right mouse in edit mode | Carve / build one layer. Hold to repeat |
+| Wheel in edit mode | Select a 1×1, 3×3 or 5×5 brush |
 | F, R | Release the weight in the rear courtyard, reset all mechanisms |
 | − / +, L | Change render resolution, toggle sun shadows |
 | H, Tab, Esc | Toggle HUD, toggle pointer capture, quit |
+
+The `audio` feature uses the existing Kira backend and needs ALSA headers on
+Linux. Omit it for a silent build. Pass `-- --mute` to skip opening the audio
+device. The playground still runs if no device is available.
 
 The [interactive host](../roxlap-scene-demo/examples/foundry/) keeps the window
 and renderer dependencies out of the physics crate. It renders moving parts as
@@ -46,7 +55,32 @@ Frame timing includes the HUD, presentation and a final GPU wait. For a
 full-resolution still use `-- --capture` (`foundry.png`). The optional
 `-- --tour NEW_DIRECTORY` records a reproducible 30 fps sequence of PNGs.
 It advances the same controls by two completed physics ticks per frame.
+The tour also writes `bell.f32le`, the dry mono strikes at 48 kHz, aligned
+to the physics ticks even on a machine without an audio device.
 Readback and PNG encoding make this slower than live play.
+
+## Editing moving objects
+
+Press **V** and aim at a crate. The outline shows the selected face and
+brush size. Build a jade handle, carve through the wood, then switch back
+with **V** and drag the new handle. The other crates keep their original
+geometry. **R** restores the scene. The brush acts on solid props, including
+the bell and its clapper. The stone environment and drawn rope lines are
+outside this editor.
+
+Each prop keeps a local `Grid` with its interior. `VoxelShape::from_chunk`
+merges solid runs into boxes around a fixed pivot. `pick` transforms the
+ray into that local frame. Clear `hit.cell` or fill `hit.cell + hit.normal`
+with `Grid::set_voxel`. Bake again and call `PhysicsWorld::set_voxel_shape`
+with the same body ID and mass per occupied cell. This updates mass and
+inertia and preserves joint attachments. The example uses simple colliders
+until the first edit, except for the hollow bell. Only edited instances
+receive a private, padded sprite model. Subsequent edits refresh its KV6
+surface on either renderer.
+
+The example reserves up to 12 extra cells on each side inside a 64³
+authoring volume. It keeps at least one voxel and treats disconnected
+parts as one rigid body. Edits last until reset or exit.
 
 ## Joints and picking
 
@@ -57,8 +91,11 @@ body's coordinates, with lengths in scene units. Start a `Ball` or a
 and ordered signed limits in radians. A `Rope` only limits separation.
 The line between its endpoints has no collision shape. Use jointed bodies
 for a chain that can strike other objects. Direct neighbours ignore mutual
-contacts while connected. `disconnect` cuts a link. Removing a body also
-removes its links.
+contacts while connected. The bell uses `set_joint_contacts` to enable
+collisions at the clapper's ball joint. After each successful step,
+`contact_impulse` gives the normal impulse for this pair. A threshold and
+a short cooldown suppress rattling during sustained contact. `disconnect`
+cuts a link. Removing a body also removes its links.
 
 For a spring grip, convert the hit point to the body's local frame with
 `rotation.conjugate() * (hit.point - position)`. Connect `World(hit.point)`

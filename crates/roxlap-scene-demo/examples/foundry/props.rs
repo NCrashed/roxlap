@@ -1,11 +1,12 @@
 //! Rigid bodies drive compact KV6 instances. Each cable spans two attachment points.
 use crate::architecture::{EMBER, GOLD, IRON, JADE, TEAL, WOOD, block, paint};
+use crate::edit::{Target, Volume};
 use glam::{DQuat, DVec3, IVec3};
 use roxlap_physics::{
     Attachment::{Local, World},
     Body, BodyId, Joint, JointId, PhysicsWorld,
 };
-use roxlap_render::{DynSpriteTransform, Kv6, SceneRenderer, SpriteInstanceId};
+use roxlap_render::{DynSpriteTransform, SceneRenderer, SpriteInstanceId};
 use roxlap_scene::{Grid, GridTransform, SpanOp};
 use std::io;
 
@@ -17,6 +18,7 @@ pub enum Kind {
     Deck,
     Gate,
     Bell,
+    Clapper,
     Cargo,
     Balance,
     Chain,
@@ -28,6 +30,7 @@ impl Kind {
             Self::Deck => "Bridge",
             Self::Gate => "Copper gate",
             Self::Bell => "Foundry bell",
+            Self::Clapper => "Clapper",
             Self::Cargo => "Cargo",
             Self::Balance => "Balance beam",
             Self::Chain => "Chain",
@@ -37,7 +40,7 @@ impl Kind {
 }
 struct Prop {
     id: BodyId,
-    model: Kv6,
+    volume: Volume,
     kind: Kind,
 }
 struct Cable {
@@ -50,22 +53,8 @@ pub struct Works {
     props: Vec<Prop>,
     cables: Vec<Cable>,
     pub latch: Option<JointId>,
+    pub bell: Option<(BodyId, BodyId)>,
 }
-// Crop the authoring volume around its pivot. Empty space is expensive
-// when dozens of independently rotated models overlap on screen.
-fn model(half: [u32; 3], paint_grid: impl FnOnce(&mut Grid)) -> Kv6 {
-    let mut g = Grid::new(GridTransform::identity());
-    paint_grid(&mut g);
-    let [a, b, c] = half;
-    Kv6::from_fn(a * 2, b * 2, c * 2, |x, y, z| {
-        g.voxel_color(IVec3::new(
-            (32 + x - a) as i32,
-            (32 + y - b) as i32,
-            (32 + z - c) as i32,
-        ))
-    })
-}
-
 fn pose(pos: DVec3, rot: DQuat, scale: f64) -> DynSpriteTransform {
     let axis = |v: DVec3| (rot * v * scale).as_vec3().to_array();
     DynSpriteTransform {
@@ -132,12 +121,34 @@ fn bell(g: &mut Grid) {
             -1 | 7 => JADE,
             _ => TEAL,
         };
-        for y in -radius..=radius {
-            let x = f64::from(radius * radius - y * y).sqrt() as i32;
-            block(g, [32 - x, 32 + y, 32 + z], [32 + x, 32 + y, 32 + z], col);
+        let inner = if z < -4 {
+            0
+        } else if z < 5 {
+            6
+        } else {
+            7
+        };
+        for y in -radius..radius {
+            let row = |r: i32| {
+                (f64::from(r * r) - (f64::from(y) + 0.5).powi(2))
+                    .max(0.)
+                    .sqrt()
+                    .round() as i32
+            };
+            let (x, hole) = (row(radius), row(inner));
+            for (lo, hi) in [(-x, -hole), (hole, x)] {
+                if lo < hi {
+                    block(g, [32 + lo, 32 + y, 32 + z], [31 + hi, 32 + y, 32 + z], col);
+                }
+            }
         }
     }
-    g.set_sphere(IVec3::new(32, 32, 43), 3, Some(paint(GOLD)));
+}
+
+fn clapper(g: &mut Grid) {
+    block(g, [31, 31, 22], [32, 32, 36], IRON);
+    g.set_sphere(IVec3::splat(32), 3, Some(paint(GOLD)));
+    block(g, [30, 30, 36], [33, 33, 37], GOLD);
 }
 
 fn cargo(g: &mut Grid) {
@@ -193,17 +204,19 @@ impl Works {
         let half = match kind {
             Kind::Deck => [4, 18, 3],
             Kind::Bell => [12, 12, 15],
+            Kind::Clapper => [4, 4, 10],
             Kind::Cargo => [7, 7, 7],
             Kind::Balance => [11, 30, 2],
             Kind::Gate => [6, 16, 21],
             Kind::Chain => [3, 3, 4],
             Kind::Weight => [10, 10, 10],
         };
-        self.props.push(Prop {
-            id,
-            model: model(half, paint_grid),
-            kind,
-        });
+        let scale = if kind == Kind::Bell { BELL_SCALE } else { 1. };
+        let volume = Volume::new(half, scale, body.mass, paint_grid)?;
+        if kind == Kind::Bell {
+            world.set_voxel_shape(id, &volume.shape, volume.kg_per_cell)?;
+        }
+        self.props.push(Prop { id, volume, kind });
         Ok(id)
     }
 
@@ -345,6 +358,20 @@ impl Works {
         )?;
         world.set_damping(id, 0.8, 1.6)?;
         works.rope(world, PIN, id, -DVec3::Z * radius, 37. - radius)?;
+        let tongue = works.prop(
+            world,
+            Body::ball(PIN + DVec3::Z * 44., 3., 2.4),
+            Kind::Clapper,
+            clapper,
+        )?;
+        world.set_damping(tongue, 0.22, 0.4)?;
+        let swivel = world.connect(
+            Local(id, -DVec3::Z * 3.),
+            Local(tongue, -DVec3::Z * 10.),
+            Joint::Ball,
+        )?;
+        world.set_joint_contacts(swivel, true);
+        works.bell = Some((id, tongue));
         for (x, y, z) in [
             (-78., 36., 153.),
             (-78., 51., 153.),
@@ -379,25 +406,52 @@ impl Works {
         Ok(works)
     }
 
+    pub fn pick(
+        &self,
+        world: &PhysicsWorld,
+        eye: DVec3,
+        dir: DVec3,
+        range: f64,
+        radius: i32,
+    ) -> Option<Target> {
+        self.props
+            .iter()
+            .filter_map(|p| {
+                let pose = world.body(p.id)?;
+                let hit = p.volume.shape.pick(pose, eye, dir, range)?;
+                Some(p.volume.target(p.id, pose, hit, radius))
+            })
+            .min_by(|a, b| a.hit.distance.total_cmp(&b.hit.distance))
+    }
+
+    pub fn edit(
+        &mut self,
+        world: &mut PhysicsWorld,
+        target: Target,
+        add: bool,
+        radius: i32,
+    ) -> io::Result<bool> {
+        let p = self.props.iter_mut().find(|p| p.id == target.body).unwrap();
+        p.volume.edit(world, target, add, radius)
+    }
+
     pub fn kind(&self, id: BodyId) -> Option<Kind> {
         self.props.iter().find(|p| p.id == id).map(|p| p.kind)
     }
     pub fn instances(&self, r: &mut SceneRenderer) -> Vec<SpriteInstanceId> {
-        let cable = model([1, 1, 32], |g| {
+        let mut grid = Grid::new(GridTransform::identity());
+        {
+            let g = &mut grid;
             block(g, [31, 31, 0], [32, 32, 63], 0xba_71_3c);
             for z in (0..64).step_by(5) {
                 block(g, [31, 31, z], [32, 32, z], GOLD);
             }
-        });
+        }
+        let cable = crate::edit::crop(&grid, [1, 1, 32]);
         let mut instances = Vec::new();
         let mut crate_model = None;
         for p in &self.props {
-            let mut register = || {
-                r.add_sprite_model_with_materials(
-                    &p.model,
-                    &[(paint(EMBER).rgb_part(), 1), (paint(JADE).rgb_part(), 1)],
-                )
-            };
+            let mut register = || p.volume.register(r);
             let m = if p.kind == Kind::Cargo {
                 *crate_model.get_or_insert_with(register)
             } else {
@@ -419,15 +473,17 @@ impl Works {
     }
 
     pub fn sync(
-        &self,
+        &mut self,
         world: &PhysicsWorld,
         r: &mut SceneRenderer,
-        instances: &[SpriteInstanceId],
+        instances: &mut [SpriteInstanceId],
     ) {
+        for (prop, instance) in self.props.iter_mut().zip(instances.iter_mut()) {
+            prop.volume.refresh(r, instance);
+        }
         let bodies = self.props.iter().map(|p| {
             let b = world.body(p.id).unwrap();
-            let scale = if p.kind == Kind::Bell { BELL_SCALE } else { 1. };
-            pose(b.position, b.rotation, scale)
+            pose(b.position, b.rotation, p.volume.scale)
         });
         let cables = self.cables.iter().map(|c| {
             let b = world.body(c.to).unwrap();
@@ -446,6 +502,15 @@ impl Works {
 
 #[cfg(test)]
 impl Works {
+    pub fn count(&self, id: BodyId) -> u32 {
+        self.props
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap()
+            .volume
+            .shape
+            .count()
+    }
     pub fn bodies(&self, kind: Kind) -> Vec<BodyId> {
         self.props
             .iter()

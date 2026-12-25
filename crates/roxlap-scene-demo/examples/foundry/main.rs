@@ -1,8 +1,10 @@
 //! The Sun Foundry. Walk the suspended deck and push or pull the machinery.
-//! cargo run --release -p roxlap-scene-demo --example foundry
+//! cargo run --release -p roxlap-scene-demo --features audio --example foundry
 mod architecture;
+mod edit;
 mod play;
 mod props;
+mod sound;
 mod view;
 
 use play::{Controls, Playground};
@@ -54,6 +56,9 @@ struct Viewer {
     controls: Controls,
     keys: HashSet<KeyCode>,
     mouse: bool,
+    painting: Option<(MouseButton, Instant)>,
+    #[cfg(feature = "audio")]
+    playback: Option<sound::Playback>,
     hud: bool,
     last: Instant,
     budget: f64,
@@ -64,14 +69,13 @@ struct Viewer {
 
 impl Viewer {
     fn new(events: &ActiveEventLoop) -> Self {
+        let interactive =
+            !std::env::args().any(|a| matches!(a.as_str(), "--bench" | "--tour" | "--capture"));
         let window = Arc::new(
             events
                 .create_window(
                     Window::default_attributes()
-                        .with_visible(
-                            !std::env::args()
-                                .any(|a| matches!(a.as_str(), "--bench" | "--tour" | "--capture")),
-                        )
+                        .with_visible(interactive)
                         .with_title("The Sun Foundry   |   Roxlap Physics")
                         .with_inner_size(PhysicalSize::new(1088, 612)),
                 )
@@ -128,6 +132,13 @@ impl Viewer {
             controls: Controls::default(),
             keys: HashSet::new(),
             mouse: false,
+            painting: None,
+            #[cfg(feature = "audio")]
+            playback: if interactive && !std::env::args().any(|a| a == "--mute") {
+                sound::Playback::open()
+            } else {
+                None
+            },
             hud: true,
             last: Instant::now(),
             budget: DT,
@@ -140,6 +151,7 @@ impl Viewer {
                 .or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined))
                 .is_ok()
         } else {
+            self.painting = None;
             self.play.end_drag();
             let _ = self.window.set_cursor_grab(CursorGrabMode::None);
             false
@@ -156,8 +168,16 @@ impl Viewer {
             KeyCode::KeyQ => self.controls.push = -1.,
             KeyCode::Space => self.controls.jump = true,
             KeyCode::KeyF => self.controls.release = true,
+            KeyCode::KeyV => {
+                self.play.end_drag();
+                self.painting = None;
+                self.play.editing = !self.play.editing;
+            }
             KeyCode::KeyR => {
+                self.painting = None;
                 self.play = Playground::new().expect("rebuild foundry");
+                self.renderer.clear_sprites();
+                self.instances = self.play.works.instances(&mut self.renderer);
                 self.controls = Controls::default();
                 self.budget = DT;
                 self.last = Instant::now();
@@ -175,6 +195,28 @@ impl Viewer {
         }
     }
 
+    fn button(&mut self, button: MouseButton, down: bool) {
+        if down && !self.mouse {
+            self.grab(true);
+        }
+        if self.play.editing {
+            if down && self.mouse && matches!(button, MouseButton::Left | MouseButton::Right) {
+                self.play
+                    .edit(button == MouseButton::Right)
+                    .expect("edit prop");
+                self.painting = Some((button, Instant::now() + Duration::from_millis(330)));
+            } else if self.painting.is_some_and(|(active, _)| active == button) {
+                self.painting = None;
+            }
+        } else if button == MouseButton::Left {
+            if down && self.mouse {
+                self.play.begin_drag().expect("attach spring");
+            } else {
+                self.play.end_drag();
+            }
+        }
+    }
+
     fn draw(&mut self) {
         let now = Instant::now();
         let elapsed = (now - self.last).as_secs_f64().min(0.1);
@@ -186,6 +228,14 @@ impl Viewer {
             axis(KeyCode::ArrowRight, KeyCode::ArrowLeft) * elapsed * 1.8,
             axis(KeyCode::ArrowDown, KeyCode::ArrowUp) * elapsed * 1.4,
         );
+        if let Some((button, next)) = &mut self.painting
+            && now >= *next
+        {
+            self.play
+                .edit(*button == MouseButton::Right)
+                .expect("edit prop");
+            *next = now + Duration::from_millis(115);
+        }
         self.budget = (self.budget + elapsed).min(6. * DT);
         while self.budget >= DT {
             if !self.play.tick(&mut self.controls).expect("advance physics") {
@@ -193,7 +243,12 @@ impl Viewer {
             }
             self.budget -= DT;
         }
-        self.play.sync(&mut self.renderer, &self.instances);
+        #[cfg(feature = "audio")]
+        if let Some(playback) = &mut self.playback {
+            let strike = self.play.take_strike();
+            playback.update(&self.play, strike);
+        }
+        self.play.sync(&mut self.renderer, &mut self.instances);
         let size = self.window.inner_size();
         let scale = (HEIGHTS[self.quality] as f32 / size.height.max(1) as f32).min(1.);
         self.renderer
@@ -262,7 +317,10 @@ impl Viewer {
     fn tour(&mut self, dir: &std::path::Path) {
         std::fs::create_dir(dir).expect("choose a new directory for the tour");
         self.advance(180);
-        for frame in 0..410 {
+        let mut recording = sound::Recording::new(470);
+        for index in 0..470 {
+            // Pause the camera to grow a boss on the top crate and cut it back.
+            let frame = index - (index - 114_i32).clamp(0, 60);
             let ease = |start: f64, duration: f64| {
                 let t = ((f64::from(frame) - start) / duration).clamp(0., 1.);
                 t * t * (3. - 2. * t)
@@ -274,23 +332,33 @@ impl Viewer {
             self.play.pitch = 0.03 - 0.16 * aim_crate - 0.27 * lift
                 + 0.29 * (ease(178., 28.) - ease(218., 31.))
                 - 0.045 * ease(300., 19.);
-            match frame {
+            match index {
                 44 => self.controls.push = -1.,
-                114 => self.play.begin_drag().unwrap(),
-                138 => self.play.end_drag(),
-                283 => self.controls.push = 1.,
+                118 | 122 | 126 | 130 | 134 | 146 | 150 | 154 | 158 => {
+                    self.play.brush = 2;
+                    self.play.edit(index < 140).unwrap();
+                }
+                174 => self.play.begin_drag().unwrap(),
+                198 => self.play.end_drag(),
+                343 => self.controls.push = 1.,
                 _ => {}
             }
             self.controls.forward =
                 f64::from((166..280).contains(&frame) || (301..336).contains(&frame));
             self.controls.release = frame == 355;
-            self.advance(2);
-            self.capture(&dir.join(format!("{frame:04}.png")));
+            for step in 0..2 {
+                self.advance(1);
+                if let Some(hit) = self.play.take_strike() {
+                    recording.add(index as usize * 2 + step, hit);
+                }
+            }
+            self.capture(&dir.join(format!("{index:04}.png")));
         }
+        recording.save(dir).expect("write tour audio");
     }
 
     fn capture(&mut self, path: &std::path::Path) {
-        self.play.sync(&mut self.renderer, &self.instances);
+        self.play.sync(&mut self.renderer, &mut self.instances);
         self.renderer.request_capture();
         view::render(&mut self.renderer, &self.sky, &mut self.play, self.shadows);
         self.renderer.present();
@@ -362,23 +430,18 @@ impl ApplicationHandler for App {
                 v.controls = Controls::default();
             }
             WindowEvent::MouseInput { button, state, .. } => {
-                if state.is_pressed() && !v.mouse {
-                    v.grab(true);
-                }
-                if button == MouseButton::Left {
-                    if state.is_pressed() && v.mouse {
-                        v.play.begin_drag().expect("attach spring");
-                    } else {
-                        v.play.end_drag();
-                    }
-                }
+                v.button(button, state.is_pressed());
             }
             WindowEvent::MouseWheel { delta, .. } if v.mouse => {
                 let lines = match delta {
                     MouseScrollDelta::LineDelta(_, y) => f64::from(y),
                     MouseScrollDelta::PixelDelta(point) => point.y / 40.,
                 };
-                v.play.scroll(lines);
+                if v.play.editing {
+                    v.play.brush = (v.play.brush + lines.round().clamp(-1., 1.) as i32).clamp(0, 2);
+                } else {
+                    v.play.scroll(lines);
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(key) = event.physical_key {

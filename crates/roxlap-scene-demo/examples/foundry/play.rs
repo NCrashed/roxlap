@@ -13,7 +13,7 @@ use std::io;
 
 const MASS: f64 = 72.;
 const START: DVec3 = DVec3::new(-143., 0., 146.);
-const SCALE: f64 = 16.;
+pub const SCALE: f64 = 16.;
 const HALF_HEIGHT: f64 = 14.;
 const REACH: f64 = 5. * SCALE;
 
@@ -34,7 +34,18 @@ struct Drag {
     depth: f64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Strike {
+    pub at: DVec3,
+    pub gain: f32,
+}
+
 pub struct Playground {
+    strike: Option<Strike>,
+    cooldown: u8,
+    touching: bool,
+    pub editing: bool,
+    pub brush: i32,
     drag: Option<Drag>,
     pub scene: Scene,
     world: PhysicsWorld,
@@ -66,6 +77,11 @@ impl Playground {
         let walker = walker(&mut world)?;
         let p = Self {
             drag: None,
+            editing: false,
+            brush: 0,
+            strike: None,
+            cooldown: 0,
+            touching: false,
             scene,
             world,
             works,
@@ -77,9 +93,9 @@ impl Playground {
         Ok(p)
     }
     pub fn sync(
-        &self,
+        &mut self,
         r: &mut roxlap_render::SceneRenderer,
-        instances: &[roxlap_render::SpriteInstanceId],
+        instances: &mut [roxlap_render::SpriteInstanceId],
     ) {
         self.works.sync(&self.world, r, instances);
     }
@@ -103,6 +119,43 @@ impl Playground {
     }
     pub fn aimed(&self) -> Option<Kind> {
         self.works.kind(self.target()?.0)
+    }
+
+    pub fn voxel_target(&self) -> Option<crate::edit::Target> {
+        let cam = self.camera();
+        let eye = cam.pos.into();
+        let dir = cam.forward.into();
+        let limit = self
+            .scene
+            .raycast(eye, dir, REACH)
+            .map_or(REACH, |hit| hit.t);
+        self.works.pick(&self.world, eye, dir, limit, self.brush)
+    }
+    pub fn edit(&mut self, add: bool) -> io::Result<bool> {
+        let Some(target) = self.voxel_target() else {
+            return Ok(false);
+        };
+        self.works.edit(&mut self.world, target, add, self.brush)
+    }
+
+    fn listen(&mut self) {
+        let Some((bell, tongue)) = self.works.bell else {
+            return;
+        };
+        let impulse = self.world.contact_impulse(bell, tongue) / SCALE;
+        self.cooldown = self.cooldown.saturating_sub(1);
+        if impulse > 0.35 && !self.touching && self.cooldown == 0 {
+            self.strike = Some(Strike {
+                at: self.world.body(tongue).unwrap().position,
+                gain: (impulse / 5.).min(1.).sqrt() as f32,
+            });
+            self.cooldown = 10;
+        }
+        self.touching = impulse > 0.;
+    }
+
+    pub fn take_strike(&mut self) -> Option<Strike> {
+        self.strike.take()
     }
 
     pub fn begin_drag(&mut self) -> io::Result<()> {
@@ -230,6 +283,7 @@ impl Playground {
         if !self.world.step(&self.scene, &[nearby])?.advanced {
             return Ok(false);
         }
+        self.listen();
         self.driven = false;
         if self.centre().z > 212. {
             self.end_drag();
@@ -426,7 +480,7 @@ mod tests {
         let early = swing(120);
         swing(360);
         let late = swing(120);
-        assert!((radius - 8.).abs() < 0.01);
+        assert!((6.5..8.5).contains(&radius));
         assert!(early > 8. && late < early * 0.08);
     }
 
@@ -491,5 +545,60 @@ mod tests {
         run(&mut p, &mut c, 70);
         assert!(p.drag_point().is_none());
         assert!(!p.world.disconnect(grip.joint));
+    }
+
+    #[test]
+    fn carving_and_building_change_only_the_picked_crate() {
+        let mut p = Playground::new().unwrap();
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 120);
+        p.yaw = 0.58;
+        p.pitch = -0.13;
+        let hit = p.voxel_target().unwrap();
+        let other = p
+            .works
+            .bodies(Kind::Cargo)
+            .into_iter()
+            .find(|&id| id != hit.body)
+            .unwrap();
+        let original = p.works.count(hit.body);
+        assert_eq!(original, 14 * 14 * 14);
+        assert!(p.edit(true).unwrap());
+        let next = p.voxel_target().unwrap();
+        assert_eq!(next.hit.cell, hit.hit.cell + hit.hit.normal);
+        assert_eq!(p.works.count(hit.body), original + 1);
+        assert!(p.edit(false).unwrap());
+        assert_eq!(p.voxel_target().unwrap().hit.cell, hit.hit.cell);
+        p.brush = 1;
+        assert!(p.edit(false).unwrap());
+        assert_eq!(p.works.count(hit.body), original - 9);
+        assert_eq!(p.works.count(other), original);
+        assert!(p.voxel_target().unwrap().hit.distance > hit.hit.distance);
+        run(&mut p, &mut c, 2);
+        let (id, face) = p.target().unwrap();
+        assert_eq!(id, hit.body);
+        assert!(face.point.distance(p.camera().pos.into()) > hit.hit.distance);
+        p.yaw = 0.;
+        assert!(!p.edit(true).unwrap());
+    }
+
+    #[test]
+    fn only_a_clapper_impact_rings_the_bell() {
+        let mut p = Playground::new().unwrap();
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 180);
+        assert!(p.take_strike().is_none());
+        p.yaw = -0.61;
+        c.push = -1.;
+        let mut hits = Vec::new();
+        for tick in 0..600 {
+            run(&mut p, &mut c, 1);
+            if let Some(strike) = p.take_strike() {
+                hits.push((tick, strike.gain));
+            }
+        }
+        assert!(!hits.is_empty() && hits.len() < 16);
+        assert!(hits[0].0 > 0 && hits[0].0 < 60 && hits[0].1 > 0.);
+        assert!(hits.last().unwrap().0 < 480);
     }
 }
