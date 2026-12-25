@@ -52,6 +52,28 @@ fn full_bright(col: u32) -> u32 {
     (col & 0x00ff_ffff) | 0x8000_0000
 }
 
+// Accumulate the half-open occupied box while decoding. Large editable
+// pages often contain just a couple of cells after a fracture.
+#[derive(Clone, Copy)]
+struct Occupied {
+    min: [i32; 3],
+    max: [i32; 3],
+}
+
+impl Occupied {
+    const EMPTY: Self = Self {
+        min: [i32::MAX; 3],
+        max: [0; 3],
+    };
+
+    fn include(&mut self, p: [i32; 3]) {
+        for (i, v) in p.into_iter().enumerate() {
+            self.min[i] = self.min[i].min(v);
+            self.max[i] = self.max[i].max(v + 1);
+        }
+    }
+}
+
 /// Dense occupancy + colour grid for one sprite frame, plus its pivot —
 /// the decoded form the per-pixel raycaster marches. Built once from a
 /// [`Kv6`] ([`SpriteDense::from_kv6`]) or a voxel-clip [`VoxelFrame`]
@@ -62,6 +84,7 @@ fn full_bright(col: u32) -> u32 {
 /// hit is the visible surface), so the grid is the visible hull.
 #[derive(Clone)]
 pub struct SpriteDense {
+    occupied: Occupied,
     dims: [i32; 3],
     occ: Vec<bool>,
     col: Vec<u32>,
@@ -87,6 +110,7 @@ impl SpriteDense {
     pub fn from_kv6(kv6: &Kv6) -> Self {
         let dims = [kv6.xsiz as i32, kv6.ysiz as i32, kv6.zsiz as i32];
         let n = (dims[0].max(0) * dims[1].max(0) * dims[2].max(0)) as usize;
+        let mut occupied = Occupied::EMPTY;
         let mut occ = vec![false; n];
         let mut col = vec![0u32; n];
         let mut vi = 0usize;
@@ -99,6 +123,7 @@ impl SpriteDense {
                     let z = i32::from(v.z);
                     if z >= 0 && z < dims[2] {
                         let idx = ((x as i32 * dims[1] + y as i32) * dims[2] + z) as usize;
+                        occupied.include([x as i32, y as i32, z]);
                         occ[idx] = true;
                         col[idx] = full_bright(v.col);
                     }
@@ -107,6 +132,7 @@ impl SpriteDense {
         }
         Self {
             dims,
+            occupied,
             occ,
             col,
             mat: Vec::new(),
@@ -150,6 +176,7 @@ impl SpriteDense {
         let (mx, my, mz) = (dims[0], dims[1], dims[2]);
         let owpc = mz.div_ceil(32).max(1) as usize;
         let n = (mx * my * mz) as usize;
+        let mut occupied = Occupied::EMPTY;
         let mut occ = vec![false; n];
         let mut col = vec![0u32; n];
         for col_idx in 0..(mx * my) as usize {
@@ -162,6 +189,7 @@ impl SpriteDense {
                 if (word >> (z & 31)) & 1 != 0 {
                     let idx = (((x * my + y) * mz) + z) as usize;
                     occ[idx] = true;
+                    occupied.include([x as i32, y as i32, z as i32]);
                     col[idx] = full_bright(frame.colors[run_start + k]);
                     k += 1;
                 }
@@ -169,6 +197,7 @@ impl SpriteDense {
         }
         Self {
             dims: [mx as i32, my as i32, mz as i32],
+            occupied,
             occ,
             col,
             mat: Vec::new(),
@@ -1214,17 +1243,17 @@ fn project_screen_rect(
     width: u32,
     height: u32,
 ) -> Option<(u32, u32, u32, u32)> {
-    let (xs, ys, zs) = (
-        dense.dims[0] as f32,
-        dense.dims[1] as f32,
-        dense.dims[2] as f32,
-    );
+    if dense.occupied.max == [0; 3] {
+        return None;
+    }
+    let [x_min, y_min, z_min] = dense.occupied.min.map(|v| v as f32);
+    let [x_max, y_max, z_max] = dense.occupied.max.map(|v| v as f32);
     let (xp, yp, zp) = (dense.pivot[0], dense.pivot[1], dense.pivot[2]);
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     let mut all_front = true;
-    for &cx in &[0.0, xs] {
-        for &cy in &[0.0, ys] {
-            for &cz in &[0.0, zs] {
+    for &cx in &[x_min, x_max] {
+        for &cy in &[y_min, y_max] {
+            for &cz in &[z_min, z_max] {
                 // Local → world via the sprite basis about the pivot.
                 let lx = cx - xp;
                 let ly = cy - yp;
@@ -1750,6 +1779,44 @@ mod tests {
             "frame 0 now green"
         );
         assert_ne!(before, after);
+    }
+
+    #[test]
+    fn padded_sprite_uses_the_same_screen_rectangle_as_its_solid_part() {
+        let color = VoxColor(0x80_C0_40_20);
+        let cube = SpriteDense::from_kv6(&Kv6::solid_cube(2, color));
+        let padded = SpriteDense::from_kv6(&Kv6::from_fn(32, 32, 32, |x, y, z| {
+            ((4..6).contains(&x) && (20..22).contains(&y) && (18..20).contains(&z)).then_some(color)
+        }));
+        let clip = SpriteDense::from_voxel_frame(
+            &clip_frame([32; 3], |x, y, z| {
+                ((4..6).contains(&x) && (20..22).contains(&y) && (18..20).contains(&z))
+                    .then_some(color.0)
+            }),
+            [32; 3],
+            [16.; 3],
+        );
+        let cam = camera_math::derive(&cam_looking_y(), 64, 64, 32., 32., 32.);
+        let rect = |dense, pos| {
+            project_screen_rect(
+                dense,
+                pos,
+                [1., 0., 0.],
+                [0., 1., 0.],
+                [0., 0., 1.],
+                &cam,
+                &settings(64, 64),
+                64,
+                64,
+            )
+        };
+        let precise = rect(&cube, [0., 40., 0.]);
+        assert!(precise.is_some());
+        for dense in [&padded, &clip] {
+            assert_eq!(rect(dense, [11., 35., -3.]), precise);
+        }
+        let empty = SpriteDense::from_kv6(&Kv6::from_fn(4, 4, 4, |_, _, _| None));
+        assert_eq!(rect(&empty, [0., 40., 0.]), None);
     }
 
     /// A solid cube sprite in front of the camera is drawn, with the
