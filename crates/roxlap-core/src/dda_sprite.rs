@@ -1811,7 +1811,10 @@ mod tests {
             )
         };
         let precise = rect(&cube, [0., 40., 0.]);
-        assert!(precise.is_some());
+        assert_eq!(precise, Some((30, 30, 34, 34)));
+        // A single voxel at the model origin must still cover its far edges.
+        let one = SpriteDense::from_kv6(&Kv6::solid_cube(1, color));
+        assert_eq!(rect(&one, [0., 40., 0.]), precise);
         for dense in [&padded, &clip] {
             assert_eq!(rect(dense, [11., 35., -3.]), precise);
         }
