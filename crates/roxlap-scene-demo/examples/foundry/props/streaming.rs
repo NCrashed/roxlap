@@ -5,11 +5,17 @@ use crate::edit::Volume;
 use roxlap_physics::{Anchor, Debris, DebrisState, DebrisStream, PhysicsWorld, RestoredDebris};
 use std::io;
 
-pub(super) struct Budget(pub usize);
+pub(super) struct Budget {
+    max_debris: usize,
+    pub min_shard_cells: u32,
+}
 
 impl Default for Budget {
     fn default() -> Self {
-        Self(64)
+        Self {
+            max_debris: 64,
+            min_shard_cells: 32,
+        }
     }
 }
 
@@ -37,7 +43,11 @@ impl Prop {
 
 impl Works {
     pub fn set_debris_budget(&mut self, max: usize) {
-        self.budget = Budget(max);
+        self.budget.max_debris = max;
+    }
+
+    pub fn set_min_shard_cells(&mut self, min: u32) {
+        self.budget.min_shard_cells = min;
     }
 
     pub fn fragments(&self) -> usize {
@@ -45,7 +55,7 @@ impl Works {
     }
 
     pub(super) fn chip_slots(&self) -> usize {
-        self.budget.0.saturating_sub(self.fragments())
+        self.budget.max_debris.saturating_sub(self.fragments())
     }
 
     pub fn debris_summary(&self, cold: usize) -> String {

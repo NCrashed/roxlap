@@ -12,6 +12,7 @@ use std::io;
 
 pub(crate) mod cascade;
 mod demolition;
+mod shards;
 pub(crate) mod stonework;
 mod streaming;
 mod targets;
@@ -595,12 +596,7 @@ impl Works {
             volume.kg_per_cell,
         )?;
         self.transfer_mounts(world, id, origin, &volume)?;
-        self.props.push(Prop {
-            id,
-            volume,
-            kind: Kind::DEBRIS,
-            fragment: true,
-        });
+        self.add_fragment(Kind::DEBRIS, id, volume);
         Ok(())
     }
 
@@ -631,14 +627,13 @@ impl Works {
         Ok(())
     }
 
-    fn add_fragments(&mut self, kind: Kind, fragments: impl IntoIterator<Item = (BodyId, Volume)>) {
-        self.props
-            .extend(fragments.into_iter().map(|(id, volume)| Prop {
-                id,
-                volume,
-                kind,
-                fragment: true,
-            }));
+    fn add_fragment(&mut self, kind: Kind, id: BodyId, volume: Volume) {
+        self.props.push(Prop {
+            id,
+            volume,
+            kind,
+            fragment: true,
+        });
     }
 
     pub fn edit(
@@ -653,7 +648,9 @@ impl Works {
         let Some(fragments) = p.volume.edit(world, target, add, radius)? else {
             return Ok(false);
         };
-        self.add_fragments(kind, fragments);
+        for (id, volume) in fragments {
+            self.add_fragment(kind, id, volume);
+        }
         if kind == Kind::DECK && !add {
             self.check_hinges(world);
         }

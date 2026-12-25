@@ -409,9 +409,30 @@ cargo run --release -p roxlap-scene-demo --example foundry -- --cascade --bench 
 ```
 
 The hidden window warms up, triggers the same cut as **B**, and prints ten
-one-second samples of FPS, p95 frame time and peak resident fragments. Check
-the reported backend and internal resolution. Compare with `--no-shadows`
-or `--cpu` on the same display. Audio stays off during benchmarks.
+one-second samples of FPS, p95 frame time and peak counts of resident
+fragments and live particles. Check the reported backend and internal
+resolution. Try `--no-shadows` or `--cpu` on the same display.
+Use `--min-shard-cells=0` for a comparison with all secondary
+pieces kept solid. Audio stays off during benchmarks.
+
+### Particle effects for secondary stone fragments
+
+When an impact or sustained compression splits detached masonry, Foundry
+turns free sandstone and granite chips smaller than 32 voxels into short-lived
+particles. Set `--min-shard-cells=N` to change this threshold. A chip of
+exactly N voxels stays solid. This is independent of the `--max-debris`
+budget for new terrain chips.
+
+The largest piece keeps its handle. Initial structural releases, manual
+cuts, mounted pieces and grabbed pieces keep their colliders. Both the
+synchronous and background paths check attachments at publication. To use
+the same policy in another host, call `world.remove_if_unattached(id)` on
+each disposable child after the split. Only drop its geometry when the call
+returns its last body state. The [example](../roxlap-scene-demo/examples/foundry/props/shards.rs)
+samples up to four voxel centres in that pose. The grains inherit the
+fragment's velocity and colours, bounce off terrain and fade over 1.1–1.7 s.
+They share a pool of 384 particles with impact dust. Overflow is discarded.
+Particles cannot be grabbed, carry weight or enter the debris archive.
 
 ### Deriving load paths from voxels
 

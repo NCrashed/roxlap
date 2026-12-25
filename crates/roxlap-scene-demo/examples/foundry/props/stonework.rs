@@ -165,6 +165,15 @@ impl Dust {
         Self { pool, small, grit }
     }
 
+    pub(super) fn shard(&mut self, body: roxlap_physics::BodyState, volume: &Volume) {
+        let spray = super::shards::sample(body, volume);
+        let mut def = self.small.clone();
+        def.velocity.base = body.velocity.as_vec3().to_array();
+        def.scale = spray.scale;
+        self.pool
+            .voxel_debris(&spray.sites, spray.center, 1.0..5.0, &def);
+    }
+
     pub(super) fn emit(
         &mut self,
         cells: &[TerrainVoxel],

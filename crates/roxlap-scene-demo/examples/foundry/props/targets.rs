@@ -126,7 +126,7 @@ impl Works {
                 }
                 prop.fragment |= pieces.len() > 0;
                 let kind = prop.kind;
-                self.add_fragments(kind, pieces);
+                self.add_shards(world, kind, pieces);
             }
         }
         Ok(())
@@ -194,6 +194,8 @@ impl Works {
         let v = &mut p.volume;
         if v.shape.count() as usize > self.fracture_budget.cells {
             let (scale, density, backend) = (v.scale, v.kg_per_cell, self.backend);
+            let min = self.budget.min_shard_cells;
+            let kind = p.kind;
             self.splitting = Some(world.fracture_async(
                 hit,
                 &v.grid,
@@ -202,7 +204,10 @@ impl Works {
                 material,
                 move |grid, shape| {
                     let mut part = Volume::fragment(grid, shape, scale, density);
-                    if let Some(backend) = backend {
+                    // A tiny piece with a live grip will get its tiles at sync.
+                    if let Some(backend) = backend
+                        && !super::shards::is_grit(kind, &part, min)
+                    {
                         part.tiles.prepare(&part.grid, backend);
                     }
                     Ok(part)
@@ -218,7 +223,7 @@ impl Works {
         let kind = p.kind;
         let pieces = v.accept_pieces(cut.pieces, &cut.removed);
         p.fragment |= !pieces.is_empty();
-        self.add_fragments(kind, pieces);
+        self.add_shards(world, kind, pieces);
         Ok(())
     }
 

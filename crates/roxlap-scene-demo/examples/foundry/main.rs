@@ -408,12 +408,14 @@ impl Viewer {
         for second in 1..=10 {
             let start = Instant::now();
             let mut peak = 0;
+            let mut particles = 0;
             frames.clear();
             loop {
                 let t = Instant::now();
                 self.draw();
                 frames.push(t.elapsed());
                 peak = peak.max(self.play.works.fragments());
+                particles = particles.max(self.play.works.particles());
                 if start.elapsed() >= Duration::from_secs(1) {
                     break;
                 }
@@ -422,7 +424,9 @@ impl Viewer {
             let fps = frames.len() as f64 / start.elapsed().as_secs_f64();
             frames.sort_unstable();
             let p95 = frames[(frames.len() * 95).div_ceil(100) - 1];
-            eprintln!("sample {second:2}, {fps:.1} fps, p95 {p95:?}, peak {peak} fragments");
+            eprintln!(
+                "sample {second:2}, {fps:.1} fps, p95 {p95:?}, peak {peak} fragments, {particles} particles"
+            );
         }
     }
 

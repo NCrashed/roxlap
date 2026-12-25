@@ -182,7 +182,7 @@ fn crush(
             volume.kg_per_cell,
         )?;
         let extra = volume.accept_pieces(pieces, &changes);
-        works.add_fragments(Kind::DEBRIS, extra);
+        works.add_shards(world, Kind::DEBRIS, extra);
     }
     Ok(())
 }
@@ -256,6 +256,74 @@ mod tests {
         assert!(!removed(IVec3::new(-2, 1, 1)));
         assert!(!removed(IVec3::X));
         assert!(!removed(IVec3::NEG_X));
+    }
+
+    #[test]
+    fn small_secondary_stone_leaves_no_collider_unless_the_player_holds_it() {
+        use roxlap_physics::{Anchor, Attachment, Joint};
+        for held in [false, true] {
+            let mut world = PhysicsWorld::new(Config::default()).unwrap();
+            let mut works = Works::default();
+            let mut bar = VoxelVolume::default();
+            // The five-cell pressure cut leaves 32 cells on the left, 31 on the right.
+            for x in -34..=33 {
+                bar.set_voxel(PIVOT + IVec3::X * x, Some(VoxColor::rgb(120, 98, 57)));
+            }
+            bar.fill_material(SANDSTONE);
+            works
+                .detach(
+                    &mut world,
+                    GridTransform::identity(),
+                    IVec3::ZERO,
+                    Volume::debris(bar, 1.).unwrap(),
+                    DVec3::ZERO,
+                )
+                .unwrap();
+            let main = works.props[0].id;
+            let at = DVec3::new(8.5, 0.5, 0.5);
+            let grip = held.then(|| {
+                world
+                    .connect(
+                        Attachment::World(at),
+                        Attachment::Local(main, at),
+                        Joint::Ball,
+                    )
+                    .unwrap()
+            });
+            crush(
+                &mut world,
+                &mut works,
+                0,
+                VoxelPressure {
+                    cell: PIVOT,
+                    normal: IVec3::Z,
+                    force_n: 200.,
+                    faces: 1.,
+                },
+            )
+            .unwrap();
+            assert_eq!(works.fragments(), 1 + usize::from(held));
+            assert_eq!(works.count(main), 32);
+            let here = [Anchor {
+                center: DVec3::ZERO,
+                radius: 100.,
+            }];
+            assert!(
+                world
+                    .step(&roxlap_scene::Scene::new(), &here)
+                    .unwrap()
+                    .advanced
+            );
+            let right = world.ray(at - DVec3::Z * 3., DVec3::Z, 5., None);
+            assert_eq!(right.is_some(), held);
+            if let Some(grip) = grip {
+                let piece = right.unwrap().body.unwrap();
+                assert_eq!(works.count(piece), 31);
+                assert!(
+                    matches!(world.joint_attachments(grip), Some([_,Attachment::Local(id,_)]) if id == piece)
+                );
+            }
+        }
     }
 
     #[test]

@@ -127,6 +127,13 @@ fn build_scene(
 
 fn apply_budgets(works: &mut Works) -> io::Result<()> {
     works.fracture_budget = fracture_budget(std::env::args())?;
+    if let Some(min) =
+        std::env::args().find_map(|s| s.strip_prefix("--min-shard-cells=").map(str::parse))
+    {
+        works.set_min_shard_cells(
+            min.map_err(|_| io::Error::other("expected --min-shard-cells=N"))?,
+        );
+    }
     if let Some(limit) =
         std::env::args().find_map(|s| s.strip_prefix("--max-debris=").map(str::parse))
     {
