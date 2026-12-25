@@ -57,6 +57,28 @@ impl Fragment {
         .unwrap()
     }
 }
+
+#[test]
+fn particle_handoff_requires_a_free_body_and_returns_its_last_motion_once() {
+    let mut world = PhysicsWorld::new(Config::default()).unwrap();
+    let at = DVec3::new(1., 2., 3.);
+    let id = Fragment::new(&mut world, at).id;
+    let grip = world
+        .connect(
+            Attachment::Local(id, DVec3::ZERO),
+            Attachment::World(at),
+            Joint::Ball,
+        )
+        .unwrap();
+    assert!(world.remove_if_unattached(id).is_none());
+    assert!(world.disconnect(grip));
+    let state = world.remove_if_unattached(id).unwrap();
+    assert_eq!(state.position, at);
+    assert_eq!(state.velocity, DVec3::new(1., -2., 3.));
+    assert!(world.body(id).is_none());
+    assert!(world.remove_if_unattached(id).is_none());
+}
+
 fn drain(
     stream: &mut Stream,
     w: &mut PhysicsWorld,

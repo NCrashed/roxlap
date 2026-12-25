@@ -245,12 +245,7 @@ impl<T> DebrisStream<T> {
             .get(id)
             .ok_or_else(|| invalid("expired debris body"))?;
         fragment.validate()?;
-        let pinned = world
-            .sim
-            .impulse_joints
-            .attached_joints(id)
-            .next()
-            .is_some();
+        let pinned = world.attached(fragment.body);
         let rect = bounds(world, body);
         let distance = gap(&rect, &self.anchors);
         if pinned || distance <= 0. {
@@ -437,6 +432,28 @@ impl<T> DebrisStream<T> {
 }
 
 impl PhysicsWorld {
+    fn attached(&self, id: BodyId) -> bool {
+        self.sim
+            .impulse_joints
+            .attached_joints(id.0)
+            .next()
+            .is_some()
+    }
+
+    /// Retire a disposable fragment and return its final pose and velocity for
+    /// particle effects. Returns `None` without changing the world if the
+    /// handle expired or any joint (including a grab) still needs the body.
+    /// Call after a split has transferred its attachments to the new pieces.
+    #[must_use]
+    pub fn remove_if_unattached(&mut self, id: BodyId) -> Option<crate::BodyState> {
+        let state = self.body(id)?;
+        if self.attached(id) {
+            return None;
+        }
+        self.remove(id);
+        Some(state)
+    }
+
     fn park_idle(&mut self, id: rp::RigidBodyHandle) -> DebrisState {
         let body = &self.sim.bodies[id];
         if body.is_fixed() {
