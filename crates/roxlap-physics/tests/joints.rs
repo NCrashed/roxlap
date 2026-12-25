@@ -332,3 +332,86 @@ fn movable_spring_tracks_a_world_target_with_limited_force_and_releases() {
     let reversed = w.connect(local, World(goal), spring).unwrap();
     assert!(w.move_pin(reversed, goal).is_err());
 }
+
+#[test]
+fn either_world_pin_can_follow_a_rotated_fragment_without_twisting_a_hinge() {
+    for reverse in [false, true] {
+        let mut w = world();
+        let mut frame = Body::ball(DVec3::new(-1., 1., 0.), 0.3, 5.);
+        frame.rotation = DQuat::from_rotation_y(0.7);
+        let id = w.spawn(frame).unwrap();
+        let end = w.spawn(Body::ball(DVec3::X, 0.3, 1.)).unwrap();
+        let pin = DVec3::new(0.1, 0.2, 0.3);
+        let mut ends = [World(pin), Local(end, pin - DVec3::X)];
+        if reverse {
+            ends.reverse();
+        }
+        let j = w
+            .connect(
+                ends[0],
+                ends[1],
+                Joint::Hinge {
+                    axis: DVec3::Z,
+                    limits: [-0.1, 0.1],
+                },
+            )
+            .unwrap();
+        assert!(w.transfer_pin(j, end).is_err());
+        let stale = w.spawn(frame).unwrap();
+        assert!(w.remove(stale));
+        assert!(w.transfer_pin(j, stale).is_err());
+        assert!(w.transfer_pin(j, id).unwrap());
+        assert!(w.transfer_pin(j, id).is_err());
+        let mut anchors = w.joint_attachments(j).unwrap();
+        if reverse {
+            anchors.reverse();
+        }
+        let [Local(a, offset), Local(b, arm)] = anchors else {
+            panic!("pin still fixed")
+        };
+        assert_eq!((a, b), (id, end));
+        assert!(pin.distance(frame.position + frame.rotation * offset) < 1e-9);
+        assert_eq!(arm, pin - DVec3::X);
+        let scene = Scene::new();
+        for _ in 0..20 {
+            w.step(&scene, &[HERE]).unwrap();
+        }
+        let state = w.body(id).unwrap();
+        assert!(state.position.z > 0.3);
+        assert!(state.rotation.angle_between(frame.rotation).abs() < 1e-6);
+        assert!(
+            w.body(end)
+                .unwrap()
+                .rotation
+                .angle_between(DQuat::IDENTITY)
+                .abs()
+                < 1e-6
+        );
+        assert!(w.remove(id));
+        assert!(!w.transfer_pin(j, end).unwrap());
+    }
+}
+
+#[test]
+fn transfer_pin_wakes_sleeping_endpoints() {
+    let mut w = world();
+    let scene = Scene::new();
+    let mut hanging = |x| {
+        let at = DVec3::new(x, 0., 0.);
+        let id = w.spawn(Body::ball(at, 0.1, 1.)).unwrap();
+        let link = w
+            .connect(World(at), Local(id, DVec3::ZERO), Joint::Ball)
+            .unwrap();
+        (id, link)
+    };
+    let (a, link) = hanging(-1.);
+    let (b, _) = hanging(1.);
+    for _ in 0..200 {
+        w.step(&scene, &[HERE]).unwrap();
+    }
+    assert!(w.body(a).unwrap().sleeping && w.body(b).unwrap().sleeping);
+    assert!(w.transfer_pin(link, b).unwrap());
+    w.step(&scene, &[HERE]).unwrap();
+    assert!(!w.body(a).unwrap().sleeping);
+    assert!(!w.body(b).unwrap().sleeping);
+}

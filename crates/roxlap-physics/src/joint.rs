@@ -211,6 +211,47 @@ impl PhysicsWorld {
         Ok(true)
     }
 
+    /// Transfer the world end of a joint to a newly detached body. Keep
+    /// the world-space anchor and axes, joint handle, limits and contact rule.
+    /// Later voxel cuts can move the endpoint again with [`Self::rebuild_volume`].
+    /// Returns false for an expired joint.
+    ///
+    /// # Errors
+    /// Rejects a missing body, a joint without a world pin or a self-link.
+    pub fn transfer_pin(&mut self, id: JointId, body: BodyId) -> io::Result<bool> {
+        let joints = &mut self.sim.impulse_joints;
+        let Some(link) = joints.get(id.0) else {
+            return Ok(false);
+        };
+        let (a, b) = (link.body1(), link.body2());
+        let first = a == self.fixed;
+        let (a, b) = if first {
+            (body.0, b)
+        } else if b == self.fixed {
+            (a, body.0)
+        } else {
+            return Err(invalid("joint has no world pin"));
+        };
+        if a == b {
+            return Err(invalid("a joint needs two distinct bodies"));
+        }
+        let fragment = self
+            .sim
+            .bodies
+            .get(body.0)
+            .ok_or_else(|| invalid("expired body"))?;
+        let link = joints
+            .set_bodies(id.0, a, b, true)
+            .ok_or_else(|| invalid("expired joint"))?;
+        let frame = if first {
+            &mut link.data.local_frame1
+        } else {
+            &mut link.data.local_frame2
+        };
+        *frame = fragment.position().inverse() * *frame;
+        Ok(true)
+    }
+
     /// Break a connection, waking the attached bodies. False for an expired handle.
     pub fn disconnect(&mut self, id: JointId) -> bool {
         self.sim.remove_impulse_joint(id.0).is_some()
