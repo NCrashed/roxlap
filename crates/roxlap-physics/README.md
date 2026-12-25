@@ -25,6 +25,13 @@ Turn left at spawn to find the quarry arch. **Right-click** the orange
 pillar to chip away sandstone. Aim at the hanging iron ball and press
 **Q** once. It swings back into the granite pillar. Try a heavy shot at the
 granite or the wooden supports under the bridge cables.
+
+Press **B** at the starting point to fire eight charges together. Watch the
+bridge drop, then press **R**, turn left and repeat to see the loaded quarry
+arch and bell frame come down. Both pendulums stay attached to their
+respective beams. The bridge loses its suspension and end hinges. You can
+grab and carve the fallen pieces.
+
 Grab the top crate by a corner, lift it and let it drop.
 Walk across the twelve planks and aim near the brass handle to open the gate.
 In the courtyard beyond, press **F** to release the weight from
@@ -41,6 +48,7 @@ comes from the same collision world, including the 72 kg walker.
 | V | Switch between handling props and cutting terrain or editing props |
 | Left / right mouse in edit mode | Carve / build one layer. Building applies to props only. Hold to repeat |
 | Wheel in edit mode | Select a 1×1, 3×3 or 5×5 brush |
+| B | Fire the eight demolition charges on the quarry, bell frame and bridge |
 | F, R | Release the weight in the rear courtyard, reset all mechanisms |
 | − / +, L | Change render resolution, toggle sun shadows |
 | H, Tab, Esc | Toggle HUD, toggle pointer capture, quit |
@@ -317,6 +325,72 @@ Unsupported structures and surviving mounts bypass the particle fallback.
 The demo raises the island and search limits to 12,288 and 24,576 so the
 whole arch can fall while carrying the ram. See the [contact, seam and
 archive tests](tests/terrain_chips.rs).
+
+## Scripted demolition
+
+Use [`TerrainDemolition`](src/chips/plan/demolition.rs) to cut several places
+in one grid together. A single mask can cross empty space and chunk seams.
+Unlike contact damage, an explicit action does not need a source body,
+impulse or material threshold. Use `chips.materials.at(grid, cell)` when
+preparing the mask to protect selected materials.
+
+```rust
+use roxlap_physics::{ChipLimits, FractureAction::Crush, TerrainDemolition};
+
+// Once, on the trigger. The example uses one-cell legs.
+let mut job = TerrainDemolition::new(
+    &scene, grid, [(left_leg, Crush), (right_leg, Crush)], ChipLimits::default(),
+)?.with_support(|p| p.z >= 160); // Only if this layer is a fixed foundation.
+
+// Once per tick until Some. Retain the same job between polls.
+if let Some(cut) = job.poll(&mut world, &mut scene, &chips.materials, 2048)? {
+    for piece in cut.pieces {
+        let (origin, volume) = piece.to_volume(glam::IVec3::ZERO);
+        // Spawn the volume at the transformed origin. Check piece.loose for supports.
+    }
+    // Emit particles from cut.dust and retire the completed job.
+}
+```
+
+- Coordinates are signed, grid-local cells. The last action at a coordinate
+  wins, including `Keep`. `Crush` creates dust and `Detach(label)` groups
+  face-connected cells of the same label. The mask is explicit, so use
+  distinct labels to separate adjacent materials. Air and passable cells
+  are skipped. The result preserves colours and physical material IDs.
+- The support search sees all cuts together. It only drops a component
+  when a cut has actually severed a connection. Known foundations can
+  terminate a search early. `ChipLimits::cells` bounds the input including
+  duplicates. An oversized batch is rejected as a whole. `loose` limits
+  the size of one island and `search` bounds the total number of solid
+  cells discovered. Unproven islands stay in the grid.
+- The last argument of `poll` limits **support search expansions per call**.
+  Mask preparation, partitioning and the final commit are separate costs.
+  A cold archive page starts a worker read. While pending, the original
+  terrain and colliders stay intact. The final poll edits each chunk once
+  and patches each affected resident collision page once in paged mode.
+  The host owns the returned fragments, joints, effects and rendering.
+- Keep the same world, solidity policy and material map while polling.
+  A moved or replaced grid or an edit in an observed chunk invalidates
+  the job. Check `is_current` to decide whether to restart. Drop an
+  unfinished job to cancel it. A completed job cannot be replayed.
+
+[Foundry's charge pattern](../roxlap-scene-demo/examples/foundry/props/demolition.rs)
+clears space above and below each splinter so it cannot wedge under a beam.
+It visits at most 2,048 support cells per fixed tick and preserves the
+existing joint policy and free-chip budget. Run the same collapse without
+a display, sound device or renderer using
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --bench-demolition
+```
+
+After 180 warm-up ticks the benchmark times 600 ticks including the trigger,
+terrain edits, rigid bodies, secondary impacts, streaming and any retries.
+It prints the first tick with fragments, peak resident fragment count and
+step time percentiles. Try `--max-debris=0` or `--physics-radius=115` to
+compare policies. These measurements exclude particle emission and GPU
+uploads. See [the transaction tests](tests/demolition.rs) for cancellation,
+seams, stale masks and search limits.
 
 ## Streaming debris
 

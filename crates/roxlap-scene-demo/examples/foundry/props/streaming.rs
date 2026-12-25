@@ -40,7 +40,7 @@ impl Works {
         self.budget = Budget(max);
     }
 
-    fn fragments(&self) -> usize {
+    pub fn fragments(&self) -> usize {
         self.props.iter().filter(|p| p.fragment).count()
     }
 

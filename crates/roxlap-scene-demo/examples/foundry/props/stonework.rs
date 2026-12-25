@@ -17,8 +17,8 @@ use roxlap_scene::{GridId, GridTransform, Scene};
 pub(super) const SANDSTONE: u8 = 2;
 pub(super) const GRANITE: u8 = 3;
 pub(super) const TIMBER: u8 = 4;
-const WEST: i32 = -143;
-const EAST: i32 = -112;
+pub(super) const WEST: i32 = -143;
+pub(super) const EAST: i32 = -112;
 const RAM_PIN: DVec3 = DVec3::new(EAST as f64, -45., 109.);
 
 fn pillar(g: &mut Grid, x: i32, base: u32, inlay: u32) {
@@ -165,7 +165,13 @@ impl Dust {
         Self { pool, small, grit }
     }
 
-    fn emit(&mut self, cells: &[TerrainVoxel], hit: TerrainImpact, t: GridTransform, small: bool) {
+    pub(super) fn emit(
+        &mut self,
+        cells: &[TerrainVoxel],
+        from: DVec3,
+        t: GridTransform,
+        small: bool,
+    ) {
         let sites: Vec<_> = cells
             .iter()
             .map(|v| {
@@ -174,7 +180,6 @@ impl Dust {
                 (pos.as_vec3().to_array(), v.color.rgb_part())
             })
             .collect();
-        let from = hit.point - t.rotation * hit.normal.as_dvec3() * 6.;
         self.pool.voxel_debris(
             &sites,
             from.as_vec3().to_array(),
@@ -255,9 +260,8 @@ impl Works {
         let hit = cut.hit;
         let normal = t.rotation * hit.normal.as_dvec3();
         if let Some(dust) = &mut self.dust {
-            dust.emit(&cut.dust, hit, t, false);
+            dust.emit(&cut.dust, hit.point - normal * 6., t, false);
         }
-        let mut slots = self.chip_slots();
         let total = cut
             .pieces
             .iter()
@@ -268,7 +272,22 @@ impl Works {
         let speed = (0.08 * hit.energy() / (crate::edit::DEBRIS_KG_PER_CELL * total.max(1) as f64))
             .sqrt()
             .min(3.);
-        for piece in cut.pieces {
+        self.eject(world, t, cut.pieces, speed, |_| {
+            (hit.point - normal * 6., normal)
+        })
+    }
+
+    pub(super) fn eject(
+        &mut self,
+        world: &mut PhysicsWorld,
+        t: GridTransform,
+        pieces: Vec<roxlap_physics::TerrainPiece>,
+        speed: f64,
+        launch: impl Fn(IVec3) -> (DVec3, DVec3),
+    ) -> io::Result<()> {
+        let mut slots = self.chip_slots();
+        for piece in pieces {
+            let (from, normal) = launch(piece.cells[0].at);
             let pinned = self
                 .supports
                 .iter()
@@ -276,7 +295,7 @@ impl Works {
             let Some(speed) = launch_speed(piece.cells.len(), piece.loose, pinned, slots, speed)
             else {
                 if let Some(dust) = &mut self.dust {
-                    dust.emit(&piece.cells, hit, t, piece.cells.len() >= 8);
+                    dust.emit(&piece.cells, from, t, piece.cells.len() >= 8);
                 }
                 continue;
             };

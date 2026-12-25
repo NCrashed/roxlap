@@ -54,6 +54,20 @@ impl Meter {
     }
 }
 
+impl Controls {
+    fn action(&mut self, key: KeyCode) -> bool {
+        match key {
+            KeyCode::KeyE => self.push = 1.,
+            KeyCode::KeyQ => self.push = -1.,
+            KeyCode::Space => self.jump = true,
+            KeyCode::KeyF => self.release = true,
+            KeyCode::KeyB => self.demolish = true,
+            _ => return false,
+        }
+        true
+    }
+}
+
 struct Viewer {
     renderer: SceneRenderer,
     sky: roxlap_core::sky::Sky,
@@ -172,11 +186,10 @@ impl Viewer {
         self.play.pitch = (self.play.pitch + dy).clamp(-1.45, 1.45);
     }
     fn press(&mut self, key: KeyCode) {
+        if self.controls.action(key) {
+            return;
+        }
         match key {
-            KeyCode::KeyE => self.controls.push = 1.,
-            KeyCode::KeyQ => self.controls.push = -1.,
-            KeyCode::Space => self.controls.jump = true,
-            KeyCode::KeyF => self.controls.release = true,
             KeyCode::KeyV => {
                 self.play.end_drag();
                 self.painting = None;
@@ -496,8 +509,26 @@ impl ApplicationHandler for App {
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "--bench-demolition") {
+        play::bench_demolition().expect("benchmark demolition");
+        return;
+    }
     EventLoop::new()
         .unwrap()
         .run_app(&mut App::default())
         .unwrap();
+}
+
+#[test]
+fn blast_input_is_independent_of_movement_and_reset() {
+    let mut input = Controls::default();
+    assert!(!input.action(KeyCode::KeyR));
+    assert!(input.action(KeyCode::KeyB));
+    assert!(input.demolish && !input.release);
+    assert!(input.action(KeyCode::KeyF));
+    assert!(input.action(KeyCode::Space));
+    assert!(input.action(KeyCode::KeyQ));
+    assert!(input.push < 0.);
+    assert!(input.action(KeyCode::KeyE));
+    assert!(input.push > 0. && input.jump && input.release && input.demolish);
 }

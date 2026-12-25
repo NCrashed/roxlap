@@ -1,4 +1,7 @@
 //! Shared simulation for the window and the headless traversal tests.
+mod benchmark;
+pub use benchmark::bench_demolition;
+
 use crate::{
     architecture,
     props::{Kind, Works},
@@ -24,6 +27,7 @@ pub struct Controls {
     pub right: f64,
     pub jump: bool,
     pub release: bool,
+    pub demolish: bool,
     pub push: f64,
 }
 
@@ -330,7 +334,7 @@ impl Playground {
         Ok(())
     }
 
-    fn resolve_impacts(&mut self) -> io::Result<()> {
+    fn resolve_damage(&mut self, demolish: bool) -> io::Result<()> {
         self.listen();
         self.works
             .fractures(&mut self.world, self.impacts.as_slice())?;
@@ -340,7 +344,9 @@ impl Playground {
             &mut self.chips,
             self.impacts.terrain(),
             self.walker,
-        )
+        )?;
+        self.works
+            .demolish(&mut self.world, &mut self.scene, &self.chips, demolish)
     }
 
     pub fn debris_summary(&self) -> String {
@@ -376,7 +382,7 @@ impl Playground {
         {
             return Ok(false);
         }
-        self.resolve_impacts()?;
+        self.resolve_damage(std::mem::take(&mut input.demolish))?;
         self.driven = false;
         if self.centre().z > 212. {
             self.end_drag();
@@ -827,6 +833,54 @@ mod tests {
         assert!(after < original);
         run(&mut p, &mut c, 90);
         assert_eq!(section(&p), after);
+    }
+
+    #[test]
+    fn demolition_drops_all_eight_supports_and_preserves_the_bell() {
+        for slots in [0, 64] {
+            let mut p = Playground::new().unwrap();
+            p.works.set_debris_budget(slots);
+            let mut c = Controls::default();
+            run(&mut p, &mut c, 120);
+            c.demolish = true;
+            run(&mut p, &mut c, 1);
+            assert!(p.works.bodies(Kind::DEBRIS).is_empty());
+            run(&mut p, &mut c, 30);
+            p.works.check_demolition_joints(&p.world);
+            let grid = p.scene.grids().next().unwrap().1;
+            for (x, y) in [
+                (-143, -56),
+                (-112, -56),
+                (-80, -62),
+                (-80, -26),
+                (-54, -22),
+                (-54, 22),
+                (54, -22),
+                (54, 22),
+            ] {
+                assert!(
+                    !grid.voxel_solid(glam::IVec3::new(x, y, 125)),
+                    "support at {x},{y}"
+                );
+                assert!(grid.voxel_solid(glam::IVec3::new(x, y, 155)));
+            }
+            let ids = p.works.bodies(Kind::DEBRIS);
+            if slots == 0 {
+                assert_eq!(ids.len(), 6);
+            } else {
+                assert!(ids.len() >= 50);
+            }
+            assert!(p.world.joint_attachments(p.works.bell.unwrap()).is_some());
+            run(&mut p, &mut c, 90);
+            assert!(
+                p.world
+                    .body(p.works.bodies(Kind::BELL)[0])
+                    .unwrap()
+                    .position
+                    .z
+                    > 141.
+            );
+        }
     }
 
     #[test]

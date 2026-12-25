@@ -241,11 +241,11 @@ fn hint(
         return ("Wheel  Distance      Release LMB  Drop".into(), true);
     }
     let text = if width <= 700. {
-        "WASD    LMB  Drag    RMB  Shoot    V  Edit    E / Q    Space    R    H"
+        "WASD    LMB  Drag    RMB  Shoot    V  Edit    B  Blast    R    H"
     } else if mouse {
-        "WASD  Walk     Space  Jump     LMB  Drag     RMB  Shoot     E / Q  Push / Pull     V  Edit     R  Reset     H  Hide"
+        "WASD  Walk     Space  Jump     LMB  Drag     RMB  Shoot     E / Q  Push / Pull     V  Edit     B  Blast     R  Reset     H  Hide"
     } else {
-        "Click to look around       WASD  Walk       Arrows  Look       E / Q  Push / Pull       R  Reset       H  Hide"
+        "Click to look around       WASD  Walk       Arrows  Look       B  Blast supports       R  Reset       H  Hide"
     };
     (text.into(), false)
 }

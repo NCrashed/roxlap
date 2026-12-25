@@ -10,6 +10,7 @@ use roxlap_render::{DynSpriteTransform, SceneRenderer, SpriteInstanceId};
 use roxlap_scene::{Grid, GridTransform, SpanOp};
 use std::io;
 
+mod demolition;
 pub(crate) mod stonework;
 mod streaming;
 mod targets;
@@ -60,6 +61,7 @@ enum OnCut {
 #[derive(Default)]
 pub struct Works {
     props: Vec<Prop>,
+    demolition: Option<roxlap_physics::TerrainDemolition>,
     budget: streaming::Budget,
     fixed: usize,
     retired: Vec<crate::tiles::Tiles>,
@@ -745,6 +747,22 @@ impl Works {
 
 #[cfg(test)]
 impl Works {
+    pub fn check_demolition_joints(&self, world: &PhysicsWorld) {
+        let mut attached = Vec::new();
+        for joint in &self.cables {
+            if let Some([Local(frame, _), Local(body, _)]) = world.joint_attachments(*joint) {
+                assert_eq!(self.kind(frame), Some(Kind::DEBRIS));
+                attached.push(self.kind(body).unwrap());
+            }
+        }
+        assert!(attached.contains(&Kind::BELL));
+        assert!(attached.contains(&Kind::RAM));
+        assert_eq!(self.hinges.len(), PLANKS - 1);
+        assert!(self.cables.iter().all(|&joint| !matches!(
+            world.joint_attachments(joint), Some([_, Local(id,_)]) if self.kind(id)==Some(Kind::DECK)
+        )));
+    }
+
     pub fn count(&self, id: BodyId) -> u32 {
         self.props
             .iter()
