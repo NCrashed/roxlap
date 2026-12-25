@@ -222,3 +222,64 @@ fn an_authored_anchor_can_hold_a_floating_platform_in_the_same_scene() {
     assert_eq!(held.bearings().len(), 2);
     assert_eq!(held.bearings()[0].peak, at(8, -1));
 }
+
+#[test]
+fn live_load_moves_between_bearings_and_unloading_restores_dead_weight() {
+    let deck = (-3..=3).map(|x| at(x, -1));
+    let mut m = solve(
+        deck.chain([at(-3, 0), at(-3, 1), at(3, 0), at(3, 1)])
+            .collect(),
+    );
+    let left = |m: &Masonry| {
+        m.bearings()
+            .iter()
+            .find(|b| b.peak == at(-3, 0))
+            .unwrap()
+            .force_n
+    };
+    let rest = left(&m);
+    assert_eq!(m.live_load_n(), 0.);
+    m.set_loads([(at(-3, -1), 200.), (at(40, 0), 300.)])
+        .unwrap();
+    assert_eq!(m.live_load_n(), 200.);
+    assert!(left(&m) > rest + 190.);
+    assert!((m.bearings()[0].force_n - 7. * 9.81 - 200.).abs() < 1e-8);
+    m.step(0.5).unwrap();
+    let damage = m.bearings()[0].damage();
+    assert!(damage > 0.);
+    m.set_loads([(at(-3, -1), 200.)]).unwrap();
+    assert_eq!(damage, m.bearings()[0].damage());
+    assert!(m.set_loads([(at(-3, -1), f64::NAN)]).is_err());
+    assert_eq!(m.live_load_n(), 200.);
+    assert!(left(&m) > rest + 190.);
+    m.set_loads([(at(3, -1), 200.)]).unwrap();
+    assert!((left(&m) - rest).abs() < 3.);
+    m.set_loads([]).unwrap();
+    assert_eq!(m.live_load_n(), 0.);
+    assert!((left(&m) - rest).abs() < 1e-8);
+    assert!(m.bearings().iter().all(|b| b.damage() == 0.));
+}
+
+#[test]
+fn live_load_ignores_foundations_and_loose_cells_and_rejects_overflow() {
+    let mut m = solve(vec![at(0, 0), at(0, 1), at(4, 0)]);
+    m.set_loads([
+        (at(0, 0), 10.),
+        (at(0, 0), 15.),
+        (at(0, 1), 99.),
+        (at(4, 0), 77.),
+    ])
+    .unwrap();
+    assert_eq!(m.live_load_n(), 25.);
+    let force = m.bearings()[0].force_n;
+    for invalid in [-1., f64::INFINITY, f64::MAX] {
+        assert!(
+            m.set_loads([(at(0, 0), invalid), (at(0, 0), invalid)])
+                .is_err()
+        );
+        assert_eq!(m.live_load_n(), 25.);
+        assert_eq!(m.bearings()[0].force_n, force);
+    }
+    m.set_loads([(at(0, 0), 8.)]).unwrap();
+    assert!((m.bearings()[0].force_n - 17.81).abs() < 1e-8);
+}

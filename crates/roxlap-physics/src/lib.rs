@@ -32,7 +32,7 @@ pub use structure::{LoadGraph, MemberLoad, MemberState};
 mod pressure;
 pub use pressure::VoxelPressure;
 mod impact;
-pub use impact::{Impact, Impacts, TerrainImpact};
+pub use impact::{Impact, Impacts, TerrainImpact, TerrainLoad};
 mod damage;
 pub use damage::{
     AsyncFracture, Crack, Fracture, FractureBudget, FractureMaterial, FractureQueue, patterns,

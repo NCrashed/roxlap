@@ -82,6 +82,7 @@ impl Bearing {
 /// all participating solids in the snapshot. Omitted neighbours are air.
 #[derive(Default, Debug)]
 pub struct Masonry {
+    stack: courses::Stack,
     bearings: Vec<Bearing>,
     loose: Vec<IVec3>,
 }
@@ -107,6 +108,37 @@ impl Masonry {
         fixed: impl Fn(IVec3) -> bool + Send + 'static,
     ) -> AsyncMasonry {
         AsyncMasonry(Task::new(move || Self::solve(cells, fixed)))
+    }
+
+    /// Replace the external downward forces for this geometry. Each pair is
+    /// a grid cell and a force in newtons applied at its centre. Contributions
+    /// add, including contacts from multiple bodies. Cells outside the model,
+    /// unsupported cells and foundations are ignored. Pass an empty iterator
+    /// to remove all live loads. Call before [`Self::step`].
+    ///
+    /// Reuses the existing courses and support graph. A still overloaded
+    /// interface retains its damage as the centre of pressure moves.
+    ///
+    /// # Errors
+    /// Rejects negative or nonfinite forces and nonfinite reactions without
+    /// replacing the previous readings.
+    pub fn set_loads(&mut self, loads: impl IntoIterator<Item = (IVec3, f64)>) -> io::Result<()> {
+        if let Some(mut next) = self.stack.loads(loads)? {
+            for (b, old) in next.iter_mut().zip(&self.bearings) {
+                if b.utilization > 1. {
+                    b.damage = old.damage;
+                }
+            }
+            self.bearings = next;
+        }
+        Ok(())
+    }
+
+    /// Total external load in newtons carried by this snapshot. Excludes
+    /// masonry self-weight and contacts on fixed, loose or unmodelled cells.
+    #[must_use]
+    pub fn live_load_n(&self) -> f64 {
+        self.stack.live_load_n
     }
 
     /// Resume overload at surviving stress peaks after a local edit.

@@ -80,6 +80,19 @@ impl TerrainImpact {
     }
 }
 
+/// One slow contact transmitting weight to a fixed grid, separate from impacts.
+#[derive(Clone, Copy, Debug)]
+pub struct TerrainLoad {
+    /// Dynamic body touching the grid.
+    pub body: BodyId,
+    /// Grid receiving the reaction.
+    pub grid: GridId,
+    /// Supported contact on the grid, in signed voxel coordinates.
+    pub cell: IVec3,
+    /// Compressive component along local +Z, in newtons.
+    pub force_n: f64,
+}
+
 struct Contact {
     ids: [Option<rp::RigidBodyHandle>; 2],
     colliders: [rp::ColliderHandle; 2],
@@ -137,6 +150,7 @@ pub struct Impacts {
     before: HashMap<rp::RigidBodyHandle, Motion>,
     events: Vec<Impact>,
     ground: Vec<TerrainImpact>,
+    loads: Option<Vec<TerrainLoad>>,
 }
 
 impl Default for Impacts {
@@ -159,6 +173,7 @@ impl Impacts {
             before: HashMap::new(),
             events: Vec::new(),
             ground: Vec::new(),
+            loads: None,
         })
     }
 
@@ -172,6 +187,23 @@ impl Impacts {
     #[must_use]
     pub fn terrain(&self) -> &[TerrainImpact] {
         &self.ground
+    }
+
+    /// Also sample slow terrain contacts, including resting stacks. A fast
+    /// landing belongs to the impact stream only. Use the default speed floor
+    /// or another positive threshold to separate the two.
+    #[must_use]
+    pub fn with_terrain_loads(mut self) -> Self {
+        self.loads = Some(Vec::new());
+        self
+    }
+
+    /// Downward reactions on fixed terrain in the last successful step.
+    /// Filter by grid before feeding [`crate::Masonry::set_loads`]. Do not add
+    /// body mass again. Empty on a stalled step or when sampling is disabled.
+    #[must_use]
+    pub fn terrain_loads(&self) -> &[TerrainLoad] {
+        self.loads.as_deref().unwrap_or_default()
     }
 
     fn snapshot(&mut self, sim: &rp::PhysicsWorld) {
@@ -258,6 +290,20 @@ impl Impacts {
         let velocity = |i: usize| bodies[i].map_or(DVec3::ZERO, |b| b.at(arms[i]));
         let speed = (velocity(0) - velocity(1)).dot(normal) / units;
         if speed <= 0. || speed < self.min_speed {
+            if let Some(loads) = &mut self.loads
+                && let Some(hit) = contact.terrain(world, scene, speed)
+                && hit.normal == IVec3::NEG_Z
+                && self.before.contains_key(&hit.body.0)
+            {
+                let outward = if ids[0].is_none() { normal } else { -normal };
+                let vertical = -(hit.transform.rotation.conjugate() * outward).z;
+                loads.push(TerrainLoad {
+                    body: hit.body,
+                    grid: hit.grid,
+                    cell: hit.cell,
+                    force_n: vertical * impulse / crate::DT,
+                });
+            }
             return;
         }
         if let Some(hit) = contact.terrain(world, scene, speed) {
@@ -292,6 +338,9 @@ impl PhysicsWorld {
     ) -> io::Result<Step> {
         out.events.clear();
         out.ground.clear();
+        if let Some(loads) = &mut out.loads {
+            loads.clear();
+        }
         let step = self.prepare_step(scene, anchors)?;
         if step.advanced {
             out.snapshot(&self.sim);

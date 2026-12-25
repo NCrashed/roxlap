@@ -131,3 +131,65 @@ fn stacked_bodies_receive_opposite_faces_and_the_floor_takes_both_weights() {
     assert!(world.body(id).unwrap().sleeping);
     assert!(world.voxel_pressures(id, &grid, &shape).next().is_none());
 }
+
+#[test]
+fn terrain_reactions_include_sleeping_stacks_but_exclude_the_landing_blow() {
+    let mut world = PhysicsWorld::with_paged_terrain(Config {
+        units_per_meter: 16.,
+        ..Config::default()
+    })
+    .unwrap();
+    let mut scene = Scene::new();
+    let grid = scene.add_grid(GridTransform::identity());
+    scene.grid_mut(grid).unwrap().set_rect(
+        IVec3::new(-16, -16, 0),
+        IVec3::new(15, 15, 2),
+        Some(STONE),
+    );
+    let mut events = Impacts::default().with_terrain_loads();
+    let mut spawn = |height, mass| {
+        world
+            .spawn(Body::cuboid(-DVec3::Z * height, DVec3::splat(4.), mass))
+            .unwrap()
+    };
+    let foot = spawn(18., 5.);
+    let top = spawn(26., 3.);
+    let mut landed = false;
+    for _ in 0..300 {
+        while !world
+            .step_with_impacts(
+                &scene,
+                &[Anchor {
+                    center: DVec3::ZERO,
+                    radius: 100.,
+                }],
+                &mut events,
+            )
+            .unwrap()
+            .advanced
+        {
+            assert!(events.terrain_loads().is_empty());
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if !landed && !events.terrain().is_empty() {
+            assert!(events.terrain_loads().is_empty());
+            landed = true;
+        }
+    }
+    assert!(landed && world.body(foot).unwrap().sleeping);
+    let load = |events: &Impacts| {
+        events
+            .terrain_loads()
+            .iter()
+            .map(|l| {
+                assert_eq!((l.grid, l.body, l.cell.z), (grid, foot, 0));
+                l.force_n
+            })
+            .sum::<f64>()
+    };
+    assert!((load(&events) - 8. * 9.81).abs() < 1., "{}", load(&events));
+    world.remove(top);
+    world.remove(foot);
+    world.step_with_impacts(&scene, &[], &mut events).unwrap();
+    assert!(events.terrain_loads().is_empty());
+}

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 type Solids = HashMap<IVec3, MasonryMaterial>;
 
+#[derive(Debug)]
 struct Face {
     at: IVec3,
     below: usize,
@@ -12,7 +13,7 @@ struct Face {
     tension: f64,
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct Course {
     weight: f64,
     moment: DVec2,
@@ -83,11 +84,11 @@ impl Pressure {
     }
 }
 
-fn resolve(course: Course, origin: DVec2, lower: &mut [Course]) -> io::Result<Bearing> {
-    let field = Pressure::fit(&course, origin);
+fn resolve(course: &Course, origin: DVec2, lower: &mut [Course]) -> io::Result<Bearing> {
+    let field = Pressure::fit(course, origin);
     let mut ranked = Vec::with_capacity(course.faces.len());
-    for face in course.faces {
-        let (ratio, tension) = field.transfer(&face, origin, &mut lower[face.below]);
+    for face in &course.faces {
+        let (ratio, tension) = field.transfer(face, origin, &mut lower[face.below]);
         if !ratio.is_finite() {
             return Err(invalid("nonfinite masonry reaction"));
         }
@@ -192,17 +193,87 @@ pub(super) fn solve(
             courses.push(course);
         }
     }
-    resolve_stack(courses, origin, &mut result)?;
+    let dead = courses.iter().map(|c| (c.weight, c.moment)).collect();
+    result.stack = Stack {
+        courses,
+        indices,
+        origin,
+        dead,
+        ..Stack::default()
+    };
+    result.bearings = result.stack.reactions()?;
     Ok(result)
 }
 
-// Index order guarantees that all reactions arriving from above have
-// accumulated before a course passes its weight to the next layer.
-fn resolve_stack(mut courses: Vec<Course>, origin: DVec2, result: &mut Masonry) -> io::Result<()> {
-    while let Some(course) = courses.pop() {
-        if !course.faces.is_empty() {
-            result.bearings.push(resolve(course, origin, &mut courses)?);
-        }
+// Geometry is immutable between edits. Keep the flood results and face
+// connectivity so changing a load needs only a top-down pass.
+#[derive(Default, Debug)]
+pub(super) struct Stack {
+    pub(super) live_load_n: f64,
+    courses: Vec<Course>,
+    indices: HashMap<IVec3, usize>,
+    origin: DVec2,
+    dead: Vec<(f64, DVec2)>,
+    applied: Vec<(usize, IVec3, f64)>,
+    pending: Vec<(usize, IVec3, f64)>,
+}
+
+impl Stack {
+    fn bearing_course(&self, p: IVec3) -> Option<usize> {
+        let &id = self.indices.get(&p)?;
+        // Loose cells have a sentinel index. Foundations have no faces below.
+        (!self.courses.get(id)?.faces.is_empty()).then_some(id)
     }
-    Ok(())
+
+    fn collect_loads(&mut self, loads: impl IntoIterator<Item = (IVec3, f64)>) -> io::Result<f64> {
+        self.pending.clear();
+        let mut total = 0.;
+        for (p, force) in loads {
+            if !force.is_finite() || force < 0. {
+                return Err(invalid("invalid downward force"));
+            }
+            if force > 0.
+                && let Some(id) = self.bearing_course(p)
+            {
+                self.pending.push((id, p, force));
+                total += force;
+            }
+        }
+        if !total.is_finite() {
+            return Err(invalid("nonfinite live load"));
+        }
+        Ok(total)
+    }
+
+    pub(super) fn loads(
+        &mut self,
+        loads: impl IntoIterator<Item = (IVec3, f64)>,
+    ) -> io::Result<Option<Vec<Bearing>>> {
+        let total = self.collect_loads(loads)?;
+        if self.pending == self.applied {
+            return Ok(None);
+        }
+        for (c, &(weight, moment)) in self.courses.iter_mut().zip(&self.dead) {
+            (c.weight, c.moment) = (weight, moment);
+        }
+        for &(id, p, f) in &self.pending {
+            self.courses[id].add(f, f * xy(p, self.origin));
+        }
+        let bearings = self.reactions()?;
+        self.live_load_n = total;
+        std::mem::swap(&mut self.pending, &mut self.applied);
+        Ok(Some(bearings))
+    }
+
+    fn reactions(&mut self) -> io::Result<Vec<Bearing>> {
+        let mut bearings = Vec::new();
+        for i in (0..self.courses.len()).rev() {
+            let (lower, upper) = self.courses.split_at_mut(i);
+            let course = &upper[0];
+            if !course.faces.is_empty() {
+                bearings.push(resolve(course, self.origin, lower)?);
+            }
+        }
+        Ok(bearings)
+    }
 }
