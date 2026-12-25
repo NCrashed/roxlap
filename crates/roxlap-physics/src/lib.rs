@@ -6,6 +6,8 @@
 //! See the `physics_lab` and `newtons_cradle` examples.
 
 mod geometry;
+mod joint;
+pub use joint::{Attachment, Hit, Joint, JointId};
 mod terrain;
 
 use glam::{DQuat, DVec3};
@@ -66,6 +68,13 @@ pub enum Shape {
     Cuboid(DVec3),
     /// Sphere radius.
     Ball(f64),
+    /// Rotation-locked Z capsule with a frictionless surface, for a driven walker.
+    UprightCapsule {
+        /// Half the distance between the hemisphere centres.
+        half_segment: f64,
+        /// Radius of both caps and the cylinder.
+        radius: f64,
+    },
 }
 
 /// Initial state of a freely moving solid.
@@ -111,7 +120,20 @@ impl Body {
                 rp::ColliderBuilder::cuboid(h.x, h.y, h.z)
             }
             Shape::Ball(r) if positive(r) => rp::ColliderBuilder::ball(r),
-            _ => return Err(invalid("expected finite positive shape dimensions")),
+            Shape::UprightCapsule {
+                half_segment,
+                radius,
+            } if positive(half_segment) && positive(radius) && self.rotation == DQuat::IDENTITY => {
+                return Ok(rp::ColliderBuilder::capsule_z(half_segment, radius)
+                    .mass(self.mass)
+                    .friction(0.)
+                    .friction_combine_rule(rp::CoefficientCombineRule::Min));
+            }
+            _ => {
+                return Err(invalid(
+                    "expected finite positive dimensions and an upright capsule",
+                ));
+            }
         };
         Ok(shape.mass(self.mass).friction(0.7))
     }
@@ -128,7 +150,7 @@ pub struct BodyState {
     pub velocity: DVec3,
     /// At rest in the solver.
     pub sleeping: bool,
-    /// Outside every active anchor on the last completed tick.
+    /// Outside all active mechanisms on the last completed tick.
     pub suspended: bool,
 }
 
@@ -161,6 +183,7 @@ fn pose(pos: DVec3, rot: DQuat) -> rp::Pose {
 pub struct PhysicsWorld {
     sim: rp::PhysicsWorld,
     terrain: Terrain,
+    fixed: rp::RigidBodyHandle,
 }
 
 impl PhysicsWorld {
@@ -177,7 +200,9 @@ impl PhysicsWorld {
         sim.integration_parameters.dt = DT;
         sim.integration_parameters.length_unit = config.units_per_meter;
         sim.integration_parameters.num_solver_iterations = 8;
+        let fixed = sim.insert_body(rp::RigidBodyBuilder::fixed());
         Ok(Self {
+            fixed,
             sim,
             terrain: Terrain::new(config)?,
         })
@@ -201,6 +226,11 @@ impl PhysicsWorld {
             .pose(pose(body.position, body.rotation))
             .linvel(raw(body.velocity))
             .ccd_enabled(true);
+        let rb = if matches!(body.shape, Shape::UprightCapsule { .. }) {
+            rb.lock_rotations()
+        } else {
+            rb
+        };
         Ok(BodyId(self.sim.insert(rb, body.collider()?).0))
     }
 
@@ -244,31 +274,33 @@ impl PhysicsWorld {
     /// # Errors
     /// Reports invalid inputs, worker failure or unreadable archive data.
     pub fn pump(&mut self, scene: &Scene, anchors: &[Anchor]) -> io::Result<TerrainStatus> {
-        self.terrain.pump(&mut self.sim, scene, anchors)
+        let active = self.active(anchors);
+        self.terrain.pump(&mut self.sim, scene, anchors, &active)
     }
 
     /// Attempt exactly one [`DT`] tick. Use a fixed-step accumulator and cap catch-up.
-    /// Bodies outside all spheres stay frozen, preserving their velocities.
+    /// A joint-connected group freezes only when all its centres leave the spheres.
     ///
     /// # Errors
     /// Propagates [`Self::pump`] errors without stepping.
     pub fn step(&mut self, scene: &Scene, anchors: &[Anchor]) -> io::Result<Step> {
-        let terrain = self.pump(scene, anchors)?;
+        let active = self.active(anchors);
+        let terrain = self.terrain.pump(&mut self.sim, scene, anchors, &active)?;
         let advanced = terrain.blocking == 0;
         if advanced {
-            self.activate(anchors);
+            self.activate(&active);
             self.sim.step();
         }
         Ok(Step { advanced, terrain })
     }
 
-    fn activate(&mut self, anchors: &[Anchor]) {
+    fn activate(&mut self, active: &joint::Active) {
         let changes: Vec<_> = self
             .sim
             .bodies
             .iter()
             .filter_map(|(id, b)| {
-                let enabled = anchors.iter().any(|a| a.contains(vec(b.translation())));
+                let enabled = b.is_fixed() || active.contains(&id);
                 (enabled != b.is_enabled()).then_some((id, enabled))
             })
             .collect();
@@ -290,11 +322,11 @@ mod tests {
         let mut world = PhysicsWorld::new(Config::default()).unwrap();
         let id = world.spawn(Body::ball(DVec3::ZERO, 0.2, 1.)).unwrap();
         world.sim.bodies[id.0].sleep();
-        world.activate(&[]);
-        world.activate(&[Anchor {
+        world.activate(&world.active(&[]));
+        world.activate(&world.active(&[Anchor {
             center: DVec3::ZERO,
             radius: 1.,
-        }]);
+        }]));
         let b = &world.sim.bodies[id.0];
         assert!(!b.is_sleeping());
         assert_eq!(b.activation().time_since_can_sleep, 0.);

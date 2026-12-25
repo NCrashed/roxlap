@@ -117,16 +117,19 @@ fn request_region(
     Ok(())
 }
 
-fn requests(sim: &rp::PhysicsWorld, scene: &Scene, anchors: &[Anchor]) -> io::Result<Requests> {
+fn requests(
+    sim: &rp::PhysicsWorld,
+    scene: &Scene,
+    anchors: &[Anchor],
+    active: &crate::joint::Active,
+) -> io::Result<Requests> {
     let mut result = Requests::new();
     for &anchor in anchors {
         request_region(&mut result, scene, anchor, false)?;
     }
-    for (_, b) in sim.bodies.iter() {
+    for &id in active {
+        let b = &sim.bodies[id];
         let center = vec(b.translation());
-        if !anchors.iter().any(|a| a.contains(center)) {
-            continue;
-        }
         // Bounding sphere covers arbitrary rotations. Include travel for this tick
         // even if the body is about to leave the last anchor.
         let shape = sim.colliders[b.colliders()[0]].shape();
@@ -288,8 +291,9 @@ impl Terrain {
         sim: &mut rp::PhysicsWorld,
         scene: &Scene,
         anchors: &[Anchor],
+        active: &crate::joint::Active,
     ) -> io::Result<TerrainStatus> {
-        let wanted = requests(sim, scene, anchors)?;
+        let wanted = requests(sim, scene, anchors, active)?;
         self.retire(sim, &wanted);
         self.install(sim, &wanted)?;
         self.dispatch(scene, &wanted)?;
@@ -320,7 +324,8 @@ fn wake_near(sim: &mut rp::PhysicsWorld, handle: rp::ColliderHandle) {
         .bodies
         .iter()
         .filter(|(_, body)| {
-            body.is_sleeping()
+            body.is_dynamic()
+                && body.is_sleeping()
                 && bounds.intersects(&sim.colliders[body.colliders()[0]].compute_aabb())
         })
         .map(|(id, _)| id)
@@ -408,7 +413,13 @@ mod tests {
             center: DVec3::ZERO,
             radius: 500.,
         }];
-        let wanted = requests(&rp::PhysicsWorld::new(), &scene, &anchors).unwrap();
+        let wanted = requests(
+            &rp::PhysicsWorld::new(),
+            &scene,
+            &anchors,
+            &crate::joint::Active::new(),
+        )
+        .unwrap();
         terrain.dispatch(&scene, &wanted).unwrap();
         terrain.dispatch(&scene, &wanted).unwrap();
         assert_eq!(terrain.jobs.len(), 1);
