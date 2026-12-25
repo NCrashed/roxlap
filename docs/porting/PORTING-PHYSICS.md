@@ -2,7 +2,13 @@
 
 Research note, 2026-12-25. Roxlap 0.33.0 at `ad1170e`, I Stand Here at
 `b03ec9d`. The two programs in [physics/](physics/) are isolated experiments.
-There is no new runtime dependency or public physics API.
+The probes are independent of the runtime.
+
+**Implementation update.** [`roxlap-physics`](../../crates/roxlap-physics/README.md)
+now provides the optional Rapier adapter, asynchronous terrain collision around
+multiple anchors, and examples for stacking, bulk sleep and Hertz contact.
+The measurements below describe the original probes. The crate README records
+a separate 256-brick run through the adapter.
 
 ## Recommendation
 
