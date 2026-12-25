@@ -1,5 +1,7 @@
 //! Build one compound per populated chunk. Keep exact run interiors and cavities.
 mod fracture;
+mod pages;
+use std::sync::Arc;
 mod volume;
 pub use fracture::VoxelPiece;
 pub use volume::VoxelVolume;
@@ -13,7 +15,7 @@ use roxlap_core::{
 use roxlap_formats::vxl::Vxl;
 use roxlap_scene::{CHUNK_SIZE_Z, Solidity, VoxColor};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Block {
     lo: IVec3,
     hi: IVec3, // exclusive
@@ -97,10 +99,30 @@ fn compound(mut blocks: Vec<Block>, scale: f64, pivot: DVec3) -> Option<rp::Shar
     Some(rp::SharedShape::compound(parts))
 }
 
+#[derive(Debug)]
+pub(super) struct Solid {
+    pub(super) shape: rp::SharedShape,
+    pub(super) count: u32,
+    runs: Box<[Block]>,
+}
+
+impl Solid {
+    fn new(mut runs: Vec<Block>, pivot: DVec3, scale: f64) -> Arc<Self> {
+        runs.sort_unstable_by_key(|b| (b.lo.y, b.lo.x, b.lo.z));
+        let count = runs.iter().map(|b| (b.hi.z - b.lo.z) as u32).sum();
+        let shape = compound(runs.clone(), scale, pivot).expect("nonempty solid");
+        Arc::new(Self {
+            shape,
+            count,
+            runs: runs.into_boxed_slice(),
+        })
+    }
+}
+
 /// A solid voxel snapshot with a fixed local pivot. Clones share the baked boxes.
 #[derive(Clone)]
 pub struct VoxelShape {
-    pub(super) shape: rp::SharedShape,
+    pub(super) parts: Arc<[Arc<Solid>]>,
     pivot: DVec3,
     scale: f64,
     count: u32,
@@ -131,16 +153,33 @@ impl VoxelShape {
     }
 
     fn from_runs(blocks: Vec<Block>, pivot: DVec3, scale: f64) -> Option<Self> {
-        let count = blocks
-            .iter()
-            .map(|b| (b.hi - b.lo).as_uvec3().element_product())
-            .sum();
-        compound(blocks, scale, pivot).map(|shape| Self {
-            shape,
+        (!blocks.is_empty())
+            .then(|| Self::assembled(vec![Solid::new(blocks, pivot, scale)], pivot, scale))
+    }
+
+    fn assembled(parts: Vec<Arc<Solid>>, pivot: DVec3, scale: f64) -> Self {
+        let count = parts.iter().map(|p| p.count).sum();
+        Self {
+            parts: parts.into(),
             pivot,
             scale,
             count,
-        })
+        }
+    }
+
+    fn runs(&self) -> impl Iterator<Item = &Block> {
+        self.parts.iter().flat_map(|p| p.runs.iter())
+    }
+
+    fn first_cell(&self) -> (i32, i32, i32) {
+        self.parts
+            .iter()
+            .map(|p| {
+                let lo = p.runs[0].lo;
+                (lo.y, lo.x, lo.z)
+            })
+            .min()
+            .unwrap()
     }
 
     /// Occupied cells, including those hidden inside the model.
@@ -167,8 +206,10 @@ impl VoxelShape {
         let dir = inv * direction.try_normalize()?;
         let ray = rp::Ray::new(crate::raw(start), crate::raw(dir));
         let hit = self
-            .shape
-            .cast_local_ray_and_get_normal(&ray, range, true)?;
+            .parts
+            .iter()
+            .filter_map(|p| p.shape.cast_local_ray_and_get_normal(&ray, range, true))
+            .min_by(|a, b| a.time_of_impact.total_cmp(&b.time_of_impact))?;
         let normal = crate::vec(hit.normal).round().as_ivec3();
         if normal == IVec3::ZERO {
             return None;

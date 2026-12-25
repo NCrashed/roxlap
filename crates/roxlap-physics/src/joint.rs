@@ -168,11 +168,23 @@ impl PhysicsWorld {
     /// Returns zero for missing or separated bodies.
     #[must_use]
     pub fn contact_impulse(&self, a: BodyId, b: BodyId) -> f64 {
-        let collider = |id: BodyId| self.sim.bodies.get(id.0).map(|body| body.colliders()[0]);
-        let pair = collider(a)
-            .zip(collider(b))
-            .and_then(|(a, b)| self.sim.contact_pair(a, b));
-        pair.map_or(0., rp::ContactPair::total_impulse_magnitude)
+        let Some(body) = self.sim.bodies.get(a.0) else {
+            return 0.;
+        };
+        body.colliders()
+            .iter()
+            .flat_map(|&h| {
+                self.sim.contact_pairs_with(h).filter(move |pair| {
+                    let other = if pair.collider1 == h {
+                        pair.collider2
+                    } else {
+                        pair.collider1
+                    };
+                    self.sim.colliders.get(other).and_then(rp::Collider::parent) == Some(b.0)
+                })
+            })
+            .map(rp::ContactPair::total_impulse_magnitude)
+            .sum()
     }
 
     /// Change the first, world-space attachment of a joint. Wakes its body.
@@ -256,11 +268,12 @@ impl PhysicsWorld {
     // A long prop or a freshly separated tip may be near the player
     // while the original pivot is several chunks away.
     fn near_anchor(&self, b: &rp::RigidBody, anchors: &[Anchor]) -> bool {
-        let shape = self.sim.colliders[b.colliders()[0]].shape();
-        let bounds = shape.compute_aabb(b.position());
-        anchors
-            .iter()
-            .any(|a| a.contains(a.center.clamp(vec(bounds.mins), vec(bounds.maxs))))
+        b.colliders().iter().any(|&h| {
+            let bounds = self.sim.colliders[h].shape().compute_aabb(b.position());
+            anchors
+                .iter()
+                .any(|a| a.contains(a.center.clamp(vec(bounds.mins), vec(bounds.maxs))))
+        })
     }
 
     // Traverse disabled links too. The shared fixed pin must never connect unrelated mechanisms.

@@ -132,11 +132,15 @@ fn requests(
         let center = vec(b.center_of_mass());
         // A sphere around the centre of mass covers arbitrary rotations. Include travel for this tick
         // even if the body is about to leave the last anchor.
-        let shape = sim.colliders[b.colliders()[0]].shape();
-        let bounds = shape.compute_local_bounding_sphere();
-        // A detached fragment can be arbitrarily far from its old pivot.
-        let radius = bounds.center.distance(b.local_center_of_mass())
-            + bounds.radius
+        let extent = b
+            .colliders()
+            .iter()
+            .map(|&h| {
+                let bounds = sim.colliders[h].shape().compute_local_bounding_sphere();
+                bounds.center.distance(b.local_center_of_mass()) + bounds.radius
+            })
+            .fold(0., f64::max);
+        let radius = extent
             + DT * (b.linvel().length() + sim.gravity.length() * DT)
             + sim.integration_parameters.length_unit * 0.01;
         request_region(&mut result, scene, Anchor { center, radius }, true)?;
@@ -329,7 +333,10 @@ pub(super) fn wake_near(sim: &mut rp::PhysicsWorld, handle: rp::ColliderHandle) 
         .filter(|(_, body)| {
             body.is_dynamic()
                 && body.is_sleeping()
-                && bounds.intersects(&sim.colliders[body.colliders()[0]].compute_aabb())
+                && body
+                    .colliders()
+                    .iter()
+                    .any(|&h| bounds.intersects(&sim.colliders[h].compute_aabb()))
         })
         .map(|(id, _)| id)
         .collect();

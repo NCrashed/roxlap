@@ -18,7 +18,6 @@ pub struct VoxelPiece {
     pub body: BodyId,
     /// Collider and picking geometry of this piece alone.
     pub shape: VoxelShape,
-    runs: Vec<Block>,
 }
 
 impl VoxelPiece {
@@ -27,9 +26,10 @@ impl VoxelPiece {
     #[must_use]
     pub fn to_volume(&self, source: &VoxelVolume) -> VoxelVolume {
         let mut out = VoxelVolume::default();
-        for p in self.runs.iter().flat_map(|b| b.cells()) {
+        for p in self.shape.runs().flat_map(|b| b.cells()) {
             out.set_voxel(p, source.voxel_color(p));
         }
+        out.pages.inherit(&source.pages);
         out
     }
 
@@ -43,7 +43,7 @@ impl VoxelPiece {
     pub fn to_chunk(&self, source: &Vxl) -> Vxl {
         let view = GridView::from_single_vxl(source);
         let mut out = Vxl::empty(source.vsid);
-        let spans: Vec<_> = self.runs.iter().map(|b| span(b, source.vsid)).collect();
+        let spans: Vec<_> = self.shape.runs().map(|b| span(b, source.vsid)).collect();
         set_spans_with_colfunc(&mut out, &spans, SpanOp::Insert, |x, y, z| {
             view.surface_color(x as u32, y as u32, z as u32)
                 .unwrap_or(VoxColor::BEDROCK_FALLBACK)
@@ -91,7 +91,7 @@ fn flood(
     group
 }
 
-fn components(blocks: &[Block]) -> Vec<Vec<Block>> {
+pub(super) fn components(blocks: &[Block]) -> Vec<Vec<Block>> {
     let mut columns: HashMap<IVec2, Vec<usize>> = HashMap::new();
     for (i, b) in blocks.iter().enumerate() {
         columns.entry(b.lo.truncate()).or_default().push(i);
@@ -107,19 +107,12 @@ fn components(blocks: &[Block]) -> Vec<Vec<Block>> {
     result
 }
 
-fn bake_parts(id: BodyId, blocks: &[Block], pivot: DVec3, scale: f64) -> Vec<VoxelPiece> {
-    let mut pieces = Vec::new();
-    for mut group in components(blocks) {
-        group.sort_unstable_by_key(|b| (b.lo.y, b.lo.x, b.lo.z));
-        let shape = VoxelShape::from_runs(group.clone(), pivot, scale).unwrap();
-        pieces.push(VoxelPiece {
-            body: id,
-            shape,
-            runs: group,
-        });
-    }
-    // A tie goes to the first solid in (y,x,z) order.
-    pieces.sort_by_key(|p| std::cmp::Reverse(p.shape.count()));
+fn pieces(id: BodyId, shapes: Vec<VoxelShape>) -> Vec<VoxelPiece> {
+    let mut pieces: Vec<_> = shapes
+        .into_iter()
+        .map(|shape| VoxelPiece { body: id, shape })
+        .collect();
+    pieces.sort_by_key(|p| (std::cmp::Reverse(p.shape.count()), p.shape.first_cell()));
     pieces
 }
 
@@ -128,10 +121,11 @@ fn owner(parts: &[VoxelPiece], point: rp::Vector) -> Option<rp::RigidBodyHandle>
     // sloped bridge hinge spanning the small clearance between planks.
     parts
         .iter()
-        .map(|p| {
-            let projection = p.shape.shape.project_local_point(point, true);
-            let distance = point.distance(projection.point);
-            (p.body.0, distance)
+        .flat_map(|p| {
+            p.shape.parts.iter().map(move |part| {
+                let projection = part.shape.project_local_point(point, true);
+                (p.body.0, point.distance(projection.point))
+            })
         })
         .min_by(|(_, a), (_, b)| a.total_cmp(b))
         .filter(|&(_, d)| d <= parts[0].shape.scale * 0.25)
@@ -155,19 +149,23 @@ impl PhysicsWorld {
         scale: f64,
         kg_per_cell: f64,
     ) -> io::Result<Vec<VoxelPiece>> {
-        self.rebuild_runs(
-            id,
-            &runs(source, Solidity::default()),
-            pivot,
-            scale,
-            kg_per_cell,
-        )
+        self.rebuild(id, pivot, scale, kg_per_cell, || {
+            components(&runs(source, Solidity::default()))
+                .into_iter()
+                .filter_map(|group| VoxelShape::from_runs(group, pivot, scale))
+                .collect()
+        })
     }
 
     /// Rebuild a growing prop with a fixed local pivot, including cells outside
     /// the original chunk. The largest piece keeps `id`. If this returns more
     /// than one piece, use [`VoxelPiece::to_volume`] on each before replacing
     /// the source. Joints and velocities follow [`Self::rebuild_voxels`].
+    ///
+    /// Reuse the volume between strokes. At a fixed pivot and scale only
+    /// changed 16³ pages need new collision geometry. Solids reconnect
+    /// through matching face cells. Untouched colliders on the same body
+    /// keep their Rapier handles and contacts.
     ///
     /// # Errors
     /// Rejects expired handles, empty input, invalid pivot, scale or mass.
@@ -179,16 +177,18 @@ impl PhysicsWorld {
         scale: f64,
         kg_per_cell: f64,
     ) -> io::Result<Vec<VoxelPiece>> {
-        self.rebuild_runs(id, &source.runs(), pivot, scale, kg_per_cell)
+        self.rebuild(id, pivot, scale, kg_per_cell, || {
+            source.pages.shapes(pivot, scale)
+        })
     }
 
-    fn rebuild_runs(
+    fn rebuild(
         &mut self,
         id: BodyId,
-        source: &[Block],
         pivot: DVec3,
         scale: f64,
         kg_per_cell: f64,
+        bake: impl FnOnce() -> Vec<VoxelShape>,
     ) -> io::Result<Vec<VoxelPiece>> {
         if !pivot.is_finite() || !positive(scale) {
             return Err(invalid("invalid voxel pivot or scale"));
@@ -199,10 +199,11 @@ impl PhysicsWorld {
             .get(id.0)
             .ok_or_else(|| invalid("expired body"))?
             .clone();
-        let mut parts = bake_parts(id, source, pivot, scale);
+        let mut parts = pieces(id, bake());
         let (first, others) = parts
             .split_first_mut()
             .ok_or_else(|| invalid("empty voxel body"))?;
+        let material = *self.sim.colliders[old.colliders()[0]].material();
         self.set_voxel_shape(id, &first.shape, kg_per_cell)?;
         for p in others {
             let rb = rp::RigidBodyBuilder::dynamic()
@@ -213,10 +214,8 @@ impl PhysicsWorld {
                 .angular_damping(old.angular_damping())
                 .ccd_enabled(old.is_ccd_enabled())
                 .enabled(old.is_enabled());
-            let collider = rp::ColliderBuilder::new(p.shape.shape.clone())
-                .mass(kg_per_cell * f64::from(p.shape.count()))
-                .friction(self.sim.colliders[old.colliders()[0]].friction());
-            p.body = BodyId(self.sim.insert(rb, collider).0);
+            p.body = BodyId(self.sim.insert_body(rb));
+            self.install_parts(p.body, &p.shape, kg_per_cell, material);
         }
         for piece in &parts {
             let body = &mut self.sim.bodies[piece.body.0];

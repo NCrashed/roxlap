@@ -248,7 +248,7 @@ impl PhysicsWorld {
         })
     }
 
-    /// Replace a body's collider in place, preserving its origin, velocity and links.
+    /// Update a body's colliders, preserving its origin, velocity and links.
     /// For constant density pass the original mass divided by its occupied cell count.
     /// Returns false for expired handles. Scene queries update on the next step.
     ///
@@ -267,16 +267,52 @@ impl PhysicsWorld {
         let Some(body) = self.sim.bodies.get(id.0) else {
             return Ok(false);
         };
-        let handle = body.colliders()[0];
-        terrain::wake_near(&mut self.sim, handle);
-        let collider = &mut self.sim.colliders[handle];
-        collider.set_shape(voxels.shape.clone());
-        collider.set_mass(mass);
+        let material = *self.sim.colliders[body.colliders()[0]].material();
+        self.install_parts(id, voxels, kg_per_cell, material);
+        Ok(true)
+    }
+
+    fn install_parts(
+        &mut self,
+        id: BodyId,
+        voxels: &VoxelShape,
+        kg_per_cell: f64,
+        material: rp::ColliderMaterial,
+    ) {
+        use std::{collections::HashMap, sync::Arc};
+        // Cached pages retain the same shape allocation. Keep the corresponding
+        // live collider and its contact history even when a sibling was edited.
+        let key = |shape: &rp::SharedShape| Arc::as_ptr(&shape.0).cast::<()>();
+        let mut old: HashMap<_, _> = self.sim.bodies[id.0]
+            .colliders()
+            .iter()
+            .map(|&h| (key(self.sim.colliders[h].shared_shape()), h))
+            .collect();
+        for part in voxels.parts.iter() {
+            let mass = kg_per_cell * f64::from(part.count);
+            if let Some(h) = old.remove(&key(&part.shape)) {
+                if self.sim.colliders[h].mass() != mass {
+                    self.sim.colliders[h].set_mass(mass);
+                }
+                continue;
+            }
+            let collider = rp::ColliderBuilder::new(part.shape.clone())
+                .mass(mass)
+                .friction(material.friction)
+                .friction_combine_rule(material.friction_combine_rule);
+            let h = self.sim.insert_collider(collider, Some(id.0));
+            terrain::wake_near(&mut self.sim, h);
+        }
+        // Keep Rapier handle recycling independent of the hash seed and allocation addresses.
+        let mut removed: Vec<_> = old.into_values().collect();
+        removed.sort_unstable_by_key(|h| h.into_raw_parts());
+        for h in removed {
+            terrain::wake_near(&mut self.sim, h);
+            self.sim.remove_collider(h);
+        }
         let body = &mut self.sim.bodies[id.0];
         body.recompute_mass_properties_from_colliders(&self.sim.colliders);
         body.wake_up(true);
-        terrain::wake_near(&mut self.sim, handle);
-        Ok(true)
     }
 
     /// Set linear and angular damping rates in inverse seconds. Zero leaves
@@ -398,5 +434,73 @@ mod tests {
         world.sim.bodies[id.0].activation_mut().time_since_can_sleep = 1.;
         world.set_voxel_shape(id, &v, 1.).unwrap();
         assert_eq!(world.sim.bodies[id.0].activation().time_since_can_sleep, 0.);
+    }
+}
+
+#[cfg(test)]
+mod patch_tests {
+    use super::*;
+    use glam::IVec3;
+    use roxlap_scene::VoxColor;
+    use std::sync::Arc;
+
+    #[test]
+    fn one_edit_replaces_only_the_dirty_collider_and_repaint_keeps_all_contacts() {
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let body = world.spawn(Body::ball(DVec3::ZERO, 1., 1.)).unwrap();
+        let mut v = VoxelVolume::default();
+        for x in 0..48 {
+            v.set_voxel(IVec3::X * x, Some(VoxColor(0x8077_6655)));
+        }
+        let rebuild = |w: &mut PhysicsWorld, v: &VoxelVolume| {
+            assert_eq!(
+                w.rebuild_volume(body, v, DVec3::ZERO, 1., 2.)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        };
+        let shapes = |w: &PhysicsWorld| {
+            w.sim.bodies[body.0]
+                .colliders()
+                .iter()
+                .map(|&h| (h, w.sim.colliders[h].shared_shape().clone()))
+                .collect::<Vec<_>>()
+        };
+        let initial = v.bake(DVec3::ZERO, 1.).unwrap().unwrap();
+        world.set_voxel_shape(body, &initial, 2.).unwrap();
+        let original = shapes(&world);
+        rebuild(&mut world, &v);
+        let before = shapes(&world);
+        assert_eq!(before.len(), 3);
+        assert_eq!(original.len(), 3);
+        v.set_voxel(IVec3::new(22, 1, 0), Some(VoxColor(0x8077_6655)));
+        rebuild(&mut world, &v);
+        let after = shapes(&world);
+        let reused = |first: &[(rp::ColliderHandle, rp::SharedShape)],
+                      second: &[(rp::ColliderHandle, rp::SharedShape)]| {
+            first
+                .iter()
+                .filter(|(h, s)| {
+                    second
+                        .iter()
+                        .any(|(k, t)| h == k && Arc::ptr_eq(&s.0, &t.0))
+                })
+                .count()
+        };
+        assert_eq!(reused(&original, &before), 3);
+        assert_eq!(reused(&before, &after), 2);
+        assert!((world.sim.bodies[body.0].mass() - 98.).abs() < 1e-8);
+        v.set_voxel(IVec3::X, Some(VoxColor(0x80ff_1122)));
+        rebuild(&mut world, &v);
+        assert_eq!(reused(&after, &shapes(&world)), 3);
+        world
+            .rebuild_volume(body, &v, DVec3::ZERO, 1., 0.5)
+            .unwrap();
+        assert_eq!(reused(&after, &shapes(&world)), 3);
+        assert!((world.sim.bodies[body.0].mass() - 24.5).abs() < 1e-8);
+        world.rebuild_volume(body, &v, DVec3::ONE, 0.5, 1.).unwrap();
+        assert_eq!(reused(&after, &shapes(&world)), 0);
+        assert!((world.sim.bodies[body.0].mass() - 49.).abs() < 1e-8);
     }
 }

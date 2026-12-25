@@ -1,6 +1,6 @@
 //! Sparse solid cells for editable objects. Unlike a VXL chunk, the body's
 //! coordinate frame extends in both directions along every axis.
-use super::{Block, VoxelShape, runs};
+use super::{VoxelShape, runs};
 use crate::{invalid, positive};
 use glam::{DVec3, IVec3, UVec3};
 use roxlap_core::GridView;
@@ -13,6 +13,7 @@ use std::{collections::BTreeMap, io};
 pub struct VoxelVolume {
     // Match the chunk traversal order so component ties remain deterministic.
     cells: BTreeMap<(i32, i32, i32), VoxColor>,
+    pub(super) pages: super::pages::Pages,
 }
 
 impl VoxelVolume {
@@ -47,13 +48,17 @@ impl VoxelVolume {
     /// The two extreme i32 values are reserved for neighbour and end coordinates.
     pub fn set_voxel(&mut self, p: IVec3, color: Option<VoxColor>) -> bool {
         let key = (p.y, p.x, p.z);
-        match color {
+        let old = match color {
             Some(c) if p.min_element() > i32::MIN && p.max_element() < i32::MAX => {
-                self.cells.insert(key, c) != Some(c)
+                self.cells.insert(key, c)
             }
-            Some(_) => false,
-            None => self.cells.remove(&key).is_some(),
+            Some(_) => return false,
+            None => self.cells.remove(&key),
+        };
+        if old.is_some() != color.is_some() {
+            self.pages.set(p, color.is_some());
         }
+        old != color
     }
 
     /// Colour of an occupied cell, including the interior.
@@ -75,25 +80,7 @@ impl VoxelVolume {
             .map(|(&(y, x, z), &c)| (IVec3::new(x, y, z), c))
     }
 
-    pub(super) fn runs(&self) -> Vec<Block> {
-        let mut blocks: Vec<Block> = Vec::new();
-        for (p, _) in self.cells() {
-            if let Some(last) = blocks.last_mut()
-                && last.lo.truncate() == p.truncate()
-                && last.hi.z == p.z
-            {
-                last.hi.z += 1;
-            } else {
-                blocks.push(Block {
-                    lo: p,
-                    hi: p + IVec3::ONE,
-                });
-            }
-        }
-        blocks
-    }
-
-    /// Bake one compound for picking or attaching with `PhysicsWorld::set_voxel_shape`.
+    /// Bake a rigid snapshot for picking or attaching with `PhysicsWorld::set_voxel_shape`.
     /// Use [`crate::PhysicsWorld::rebuild_volume`] to separate disconnected parts.
     ///
     /// # Errors
@@ -102,6 +89,6 @@ impl VoxelVolume {
         if !pivot.is_finite() || !positive(scale) {
             return Err(invalid("invalid voxel pivot or scale"));
         }
-        Ok(VoxelShape::from_runs(self.runs(), pivot, scale))
+        Ok(self.pages.rigid(pivot, scale))
     }
 }

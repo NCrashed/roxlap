@@ -115,16 +115,34 @@ and their model slots are reused until reset.
 
 Call `PhysicsWorld::rebuild_volume(body, &volume, pivot, scale, kg_per_cell)`
 once per stroke. Use the original mass divided by the original occupied
-cell count for constant density. Each stroke still checks connectivity and
-rebuilds the collider for the whole edited body. Cost grows with solid cells
-and shape complexity. Leave large static structures in the streamed world.
-Edge and corner touches keep pieces separate.
+cell count for constant density. Keep the volume between strokes so its
+collision cache survives.
+
+Physics uses 16³ pages independently of the 32³ render tiles. Each page
+keeps one compound collider per face-connected solid. A cut or addition
+invalidates only the pages whose occupancy changed. A colour change keeps
+all geometry. Changing the pivot or scale invalidates every page.
+
+After each stroke the engine joins matching cells across page faces and
+updates mass and inertia. Edge and corner touches keep pieces separate.
+Unchanged colliders on the same body keep their handles and contacts.
+The connectivity pass still visits the occupied pages and their boundary
+runs. Splitting a body also copies the cells of each new piece. Large
+static structures are best kept in the streamed terrain.
+
+To measure the physics cost of repeatedly carving and replacing one cell
+on solid cubes, run the timing probe in release mode. It excludes the
+first bake, the simulation step and rendering.
+
+```sh
+cargo test --release -p roxlap-physics --test growth -- --ignored --nocapture
+```
 
 * The first `VoxelPiece` is the largest by cell count and keeps `body`.
   Ties follow the first occupied cell in (y, x, z) order.
 * When there is one piece, keep the source volume. Otherwise call
   `piece.to_volume(&volume)` for every part before replacing the original.
-  Each part has its own body, collider, mass and inertia. The pivot stays
+  Each part has its own body, colliders, mass and inertia. The pivot stays
   in the original coordinates and each centre of mass inherits the
   velocity it had on the spinning object.
 * A joint stays with the piece nearest its local anchor. It breaks when
