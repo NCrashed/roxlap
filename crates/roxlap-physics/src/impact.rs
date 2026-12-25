@@ -1,7 +1,7 @@
 //! Optional contact sampling. Read velocities before solving and impulses afterwards.
 use crate::{Anchor, BodyId, PhysicsWorld, Step, invalid, rp, vec};
-use glam::{DQuat, DVec3};
-use roxlap_scene::Scene;
+use glam::{DQuat, DVec3, IVec3};
+use roxlap_scene::{GridId, GridTransform, Scene, SceneInstance};
 use std::{collections::HashMap, io};
 
 /// One solved contact on one dynamic body. Two moving bodies get opposite sides
@@ -36,6 +36,87 @@ impl Impact {
     }
 }
 
+/// The terrain side of a collision, captured before either body is edited.
+#[derive(Clone, Copy, Debug)]
+pub struct TerrainImpact {
+    /// Dynamic body that struck the surface.
+    pub body: BodyId,
+    /// Owning grid, even when two grids overlap.
+    pub grid: GridId,
+    /// Chunk that supplied the contact.
+    pub chunk: IVec3,
+    /// Struck cell in signed grid coordinates.
+    pub cell: IVec3,
+    /// Dominant outward face in grid coordinates.
+    pub normal: IVec3,
+    /// World-space point on the fixed surface.
+    pub point: DVec3,
+    /// Normal impulse in N·s.
+    pub impulse: f64,
+    /// Closing speed in m/s.
+    pub speed: f64,
+    pub(crate) scene: SceneInstance,
+    pub(crate) version: u64,
+    pub(crate) transform: GridTransform,
+}
+
+impl TerrainImpact {
+    fn key(&self, units: f64) -> impl Ord + use<> {
+        (
+            self.grid,
+            self.body.0.into_raw_parts(),
+            self.normal.to_array(),
+            (self.point * (10_000. / units))
+                .round()
+                .as_i64vec3()
+                .to_array(),
+        )
+    }
+
+    /// Available normal work estimate in joules, for sizing a damage mask.
+    #[must_use]
+    pub fn energy(&self) -> f64 {
+        self.impulse * self.speed * 0.5
+    }
+}
+
+struct Contact {
+    ids: [Option<rp::RigidBodyHandle>; 2],
+    colliders: [rp::ColliderHandle; 2],
+    arms: [DVec3; 2],
+    normal: DVec3,
+    impulse: f64,
+}
+
+impl Contact {
+    fn terrain(&self, world: &PhysicsWorld, scene: &Scene, speed: f64) -> Option<TerrainImpact> {
+        let i = self.ids.iter().position(Option::is_none)?;
+        let (grid, chunk, lo, hi, version) = world.terrain.owner(self.colliders[i])?;
+        let transform = scene.grid(grid)?.transform;
+        let point = self.arms[i];
+        let n = transform.rotation.conjugate() * [self.normal, -self.normal][i];
+        let axis = n.abs().max_position();
+        let normal = IVec3::AXES[axis] * n[axis].signum() as i32;
+        let cell = (transform.world_to_local(point) - n * 1e-5)
+            .floor()
+            .as_ivec3()
+            .clamp(lo, hi);
+        Some(TerrainImpact {
+            body: BodyId(self.ids[1 - i]?),
+            grid,
+            chunk,
+            cell,
+            normal,
+            point,
+            impulse: self.impulse,
+            speed,
+            scene: scene.instance(),
+            version,
+            transform,
+        })
+    }
+}
+
 struct Motion {
     center: DVec3,
     rotation: DQuat,
@@ -55,6 +136,7 @@ pub struct Impacts {
     min_speed: f64,
     before: HashMap<rp::RigidBodyHandle, Motion>,
     events: Vec<Impact>,
+    ground: Vec<TerrainImpact>,
 }
 
 impl Default for Impacts {
@@ -76,6 +158,7 @@ impl Impacts {
             min_speed,
             before: HashMap::new(),
             events: Vec::new(),
+            ground: Vec::new(),
         })
     }
 
@@ -83,6 +166,12 @@ impl Impacts {
     #[must_use]
     pub fn as_slice(&self) -> &[Impact] {
         &self.events
+    }
+
+    /// Impacts on fixed terrain in the last successful step.
+    #[must_use]
+    pub fn terrain(&self) -> &[TerrainImpact] {
+        &self.ground
     }
 
     fn snapshot(&mut self, sim: &rp::PhysicsWorld) {
@@ -102,7 +191,8 @@ impl Impacts {
         }
     }
 
-    fn collect(&mut self, sim: &rp::PhysicsWorld) {
+    fn collect(&mut self, world: &PhysicsWorld, scene: &Scene) {
+        let sim = &world.sim;
         let units = sim.integration_parameters.length_unit;
         for pair in sim.contact_pairs() {
             for m in pair.solver_manifolds() {
@@ -111,17 +201,35 @@ impl Impacts {
                     let i = contact.contact_indices()[0] as usize;
                     let impulse = m.points[i].data.impulse / units;
                     if impulse > 0. {
-                        self.record(
+                        let contact = Contact {
                             ids,
-                            [vec(contact.anchor1), vec(contact.anchor2)],
-                            vec(m.data.normal),
+                            colliders: [pair.collider1, pair.collider2],
+                            arms: [vec(contact.anchor1), vec(contact.anchor2)],
+                            normal: vec(m.data.normal),
                             impulse,
-                            units,
-                        );
+                        };
+                        self.record(&contact, world, scene, units);
                     }
                 }
             }
         }
+        self.coalesce(units);
+    }
+
+    fn coalesce(&mut self, units: f64) {
+        self.ground.sort_unstable_by(|a, b| {
+            a.key(units)
+                .cmp(&b.key(units))
+                .then_with(|| b.impulse.total_cmp(&a.impulse))
+                .then_with(|| a.cell.to_array().cmp(&b.cell.to_array()))
+        });
+        self.ground.dedup_by(|next, prev| {
+            if next.key(units) != prev.key(units) {
+                return false;
+            }
+            prev.impulse += next.impulse;
+            true
+        });
         // Two terrain chunks or neighbouring collider pages can both carry
         // part of the impulse at the same point. Keep the strongest anchor.
         self.events.sort_unstable_by(|a, b| {
@@ -138,19 +246,22 @@ impl Impacts {
         });
     }
 
-    fn record(
-        &mut self,
-        ids: [Option<rp::RigidBodyHandle>; 2],
-        arms: [DVec3; 2],
-        normal: DVec3,
-        impulse: f64,
-        units: f64,
-    ) {
+    fn record(&mut self, contact: &Contact, world: &PhysicsWorld, scene: &Scene, units: f64) {
+        let Contact {
+            ids,
+            arms,
+            normal,
+            impulse,
+            ..
+        } = *contact;
         let bodies = ids.map(|id| id.and_then(|id| self.before.get(&id)));
         let velocity = |i: usize| bodies[i].map_or(DVec3::ZERO, |b| b.at(arms[i]));
         let speed = (velocity(0) - velocity(1)).dot(normal) / units;
         if speed <= 0. || speed < self.min_speed {
             return;
+        }
+        if let Some(hit) = contact.terrain(world, scene, speed) {
+            self.ground.push(hit);
         }
         for (i, outward) in [normal, -normal].into_iter().enumerate() {
             if let Some(b) = bodies[i] {
@@ -180,11 +291,12 @@ impl PhysicsWorld {
         out: &mut Impacts,
     ) -> io::Result<Step> {
         out.events.clear();
+        out.ground.clear();
         let step = self.prepare_step(scene, anchors)?;
         if step.advanced {
             out.snapshot(&self.sim);
             self.sim.step();
-            out.collect(&self.sim);
+            out.collect(self, scene);
         }
         Ok(step)
     }

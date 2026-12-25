@@ -5,12 +5,19 @@
 //! can prepare the same regions without advancing time, including before a teleport.
 //! Use [`PhysicsWorld::step_with_impacts`] and [`PhysicsWorld::fracture_volume`]
 //! for contact-driven cuts with per-voxel [`FractureMaterial`] rules.
+//! Use [`Impacts::terrain`] with [`TerrainChipping::apply`] to extract
+//! chips from marked regions of fixed terrain.
 //! See the `foundry`, `physics_lab` and `newtons_cradle` examples.
 
 mod geometry;
 pub use geometry::{VoxelHit, VoxelPiece, VoxelShape, VoxelVolume};
+mod chips;
+pub use chips::{
+    ChipLimits, ChipMaterial, FractureAction, TerrainChipping, TerrainCut, TerrainMaterials,
+    TerrainPiece, TerrainVoxel,
+};
 mod impact;
-pub use impact::{Impact, Impacts};
+pub use impact::{Impact, Impacts, TerrainImpact};
 mod damage;
 pub use damage::{Crack, Fracture, FractureMaterial, patterns};
 mod joint;
@@ -50,7 +57,7 @@ pub struct Config {
     pub units_per_meter: f64,
     /// Maximum queued, running and undrained chunk builds combined.
     pub max_in_flight: usize,
-    /// Exposed colour filter and bedrock policy. Runs on the worker thread.
+    /// Exposed colour filter and bedrock policy. Also used for local terrain edits.
     pub solidity: Solidity,
 }
 
@@ -213,6 +220,17 @@ impl PhysicsWorld {
             sim,
             terrain: Terrain::new(config)?,
         })
+    }
+
+    /// Use one collider per occupied 16³ terrain page. A chip can then
+    /// replace just the affected pages while keeping other contacts alive.
+    ///
+    /// # Errors
+    /// Same as [`Self::new`].
+    pub fn with_paged_terrain(config: Config) -> io::Result<Self> {
+        let mut world = Self::new(config)?;
+        world.terrain.paged = true;
+        Ok(world)
     }
 
     /// Insert a dynamic solid. An anchor touching its bounds activates it.

@@ -1,0 +1,370 @@
+//! Material-aware, bounded terrain cuts. Read a complete plan before making
+//! any edits. Cold archive pages are loaded off the simulation thread.
+mod plan;
+use crate::{PhysicsWorld, TerrainImpact, geometry::PAGE, positive};
+use glam::IVec3;
+use roxlap_scene::{Grid, GridId, Scene, VoxColor, archive::ArchivedChunk, voxel_split};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    io, thread,
+};
+
+pub(crate) type Changes = BTreeMap<[i32; 3], (u64, BTreeSet<[i32; 3]>)>;
+
+/// What happens to a cell reached through the struck material.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FractureAction {
+    /// Stop propagation here.
+    Keep,
+    /// Remove as dust or particles.
+    Crush,
+    /// Extract connected cells with this label as one piece.
+    Detach(u16),
+}
+
+/// A terrain material's impact threshold and damage stencil.
+#[derive(Clone, Copy)]
+pub struct ChipMaterial<'a> {
+    /// Minimum point impulse in N·s, inclusive.
+    pub threshold: f64,
+    /// Limit along each axis, in cells.
+    pub radius: u16,
+    /// Minimum estimated work per cut cell in joules.
+    pub joules_per_cell: f64,
+    /// Offset in the struck face, +Z into the terrain. The hit cell is zero.
+    pub pattern: &'a dyn Fn(&TerrainImpact, IVec3) -> FractureAction,
+}
+
+impl ChipMaterial<'_> {
+    fn allowance(self, hit: &TerrainImpact, cap: usize) -> usize {
+        if !positive(self.threshold)
+            || hit.impulse < self.threshold
+            || !positive(self.joules_per_cell)
+            || !positive(hit.energy())
+        {
+            return 0;
+        }
+        cap.min((hit.energy() / self.joules_per_cell) as usize)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Region {
+    lo: IVec3,
+    hi: IVec3,
+    id: u8,
+}
+
+/// Sparse physical material regions owned by the host. A uniform grid costs
+/// one entry. Boxes apply to buried cells and future edits at those positions.
+#[derive(Default)]
+pub struct TerrainMaterials {
+    interiors: HashMap<u8, VoxColor>,
+    defaults: HashMap<GridId, u8>,
+    regions: HashMap<(GridId, IVec3), Vec<Region>>,
+}
+
+impl TerrainMaterials {
+    /// Colour untextured cells inside a material. By default they inherit
+    /// the struck face's colour. Existing surface detail is preserved.
+    pub fn set_interior(&mut self, id: u8, color: VoxColor) {
+        self.interiors.insert(id, color);
+    }
+
+    fn interior(&self, id: u8, fallback: VoxColor) -> VoxColor {
+        self.interiors.get(&id).copied().unwrap_or(fallback)
+    }
+
+    /// Set the fallback for a grid. The initial default is zero.
+    pub fn set_default(&mut self, grid: GridId, id: u8) {
+        self.defaults.insert(grid, id);
+    }
+
+    /// Paint an inclusive grid-local region. Overlaps favour the most recent box.
+    pub fn paint(&mut self, grid: GridId, a: IVec3, b: IVec3, id: u8) {
+        let region = Region {
+            lo: a.min(b),
+            hi: a.max(b),
+            id,
+        };
+        let lo = voxel_split(region.lo).0;
+        let hi = voxel_split(region.hi).0;
+        for z in lo.z..=hi.z {
+            for y in lo.y..=hi.y {
+                for x in lo.x..=hi.x {
+                    self.regions
+                        .entry((grid, IVec3::new(x, y, z)))
+                        .or_default()
+                        .push(region);
+                }
+            }
+        }
+    }
+
+    /// Query the material without touching the geometry or the disk.
+    #[must_use]
+    pub fn at(&self, grid: GridId, p: IVec3) -> u8 {
+        self.regions
+            .get(&(grid, voxel_split(p).0))
+            .and_then(|v| {
+                v.iter()
+                    .rev()
+                    .find(|r| p.cmpge(r.lo).all() && p.cmple(r.hi).all())
+            })
+            .map_or_else(|| self.defaults.get(&grid).copied().unwrap_or(0), |r| r.id)
+    }
+}
+
+/// Work limits per accepted impact. Larger detached structures stay in the grid.
+#[derive(Clone, Copy, Debug)]
+pub struct ChipLimits {
+    /// Maximum cells directly taken by a mask.
+    pub cells: usize,
+    /// Maximum size of one unsupported island. Zero disables secondary collapse.
+    pub loose: usize,
+    /// Shared solid-cell budget for all structural searches.
+    pub search: usize,
+    /// Maximum queued contacts, including a contact waiting for disk.
+    pub pending: usize,
+}
+
+impl Default for ChipLimits {
+    fn default() -> Self {
+        Self {
+            cells: 1024,
+            loose: 8192,
+            search: 16384,
+            pending: 16,
+        }
+    }
+}
+
+/// One removed voxel, before the cut.
+#[derive(Clone, Copy, Debug)]
+pub struct TerrainVoxel {
+    /// Signed grid-local coordinate.
+    pub at: IVec3,
+    /// Original surface colour or fallback for buried material.
+    pub color: VoxColor,
+    /// Physical material ID.
+    pub material: u8,
+}
+
+/// One six-connected group. Cells are disjoint across pieces and dust.
+pub struct TerrainPiece {
+    /// Occupied cells in source coordinates.
+    pub cells: Vec<TerrainVoxel>,
+    /// True for a structure separated from its supports by this cut.
+    pub loose: bool,
+}
+
+impl TerrainPiece {
+    /// Preserve cell offsets, colours and physical IDs relative to a new pivot.
+    /// The returned grid position is the world placement of that pivot before
+    /// applying the grid transform.
+    #[must_use]
+    pub fn to_volume(&self, pivot: IVec3) -> (IVec3, crate::VoxelVolume) {
+        let origin = self.cells.first().map_or(IVec3::ZERO, |c| c.at);
+        let mut volume = crate::VoxelVolume::default();
+        for cell in &self.cells {
+            let at = pivot + (cell.at - origin);
+            volume.set_voxel(at, Some(cell.color));
+            volume.set_material(at, cell.material);
+        }
+        (origin, volume)
+    }
+}
+
+/// A committed cut. The host chooses how to simulate or draw each piece.
+pub struct TerrainCut {
+    /// Contact that caused the cut.
+    pub hit: TerrainImpact,
+    /// Cells crushed by the pattern.
+    pub dust: Vec<TerrainVoxel>,
+    /// Extracted chips and unsupported structures.
+    pub pieces: Vec<TerrainPiece>,
+    /// Number of 16³ collision pages patched immediately.
+    pub rebuilt_pages: usize,
+}
+
+impl TerrainCut {
+    fn commit(
+        &self,
+        grid: &mut Grid,
+        materials: &TerrainMaterials,
+        color_sensitive: bool,
+    ) -> Changes {
+        let cells: Vec<_> = self
+            .dust
+            .iter()
+            .chain(self.pieces.iter().flat_map(|p| &p.cells))
+            .map(|v| v.at)
+            .collect();
+        let mut changes = Changes::new();
+        for &p in &cells {
+            let (chunk, local) = voxel_split(p);
+            let (_, pages) = changes
+                .entry(chunk.to_array())
+                .or_insert_with(|| (grid.chunk_version(chunk), BTreeSet::new()));
+            pages.insert((local.as_ivec3() / PAGE * PAGE).to_array());
+            // Revealing a previously buried face can change collision when
+            // the solidity policy tests the colour of visible voxels.
+            if color_sensitive {
+                for q in plan::neighbors(p) {
+                    let (other, pos) = voxel_split(q);
+                    if other == chunk {
+                        pages.insert((pos.as_ivec3() / PAGE * PAGE).to_array());
+                    }
+                }
+            }
+        }
+        let face = grid
+            .voxel_color(self.hit.cell)
+            .unwrap_or(VoxColor::BEDROCK_FALLBACK);
+        grid.carve_cells_with_colfunc(&cells, |p| {
+            materials.interior(materials.at(self.hit.grid, p), face)
+        });
+        changes
+    }
+}
+
+struct Pending {
+    hit: TerrainImpact,
+    // Pin all observed disk pages across retries, including the cold one.
+    reads: HashMap<IVec3, (u64, Option<ArchivedChunk>)>,
+}
+
+impl Pending {
+    fn current(&self, scene: &Scene) -> bool {
+        let h = self.hit;
+        scene.instance() == h.scene
+            && scene.grid(h.grid).is_some_and(|g| {
+                g.transform == h.transform
+                    && g.chunk_version(h.chunk) == h.version
+                    && self
+                        .reads
+                        .iter()
+                        .all(|(at, (v, _))| g.chunk_version(*at) == *v)
+            })
+    }
+}
+
+/// Bounded queue for a single scene. Drop with the scene or on reset.
+#[derive(Default)]
+pub struct TerrainChipping {
+    /// Material map, independent of render colours.
+    pub materials: TerrainMaterials,
+    /// Processing limits.
+    pub limits: ChipLimits,
+    pending: VecDeque<Pending>,
+    loading: Option<thread::JoinHandle<io::Result<()>>>,
+}
+
+impl TerrainChipping {
+    /// Number of contacts still awaiting evaluation.
+    #[must_use]
+    pub fn pending(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn ready(&mut self) -> io::Result<bool> {
+        if self.loading.as_ref().is_some_and(|h| !h.is_finished()) {
+            return Ok(false);
+        }
+        if let Some(task) = self.loading.take() {
+            let result = task
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("terrain read worker panicked")));
+            if result.is_err() {
+                self.pending.pop_front();
+            }
+            result?;
+        }
+        Ok(true)
+    }
+
+    fn enqueue<'a>(
+        &mut self,
+        hits: &[TerrainImpact],
+        rules: &impl Fn(u8) -> Option<ChipMaterial<'a>>,
+    ) {
+        let mut candidates: Vec<_> = hits
+            .iter()
+            .filter(|h| {
+                let id = self.materials.at(h.grid, h.cell);
+                rules(id).is_some_and(|m| m.allowance(h, self.limits.cells) > 0)
+            })
+            .collect();
+        candidates.sort_by(|a, b| b.impulse.total_cmp(&a.impulse));
+        for &hit in candidates
+            .into_iter()
+            .take(self.limits.pending.saturating_sub(self.pending.len()))
+        {
+            self.pending.push_back(Pending {
+                hit,
+                reads: HashMap::new(),
+            });
+        }
+    }
+
+    /// Queue the tick's contacts and apply at most one cut. Call with an empty
+    /// slice on subsequent ticks to drain work. Stale hits are discarded.
+    /// In a paged world, only touched installed pages change. Other terrain
+    /// follows the normal asynchronous rebuild and movement guard.
+    ///
+    /// # Errors
+    /// Reports background archive read errors without applying a partial cut.
+    pub fn apply<'a>(
+        &mut self,
+        world: &mut PhysicsWorld,
+        scene: &mut Scene,
+        hits: &[TerrainImpact],
+        rules: impl Fn(u8) -> Option<ChipMaterial<'a>>,
+    ) -> io::Result<Option<TerrainCut>> {
+        self.enqueue(hits, &rules);
+        if !self.ready()? {
+            return Ok(None);
+        }
+        while let Some(mut pending) = self.pending.pop_front() {
+            if !pending.current(scene) {
+                continue;
+            }
+            let hit = pending.hit;
+            let grid = scene.grid_mut(hit.grid).unwrap();
+            let id = self.materials.at(hit.grid, hit.cell);
+            let Some(rule) = rules(id) else { continue };
+            let mut cut = match plan::cut(
+                &mut pending,
+                grid,
+                &self.materials,
+                world.terrain.policy,
+                self.limits,
+                rule,
+            ) {
+                Ok(Some(cut)) => cut,
+                Ok(None) => return Ok(None),
+                Err(page) => {
+                    self.pending.push_front(pending);
+                    self.loading = Some(
+                        thread::Builder::new()
+                            .name("roxlap-chip".into())
+                            .spawn(move || page.load().map(|_| ()))?,
+                    );
+                    return Ok(None);
+                }
+            };
+            // Release archive pins so an edited VXL can move into the live grid.
+            drop(pending);
+            let changes = cut.commit(
+                grid,
+                &self.materials,
+                world.terrain.policy.passable.is_some(),
+            );
+            cut.rebuilt_pages = world
+                .terrain
+                .patch(&mut world.sim, scene, hit.grid, &changes);
+            return Ok(Some(cut));
+        }
+        Ok(None)
+    }
+}

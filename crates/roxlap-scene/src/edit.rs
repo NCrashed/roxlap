@@ -110,6 +110,56 @@ impl Grid {
         }
     }
 
+    /// Carve an unordered set of grid-local cells. Duplicate cells are harmless.
+    /// The callback supplies colours for newly exposed interiors in grid-local
+    /// coordinates. Each existing chunk is edited and invalidated once.
+    pub fn carve_cells_with_colfunc(
+        &mut self,
+        cells: &[IVec3],
+        mut paint: impl FnMut(IVec3) -> VoxColor,
+    ) {
+        use roxlap_formats::edit::{Vspan, set_spans_with_colfunc};
+        let mut chunks = BTreeMap::<_, Vec<_>>::new();
+        for &p in cells {
+            let (chunk, local) = voxel_split(p);
+            chunks.entry(chunk.to_array()).or_default().push(local);
+        }
+        for (key, mut list) in chunks {
+            let idx = IVec3::from_array(key);
+            let origin = idx * chunk_size_ivec3();
+            let Some(vxl) = self.chunk_mut(idx) else {
+                continue;
+            };
+            list.sort_unstable_by_key(|p| (p.y, p.x, p.z));
+            list.dedup();
+            let mut lo = chunk_size_ivec3();
+            let mut hi = IVec3::ZERO;
+            let mut spans = Vec::new();
+            for run in list.chunk_by(|a, b| *a + glam::UVec3::Z == *b) {
+                let first = run[0];
+                let last = run[run.len() - 1];
+                lo = lo.min(first.as_ivec3());
+                hi = hi.max(last.as_ivec3());
+                spans.push(Vspan {
+                    x: first.x,
+                    y: first.y,
+                    z0: first.z as u8,
+                    z1: last.z as u8,
+                });
+            }
+            set_spans_with_colfunc(vxl, &spans, SpanOp::Carve, |x, y, z| {
+                paint(origin + IVec3::new(x, y, z))
+            });
+            let levels = vxl.mip_count();
+            if levels > 1 {
+                vxl.remip_bbox(lo.x, lo.y, hi.x, hi.y, levels);
+            }
+            self.billboards = None;
+            let (lo, hi) = dirty_pad(lo, hi);
+            self.bump_chunk_version_bbox(idx, lo, hi);
+        }
+    }
+
     /// Write one z span per column, every column in a single edit batch.
     ///
     /// **What a terrain of reliefs needs, and what a rect cannot say.**
@@ -472,6 +522,33 @@ mod tests {
     use crate::chunks::tests::voxel_is_solid;
 
     const TEST_COL: VoxColor = VoxColor(0x80_aa_bb_cc);
+
+    #[test]
+    fn carving_sparse_cells_preserves_gaps_mips_and_grid_coordinates() {
+        let mut g = Grid::new(GridTransform::identity());
+        let p = IVec3::new(-8, 6, 40);
+        g.set_rect(p - IVec3::splat(4), p + IVec3::splat(4), Some(TEST_COL));
+        let chunk = IVec3::NEG_X;
+        let v = g.chunk_mut(chunk).unwrap();
+        v.generate_mips(3);
+        let before = g.chunk_version(chunk);
+        let fresh = VoxColor(0x80_ff_80_00);
+        let gap = p + IVec3::Z;
+        let missing = IVec3::new(8, 4, 20);
+        g.carve_cells_with_colfunc(&[p + IVec3::Z * 2, p, p, missing, p - IVec3::Z], |q| {
+            assert!(q.x < 0);
+            fresh
+        });
+        assert!(g.chunk(IVec3::ZERO).is_none());
+        assert_eq!(g.chunk_version(chunk), before + 1);
+        assert!(g.voxel_solid(gap));
+        assert_eq!(g.voxel_color(gap), Some(fresh));
+        for z in [-1, 0, 2] {
+            assert!(!g.voxel_solid(p + IVec3::Z * z));
+        }
+        let v = g.chunk(chunk).unwrap();
+        assert_eq!(v.mip_count(), 3);
+    }
 
     #[test]
     fn set_voxel_inserts_in_correct_chunk() {

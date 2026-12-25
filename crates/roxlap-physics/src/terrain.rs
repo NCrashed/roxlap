@@ -174,15 +174,16 @@ struct Job {
     key: Key,
     scale: f64,
     source: Source,
+    paged: bool,
 }
-type Built = io::Result<Option<rp::SharedShape>>;
+type Built = io::Result<Vec<(IVec3, rp::SharedShape)>>;
 
 fn worker(input: &mpsc::Receiver<Job>, output: &mpsc::Sender<(Key, Built)>, policy: Solidity) {
     for job in input {
         let shape = job
             .source
             .read()
-            .map(|v| geometry::build(v, policy, job.scale));
+            .map(|v| geometry::terrain_shapes(v, policy, job.scale, job.paged));
         if output.send((job.key, shape)).is_err() {
             break;
         }
@@ -191,11 +192,15 @@ fn worker(input: &mpsc::Receiver<Job>, output: &mpsc::Sender<(Key, Built)>, poli
 
 struct Tile {
     revision: Revision,
-    handle: Option<rp::ColliderHandle>,
+    pose: rp::Pose,
+    handles: HashMap<IVec3, rp::ColliderHandle>,
 }
 
 pub(super) struct Terrain {
     installed: HashMap<Key, Tile>,
+    pub(super) paged: bool,
+    pub(super) policy: Solidity,
+    owners: HashMap<rp::ColliderHandle, (Key, IVec3)>,
     // At most one build per key. A retired job still occupies its slot until drained.
     jobs: HashMap<Key, Revision>,
     limit: usize,
@@ -207,7 +212,95 @@ fn disconnected() -> io::Error {
     io::Error::other("physics terrain worker disconnected")
 }
 
+fn add_shape(
+    sim: &mut rp::PhysicsWorld,
+    pos: rp::Pose,
+    shape: rp::SharedShape,
+) -> rp::ColliderHandle {
+    let collider = rp::ColliderBuilder::new(shape).position(pos).friction(0.7);
+    let handle = sim.insert_collider(collider, None);
+    wake_near(sim, handle);
+    handle
+}
+
 impl Terrain {
+    pub(super) fn owner(
+        &self,
+        handle: rp::ColliderHandle,
+    ) -> Option<(GridId, IVec3, IVec3, IVec3, u64)> {
+        let &(key, at) = self.owners.get(&handle)?;
+        let size = if self.paged {
+            IVec3::splat(geometry::PAGE)
+        } else {
+            origin(IVec3::ONE).as_ivec3()
+        };
+        let lo = origin(key.1).as_ivec3() + at;
+        Some((
+            key.0,
+            key.1,
+            lo,
+            lo + size - IVec3::ONE,
+            self.installed[&key].revision.version,
+        ))
+    }
+
+    // Only advance the installed revision if every edit since its bake is ours.
+    pub(super) fn patch(
+        &mut self,
+        sim: &mut rp::PhysicsWorld,
+        scene: &Scene,
+        id: GridId,
+        changes: &crate::chips::Changes,
+    ) -> usize {
+        if !self.paged {
+            return 0;
+        }
+        let grid = scene.grid(id).unwrap();
+        let t = grid.transform;
+        let mut count = 0;
+        for (&coords, (before, pages)) in changes {
+            let chunk = IVec3::from_array(coords);
+            let key = Key(id, chunk);
+            let Some(tile) = self.installed.get_mut(&key) else {
+                continue;
+            };
+            if tile.revision
+                != (Revision {
+                    scene: scene.instance(),
+                    version: *before,
+                    scale: t.voxel_world_size,
+                })
+            {
+                continue;
+            }
+            let pos = pose(
+                t.origin + t.rotation * (origin(chunk) * t.voxel_world_size),
+                t.rotation,
+            );
+            for &page in pages {
+                let at = IVec3::from_array(page);
+                if let Some(old) = tile.handles.remove(&at) {
+                    wake_near(sim, old);
+                    self.owners.remove(&old);
+                    sim.remove_collider(old);
+                }
+                if let Some(shape) = geometry::page(
+                    grid.chunk(chunk).unwrap(),
+                    self.policy,
+                    t.voxel_world_size,
+                    at,
+                ) {
+                    let handle = add_shape(sim, pos, shape);
+                    self.owners.insert(handle, (key, at));
+                    tile.handles.insert(at, handle);
+                }
+                count += 1;
+            }
+            tile.revision.version = grid.chunk_version(chunk);
+        }
+        count
+    }
+
     pub(super) fn new(config: Config) -> io::Result<Self> {
         let (submit, input) = mpsc::channel();
         let (output, results) = mpsc::channel();
@@ -216,6 +309,9 @@ impl Terrain {
             .spawn(move || worker(&input, &output, config.solidity))?;
         Ok(Self {
             installed: HashMap::new(),
+            owners: HashMap::new(),
+            paged: false,
+            policy: config.solidity,
             jobs: HashMap::new(),
             limit: config.max_in_flight,
             submit,
@@ -225,20 +321,24 @@ impl Terrain {
 
     fn retire(&mut self, sim: &mut rp::PhysicsWorld, wanted: &Requests) {
         self.installed.retain(|key, tile| {
-            let req = wanted.get(key).filter(|r| r.revision == tile.revision);
-            if let Some(handle) = tile.handle {
-                if let Some(req) = req {
-                    if *sim.colliders[handle].position() != req.pose {
-                        wake_near(sim, handle);
-                        sim.colliders[handle].set_position(req.pose);
-                        wake_near(sim, handle);
-                    }
-                } else {
+            let Some(req) = wanted.get(key).filter(|r| r.revision == tile.revision) else {
+                for &handle in tile.handles.values() {
                     wake_near(sim, handle);
+                    self.owners.remove(&handle);
                     sim.remove_collider(handle);
                 }
+                return false;
+            };
+            // A stationary chunk pays one pose comparison regardless of page count.
+            if tile.pose != req.pose {
+                for &handle in tile.handles.values() {
+                    wake_near(sim, handle);
+                    sim.colliders[handle].set_position(req.pose);
+                    wake_near(sim, handle);
+                }
+                tile.pose = req.pose;
             }
-            req.is_some()
+            true
         });
     }
 
@@ -253,17 +353,19 @@ impl Terrain {
             let Some(req) = wanted.get(&key).filter(|r| r.revision == revision) else {
                 continue;
             };
-            let handle = result
-                .map_err(|e| io::Error::new(e.kind(), format!("terrain {key:?}: {e}")))?
-                .map(|shape| {
-                    let collider = rp::ColliderBuilder::new(shape)
-                        .position(req.pose)
-                        .friction(0.7);
-                    let handle = sim.insert_collider(collider, None);
-                    wake_near(sim, handle);
-                    handle
-                });
-            self.installed.insert(key, Tile { revision, handle });
+            let mut tile = Tile {
+                revision,
+                pose: req.pose,
+                handles: HashMap::new(),
+            };
+            for (at, shape) in
+                result.map_err(|e| io::Error::new(e.kind(), format!("terrain {key:?}: {e}")))?
+            {
+                let handle = add_shape(sim, req.pose, shape);
+                self.owners.insert(handle, (key, at));
+                tile.handles.insert(at, handle);
+            }
+            self.installed.insert(key, tile);
         }
     }
 
@@ -286,6 +388,7 @@ impl Terrain {
                     key,
                     scale: req.revision.scale,
                     source,
+                    paged: self.paged,
                 })
                 .map_err(|_| disconnected())?;
             self.jobs.insert(key, req.revision);
@@ -307,11 +410,7 @@ impl Terrain {
         Ok(TerrainStatus {
             chunks: wanted.len(),
             in_flight: self.jobs.len(),
-            colliders: self
-                .installed
-                .values()
-                .filter(|t| t.handle.is_some())
-                .count(),
+            colliders: self.installed.values().map(|t| t.handles.len()).sum(),
             pending: wanted.len() - self.installed.len(),
             blocking: wanted
                 .iter()

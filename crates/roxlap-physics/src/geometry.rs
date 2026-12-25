@@ -52,13 +52,24 @@ fn merge(blocks: &mut Vec<Block>, axis: usize) {
 }
 
 fn runs(v: &Vxl, policy: Solidity) -> Vec<Block> {
+    region(
+        v,
+        policy,
+        IVec3::ZERO,
+        IVec3::new(v.vsid as i32, v.vsid as i32, CHUNK_SIZE_Z as i32),
+    )
+}
+
+fn region(v: &Vxl, policy: Solidity, lo: IVec3, hi: IVec3) -> Vec<Block> {
     let view = GridView::from_single_vxl(v);
     let mut blocks = Vec::new();
-    let end = CHUNK_SIZE_Z as i32 - i32::from(!policy.bedrock_blocks);
-    for y in 0..v.vsid {
-        for x in 0..v.vsid {
-            let at = IVec2::new(x as i32, y as i32);
-            view.for_each_run(x, y, |top, bot| {
+    let end =
+        hi.z.min(CHUNK_SIZE_Z as i32 - i32::from(!policy.bedrock_blocks));
+    for y in lo.y..hi.y {
+        for x in lo.x..hi.x {
+            let at = IVec2::new(x, y);
+            view.for_each_run(x as u32, y as u32, |top, bot| {
+                let top = top.max(lo.z);
                 let mut start = top;
                 let stop = bot.min(end);
                 let mut emit = |from, to| {
@@ -83,6 +94,52 @@ fn runs(v: &Vxl, policy: Solidity) -> Vec<Block> {
         }
     }
     blocks
+}
+
+pub(super) const PAGE: i32 = 16;
+
+pub(super) fn page(v: &Vxl, policy: Solidity, scale: f64, lo: IVec3) -> Option<rp::SharedShape> {
+    compound(
+        region(v, policy, lo, lo + IVec3::splat(PAGE)),
+        scale,
+        DVec3::ZERO,
+    )
+}
+
+pub(super) fn terrain_shapes(
+    v: &Vxl,
+    policy: Solidity,
+    scale: f64,
+    paged: bool,
+) -> Vec<(IVec3, rp::SharedShape)> {
+    if !paged {
+        return build(v, policy, scale)
+            .into_iter()
+            .map(|s| (IVec3::ZERO, s))
+            .collect();
+    }
+    // Slice each solid column once. Empty pages never get a collider.
+    let mut pages = std::collections::BTreeMap::<_, Vec<Block>>::new();
+    for mut run in runs(v, policy) {
+        while run.lo.z < run.hi.z {
+            let at = run.lo / PAGE * PAGE;
+            let hi = run.hi.with_z(run.hi.z.min(at.z + PAGE));
+            pages
+                .entry(at.to_array())
+                .or_default()
+                .push(Block { lo: run.lo, hi });
+            run.lo.z = hi.z;
+        }
+    }
+    pages
+        .into_iter()
+        .map(|(key, blocks)| {
+            (
+                IVec3::from_array(key),
+                compound(blocks, scale, DVec3::ZERO).unwrap(),
+            )
+        })
+        .collect()
 }
 
 pub(super) fn build(v: &Vxl, policy: Solidity, scale: f64) -> Option<rp::SharedShape> {

@@ -31,13 +31,10 @@ pub struct Crack {
     pub threshold: f64,
 }
 
-impl Crack {
-    fn offset(&self, p: IVec3) -> IVec3 {
-        let w = -self.normal;
-        let u = if w.x == 0 { IVec3::X } else { IVec3::Y };
-        let d = p - self.cell;
-        IVec3::new(d.dot(u), d.dot(w.cross(u)), d.dot(w))
-    }
+pub(crate) fn face_offset(normal: IVec3, d: IVec3) -> IVec3 {
+    let w = -normal;
+    let u = if w.x == 0 { IVec3::X } else { IVec3::Y };
+    IVec3::new(d.dot(u), d.dot(w.cross(u)), d.dot(w))
 }
 
 /// A completed fracture. Each piece still uses the original pivot.
@@ -130,7 +127,10 @@ impl PhysicsWorld {
         };
         let removed: Vec<_> = grid
             .nearby(crack.cell, i32::from(rule.radius))
-            .filter(|&(p, id)| id == crack.material && (rule.pattern)(&crack, crack.offset(p)))
+            .filter(|&(p, id)| {
+                id == crack.material
+                    && (rule.pattern)(&crack, face_offset(crack.normal, p - crack.cell))
+            })
             .map(|(p, _)| p)
             .collect();
         if removed.is_empty() || removed.len() == grid.cells().len() {
@@ -151,6 +151,30 @@ impl PhysicsWorld {
 /// Example masks. Supply any other predicate in [`FractureMaterial::pattern`].
 pub mod patterns {
     use super::{Crack, IVec3};
+    use crate::{FractureAction, TerrainImpact};
+
+    /// A tapered stone flake with a crushed impact pit. The widest section
+    /// opens onto the struck face. A one-cell rim, including diagonal
+    /// neighbours, clears the exit. Use a radius of at least five.
+    #[must_use]
+    pub fn spall(_: &TerrainImpact, d: IVec3) -> FractureAction {
+        use FractureAction::{Crush, Detach, Keep};
+        if !(0..=2).contains(&d.z) {
+            return Keep;
+        }
+        let xy = d.as_i64vec3().truncate().abs();
+        let inner = (xy - glam::I64Vec2::ONE).max(glam::I64Vec2::ZERO);
+        let radius2 = i64::from(4 - d.z).pow(2);
+        if d.z == 0 && xy.length_squared() <= 1 {
+            Crush
+        } else if xy.length_squared() <= radius2 {
+            Detach(0)
+        } else if inner.length_squared() <= radius2 {
+            Crush
+        } else {
+            Keep
+        }
+    }
 
     /// Eight radial cracks through a pane. Each integer line steps at most
     /// one voxel per row, separating face-connected wedges without gaps.

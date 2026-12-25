@@ -132,6 +132,13 @@ impl ArchivedChunk {
         self.value.get().is_some_and(Result::is_err)
     }
 
+    /// Whether the exact geometry can be borrowed without waiting for disk I/O.
+    /// Keep a cloned handle alive to prevent eviction during a multi-chunk edit.
+    #[must_use]
+    pub fn is_loaded(&self) -> bool {
+        self.value.get().is_some_and(Result::is_ok)
+    }
+
     /// Read the exact VXL once, sharing it with collision queries.
     ///
     /// # Errors
