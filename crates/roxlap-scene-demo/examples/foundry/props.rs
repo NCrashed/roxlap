@@ -10,6 +10,7 @@ use roxlap_render::{DynSpriteTransform, SceneRenderer, SpriteInstanceId};
 use roxlap_scene::{Grid, GridTransform, SpanOp};
 use std::io;
 
+pub(crate) mod stonework;
 mod targets;
 
 const PIN: DVec3 = DVec3::new(-80., -44., 100.);
@@ -35,12 +36,13 @@ impl Kind {
     pub const CLAPPER: Self = Self::new("Clapper", [4, 4, 10]);
     pub const GLASS: Self = Self::new("Cast glass", [11, 1, 14]);
     pub const STONE: Self = Self::new("Sandstone", [11, 4, 14]);
+    pub const RAM: Self = Self::new("Battering ram", [6, 6, 6]);
     pub const CARGO: Self = Self::new("Cargo", [7, 7, 7]);
     pub const BALANCE: Self = Self::new("Balance beam", [11, 30, 2]);
     pub const CHAIN: Self = Self::new("Chain", [3, 3, 4]);
     pub const WEIGHT: Self = Self::new("Counterweight", [10, 10, 10]);
     // Extracted solids use tiles immediately and have no original model.
-    const DEBRIS: Self = Self::new("Debris", [0; 3]);
+    pub const DEBRIS: Self = Self::new("Debris", [0; 3]);
 }
 struct Prop {
     id: BodyId,
@@ -56,6 +58,7 @@ enum OnCut {
 #[derive(Default)]
 pub struct Works {
     props: Vec<Prop>,
+    dust: Option<stonework::Dust>,
     shot: Option<BodyId>,
     shot_sprite: Option<SpriteInstanceId>,
     cables: Vec<JointId>,
@@ -487,11 +490,7 @@ impl Works {
         Ok(())
     }
 
-    pub fn install(world: &mut PhysicsWorld) -> io::Result<Self> {
-        let mut works = Self::default();
-        works.bridge(world)?;
-        works.install_gate(world)?;
-        works.hang_bell(world)?;
+    fn stack_cargo(&mut self, world: &mut PhysicsWorld) -> io::Result<()> {
         for (x, y, z) in [
             (-78., 36., 153.),
             (-78., 51., 153.),
@@ -500,16 +499,26 @@ impl Works {
             (-78., 43., 125.),
             (-94., 51., 153.),
         ] {
-            works.prop(
+            self.prop(
                 world,
                 Body::cuboid(DVec3::new(x, y, z), DVec3::splat(6.95), 14.),
                 Kind::CARGO,
                 cargo,
             )?;
         }
+        Ok(())
+    }
+
+    pub fn install(world: &mut PhysicsWorld) -> io::Result<Self> {
+        let mut works = Self::default();
+        works.bridge(world)?;
+        works.install_gate(world)?;
+        works.hang_bell(world)?;
+        works.stack_cargo(world)?;
         works.install_balance(world)?;
         works.drop_hammer(world)?;
         works.install_targets(world)?;
+        works.install_ram(world)?;
         Ok(works)
     }
 
@@ -541,22 +550,39 @@ impl Works {
         if !grid.voxel_solid(hit.cell) {
             return Ok(false);
         }
-        let transform = grid.transform;
-        let scale = transform.voxel_world_size;
         for (origin, cells) in crate::quarry::carve(grid, hit, radius) {
-            let volume = Volume::debris(cells, scale)?;
-            let pos = transform.origin + transform.rotation * (origin.as_dvec3() * scale);
-            let mut body = Body::ball(pos, scale, 1.);
-            body.rotation = transform.rotation;
-            let id = world.spawn(body)?;
-            world.set_voxel_shape(id, &volume.shape, volume.kg_per_cell)?;
-            self.transfer_mounts(world, id, origin, &volume)?;
-            self.props.push(Prop {
-                id,
-                volume,
-                kind: Kind::DEBRIS,
-            });
+            self.detach(world, grid.transform, origin, cells, DVec3::ZERO)?;
         }
+        self.release_mounts(world, grid);
+        Ok(true)
+    }
+
+    fn detach(
+        &mut self,
+        world: &mut PhysicsWorld,
+        transform: GridTransform,
+        origin: IVec3,
+        cells: roxlap_physics::VoxelVolume,
+        velocity: DVec3,
+    ) -> io::Result<()> {
+        let scale = transform.voxel_world_size;
+        let volume = Volume::debris(cells, scale)?;
+        let pos = transform.origin + transform.rotation * (origin.as_dvec3() * scale);
+        let mut body = Body::ball(pos, scale, 1.);
+        body.rotation = transform.rotation;
+        body.velocity = velocity;
+        let id = world.spawn(body)?;
+        world.set_voxel_shape(id, &volume.shape, volume.kg_per_cell)?;
+        self.transfer_mounts(world, id, origin, &volume)?;
+        self.props.push(Prop {
+            id,
+            volume,
+            kind: Kind::DEBRIS,
+        });
+        Ok(())
+    }
+
+    fn release_mounts(&mut self, world: &mut PhysicsWorld, grid: &Grid) {
         self.supports.retain(|&(joint, cell, _)| {
             if !grid.voxel_solid(cell) {
                 world.disconnect(joint);
@@ -565,7 +591,6 @@ impl Works {
         });
         self.hinges
             .retain(|&j| world.joint_attachments(j).is_some());
-        Ok(true)
     }
 
     fn transfer_mounts(
@@ -641,6 +666,7 @@ impl Works {
         self.props.iter().find(|p| p.id == id).map(|p| p.kind)
     }
     pub fn register(&mut self, r: &mut SceneRenderer) {
+        self.dust = Some(stonework::Dust::new(r));
         let cable = r.add_sprite_model(&cable_mesh());
         self.cable_instances = self
             .cables
@@ -679,6 +705,9 @@ impl Works {
     pub fn sync(&mut self, world: &PhysicsWorld, r: &mut SceneRenderer) {
         self.sync_cables(world, r);
         self.sync_shot(world, r);
+        if let Some(dust) = &mut self.dust {
+            dust.pool.sync(r);
+        }
         for p in &mut self.props {
             let body = world.body(p.id).unwrap();
             p.volume.tiles.sync(

@@ -39,7 +39,8 @@ impl Selection {
 
 // Bound the search per adjacent component. A large bank stays in the scene.
 // A cell visited by an earlier unfinished search also leads to that bank.
-const MAX_LOOSE: usize = 8192;
+// Enough for both pillars and the loaded lintel even when cut at the base.
+pub const MAX_LOOSE: usize = 12 * 1024;
 const FACES: [IVec3; 6] = [
     IVec3::X,
     IVec3::NEG_X,
@@ -69,18 +70,14 @@ fn island(g: &Grid, seed: IVec3, fixed: &HashSet<IVec3>) -> (Vec<IVec3>, bool) {
     (cells, true)
 }
 
-fn extract(g: &mut Grid, mut cells: Vec<IVec3>) -> (IVec3, VoxelVolume) {
+fn extract(g: &mut Grid, cells: &[IVec3]) -> (IVec3, VoxelVolume) {
     let origin = cells[0];
     let mut v = VoxelVolume::default();
-    for &p in &cells {
+    for &p in cells {
         let color = g.voxel_color(p).unwrap_or(VoxColor::BEDROCK_FALLBACK);
         v.set_voxel(PIVOT + p - origin, Some(color));
     }
-    // Erase whole vertical runs. Never clear unrelated material inside a concavity.
-    cells.sort_unstable_by_key(|p| (p.y, p.x, p.z));
-    for run in cells.chunk_by(|a, b| *a + IVec3::Z == *b) {
-        g.set_rect(run[0], *run.last().unwrap(), None);
-    }
+    g.carve_cells_with_colfunc(cells, |_| VoxColor::BEDROCK_FALLBACK);
     (origin, v)
 }
 
@@ -88,16 +85,17 @@ pub fn carve(g: &mut Grid, hit: VoxelHit, radius: i32) -> Vec<(IVec3, VoxelVolum
     let removed: Vec<_> = brush(hit, false, radius)
         .filter(|&p| g.voxel_solid(p))
         .collect();
-    for &p in &removed {
-        g.set_voxel(p, None);
-    }
+    let face = g
+        .voxel_color(hit.cell)
+        .unwrap_or(VoxColor::BEDROCK_FALLBACK);
+    g.carve_cells_with_colfunc(&removed, |_| face);
     let mut fixed = HashSet::new();
     let mut debris = Vec::new();
     for seed in removed.into_iter().flat_map(|p| FACES.map(|d| p + d)) {
         if !fixed.contains(&seed) && g.voxel_solid(seed) {
             let (cells, loose) = island(g, seed, &fixed);
             if loose {
-                debris.push(extract(g, cells));
+                debris.push(extract(g, &cells));
             } else {
                 fixed.extend(cells);
             }
@@ -141,7 +139,7 @@ mod tests {
     #[test]
     fn search_limit_includes_the_last_voxel_and_leaves_larger_islands_in_place() {
         let mut grid = Grid::new(GridTransform::identity());
-        let last = IVec3::new(31, 31, 7);
+        let last = IVec3::new(31, 31, 11);
         grid.set_rect(IVec3::ZERO, last, Some(paint(JADE)));
         let (cells, loose) = island(&grid, IVec3::ZERO, &HashSet::new());
         assert!(loose);
@@ -157,8 +155,8 @@ mod tests {
         let mut g = Grid::new(GridTransform::identity());
         g.set_rect(IVec3::ZERO, IVec3::splat(3), Some(paint(JADE)));
         let version = g.chunk_version(IVec3::ZERO);
-        extract(&mut g, vec![IVec3::ZERO, IVec3::Z, IVec3::Z * 3]);
-        assert_eq!(g.chunk_version(IVec3::ZERO) - version, 2);
+        extract(&mut g, &[IVec3::ZERO, IVec3::Z, IVec3::Z * 3]);
+        assert_eq!(g.chunk_version(IVec3::ZERO) - version, 1);
         assert!(g.voxel_solid(IVec3::Z * 2));
         assert!(!g.voxel_solid(IVec3::Z));
     }

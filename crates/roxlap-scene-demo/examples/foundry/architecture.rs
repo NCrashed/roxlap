@@ -245,6 +245,7 @@ pub fn build() -> Scene {
     bank(g, 48, 191);
     gate(g);
     pylons(g);
+    crate::props::stonework::arch(g);
     let x = HAMMER_X;
     for y in [-43, 43] {
         pillar(g, x, y, 79);

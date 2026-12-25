@@ -210,7 +210,9 @@ pub fn overlay(
 }
 
 fn actions(kind: crate::props::Kind) -> &'static str {
-    if kind.fragile() {
+    if kind == crate::props::Kind::RAM {
+        "Q  Pull ram     LMB  Drag     Shift + RMB  Heavy shot"
+    } else if kind.fragile() {
         "RMB  Shoot     Shift + RMB  Heavy shot"
     } else {
         "Hold LMB  Drag     E  Push     Q  Pull"
@@ -246,4 +248,17 @@ fn hint(
         "Click to look around       WASD  Walk       Arrows  Look       E / Q  Push / Pull       R  Reset       H  Hide"
     };
     (text.into(), false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::actions;
+    use crate::props::Kind;
+
+    #[test]
+    fn hints_distinguish_the_ram_the_targets_and_ordinary_props() {
+        assert!(actions(Kind::RAM).contains("Pull ram"));
+        assert!(actions(Kind::STONE).contains("Heavy shot"));
+        assert!(actions(Kind::CARGO).contains("Drag"));
+    }
 }

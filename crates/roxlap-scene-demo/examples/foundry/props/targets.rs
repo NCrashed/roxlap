@@ -1,4 +1,5 @@
 //! Two materials on the firing range. The shot is an ordinary rigid body.
+use super::stonework::{GRANITE, SANDSTONE, TIMBER};
 use super::{
     Body, DVec3, GOLD, Grid, IRON, IVec3, Kind, PhysicsWorld, SceneRenderer, SpanOp, Works, io,
     paint, pose,
@@ -7,7 +8,6 @@ use crate::architecture::{GLASS_RGB, GLASS_X, STONE_X};
 use roxlap_physics::{FractureMaterial, Impact, patterns};
 
 const GLASS: u8 = 1;
-const SANDSTONE: u8 = 2;
 
 impl Kind {
     pub(super) fn fracture_material(self) -> Option<u8> {
@@ -30,8 +30,12 @@ fn material(id: u8) -> Option<FractureMaterial<'static>> {
             radius: 32,
             pattern: &patterns::glass,
         }),
-        SANDSTONE => Some(FractureMaterial {
-            threshold: 18.,
+        SANDSTONE | GRANITE | TIMBER => Some(FractureMaterial {
+            threshold: match id {
+                GRANITE => 24.,
+                TIMBER => 12.,
+                _ => 18.,
+            },
             radius: 32,
             pattern: &patterns::stone,
         }),
@@ -96,7 +100,7 @@ impl Works {
         // Keep small shards intact. Only bodies present before this tick can split.
         for i in 0..self.props.len() {
             let p = &mut self.props[i];
-            if !p.kind.fragile() || p.volume.shape.count() < 96 {
+            if !(p.kind.fragile() || p.kind == Kind::DEBRIS) || p.volume.shape.count() < 96 {
                 continue;
             }
             let v = &mut p.volume;

@@ -42,6 +42,7 @@ pub struct Strike {
 pub struct Playground {
     strike: Option<Strike>,
     impacts: Impacts,
+    chips: roxlap_physics::TerrainChipping,
     cooldown: u8,
     touching: bool,
     pub editing: bool,
@@ -68,7 +69,8 @@ fn walker(world: &mut PhysicsWorld) -> io::Result<BodyId> {
 impl Playground {
     pub fn new() -> io::Result<Self> {
         let scene = architecture::build();
-        let mut world = PhysicsWorld::new(Config {
+        let chips = crate::props::stonework::configure(scene.grids().next().unwrap().0);
+        let mut world = PhysicsWorld::with_paged_terrain(Config {
             units_per_meter: SCALE,
             max_in_flight: 4,
             ..Config::default()
@@ -81,6 +83,7 @@ impl Playground {
             brush: 0,
             strike: None,
             impacts: Impacts::default(),
+            chips,
             cooldown: 0,
             touching: false,
             scene,
@@ -301,6 +304,19 @@ impl Playground {
         Ok(())
     }
 
+    fn resolve_impacts(&mut self) -> io::Result<()> {
+        self.listen();
+        self.works
+            .fractures(&mut self.world, self.impacts.as_slice())?;
+        self.works.strike_terrain(
+            &mut self.world,
+            &mut self.scene,
+            &mut self.chips,
+            self.impacts.terrain(),
+            self.walker,
+        )
+    }
+
     pub fn tick(&mut self, input: &mut Controls) -> io::Result<bool> {
         // Never repeat a jump or a drive impulse on a stalled tick.
         if !self.driven {
@@ -319,9 +335,7 @@ impl Playground {
         {
             return Ok(false);
         }
-        self.listen();
-        self.works
-            .fractures(&mut self.world, self.impacts.as_slice())?;
+        self.resolve_impacts()?;
         self.driven = false;
         if self.centre().z > 212. {
             self.end_drag();
@@ -723,5 +737,82 @@ mod tests {
             run(&mut play, &mut controls, 150);
             assert!(play.works.bodies(kind).len() < 40);
         }
+    }
+
+    #[test]
+    fn shot_takes_a_real_chip_out_of_the_quarry_and_the_hole_stays_open() {
+        let mut p = Playground::new().unwrap();
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 120);
+        p.yaw = -std::f64::consts::FRAC_PI_2;
+        p.pitch = 0.02;
+        let before = p.works.bodies(Kind::DEBRIS).len();
+        let g = p.scene.grids().next().unwrap().0;
+        let section = |p: &Playground| {
+            (130..148)
+                .flat_map(|z| (-147..=-139).map(move |x| glam::IVec3::new(x, -53, z)))
+                .filter(|&v| p.scene.grid(g).unwrap().voxel_solid(v))
+                .count()
+        };
+        let original = section(&p);
+        assert_eq!(original, 162);
+        p.fire(false).unwrap();
+        let mut start = None;
+        let mut travel = 0_f64;
+        for _ in 0..40 {
+            run(&mut p, &mut c, 1);
+            if let Some(&id) = p.works.bodies(Kind::DEBRIS).first() {
+                let state = p.world.body(id).unwrap();
+                let y = *start.get_or_insert(state.position.y);
+                travel = travel.max(state.position.y - y);
+            }
+        }
+        assert!(travel > 3., "stuck chip travelled {travel}");
+        let debris = p.works.bodies(Kind::DEBRIS);
+        assert!(debris.len() > before);
+        assert!(p.works.count(debris[before]) >= 32);
+        let after = section(&p);
+        assert!(after < original);
+        run(&mut p, &mut c, 90);
+        assert_eq!(section(&p), after);
+    }
+
+    #[test]
+    fn a_heavy_shot_splinters_the_near_bridge_post() {
+        let mut p = Playground::new().unwrap();
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 90);
+        p.yaw = (-22_f64).atan2(89.);
+        p.pitch = -0.18;
+        let id = p.scene.grids().next().unwrap().0;
+        let post = |p: &Playground| {
+            (121..152)
+                .flat_map(|z| (-25..=-19).map(move |y| glam::IVec3::new(-57, y, z)))
+                .filter(|&v| p.scene.grid(id).unwrap().voxel_solid(v))
+                .count()
+        };
+        let original = post(&p);
+        p.fire(true).unwrap();
+        run(&mut p, &mut c, 65);
+        assert!(post(&p) < original);
+        let debris = p.works.bodies(Kind::DEBRIS);
+        assert!(
+            debris
+                .iter()
+                .any(|&id| p.world.body(id).unwrap().position.x < -60.)
+        );
+    }
+
+    #[test]
+    fn swinging_the_ram_chips_the_harder_pillar() {
+        let mut p = Playground::new().unwrap();
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 90);
+        p.yaw = (-45_f64).atan2(31.);
+        p.pitch = 0.06;
+        assert_eq!(p.aimed().unwrap().name, "Battering ram");
+        c.push = -1.;
+        run(&mut p, &mut c, 175);
+        assert!(!p.works.bodies(Kind::DEBRIS).is_empty());
     }
 }

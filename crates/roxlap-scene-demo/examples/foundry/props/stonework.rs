@@ -1,0 +1,384 @@
+//! A quarried arch on the left bank, with a working pendulum and two rock types.
+use super::{
+    Body, BodyId, DVec3, GOLD, Grid, IRON, IVec3, Kind, OnCut, PIVOT, PhysicsWorld, SceneRenderer,
+    SpanOp, TEAL, Works, block, io, paint,
+};
+use crate::{
+    architecture::{EMBER, JADE},
+    play::SCALE,
+};
+use roxlap_physics::{
+    ChipMaterial, DT, FractureAction, TerrainChipping, TerrainCut, TerrainImpact, TerrainVoxel,
+    patterns,
+};
+use roxlap_render::{CollisionMode, Kv6, ParticleEmitterDef, ParticleSystem};
+use roxlap_scene::{GridId, GridTransform, Scene};
+
+pub(super) const SANDSTONE: u8 = 2;
+pub(super) const GRANITE: u8 = 3;
+pub(super) const TIMBER: u8 = 4;
+const WEST: i32 = -143;
+const EAST: i32 = -112;
+const RAM_PIN: DVec3 = DVec3::new(EAST as f64, -45., 109.);
+
+fn pillar(g: &mut Grid, x: i32, base: u32, inlay: u32) {
+    g.set_rect_with_colfunc(
+        IVec3::new(x - 4, -59, 115),
+        IVec3::new(x + 4, -53, 159),
+        SpanOp::Insert,
+        |u, _, z| {
+            let dx = (u - x).abs();
+            let fleck = (u * 19 + z * 13 + z * u).rem_euclid(17) as u32;
+            paint(match (dx, z) {
+                (4, _) => base + 0x1a_15_10,
+                (_, 122 | 150) => GOLD,
+                _ if dx + (z - 136).abs() == 3 => inlay,
+                _ if (z + 2) % 8 == 0 => base - 0x16_10_10,
+                _ => base + fleck * 0x01_01_01,
+            })
+        },
+    );
+    for z in [115, 154] {
+        block(g, [x - 6, -61, z], [x + 6, -51, z + 4], base);
+        block(g, [x - 7, -62, z + 1], [x + 7, -50, z + 2], GOLD);
+        block(g, [x - 3, -52, z + 3], [x + 3, -51, z + 3], TEAL);
+    }
+}
+
+pub(crate) fn arch(g: &mut Grid) {
+    pillar(g, WEST, 0xc3_77_41, EMBER);
+    pillar(g, EAST, 0x52_65_75, JADE);
+    block(g, [WEST - 7, -60, 108], [EAST + 7, -52, 114], TEAL);
+    block(g, [WEST - 8, -61, 106], [EAST + 8, -51, 107], GOLD);
+    for i in 0..5 {
+        for x in [WEST + 5 + i, EAST - 5 - i] {
+            block(g, [x, -59, 115], [x, -53, 123 - i * 2], 0xcc_93_68);
+        }
+    }
+    for i in 0..7 {
+        let x = WEST - 3 + i * 6;
+        for d in -2_i32..=2 {
+            let z = 111 - (2 - d.abs());
+            block(g, [x + d, -51, z], [x + d, -51, z], GOLD);
+            block(g, [x + d, -51, 222 - z], [x + d, -51, 222 - z], GOLD);
+        }
+        block(g, [x, -51, 111], [x, -51, 111], JADE);
+    }
+    block(g, [EAST - 2, -52, 105], [EAST + 2, -43, 108], IRON);
+    block(g, [EAST - 1, -46, 109], [EAST + 1, -44, 109], GOLD);
+}
+
+pub(crate) fn configure(grid: GridId) -> TerrainChipping {
+    let mut chips = TerrainChipping::default();
+    chips.limits.loose = crate::quarry::MAX_LOOSE;
+    chips.limits.search = 2 * chips.limits.loose;
+    let map = &mut chips.materials;
+    map.set_interior(SANDSTONE, paint(0xef_af_74));
+    map.set_interior(GRANITE, paint(0x91_b9_be));
+    map.set_interior(TIMBER, paint(0xc0_81_47));
+    for (x, id) in [(WEST, SANDSTONE), (EAST, GRANITE)] {
+        map.paint(
+            grid,
+            IVec3::new(x - 4, -59, 120),
+            IVec3::new(x + 4, -53, 153),
+            id,
+        );
+    }
+    for x in [-54, 54] {
+        for y in [-22, 22] {
+            map.paint(
+                grid,
+                IVec3::new(x - 4, y - 4, 120),
+                IVec3::new(x + 4, y + 4, 151),
+                TIMBER,
+            );
+        }
+    }
+    for y in [-62, -26] {
+        map.paint(
+            grid,
+            IVec3::new(-83, y - 3, 97),
+            IVec3::new(-77, y + 3, 159),
+            TIMBER,
+        );
+    }
+    chips
+}
+
+fn granite(h: &TerrainImpact, d: IVec3) -> FractureAction {
+    match patterns::spall(h, d) {
+        FractureAction::Detach(_) => FractureAction::Detach(u16::from(d.x > d.y / 2)),
+        other => other,
+    }
+}
+
+fn splinter(h: &TerrainImpact, d: IVec3) -> FractureAction {
+    // On the sides of an upright post the second face axis follows the grain.
+    let width = if h.impulse >= 20. { 4 } else { 2 };
+    let across = d.x.abs();
+    let end = 6 - across / 2 - d.y.abs();
+    if !(0..=width + 1).contains(&d.z) || end < 0 || across > width {
+        FractureAction::Keep
+    } else if across == 0 || across == width || end <= 1 {
+        FractureAction::Crush
+    } else {
+        FractureAction::Detach(u16::from(d.x < 0))
+    }
+}
+
+fn rule(id: u8) -> Option<ChipMaterial<'static>> {
+    type Stencil = &'static dyn Fn(&TerrainImpact, IVec3) -> FractureAction;
+    let (threshold, cost, pattern): (f64, f64, Stencil) = match id {
+        SANDSTONE => (6., 0.20, &patterns::spall),
+        GRANITE => (17., 0.26, &granite),
+        TIMBER => (8., 0.25, &splinter),
+        _ => return None,
+    };
+    Some(ChipMaterial {
+        threshold,
+        joules_per_cell: cost,
+        radius: 7,
+        pattern,
+    })
+}
+
+pub(super) struct Dust {
+    pub(super) pool: ParticleSystem,
+    small: ParticleEmitterDef,
+    grit: ParticleEmitterDef,
+}
+impl Dust {
+    pub(super) fn new(r: &mut SceneRenderer) -> Self {
+        let model = r.add_sprite_model(&Kv6::from_fn(1, 1, 1, |_, _, _| Some(paint(0xff_ff_ff))));
+        let mut pool = ParticleSystem::new(9478);
+        pool.set_max_particles(384);
+        let mut grit = ParticleEmitterDef::new(model);
+        grit.gravity = [0., 0., (SCALE * 9.81) as f32];
+        grit.scale = 0.75;
+        grit.scale_end = Some(0.1);
+        grit.lifetime = 0.3..0.65;
+        grit.spin = -9.0..9.0;
+        let mut small = grit.clone();
+        small.lifetime = 1.1..1.7;
+        small.scale = 1.;
+        small.collision = CollisionMode::Bounce { restitution: 0.34 };
+        Self { pool, small, grit }
+    }
+
+    fn emit(&mut self, cells: &[TerrainVoxel], hit: TerrainImpact, t: GridTransform, small: bool) {
+        let sites: Vec<_> = cells
+            .iter()
+            .map(|v| {
+                let pos = t.origin
+                    + t.rotation * ((v.at.as_dvec3() + DVec3::splat(0.5)) * t.voxel_world_size);
+                (pos.as_vec3().to_array(), v.color.rgb_part())
+            })
+            .collect();
+        let from = hit.point - t.rotation * hit.normal.as_dvec3() * 6.;
+        self.pool.voxel_debris(
+            &sites,
+            from.as_vec3().to_array(),
+            19.0..43.0,
+            if small { &self.small } else { &self.grit },
+        );
+    }
+}
+
+// Supports and attached hardware always fall under gravity. Only a
+// free chip consumes the budget for ejecting ordinary rigid debris.
+fn launch_speed(count: usize, loose: bool, pinned: bool, slots: usize, speed: f64) -> Option<f64> {
+    if loose || pinned {
+        Some(0.)
+    } else if count < 32 || slots == 0 {
+        None
+    } else {
+        Some(speed)
+    }
+}
+
+impl Works {
+    pub(super) fn install_ram(&mut self, world: &mut PhysicsWorld) -> io::Result<()> {
+        let id = self.prop(
+            world,
+            Body::ball(RAM_PIN + DVec3::Z * 29., 5.5, 30.),
+            Kind::RAM,
+            |g| {
+                g.set_sphere_with_colfunc(PIVOT, 5, SpanOp::Insert, |x, y, z| {
+                    paint(match (z - 32).abs() {
+                        0 | 3 => GOLD,
+                        1 => TEAL,
+                        _ if x == 32 || y == 32 => 0x77_50_38,
+                        _ => IRON,
+                    })
+                });
+            },
+        )?;
+        world.set_damping(id, 0.12, 1.1)?;
+        self.rope(world, RAM_PIN, id, DVec3::ZERO, 29., OnCut::FollowFragment)
+    }
+
+    pub fn strike_terrain(
+        &mut self,
+        world: &mut PhysicsWorld,
+        scene: &mut Scene,
+        chips: &mut TerrainChipping,
+        hits: &[TerrainImpact],
+        walker: BodyId,
+    ) -> io::Result<()> {
+        if let Some(dust) = &mut self.dust {
+            dust.pool.update_with_scene(DT, scene);
+        }
+        if hits.is_empty() && chips.pending() == 0 {
+            return Ok(());
+        }
+        // A dropped chip cannot start an unbounded landslide. Player steps are harmless.
+        let sources: Vec<_> = hits
+            .iter()
+            .copied()
+            .filter(|h| h.body != walker && self.kind(h.body) != Some(Kind::DEBRIS))
+            .collect();
+        if let Some(cut) = chips.apply(world, scene, &sources, rule)? {
+            let g = scene.grid(cut.hit.grid).unwrap();
+            self.spawn_chips(world, g, cut)?;
+            self.release_mounts(world, g);
+        }
+        Ok(())
+    }
+
+    fn spawn_chips(
+        &mut self,
+        world: &mut PhysicsWorld,
+        g: &Grid,
+        cut: TerrainCut,
+    ) -> io::Result<()> {
+        let t = g.transform;
+        let hit = cut.hit;
+        let normal = t.rotation * hit.normal.as_dvec3();
+        if let Some(dust) = &mut self.dust {
+            dust.emit(&cut.dust, hit, t, false);
+        }
+        let mut slots =
+            64usize.saturating_sub(self.props.iter().filter(|p| p.kind == Kind::DEBRIS).count());
+        let total = cut
+            .pieces
+            .iter()
+            .filter(|p| !p.loose)
+            .map(|p| p.cells.len())
+            .sum::<usize>();
+        // At most 4% of estimated work becomes outgoing rigid chip energy.
+        let speed = (0.08 * hit.energy() / (crate::edit::DEBRIS_KG_PER_CELL * total.max(1) as f64))
+            .sqrt()
+            .min(3.);
+        for piece in cut.pieces {
+            let pinned = self
+                .supports
+                .iter()
+                .any(|(_, at, _)| piece.cells.iter().any(|v| v.at == *at));
+            let Some(speed) = launch_speed(piece.cells.len(), piece.loose, pinned, slots, speed)
+            else {
+                if let Some(dust) = &mut self.dust {
+                    dust.emit(&piece.cells, hit, t, piece.cells.len() >= 8);
+                }
+                continue;
+            };
+            slots = slots.saturating_sub(1);
+            let (origin, volume) = piece.to_volume(PIVOT);
+            let velocity = normal * speed * SCALE;
+            self.detach(world, t, origin, volume, velocity)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roxlap_physics::{Anchor, Attachment::Local, Config, Impacts};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn only_a_free_chip_needs_room_in_the_debris_budget_and_a_kick() {
+        assert_eq!(launch_speed(31, false, false, 1, 2.), None);
+        assert_eq!(launch_speed(32, false, false, 1, 2.), Some(2.));
+        assert_eq!(launch_speed(32, false, false, 0, 2.), None);
+        assert_eq!(launch_speed(2, true, false, 0, 2.), Some(0.));
+        assert_eq!(launch_speed(2, false, true, 0, 2.), Some(0.));
+    }
+
+    #[test]
+    fn breaking_the_last_support_transfers_the_ram_to_the_lintel() {
+        let mut scene = crate::architecture::build();
+        let id = scene.query_grids().next().unwrap().0;
+        let g = scene.grid_mut(id).unwrap();
+        // Leave just one column of sandstone across the saw cut.
+        for x in [WEST, EAST] {
+            g.set_rect(
+                IVec3::new(x - 4, -59, 146),
+                IVec3::new(x + 4, -53, 152),
+                None,
+            );
+        }
+        let last = IVec3::new(WEST, -53, 149);
+        g.set_rect(
+            last - IVec3::Z * 3,
+            last + IVec3::Z * 3,
+            Some(paint(0xca_83_60)),
+        );
+        let mut world = PhysicsWorld::with_paged_terrain(Config {
+            units_per_meter: SCALE,
+            ..Config::default()
+        })
+        .unwrap();
+        let mut works = Works::default();
+        works.install_ram(&mut world).unwrap();
+        let rope = works.cables[0];
+        let ram = works.bodies(Kind::RAM)[0];
+        let mut chips = configure(id);
+        let center = last.as_dvec3() + DVec3::splat(0.5);
+        let mut ball = Body::ball(center + DVec3::Y * 8., 1., 2.);
+        ball.velocity = DVec3::NEG_Y * 160.;
+        let shot = world.spawn(ball).unwrap();
+        let mut hits = Impacts::default();
+        let start = Instant::now();
+        let mut ticks = 0;
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(8));
+            if !world
+                .step_with_impacts(
+                    &scene,
+                    &[Anchor {
+                        center,
+                        radius: 100.,
+                    }],
+                    &mut hits,
+                )
+                .unwrap()
+                .advanced
+            {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            ticks += 1;
+            assert!(ticks < 12);
+            if hits.terrain().iter().any(|h| h.body == shot) {
+                // Classifying the same contact as the walker must suppress it.
+                works
+                    .strike_terrain(&mut world, &mut scene, &mut chips, hits.terrain(), shot)
+                    .unwrap();
+                assert!(scene.grid(id).unwrap().voxel_solid(last));
+                works
+                    .strike_terrain(&mut world, &mut scene, &mut chips, hits.terrain(), ram)
+                    .unwrap();
+                break;
+            }
+        }
+        assert!(!scene.grid(id).unwrap().voxel_solid(last));
+        assert!(!scene.grid(id).unwrap().voxel_solid(RAM_PIN.as_ivec3()));
+        let Some([Local(beam, _), Local(ball, _)]) = world.joint_attachments(rope) else {
+            panic!("the ram should stay attached to the falling lintel");
+        };
+        assert_eq!(ball, ram);
+        assert_eq!(works.kind(beam), Some(Kind::DEBRIS));
+        assert!(works.count(beam) > 8192);
+    }
+}

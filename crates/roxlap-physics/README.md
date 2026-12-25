@@ -3,8 +3,9 @@
 Optional native rigid bodies for `roxlap-scene`, using Rapier 3D f64. The host
 provides a list of world-space spheres every tick. Their union determines which
 terrain chunks to build and which bodies can move. A dedicated thread loads
-archive pages and merges solid voxel runs into boxes. A chunk with geometry
-has one static compound collider. Empty results are cached too.
+archive pages and merges solid voxel runs into boxes. By default a chunk
+with geometry has one static compound collider. For frequent local cuts,
+use [paged terrain](#chipping-static-terrain). Empty results are cached too.
 
 ## Walk through the Sun Foundry
 
@@ -20,6 +21,10 @@ synthesized strike with a strength-dependent volume.
 Turn right at spawn to find the blue glass and sandstone panels. Aim
 near the centre. A light iron ball shatters the glass and bounces off
 the stone. Try a heavy shot at the stone, then grab one of the pieces.
+Turn left at spawn to find the quarry arch. **Right-click** the orange
+pillar to chip away sandstone. Aim at the hanging iron ball and press
+**Q** once. It swings back into the granite pillar. Try a heavy shot at the
+granite or the wooden supports under the bridge cables.
 Grab the top crate by a corner, lift it and let it drop.
 Walk across the twelve planks and aim near the brass handle to open the gate.
 In the courtyard beyond, press **F** to release the weight from
@@ -97,7 +102,7 @@ hanger to separate it from the beam, or carve away the pin itself to drop
 the bell. The clapper stays attached to the shell.
 
 Foundry checks the six face neighbours of the removed cells. A detached
-island of up to 8192 solid voxels becomes an editable body. Larger
+island of up to 12,288 solid voxels becomes an editable body. Larger
 components stay in the terrain to bound the search per component. This is
 a budget for this example. The underlying scene edits still cross chunk
 boundaries. Terrain cuts invalidate rendering and physics through the
@@ -220,8 +225,9 @@ that would erase the whole body are ignored.
 Thresholds use normal impulse **per contact point** in N·s. The strongest
 point meeting its own threshold wins for each body in a tick. The default
 minimum approach speed of 0.5 m/s filters resting loads. Use `Impacts::new`
-to tune it. A moving pair yields an event on each body. Terrain can hit a
-prop but the terrain itself is unchanged.
+to tune it. A moving pair yields an event on each body. For terrain
+hits the prop receives an `Impact` and the grid receives a separate
+`TerrainImpact`. Each side can have its own fracture rule.
 
 `world.fracture_volume(id, &mut volume, &shape, kg_per_cell,
 impacts.as_slice(), rule)?` returns `None` or the contact, removed cells
@@ -229,6 +235,87 @@ and live pieces. Apply the same volume and sprite update as after a manual
 cut. The [Foundry example](../roxlap-scene-demo/examples/foundry/props/targets.rs)
 lets pieces break again and skips automatic cuts below 96 cells. The
 [contact tests](tests/impact.rs) also show how to capture a custom mask.
+
+## Chipping static terrain
+
+`Impacts::terrain()` identifies the struck grid, chunk, grid-local cell and
+outward face, plus the world contact point, normal impulse and approach
+speed. Keep one `TerrainChipping` per scene. Mark a whole grid with
+`materials.set_default(grid_id, id)` or paint inclusive boxes as below.
+The most recently painted box wins. Regions include buried material and
+remain in place after edits. The host owns these IDs and must reconstruct
+or save them separately from VXL and archive geometry.
+
+```rust
+use glam::IVec3;
+use roxlap_physics::{ChipMaterial, Config, Impacts, PhysicsWorld, TerrainChipping, patterns};
+use roxlap_scene::VoxColor;
+
+let mut world = PhysicsWorld::with_paged_terrain(Config::default())?;
+let mut impacts = Impacts::default();
+let mut chips = TerrainChipping::default();
+chips.materials.paint(grid_id, IVec3::new(-8, 0, 10), IVec3::new(8, 15, 24), 2);
+chips.materials.set_interior(2, VoxColor(0x80ef_af74));
+
+// Each fixed tick, including ticks without fresh contacts.
+if world.step_with_impacts(&scene, &anchors, &mut impacts)?.advanced {
+    if let Some(cut) = chips.apply(&mut world, &mut scene, impacts.terrain(), |id| {
+        (id == 2).then_some(ChipMaterial {
+            threshold: 6.0,
+            radius: 5,
+            joules_per_cell: 0.2,
+            pattern: &patterns::spall,
+        })
+    })? {
+        // The scene has already changed. The host owns dust and rigid bodies.
+        for piece in &cut.pieces {
+            let (origin, volume) = piece.to_volume(IVec3::ZERO);
+            // Place the pivot at grid-local origin using the grid transform.
+        }
+    }
+}
+```
+
+The mask starts at the contact cell. Its X and Y axes span the face and
++Z goes into the solid. `Keep` stops the cut, `Crush` yields particles and
+`Detach(label)` groups cells into pieces. Only face-connected cells with
+the same material can transmit damage. Air, a different material and
+protected cells stop the cut. Equal labels on disconnected pieces stay
+separate. `patterns::spall` tapers the flake and clears the rim so that
+corners can leave the socket. Original surface colours take priority over
+the interior colour. Unpainted interiors inherit the impact colour.
+
+- The threshold is in N·s per contact point. The mask can consume at most
+  `floor(0.5 × impulse × speed / joules_per_cell)` cells. This is a work
+  estimate for gameplay. `ChipLimits` caps direct damage at 1024 cells by
+  default. The optional connectivity search can extract a further 8192
+  cells per unsupported island, with 16,384 solid visits shared across
+  searches. If all surviving neighbours remain connected, the search
+  stops immediately and the rest of the structure stays in the grid.
+  Larger or unproven components stay put. Set `loose = 0` to
+  skip this step. A material that resists cutting can still lose its support.
+- Call `apply` once per advanced step. The queue holds up to 16 contacts
+  by default, strongest first within each batch. At most one cut commits
+  per call. A cold archive page triggers a background read. Pass empty
+  slices while draining pending work. Edits to observed chunks, moving
+  the grid or replacing the scene invalidate stale work. A failed read
+  returns an error before any part of the cut is applied.
+- `PhysicsWorld::with_paged_terrain` splits static collision into 16³ pages.
+  It patches the affected installed pages before the next step. This
+  costs extra collider handles. `PhysicsWorld::new` uses the usual
+  asynchronous rebuild. Both modes invalidate rendering once per edited
+  chunk. Query the updated colliders after the next completed step.
+
+[Foundry's stonework](../roxlap-scene-demo/examples/foundry/props/stonework.rs)
+uses thresholds of 6 N·s for sandstone, 17 for granite and 8 for timber.
+The two stones produce different flakes and timber splits along the grain.
+Free chips below 32 cells become particles. The example stops launching
+ordinary chips once 64 debris bodies are present. It excludes debris
+and the walker as impact sources.
+Unsupported structures and surviving mounts bypass the particle fallback.
+The demo raises the island and search limits to 12,288 and 24,576 so the
+whole arch can fall while carrying the ram. See the [contact, seam and
+archive tests](tests/terrain_chips.rs).
 
 ## Joints and picking
 
@@ -369,7 +456,7 @@ fn setup() -> std::io::Result<()> {
   to avoid self-collision. Bind their transforms to solved body poses and
   account for the model pivot, as in [physics_lab](examples/physics_lab.rs).
 - Use the scene's edit API. Direct slab edits must call `bump_chunk_version`.
-  Version or scale changes rebuild the chunk. A rigid grid transform updates
+  External version or scale changes rebuild the chunk. A rigid grid transform updates
   the static collider pose. Moving platforms with surface velocity are future
   work. Keep the same `Solidity` as the game, including any passable colour
   tag. The filter must be safe to run on the worker thread.

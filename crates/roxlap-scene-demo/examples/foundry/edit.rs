@@ -8,6 +8,7 @@ use roxlap_render::{Kv6, SceneRenderer, SpriteModelId};
 use roxlap_scene::{Grid, GridTransform};
 use std::io;
 
+pub const DEBRIS_KG_PER_CELL: f64 = 0.02;
 pub const PIVOT: IVec3 = IVec3::splat(32);
 
 #[derive(Clone, Copy)]
@@ -104,7 +105,7 @@ impl Volume {
             half: [0; 3],
             shape,
             scale,
-            kg_per_cell: 0.02,
+            kg_per_cell: DEBRIS_KG_PER_CELL,
             tiles,
         })
     }

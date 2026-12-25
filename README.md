@@ -42,6 +42,9 @@ drag a prop by the point under the reticle and scroll to change its distance.
 Use **E / Q** for a quick push or pull and **F** in the rear courtyard.
 Turn right at spawn and **right-click** to shatter the glass. Fire a
 heavier ball with **Shift + right-click** to fracture the sandstone.
+Turn left to find the quarry arch. **Right-click** the warm sandstone
+pillar to knock out a piece, or aim at the hanging iron ball and tap
+**Q** to swing it into the blue granite. You can grab the larger chips.
 Press **V** to edit. Left click carves terrain or props. Right click adds
 voxels to a prop. Saw through a wooden bridge post below its cable to drop
 the near end of the deck. Cut both bell posts and the falling crossbeam
