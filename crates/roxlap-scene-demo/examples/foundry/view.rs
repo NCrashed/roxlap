@@ -81,22 +81,41 @@ pub fn render(renderer: &mut SceneRenderer, sky: &Sky, p: &mut Playground, shado
     frame.treat_z_max_as_air = true;
     let amber = [1., 0.43, 0.12];
     let aqua = [0.1, 0.95, 0.89];
-    let lights = [
-        lamp([-61., -22., 114.], amber, 43., 2.),
-        lamp([-61., 22., 114.], amber, 43., 2.),
-        lamp([50., -22., 114.], amber, 43., 2.),
-        lamp([50., 22., 114.], amber, 43., 2.),
-        lamp([72., 0., 75.], amber, 75., 2.8),
-        lamp([77., 0., 131.], aqua, 47., 1.7),
-        lamp([-99., -39., 135.], aqua, 47., 1.8),
-        lamp([-105., 39., 126.], amber, 54., 1.14),
-        lamp([140., 0., 120.], amber, 54., 1.4),
-    ];
+    let temple = p.location == crate::play::Location::Temple;
+    let lights = if temple {
+        [
+            lamp([-61., -33., 59.], amber, 45., 2.3),
+            lamp([-61., 33., 59.], amber, 45., 2.3),
+            lamp([-45., 0., 30.], amber, 43., 2.),
+            lamp([-46., 0., 109.], aqua, 41., 1.7),
+            lamp([-60., 0., 147.], amber, 46., 1.8),
+            lamp([-101., -42., 143.], amber, 46., 2.6),
+            lamp([-101., 42., 143.], amber, 46., 2.6),
+            lamp([6., -53., 101.], aqua, 69., 1.7),
+            lamp([6., 53., 101.], aqua, 69., 1.7),
+        ]
+    } else {
+        [
+            lamp([-61., -22., 114.], amber, 43., 2.),
+            lamp([-61., 22., 114.], amber, 43., 2.),
+            lamp([50., -22., 114.], amber, 43., 2.),
+            lamp([50., 22., 114.], amber, 43., 2.),
+            lamp([72., 0., 75.], amber, 75., 2.8),
+            lamp([77., 0., 131.], aqua, 47., 1.7),
+            lamp([-99., -39., 135.], aqua, 47., 1.8),
+            lamp([-105., 39., 126.], amber, 54., 1.14),
+            lamp([140., 0., 120.], amber, 54., 1.4),
+        ]
+    };
     frame.lights = Some(LightRig {
         sun: Some(DirectionalLight {
-            direction: [-0.86, 0.8, 0.67],
+            direction: if temple {
+                [0.67, 0.84, 0.64]
+            } else {
+                [-0.86, 0.8, 0.67]
+            },
             color: [1., 0.68, 0.37],
-            intensity: 2.03,
+            intensity: if temple { 1.48 } else { 2.03 },
             casts_shadow: shadows,
         }),
         ambient: [0.51, 0.50, 0.64],
@@ -195,6 +214,19 @@ fn pier_gauges(
     }
 }
 
+fn structure_title(p: &Playground, arcade: &crate::props::cascade::Arcade) -> String {
+    if p.location == crate::play::Location::Temple {
+        format!(
+            "Court of the Sun    •    {}/3 galleries    •    {:.0} N    •    {} secondary hits",
+            arcade.standing(),
+            arcade.live_newtons(),
+            p.works.secondary_hits()
+        )
+    } else {
+        aqueduct_title(arcade.standing())
+    }
+}
+
 pub fn overlay(
     ctx: &egui::Context,
     renderer: &mut SceneRenderer,
@@ -226,8 +258,14 @@ pub fn overlay(
     };
     if let Some(arcade) = &p.arcade {
         pier_gauges(&pen, renderer, p, arcade, mint);
-        let title = aqueduct_title(arcade.standing());
+        let title = structure_title(p, arcade);
         label(Pos2::new(center.x, area.top() + 30.), &title, ivory);
+    } else if p.can_release() {
+        label(
+            Pos2::new(center.x, area.top() + 33.),
+            "F    Release counterweight",
+            ivory,
+        );
     }
     let active = [target.is_some(), held.is_some(), aimed.is_some()].contains(&true);
     pen.circle_filled(center, 2., ivory);
@@ -249,13 +287,6 @@ pub fn overlay(
             mint,
         );
     }
-    if p.can_release() {
-        label(
-            Pos2::new(center.x, area.top() + 33.),
-            "F    Release counterweight",
-            ivory,
-        );
-    }
     let bottom = Pos2::new(center.x, area.bottom() - 29.);
     let (text, highlighted) = hint(p, target, mouse, area.width());
     label(bottom, &text, if highlighted { mint } else { ivory });
@@ -273,6 +304,14 @@ fn actions(kind: crate::props::Kind) -> &'static str {
         "RMB  Shoot     Shift + RMB  Heavy shot"
     } else {
         "Hold LMB  Drag     E  Push     Q  Pull"
+    }
+}
+
+fn temple_hint(hanging: bool) -> &'static str {
+    if hanging {
+        "B  Cut supports     F  Release weight     V  Edit     R  Reset     F3  Foundry"
+    } else {
+        "B  Cut supports     V  Edit     R  Reset     F3  Foundry"
     }
 }
 
@@ -297,20 +336,23 @@ fn hint(
     if p.drag_point().is_some() {
         return ("Wheel  Distance      Release LMB  Drop".into(), true);
     }
+    if p.location == crate::play::Location::Temple {
+        return (temple_hint(p.can_release()).into(), false);
+    }
     if p.arcade.is_some() {
         let text = if width <= 700. {
             "B  Notch     V  Cut     RMB  Shoot     R  Reset     F2  Foundry"
         } else {
-            "B  Notch centre pier     V  Edit     Shift + RMB  Heavy shot     R  Reset     F2  Foundry     H  Hide"
+            "B  Notch centre pier     V  Edit     Shift + RMB  Heavy shot     R  Reset     F2  Foundry     F3  Temple"
         };
         return (text.into(), false);
     }
     let text = if width <= 700. {
         "WASD    LMB  Drag    RMB  Shoot    V  Edit    B  Blast    R    H"
     } else if mouse {
-        "WASD  Walk     Space  Jump     LMB  Drag     RMB  Shoot     E / Q  Push / Pull     V  Edit     B  Blast     R  Reset     H  Hide"
+        "WASD  Walk     Space  Jump     LMB  Drag     RMB  Shoot     E / Q  Push / Pull     V  Edit     B  Blast     F3  Temple     R  Reset     H  Hide"
     } else {
-        "Click to look around       WASD  Walk       Arrows  Look       B  Blast       F2  Aqueduct       R  Reset       H  Hide"
+        "Click to look around       WASD  Walk       Arrows  Look       B  Blast       F2  Aqueduct       F3  Temple       R  Reset       H  Hide"
     };
     (text.into(), false)
 }
@@ -319,6 +361,23 @@ fn hint(
 mod tests {
     use super::actions;
     use crate::props::Kind;
+
+    #[test]
+    fn court_controls_and_gauges_follow_the_scene() {
+        use crate::play::{Location, Playground};
+        let p = Playground::open(Location::Temple).unwrap();
+        let title = super::structure_title(&p, p.arcade.as_ref().unwrap());
+        assert!(title.contains("3/3 galleries") && title.contains("0 N"));
+        assert!(
+            super::hint(&p, None, false, 1088.)
+                .0
+                .contains("Release weight")
+        );
+        assert!(!super::temple_hint(false).contains("Release weight"));
+        assert!(super::aqueduct_title(0).contains("Reset"));
+        assert!(super::aqueduct_title(1).contains("pier"));
+        assert!(super::aqueduct_title(7).contains("piers"));
+    }
 
     #[test]
     fn hints_distinguish_the_ram_the_targets_and_ordinary_props() {

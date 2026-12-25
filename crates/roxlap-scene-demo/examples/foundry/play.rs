@@ -44,7 +44,33 @@ pub struct Strike {
     pub gain: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Location {
+    Foundry,
+    Aqueduct,
+    Temple,
+}
+
+impl Location {
+    fn start(self) -> DVec3 {
+        if self == Self::Temple {
+            DVec3::new(-179., 0., 128.)
+        } else {
+            START
+        }
+    }
+
+    fn pitch(self) -> f64 {
+        match self {
+            Self::Foundry => 0.03,
+            Self::Aqueduct => -0.10,
+            Self::Temple => -0.245,
+        }
+    }
+}
+
 pub struct Playground {
+    pub location: Location,
     strike: Option<Strike>,
     impacts: Impacts,
     chips: TerrainChipping,
@@ -112,10 +138,13 @@ fn fracture_budget(
 }
 
 fn build_scene(
-    cascade: bool,
+    location: Location,
     world: &mut PhysicsWorld,
 ) -> io::Result<(Scene, TerrainChipping, Works, Option<Arcade>)> {
-    if cascade {
+    if location == Location::Temple {
+        let (scene, chips, works, arcade) = Arcade::build_temple(world)?;
+        Ok((scene, chips, works, Some(arcade)))
+    } else if location == Location::Aqueduct {
         let (scene, chips, arcade) = Arcade::build()?;
         Ok((scene, chips, Works::default(), Some(arcade)))
     } else {
@@ -142,31 +171,38 @@ fn apply_budgets(works: &mut Works) -> io::Result<()> {
     Ok(())
 }
 
-fn start_pitch(cascade: bool) -> f64 {
-    if cascade { -0.10 } else { 0.03 }
-}
-
 impl Playground {
     pub fn new() -> io::Result<Self> {
-        Self::for_scene(std::env::args().any(|a| a == "--cascade"))
+        Self::open(if std::env::args().any(|a| a == "--temple") {
+            Location::Temple
+        } else if std::env::args().any(|a| a == "--cascade") {
+            Location::Aqueduct
+        } else {
+            Location::Foundry
+        })
     }
 
-    pub fn for_scene(cascade: bool) -> io::Result<Self> {
+    pub fn open(location: Location) -> io::Result<Self> {
         let physics_radius = physics_radius(std::env::args())?;
         let mut world = PhysicsWorld::with_paged_terrain(Config {
             units_per_meter: SCALE,
             max_in_flight: 4,
             ..Config::default()
         })?;
-        let (scene, chips, mut works, arcade) = build_scene(cascade, &mut world)?;
+        let (scene, chips, mut works, arcade) = build_scene(location, &mut world)?;
         apply_budgets(&mut works)?;
-        let walker = walker(&mut world, START)?;
+        let walker = walker(&mut world, location.start())?;
         let p = Self {
             drag: None,
             editing: false,
-            brush: if cascade { 3 } else { 0 },
+            location,
+            brush: if arcade.is_some() { 3 } else { 0 },
             strike: None,
-            impacts: Impacts::default(),
+            impacts: if location == Location::Temple {
+                Impacts::default().with_terrain_loads()
+            } else {
+                Impacts::default()
+            },
             chips,
             physics_radius,
             debris: roxlap_physics::DebrisStream::new(roxlap_physics::DebrisConfig {
@@ -182,7 +218,7 @@ impl Playground {
             works,
             walker,
             yaw: 0.,
-            pitch: start_pitch(cascade),
+            pitch: location.pitch(),
             driven: false,
         };
         Ok(p)
@@ -349,11 +385,13 @@ impl Playground {
 
     pub fn can_release(&self) -> bool {
         self.works.latch.is_some()
-            && self.centre().x > 106.
-            && self
-                .centre()
-                .distance(DVec3::new(f64::from(architecture::HAMMER_X), 0., 150.))
-                < 68.
+            && (self.location == Location::Temple
+                || (self.centre().x > 106.
+                    && self.centre().distance(DVec3::new(
+                        f64::from(architecture::HAMMER_X),
+                        0.,
+                        150.,
+                    )) < 68.))
     }
 
     fn drive(&mut self, input: &mut Controls) -> io::Result<()> {
@@ -421,6 +459,7 @@ impl Playground {
                 &mut self.scene,
                 &mut self.works,
                 &self.chips,
+                self.impacts.terrain_loads(),
                 demolish,
             );
         }
@@ -466,9 +505,9 @@ impl Playground {
         if self.centre().z > 212. {
             self.end_drag();
             self.world.remove(self.walker);
-            self.walker = walker(&mut self.world, START)?;
+            self.walker = walker(&mut self.world, self.location.start())?;
             self.yaw = 0.;
-            self.pitch = start_pitch(self.arcade.is_some());
+            self.pitch = self.location.pitch();
         }
         Ok(true)
     }
@@ -488,8 +527,121 @@ mod tests {
     }
 
     #[test]
+    fn temple_stairs_reach_all_three_storeys() {
+        let mut p = Playground::open(Location::Temple).unwrap();
+        for (x, y, z, end) in [
+            (-142., 94., 160., 126.),
+            (-52., 109., 126., 87.),
+            (-150., 94., 87., 48.),
+        ] {
+            p.world.remove(p.walker);
+            p.walker = walker(&mut p.world, DVec3::new(x, y, z - HALF_HEIGHT)).unwrap();
+            let mut c = Controls {
+                forward: if y > 100. { -1. } else { 1. },
+                ..Controls::default()
+            };
+            for _ in 0..210 {
+                run(&mut p, &mut c, 1);
+                if (p.centre().z + HALF_HEIGHT - end).abs() < 0.25 {
+                    break;
+                }
+            }
+            assert!(
+                (p.centre().z + HALF_HEIGHT - end).abs() < 0.25,
+                "from {z} to {end} at {:?}",
+                p.centre()
+            );
+        }
+    }
+
+    #[test]
+    fn temple_waits_for_a_real_landing_before_breaking_the_lower_gallery() {
+        let mut p = Playground::open(Location::Temple).unwrap();
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 180);
+        assert_eq!(p.arcade.as_ref().unwrap().standing(), 3);
+        assert_eq!(p.works.fragments(), 0);
+        c.demolish = true;
+        let mut detached = false;
+        for _ in 0..600 {
+            run(&mut p, &mut c, 1);
+            let arcade = p.arcade.as_ref().unwrap();
+            if arcade.standing() == 2 && p.works.secondary_hits() == 0 {
+                detached = true;
+            }
+            if arcade.standing() < 2 {
+                break;
+            }
+            if arcade.pending() {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        assert!(detached);
+        assert!(p.works.secondary_hits() > 0);
+        assert!(p.arcade.as_ref().unwrap().standing() < 2);
+    }
+
+    #[test]
+    fn temple_catching_the_deck_stops_the_cascade() {
+        let mut p = Playground::open(Location::Temple).unwrap();
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 120);
+        // Catch the first slab on an independent platform halfway down.
+        let id = p.scene.grids().next().unwrap().0;
+        p.scene.grid_mut(id).unwrap().set_rect(
+            [-53, -23, 70].into(),
+            [-28, 23, 72].into(),
+            Some(architecture::paint(architecture::IRON)),
+        );
+        // The key press coincides with the asynchronous platform edit.
+        c.demolish = true;
+        for _ in 0..320 {
+            run(&mut p, &mut c, 1);
+            if p.arcade.as_ref().unwrap().pending() {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        let arcade = p.arcade.as_ref().unwrap();
+        assert_eq!(arcade.standing(), 2);
+        assert!(p.works.fragments() > 0);
+        assert_eq!(p.works.secondary_hits(), 0);
+        assert_eq!(arcade.live_newtons(), 0.);
+        assert!(arcade.piers().all(|(_, b)| b.damage() == 0.));
+    }
+
+    #[test]
+    fn temple_offering_overloads_a_sound_gallery_without_a_blast() {
+        let mut p = Playground::open(Location::Temple).unwrap();
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 120);
+        assert!(p.can_release());
+        assert_eq!(p.arcade.as_ref().unwrap().live_newtons(), 0.);
+        c.release = true;
+        let mut loaded = false;
+        let mut stress_ticks = 0;
+        for _ in 0..420 {
+            run(&mut p, &mut c, 1);
+            let arcade = p.arcade.as_ref().unwrap();
+            if arcade.standing() < 3 {
+                break;
+            }
+            if arcade.live_newtons() > 1000. {
+                stress_ticks += 1;
+            }
+            loaded |=
+                arcade.live_newtons() > 1000. && arcade.piers().any(|(_, b)| b.utilization > 1.);
+            if arcade.pending() {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        assert!(loaded && stress_ticks > 5);
+        assert_eq!(p.works.secondary_hits(), 0);
+        assert!(p.arcade.as_ref().unwrap().standing() < 3);
+    }
+
+    #[test]
     fn cascade_notch_breaks_only_after_overload_then_drops_every_span() {
-        let mut p = Playground::for_scene(true).unwrap();
+        let mut p = Playground::open(Location::Aqueduct).unwrap();
         let mut c = Controls::default();
         p.works.set_debris_budget(0);
         run(&mut p, &mut c, 120);
@@ -542,7 +694,7 @@ mod tests {
 
     #[test]
     fn cascade_can_start_with_the_edit_brush_without_a_charge() {
-        let mut p = Playground::for_scene(true).unwrap();
+        let mut p = Playground::open(Location::Aqueduct).unwrap();
         let mut c = Controls::default();
         run(&mut p, &mut c, 60);
         p.editing = true;
@@ -560,7 +712,7 @@ mod tests {
 
     #[test]
     fn cascade_starts_when_a_heavy_shot_chips_the_shaft() {
-        let mut p = Playground::for_scene(true).unwrap();
+        let mut p = Playground::open(Location::Aqueduct).unwrap();
         let mut c = Controls::default();
         run(&mut p, &mut c, 60);
         p.fire(true).unwrap();

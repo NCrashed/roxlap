@@ -313,6 +313,21 @@ impl Works {
         self.rope(world, RAM_PIN, id, DVec3::ZERO, 29., OnCut::FollowFragment)
     }
 
+    pub fn secondary_hits(&self) -> usize {
+        self.secondary.unwrap_or_default()
+    }
+
+    fn damaging_hit(&self, h: &TerrainImpact) -> bool {
+        let Some(p) = self.props.iter().find(|p| p.id == h.body) else {
+            return true;
+        };
+        p.kind != Kind::DEBRIS
+            || (self.secondary.is_some()
+                && h.speed >= 1.5
+                && h.energy() >= 10.
+                && p.volume.shape.count() >= 96)
+    }
+
     pub fn strike_terrain(
         &mut self,
         world: &mut PhysicsWorld,
@@ -331,9 +346,14 @@ impl Works {
         let sources: Vec<_> = hits
             .iter()
             .copied()
-            .filter(|h| h.body != walker && self.kind(h.body) != Some(Kind::DEBRIS))
+            .filter(|h| h.body != walker && self.damaging_hit(h))
             .collect();
         if let Some(cut) = chips.apply(world, scene, &sources, rule)? {
+            if self.kind(cut.hit.body) == Some(Kind::DEBRIS)
+                && let Some(n) = &mut self.secondary
+            {
+                *n += 1;
+            }
             let g = scene.grid(cut.hit.grid).unwrap();
             self.spawn_chips(world, g, cut)?;
             self.release_mounts(world, g);

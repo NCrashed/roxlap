@@ -62,6 +62,7 @@ enum OnCut {
 
 #[derive(Default)]
 pub struct Works {
+    secondary: Option<usize>,
     props: Vec<Prop>,
     demolition: Option<roxlap_physics::AsyncDemolition<stonework::PreparedChips>>,
     budget: streaming::Budget,

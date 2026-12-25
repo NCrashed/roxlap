@@ -3,6 +3,7 @@
 mod crushing;
 mod masonry;
 mod sandstone;
+mod temple;
 
 use super::{
     Works,
@@ -13,7 +14,7 @@ use crushing::Crushing;
 use glam::{DVec3, IVec3};
 use roxlap_physics::{
     AsyncDemolition, AsyncMasonry, Bearing, ChipLimits, FractureAction, Masonry, MasonryMaterial,
-    PhysicsWorld, TerrainChipping, TerrainDemolition, TerrainFragments,
+    PhysicsWorld, TerrainChipping, TerrainDemolition, TerrainFragments, TerrainLoad,
 };
 use roxlap_scene::{Grid, GridId, Scene, voxel_split};
 use sandstone::Sandstone;
@@ -111,9 +112,15 @@ fn spall<'a>(
     })
 }
 
+#[derive(Clone, Copy)]
+enum Site {
+    Aqueduct(Sandstone),
+    Temple { cut_requested: bool },
+}
+
 pub(crate) struct Arcade {
+    site: Site,
     grid: GridId,
-    stone: Sandstone,
     pub crushing: Crushing,
     model: Masonry,
     revision: u64,
@@ -145,8 +152,8 @@ impl Arcade {
         }
         let g = scene.grid(grid).unwrap();
         let arcade = Self {
+            site: Site::Aqueduct(stone),
             grid,
-            stone,
             crushing: Crushing::default(),
             model: Masonry::solve(snapshot(g, stone), foundation)?,
             revision: g.mutation_counter(),
@@ -175,6 +182,9 @@ impl Arcade {
 
     pub fn piers(&self) -> impl Iterator<Item = (DVec3, &Bearing)> {
         (0..PIERS).filter_map(|i| {
+            if matches!(self.site, Site::Temple { .. }) {
+                return temple::gauge(&self.model, i);
+            }
             let b = self.gauge(i)?;
             Some((
                 DVec3::new(f64::from(X - 4), f64::from(center(i)) + 0.5, 121.),
@@ -194,11 +204,19 @@ impl Arcade {
     fn fracture(&self, grid: &Grid) -> Vec<(IVec3, FractureAction)> {
         let loose = self.model.loose();
         if !loose.is_empty() {
+            let material = if matches!(self.site, Site::Temple { .. }) {
+                temple::material
+            } else {
+                material
+            };
             return loose
                 .iter()
                 .map(|&p| (p, FractureAction::Detach(u16::from(material(p.z)))))
                 .collect();
         }
+        let Site::Aqueduct(stone) = self.site else {
+            return temple::failure(&self.model, grid);
+        };
         let mut failed: Vec<_> = self
             .model
             .bearings()
@@ -214,24 +232,43 @@ impl Arcade {
         let other = failed
             .iter()
             .find(|b| (b.peak - first.peak).truncate().length_squared() > 144);
-        spall(first, grid, self.stone)
-            .chain(other.into_iter().flat_map(|b| spall(b, grid, self.stone)))
+        spall(first, grid, stone)
+            .chain(other.into_iter().flat_map(|b| spall(b, grid, stone)))
             .collect()
     }
 
-    fn update(&mut self, world: &mut PhysicsWorld, g: &Grid) -> io::Result<bool> {
+    pub fn live_newtons(&self) -> f64 {
+        self.model.live_load_n()
+    }
+
+    fn update(
+        &mut self,
+        world: &mut PhysicsWorld,
+        g: &Grid,
+        loads: &[TerrainLoad],
+    ) -> io::Result<bool> {
         if self.revision != g.mutation_counter() {
             self.job = None;
             self.revision = g.mutation_counter();
-            self.analysis = Some(Masonry::prepare(snapshot(g, self.stone), foundation));
+            self.analysis = Some(match self.site {
+                Site::Temple { .. } => Masonry::prepare(temple::snapshot(g), temple::foundation),
+                Site::Aqueduct(stone) => Masonry::prepare(snapshot(g, stone), foundation),
+            });
         }
+        let forces = loads
+            .iter()
+            .filter(|l| l.grid == self.grid)
+            .map(|l| (l.cell, l.force_n));
         if let Some(task) = &mut self.analysis {
             let Some(mut model) = task.poll(world)? else {
                 return Ok(false);
             };
+            model.set_loads(forces)?;
             model.resume(&self.model);
             self.analysis = None;
             self.model = model;
+        } else if matches!(self.site, Site::Temple { .. }) {
+            self.model.set_loads(forces)?;
         }
         Ok(true)
     }
@@ -240,7 +277,18 @@ impl Arcade {
         if self.job.is_some() {
             return Ok(());
         }
-        let mask = self.fracture(scene.grid(self.grid).unwrap());
+        let grid = scene.grid(self.grid).unwrap();
+        let mask = if let Site::Temple {
+            cut_requested: true,
+        } = self.site
+        {
+            self.site = Site::Temple {
+                cut_requested: false,
+            };
+            temple::notch(grid)
+        } else {
+            self.fracture(grid)
+        };
         if mask.is_empty() {
             return Ok(());
         }
@@ -263,16 +311,32 @@ impl Arcade {
         scene: &mut Scene,
         works: &mut Works,
         chips: &TerrainChipping,
+        loads: &[TerrainLoad],
         trigger: bool,
     ) -> io::Result<()> {
         if trigger {
-            notch(scene.grid_mut(self.grid).unwrap());
+            match &mut self.site {
+                Site::Aqueduct(_) => notch(scene.grid_mut(self.grid).unwrap()),
+                // Retain a press while an earlier edit is being analysed.
+                Site::Temple { cut_requested } => *cut_requested = true,
+            }
         }
-        if !self.update(world, scene.grid(self.grid).unwrap())? {
+        if !self.update(world, scene.grid(self.grid).unwrap(), loads)? {
             return Ok(());
         }
         self.model.step(OVERLOAD_SECONDS)?;
         self.schedule(scene, works)?;
+        self.poll_cut(world, scene, works, chips, loads)
+    }
+
+    fn poll_cut(
+        &mut self,
+        world: &mut PhysicsWorld,
+        scene: &mut Scene,
+        works: &mut Works,
+        chips: &TerrainChipping,
+        loads: &[TerrainLoad],
+    ) -> io::Result<()> {
         let Some(job) = &mut self.job else {
             return Ok(());
         };
@@ -282,7 +346,7 @@ impl Arcade {
         self.job = None;
         let grid = scene.grid(self.grid).unwrap();
         Self::publish(world, works, grid, cut, prepared)?;
-        self.update(world, grid)?;
+        self.update(world, grid, loads)?;
         Ok(())
     }
 

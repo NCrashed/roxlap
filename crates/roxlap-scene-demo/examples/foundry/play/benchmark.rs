@@ -29,7 +29,15 @@ fn report_commit(
     let n = arcade.standing();
     let changed = *standing != Some(n);
     if changed {
-        println!("Tick {tick}, {n} piers left, {count} fragments, step {elapsed:?}");
+        if play.location == super::Location::Temple {
+            println!(
+                "Tick {tick}, {n} galleries left, {count} fragments, {} secondary hits, {:.1} N, step {elapsed:?}",
+                play.works.secondary_hits(),
+                arcade.live_newtons()
+            );
+        } else {
+            println!("Tick {tick}, {n} piers left, {count} fragments, step {elapsed:?}");
+        }
         *standing = Some(n);
     }
     if arcade.pending() {

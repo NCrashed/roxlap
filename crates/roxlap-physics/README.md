@@ -15,9 +15,10 @@ use [paged terrain](#chipping-static-terrain). Empty results are cached too.
 cargo run --release -p roxlap-scene-demo --example foundry
 ```
 
-Press **F2** to switch between the Foundry and the
-[Solar Aqueduct](#cascading-failure-at-the-solar-aqueduct). Switching
-rebuilds the destination scene. **R** restarts the current one.
+Press **F2** for the [Solar Aqueduct](#cascading-failure-at-the-solar-aqueduct)
+or **F3** for the [Court of the Sun](#secondary-impacts-in-the-court-of-the-sun).
+Press the same key again to return to the Foundry. Switching rebuilds the
+destination scene. **R** restarts the current one.
 
 Click to look around. Aim at the bell on the left and press **Q**.
 The clapper swings inside the hollow shell. Each impact produces a
@@ -491,10 +492,76 @@ with volume when changing voxel size.
   two spatially separated cracks. The HUD uses the known pier locations
   only to place and group gauges.
 
-This is a quasi-static model of rigid horizontal courses. It approximates
-bending at contacts. It does not simulate elastic sag, shear, hanging
-members or live contact loads from Rapier. Once detached, pieces use
-ordinary rigid-body dynamics and can fracture on impact.
+This quasi-static model of rigid horizontal courses approximates bending
+at contacts. Elastic sag, shear and hanging members are outside the model.
+Once detached, pieces use ordinary rigid-body dynamics.
+
+## Secondary impacts in the Court of the Sun
+
+![The three crossings and suspended weight seen from the courtyard steps](../../docs/gallery/temple.png)
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --temple
+```
+
+Climb the stairs outside either colonnade to reach the three crossings.
+The gauges show the most stressed joint on each storey. The HUD counts
+supported crossings, live load in newtons and committed debris impacts.
+Try each experiment from a fresh scene with **R**.
+
+- **B** cuts the tips of the four upper brackets. The disconnected deck
+  falls under gravity. Its impact can chip the next floor. Debris resting
+  there keeps loading the surviving supports. The lower floors have no
+  scripted cuts or timers.
+- **F** releases a 180 kg weight just above the top floor. The small gap
+  keeps the landing below the impact threshold. Watch the load rise to
+  about 1,766 N and the overload bars fill before the brackets break.
+- **V** lets you cut an individual support. Only the crossings and their
+  brackets participate in structural analysis. The surrounding temple
+  and the embedded roots of the brackets serve as fixed masonry.
+
+The [temple host](../roxlap-scene-demo/examples/foundry/props/cascade/temple.rs)
+allows a debris body to chip marked terrain if it still has at least 96
+cells, a closing speed of at least 1.5 m/s and at least 10 J of estimated
+normal work. Material impulse thresholds and the per-cut cell budget
+still apply. Dust and smaller chips cannot start a cascade. Use
+`--temple --bench-demolition` to inspect the sequence without a window.
+Use `--temple --tour court-frames` with a new directory to record a
+30 fps image sequence following the fall down the courtyard steps.
+
+### Applying live loads
+
+Enable `Impacts::default().with_terrain_loads()` once. After each successful
+`step_with_impacts`, pass the current slow contacts to each affected grid.
+
+```rust
+use roxlap_physics::{Impacts, Masonry};
+use roxlap_scene::GridId;
+
+fn load_floor(model: &mut Masonry, grid: GridId, impacts: &Impacts)
+    -> std::io::Result<()>
+{
+    let loads = impacts.terrain_loads().iter()
+        .filter(|l| l.grid == grid)
+        .map(|l| (l.cell, l.force_n));
+    model.set_loads(loads)?;
+    model.step(0.47)
+}
+```
+
+The solver replaces the previous loads, including on an empty tick.
+It reuses the courses and contact geometry until the next edit. Forces
+add at the centres of their grid cells and contribute to bending moments.
+`live_load_n()` sums the accepted external forces, excluding self-weight,
+foundations, loose pieces and cells outside the snapshot. For a new
+snapshot apply the current loads before calling `resume`.
+
+A slow contact contributes the downward component of its normal impulse
+divided by the fixed timestep. Only upward-facing supports in grid space
+count. The bottom contact of a sleeping stack already carries the weight
+of the bodies above it. Adding their masses again would double the load.
+Faster landings go to `Impacts::terrain()` for impact damage. A stalled
+physics tick advances neither overload time nor damage.
 
 ### Crushing loose stone under sustained compression
 
@@ -622,7 +689,8 @@ The two stones produce different flakes and timber splits along the grain.
 Free chips below 32 cells become particles. The example stops launching
 ordinary chips at 64 resident fragments. Change this soft budget with
 `--max-debris=N`. A value of zero still carves the terrain and emits
-particles. The demo excludes debris and the walker as impact sources.
+particles. The walker cannot chip terrain. Only the Court of the Sun
+enables secondary impacts from heavy debris.
 Unsupported structures and surviving mounts bypass the particle fallback.
 The demo raises the island and search limits to 12,288 and 24,576 so the
 whole arch can fall while carrying the ram. See the [contact, seam and

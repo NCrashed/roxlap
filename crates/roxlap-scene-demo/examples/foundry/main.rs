@@ -78,6 +78,16 @@ impl Controls {
     }
 }
 
+fn destination(key: KeyCode, current: play::Location) -> play::Location {
+    use play::Location;
+    match (key, current) {
+        (KeyCode::F2, Location::Aqueduct) | (KeyCode::F3, Location::Temple) => Location::Foundry,
+        (KeyCode::F2, _) => Location::Aqueduct,
+        (KeyCode::F3, _) => Location::Temple,
+        _ => current,
+    }
+}
+
 struct Viewer {
     renderer: SceneRenderer,
     sky: roxlap_core::sky::Sky,
@@ -218,10 +228,10 @@ impl Viewer {
                 self.painting = None;
                 self.play.editing = !self.play.editing;
             }
-            KeyCode::KeyR | KeyCode::F2 => {
+            KeyCode::KeyR | KeyCode::F2 | KeyCode::F3 => {
                 self.painting = None;
-                let cascade = self.play.arcade.is_some() ^ (key == KeyCode::F2);
-                self.play = or_exit(Playground::for_scene(cascade));
+                let location = destination(key, self.play.location);
+                self.play = or_exit(Playground::open(location));
                 self.renderer.clear_sprites();
                 self.play.works.register(&mut self.renderer);
                 self.controls = Controls::default();
@@ -477,9 +487,26 @@ impl Viewer {
         }
     }
 
+    // Walk into the court and follow the falling storeys down to the rubble.
+    fn follow_galleries(&mut self, index: i32) {
+        let [x, _, eye] = self.play.camera().pos;
+        self.controls.forward = if index > 53 && x < -103. { 0.58 } else { 0. };
+        let height = match self.play.arcade.as_ref().unwrap().standing() {
+            3 => return,
+            2 => 78.,
+            1 => 112.,
+            _ => 147.,
+        };
+        let target = (height - eye).atan2(-40. - x);
+        self.play.pitch += (target - self.play.pitch) * 0.065;
+    }
+
     fn cascade_tour(&mut self, dir: &std::path::Path) {
         let mut settled = 0;
         for index in 0..300 {
+            if self.play.location == play::Location::Temple {
+                self.follow_galleries(index);
+            }
             self.controls.demolish = index == 30;
             self.advance(2);
             self.capture(&dir.join(format!("{index:04}.png")));
@@ -686,4 +713,15 @@ fn blast_input_is_independent_of_movement_and_reset() {
     assert!(input.push < 0.);
     assert!(input.action(KeyCode::KeyE));
     assert!(input.push > 0. && input.jump && input.release && input.demolish);
+}
+
+#[test]
+fn reset_keeps_the_court_and_the_scene_keys_toggle_independently() {
+    use play::Location::{Aqueduct, Foundry, Temple};
+    assert!(destination(KeyCode::F3, Foundry) == Temple);
+    assert!(destination(KeyCode::KeyR, Temple) == Temple);
+    assert!(destination(KeyCode::F2, Temple) == Aqueduct);
+    assert!(destination(KeyCode::F3, Aqueduct) == Temple);
+    assert!(destination(KeyCode::F3, Temple) == Foundry);
+    assert!(destination(KeyCode::F2, Aqueduct) == Foundry);
 }
