@@ -3,10 +3,16 @@
 //! Pass the current player and any other active regions to [`PhysicsWorld::step`].
 //! A dedicated CPU worker cooks only the requested chunks. [`PhysicsWorld::pump`]
 //! can prepare the same regions without advancing time, including before a teleport.
-//! See the `physics_lab` and `newtons_cradle` examples.
+//! Use [`PhysicsWorld::step_with_impacts`] and [`PhysicsWorld::fracture_volume`]
+//! for contact-driven cuts with per-voxel [`FractureMaterial`] rules.
+//! See the `foundry`, `physics_lab` and `newtons_cradle` examples.
 
 mod geometry;
 pub use geometry::{VoxelHit, VoxelPiece, VoxelShape, VoxelVolume};
+mod impact;
+pub use impact::{Impact, Impacts};
+mod damage;
+pub use damage::{Crack, Fracture, FractureMaterial, patterns};
 mod joint;
 pub use joint::{Attachment, Hit, Joint, JointId};
 mod terrain;
@@ -372,12 +378,19 @@ impl PhysicsWorld {
     /// # Errors
     /// Propagates [`Self::pump`] errors without stepping.
     pub fn step(&mut self, scene: &Scene, anchors: &[Anchor]) -> io::Result<Step> {
+        let step = self.prepare_step(scene, anchors)?;
+        if step.advanced {
+            self.sim.step();
+        }
+        Ok(step)
+    }
+
+    fn prepare_step(&mut self, scene: &Scene, anchors: &[Anchor]) -> io::Result<Step> {
         let active = self.active(anchors);
         let terrain = self.terrain.pump(&mut self.sim, scene, anchors, &active)?;
         let advanced = terrain.blocking == 0;
         if advanced {
             self.activate(&active);
-            self.sim.step();
         }
         Ok(Step { advanced, terrain })
     }

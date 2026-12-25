@@ -21,13 +21,13 @@ pub struct VoxelPiece {
 }
 
 impl VoxelPiece {
-    /// Copy only this piece from the original sparse source. Preserve the local
+    /// Copy the colours and material IDs of this piece from the sparse source. Preserve the local
     /// coordinates so the pivot, joints and picking rays need no translation.
     #[must_use]
     pub fn to_volume(&self, source: &VoxelVolume) -> VoxelVolume {
         let mut out = VoxelVolume::default();
         for p in self.shape.runs().flat_map(|b| b.cells()) {
-            out.set_voxel(p, source.voxel_color(p));
+            out.copy_cell(source, p);
         }
         out.pages.inherit(&source.pages);
         out

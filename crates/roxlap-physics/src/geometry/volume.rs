@@ -7,12 +7,18 @@ use roxlap_core::GridView;
 use roxlap_scene::{Grid, Solidity, VoxColor, voxel_global};
 use std::{collections::BTreeMap, io};
 
+#[derive(Clone, Copy, Debug)]
+struct Cell {
+    color: VoxColor,
+    material: u8,
+}
+
 /// An editable solid in signed, body-local voxel coordinates. Empty space
 /// costs no cells. The rigid-body pivot and scale are supplied at bake time.
 #[derive(Clone, Debug, Default)]
 pub struct VoxelVolume {
     // Match the chunk traversal order so component ties remain deterministic.
-    cells: BTreeMap<(i32, i32, i32), VoxColor>,
+    cells: BTreeMap<(i32, i32, i32), Cell>,
     pub(super) pages: super::pages::Pages,
 }
 
@@ -45,26 +51,77 @@ impl VoxelVolume {
     }
 
     /// Set a solid cell, or carve with `None`. Returns whether the cell changed.
+    /// New cells start with material 0. Repainting preserves the material.
     /// The two extreme i32 values are reserved for neighbour and end coordinates.
     pub fn set_voxel(&mut self, p: IVec3, color: Option<VoxColor>) -> bool {
+        use std::collections::btree_map::Entry;
         let key = (p.y, p.x, p.z);
-        let old = match color {
-            Some(c) if p.min_element() > i32::MIN && p.max_element() < i32::MAX => {
-                self.cells.insert(key, c)
+        match color {
+            Some(color) if p.min_element() > i32::MIN && p.max_element() < i32::MAX => {
+                match self.cells.entry(key) {
+                    Entry::Occupied(mut entry) => {
+                        return std::mem::replace(&mut entry.get_mut().color, color) != color;
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert(Cell { color, material: 0 });
+                    }
+                }
+                self.pages.set(p, true);
             }
-            Some(_) => return false,
-            None => self.cells.remove(&key),
-        };
-        if old.is_some() != color.is_some() {
-            self.pages.set(p, color.is_some());
+            None if self.cells.remove(&key).is_some() => self.pages.set(p, false),
+            _ => return false,
         }
-        old != color
+        true
+    }
+
+    /// Physical material ID, independent of colour, brightness and rendering.
+    #[must_use]
+    pub fn material(&self, p: IVec3) -> Option<u8> {
+        self.cells.get(&(p.y, p.x, p.z)).map(|c| c.material)
+    }
+
+    /// Assign a material to an occupied cell. False for air or an unchanged ID.
+    pub fn set_material(&mut self, p: IVec3, material: u8) -> bool {
+        self.cells
+            .get_mut(&(p.y, p.x, p.z))
+            .is_some_and(|c| std::mem::replace(&mut c.material, material) != material)
+    }
+
+    /// Assign one physical material to every occupied cell, including the interior.
+    pub fn fill_material(&mut self, material: u8) {
+        for cell in self.cells.values_mut() {
+            cell.material = material;
+        }
+    }
+
+    pub(super) fn copy_cell(&mut self, source: &Self, p: IVec3) {
+        let key = (p.y, p.x, p.z);
+        if let Some(&cell) = source.cells.get(&key) {
+            self.cells.insert(key, cell);
+            self.pages.set(p, true);
+        }
+    }
+
+    pub(crate) fn nearby(
+        &self,
+        cell: IVec3,
+        radius: i32,
+    ) -> impl Iterator<Item = (IVec3, u8)> + '_ {
+        let start = (cell.y.saturating_sub(radius), i32::MIN, i32::MIN);
+        let end = (cell.y.saturating_add(radius), i32::MAX, i32::MAX);
+        self.cells
+            .range(start..=end)
+            .filter_map(move |(&(y, x, z), c)| {
+                let at = IVec3::new(x, y, z);
+                let d = at.as_i64vec3() - cell.as_i64vec3();
+                (d.abs().max_element() <= i64::from(radius)).then_some((at, c.material))
+            })
     }
 
     /// Colour of an occupied cell, including the interior.
     #[must_use]
     pub fn voxel_color(&self, p: IVec3) -> Option<VoxColor> {
-        self.cells.get(&(p.y, p.x, p.z)).copied()
+        self.cells.get(&(p.y, p.x, p.z)).map(|c| c.color)
     }
 
     /// Whether this cell contributes to the collision volume.
@@ -77,7 +134,7 @@ impl VoxelVolume {
     pub fn cells(&self) -> impl ExactSizeIterator<Item = (IVec3, VoxColor)> + '_ {
         self.cells
             .iter()
-            .map(|(&(y, x, z), &c)| (IVec3::new(x, y, z), c))
+            .map(|(&(y, x, z), &c)| (IVec3::new(x, y, z), c.color))
     }
 
     /// Bake a rigid snapshot for picking or attaching with `PhysicsWorld::set_voxel_shape`.

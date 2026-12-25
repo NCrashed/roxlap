@@ -123,8 +123,8 @@ impl Solid {
 #[derive(Clone)]
 pub struct VoxelShape {
     pub(super) parts: Arc<[Arc<Solid>]>,
-    pivot: DVec3,
-    scale: f64,
+    pub(crate) pivot: DVec3,
+    pub(crate) scale: f64,
     count: u32,
 }
 
