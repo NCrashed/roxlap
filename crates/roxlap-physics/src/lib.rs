@@ -8,6 +8,7 @@
 //! For large volumes, [`PhysicsWorld::fracture_async`] prepares the pieces off-thread.
 //! Use [`Impacts::terrain`] with [`TerrainChipping::apply`] to extract
 //! chips from marked regions of fixed terrain.
+//! Use [`LoadGraph`] for sustained overload and redistribution between supports.
 //! Use [`TerrainDemolition`] for scripted cuts through several supports at once.
 //! Pass free fragments to [`DebrisStream`] for reversible sleep and disk paging.
 //! See the `foundry`, `physics_lab` and `newtons_cradle` examples.
@@ -22,6 +23,8 @@ pub use chips::{
     AsyncDemolition, ChipLimits, ChipMaterial, FractureAction, TerrainChipping, TerrainCut,
     TerrainDemolition, TerrainFragments, TerrainMaterials, TerrainPiece, TerrainVoxel,
 };
+mod structure;
+pub use structure::{LoadGraph, MemberLoad, MemberState};
 mod impact;
 pub use impact::{Impact, Impacts, TerrainImpact};
 mod damage;
@@ -41,6 +44,7 @@ pub use terrain::TerrainStatus;
 
 /// Fixed duration of one successful step, in seconds.
 pub const DT: f64 = 1.0 / 60.0;
+const GRAVITY: f64 = 9.81;
 
 /// One world-space sphere. Overlapping anchors share terrain and bodies.
 /// A zero radius requests the point and any chunks touching it.
@@ -223,7 +227,7 @@ impl PhysicsWorld {
             return Err(invalid("expected positive world scale and job limit"));
         }
         let mut sim = rp::PhysicsWorld::new();
-        sim.gravity = rp::Vector::Z * (9.81 * config.units_per_meter);
+        sim.gravity = rp::Vector::Z * (GRAVITY * config.units_per_meter);
         sim.integration_parameters.dt = DT;
         sim.integration_parameters.length_unit = config.units_per_meter;
         sim.integration_parameters.num_solver_iterations = 8;
