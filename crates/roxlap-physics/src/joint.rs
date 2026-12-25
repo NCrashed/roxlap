@@ -3,7 +3,7 @@ use crate::{Anchor, BodyId, PhysicsWorld, invalid, positive, raw, rp, vec};
 use glam::DVec3;
 use std::{collections::HashSet, io};
 
-/// A fixed point in the world or a point relative to a body's centre, in its local axes.
+/// A fixed point in the world or a point relative to a body's origin, in its local axes.
 #[derive(Clone, Copy, Debug)]
 pub enum Attachment {
     /// World coordinates, independent of streamed grids.
@@ -12,7 +12,7 @@ pub enum Attachment {
     Local(BodyId, DVec3),
 }
 
-/// Connected neighbours ignore each other's contacts. All lengths are in world units.
+/// By default connected neighbours ignore each other's contacts. All lengths are in world units.
 #[derive(Clone, Copy, Debug)]
 pub enum Joint {
     /// Coincident anchors with free relative rotation.
@@ -134,6 +134,27 @@ impl PhysicsWorld {
             b,
             joint.build(p, q)?,
         )))
+    }
+
+    /// Allow contacts between the two linked bodies, e.g. a bell and its clapper.
+    /// Returns false for an expired joint.
+    pub fn set_joint_contacts(&mut self, id: JointId, enabled: bool) -> bool {
+        let Some(joint) = self.sim.impulse_joints.get_mut(id.0, true) else {
+            return false;
+        };
+        joint.data.set_contacts_enabled(enabled);
+        true
+    }
+
+    /// Total normal impulse of the last solved contact in kg × world units / second.
+    /// Returns zero for missing or separated bodies.
+    #[must_use]
+    pub fn contact_impulse(&self, a: BodyId, b: BodyId) -> f64 {
+        let collider = |id: BodyId| self.sim.bodies.get(id.0).map(|body| body.colliders()[0]);
+        let pair = collider(a)
+            .zip(collider(b))
+            .and_then(|(a, b)| self.sim.contact_pair(a, b));
+        pair.map_or(0., rp::ContactPair::total_impulse_magnitude)
     }
 
     /// Change the first, world-space attachment of a joint. Wakes its body.

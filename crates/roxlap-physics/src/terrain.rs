@@ -133,7 +133,10 @@ fn requests(
         // Bounding sphere covers arbitrary rotations. Include travel for this tick
         // even if the body is about to leave the last anchor.
         let shape = sim.colliders[b.colliders()[0]].shape();
-        let radius = shape.compute_local_bounding_sphere().radius
+        let bounds = shape.compute_local_bounding_sphere();
+        // An edited object's geometry can extend well beyond its old pivot.
+        let radius = bounds.center.length()
+            + bounds.radius
             + DT * (b.linvel().length() + sim.gravity.length() * DT)
             + sim.integration_parameters.length_unit * 0.01;
         request_region(&mut result, scene, Anchor { center, radius }, true)?;
@@ -315,7 +318,7 @@ impl Terrain {
 }
 
 // A fixed collider can disappear without another body hitting its sleeping neighbours.
-fn wake_near(sim: &mut rp::PhysicsWorld, handle: rp::ColliderHandle) {
+pub(super) fn wake_near(sim: &mut rp::PhysicsWorld, handle: rp::ColliderHandle) {
     use rapier3d_f64::parry::bounding_volume::BoundingVolume;
     let bounds = sim.colliders[handle]
         .compute_aabb()

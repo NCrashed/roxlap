@@ -6,6 +6,7 @@
 //! See the `physics_lab` and `newtons_cradle` examples.
 
 mod geometry;
+pub use geometry::{VoxelHit, VoxelShape};
 mod joint;
 pub use joint::{Attachment, Hit, Joint, JointId};
 mod terrain;
@@ -142,7 +143,7 @@ impl Body {
 /// Current simulation pose, directly usable for sprite transforms.
 #[derive(Clone, Copy, Debug)]
 pub struct BodyState {
-    /// World-space centre.
+    /// World-space body origin. A voxel edit may shift the centre of mass relative to this pivot.
     pub position: DVec3,
     /// Local to world orientation.
     pub rotation: DQuat,
@@ -245,6 +246,37 @@ impl PhysicsWorld {
             sleeping: b.is_sleeping(),
             suspended: !b.is_enabled(),
         })
+    }
+
+    /// Replace a body's collider in place, preserving its origin, velocity and links.
+    /// For constant density pass the original mass divided by its occupied cell count.
+    /// Returns false for expired handles. Scene queries update on the next step.
+    ///
+    /// # Errors
+    /// The resulting mass must be positive and finite.
+    pub fn set_voxel_shape(
+        &mut self,
+        id: BodyId,
+        voxels: &VoxelShape,
+        kg_per_cell: f64,
+    ) -> io::Result<bool> {
+        let mass = kg_per_cell * f64::from(voxels.count());
+        if !positive(mass) {
+            return Err(invalid("invalid voxel mass"));
+        }
+        let Some(body) = self.sim.bodies.get(id.0) else {
+            return Ok(false);
+        };
+        let handle = body.colliders()[0];
+        terrain::wake_near(&mut self.sim, handle);
+        let collider = &mut self.sim.colliders[handle];
+        collider.set_shape(voxels.shape.clone());
+        collider.set_mass(mass);
+        let body = &mut self.sim.bodies[id.0];
+        body.recompute_mass_properties_from_colliders(&self.sim.colliders);
+        body.wake_up(true);
+        terrain::wake_near(&mut self.sim, handle);
+        Ok(true)
     }
 
     /// Set linear and angular damping rates in inverse seconds. Zero leaves
@@ -351,5 +383,20 @@ mod tests {
         assert!(!b.is_sleeping());
         assert_eq!(b.activation().time_since_can_sleep, 0.);
         assert!(b.is_ccd_enabled());
+    }
+
+    #[test]
+    fn changing_shape_restarts_the_sleep_timer_before_the_next_step() {
+        use roxlap_scene::{Grid, GridTransform, VoxColor};
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let id = world.spawn(Body::ball(DVec3::ZERO, 1., 2.)).unwrap();
+        let mut grid = Grid::new(GridTransform::identity());
+        grid.set_voxel(glam::IVec3::ZERO, Some(VoxColor(0x80ff_9988)));
+        let v = VoxelShape::from_chunk(grid.chunk(glam::IVec3::ZERO).unwrap(), DVec3::ZERO, 1.)
+            .unwrap()
+            .unwrap();
+        world.sim.bodies[id.0].activation_mut().time_since_can_sleep = 1.;
+        world.set_voxel_shape(id, &v, 1.).unwrap();
+        assert_eq!(world.sim.bodies[id.0].activation().time_since_can_sleep, 0.);
     }
 }

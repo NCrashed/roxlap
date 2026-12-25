@@ -1,6 +1,6 @@
 //! Build one compound per populated chunk. Keep exact run interiors and cavities.
 use crate::rp;
-use glam::{IVec2, IVec3};
+use glam::{DVec3, IVec2, IVec3};
 use roxlap_core::{
     GridView,
     world_query::{Cube, getcube},
@@ -15,9 +15,9 @@ struct Block {
 }
 
 impl Block {
-    fn part(self, scale: f64) -> (rp::Pose, rp::SharedShape) {
+    fn part(self, scale: f64, pivot: DVec3) -> (rp::Pose, rp::SharedShape) {
         let half = (self.hi - self.lo).as_dvec3() * (0.5 * scale);
-        let center = (self.hi + self.lo).as_dvec3() * (0.5 * scale);
+        let center = ((self.hi + self.lo).as_dvec3() * 0.5 - pivot) * scale;
         (
             rp::Pose::from_translation(crate::raw(center)),
             rp::SharedShape::cuboid(half.x, half.y, half.z),
@@ -74,14 +74,101 @@ fn runs(v: &Vxl, policy: Solidity) -> Vec<Block> {
 }
 
 pub(super) fn build(v: &Vxl, policy: Solidity, scale: f64) -> Option<rp::SharedShape> {
-    let mut blocks = runs(v, policy);
+    compound(runs(v, policy), scale, DVec3::ZERO)
+}
+
+fn compound(mut blocks: Vec<Block>, scale: f64, pivot: DVec3) -> Option<rp::SharedShape> {
     if blocks.is_empty() {
         return None;
     }
     merge(&mut blocks, 0);
     merge(&mut blocks, 1);
-    let parts = blocks.into_iter().map(|b| b.part(scale)).collect();
+    let parts = blocks.into_iter().map(|b| b.part(scale, pivot)).collect();
     Some(rp::SharedShape::compound(parts))
+}
+
+/// A solid voxel snapshot with a fixed local pivot. Clones share the baked boxes.
+#[derive(Clone)]
+pub struct VoxelShape {
+    pub(super) shape: rp::SharedShape,
+    pivot: DVec3,
+    scale: f64,
+    count: u32,
+}
+
+/// Surface hit in the source chunk's coordinates.
+#[derive(Debug, Clone, Copy)]
+pub struct VoxelHit {
+    /// Occupied cell to remove.
+    pub cell: IVec3,
+    /// Outward local face normal. Add this to `cell` to build on the face.
+    pub normal: IVec3,
+    /// Distance from the ray origin in world units.
+    pub distance: f64,
+}
+
+impl VoxelShape {
+    /// Bake a prop from one scene chunk. The pivot is in chunk-local voxel units.
+    /// The implicit bedrock layer is excluded. Empty chunks return `None`.
+    ///
+    /// # Errors
+    /// Requires a finite pivot and a finite positive world size per voxel.
+    pub fn from_chunk(v: &Vxl, pivot: DVec3, scale: f64) -> std::io::Result<Option<Self>> {
+        if !pivot.is_finite() || !crate::positive(scale) {
+            return Err(crate::invalid("invalid voxel pivot or scale"));
+        }
+        let blocks = runs(v, Solidity::default());
+        let count = blocks
+            .iter()
+            .map(|b| (b.hi - b.lo).as_uvec3().element_product())
+            .sum();
+        Ok(compound(blocks, scale, pivot).map(|shape| Self {
+            shape,
+            pivot,
+            scale,
+            count,
+        }))
+    }
+
+    /// Occupied cells, including those hidden inside the model.
+    #[must_use]
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// Pick this model at a body pose, even if its simulation uses a simpler collider.
+    /// Rays starting inside solids have no entry face and return `None`.
+    #[must_use]
+    pub fn pick(
+        &self,
+        body: crate::BodyState,
+        origin: DVec3,
+        direction: DVec3,
+        range: f64,
+    ) -> Option<VoxelHit> {
+        if !origin.is_finite() || !crate::positive(range) {
+            return None;
+        }
+        let inv = body.rotation.conjugate();
+        let start = inv * (origin - body.position);
+        let dir = inv * direction.try_normalize()?;
+        let ray = rp::Ray::new(crate::raw(start), crate::raw(dir));
+        let hit = self
+            .shape
+            .cast_local_ray_and_get_normal(&ray, range, true)?;
+        let normal = crate::vec(hit.normal).round().as_ivec3();
+        if normal == IVec3::ZERO {
+            return None;
+        }
+        let distance = hit.time_of_impact;
+        let point = self.pivot + (start + dir * distance) / self.scale;
+        let cell = (point - normal.as_dvec3() * 1e-6).floor().as_ivec3();
+        Some(VoxelHit {
+            cell,
+            normal,
+            distance,
+        })
+    }
 }
 
 #[cfg(test)]
