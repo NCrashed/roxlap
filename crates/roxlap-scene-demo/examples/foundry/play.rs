@@ -69,8 +69,33 @@ impl Location {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Experiment {
+    Default,
+    Colonnade,
+}
+
+impl Experiment {
+    fn selected(location: Location) -> Self {
+        if location == Location::Temple && std::env::args().any(|a| a == "--colonnade") {
+            Self::Colonnade
+        } else {
+            Self::Default
+        }
+    }
+
+    fn spawn(self, location: Location) -> (DVec3, f64, f64) {
+        if self == Self::Colonnade {
+            (DVec3::new(-191., -32., 128.), 0.77, -0.16)
+        } else {
+            (location.start(), 0., location.pitch())
+        }
+    }
+}
+
 pub struct Playground {
     pub location: Location,
+    experiment: Experiment,
     strike: Option<Strike>,
     impacts: Impacts,
     chips: TerrainChipping,
@@ -173,13 +198,15 @@ fn apply_budgets(works: &mut Works) -> io::Result<()> {
 
 impl Playground {
     pub fn new() -> io::Result<Self> {
-        Self::open(if std::env::args().any(|a| a == "--temple") {
-            Location::Temple
-        } else if std::env::args().any(|a| a == "--cascade") {
-            Location::Aqueduct
-        } else {
-            Location::Foundry
-        })
+        Self::open(
+            if std::env::args().any(|a| matches!(a.as_str(), "--temple" | "--colonnade")) {
+                Location::Temple
+            } else if std::env::args().any(|a| a == "--cascade") {
+                Location::Aqueduct
+            } else {
+                Location::Foundry
+            },
+        )
     }
 
     pub fn open(location: Location) -> io::Result<Self> {
@@ -191,11 +218,14 @@ impl Playground {
         })?;
         let (scene, chips, mut works, arcade) = build_scene(location, &mut world)?;
         apply_budgets(&mut works)?;
-        let walker = walker(&mut world, location.start())?;
+        let experiment = Experiment::selected(location);
+        let (start, yaw, pitch) = experiment.spawn(location);
+        let walker = walker(&mut world, start)?;
         let p = Self {
             drag: None,
             editing: false,
             location,
+            experiment,
             brush: if arcade.is_some() { 3 } else { 0 },
             strike: None,
             impacts: if location == Location::Temple {
@@ -217,12 +247,24 @@ impl Playground {
             world,
             works,
             walker,
-            yaw: 0.,
-            pitch: location.pitch(),
+            yaw,
+            pitch,
             driven: false,
         };
         Ok(p)
     }
+    pub fn colonnade(&self) -> bool {
+        self.experiment == Experiment::Colonnade
+    }
+
+    pub fn trigger_demo(&mut self, input: &mut Controls) {
+        if self.colonnade() {
+            self.arcade.as_mut().unwrap().cut_column();
+        } else {
+            input.demolish = true;
+        }
+    }
+
     pub fn sync(&mut self, r: &mut roxlap_render::SceneRenderer) {
         self.works.sync(&self.world, r);
     }
@@ -288,12 +330,18 @@ impl Playground {
             Some(Selection::Prop(target)) => {
                 self.works.edit(&mut self.world, target, add, self.brush)
             }
-            Some(Selection::Ground(id, hit, _)) if !add => self.works.carve(
-                &mut self.world,
-                self.scene.grid_mut(id).unwrap(),
-                hit,
-                self.brush,
-            ),
+            Some(Selection::Ground(id, hit, _)) if !add => {
+                let grid = self.scene.grid_mut(id).unwrap();
+                // Only marked temple stone is detached by the course solver.
+                // Keep the normal island search elsewhere, including the stairs.
+                if self.location == Location::Temple && self.chips.materials.at(id, hit.cell) != 0 {
+                    Ok(self
+                        .works
+                        .carve_masonry(&mut self.world, grid, hit, self.brush))
+                } else {
+                    self.works.carve(&mut self.world, grid, hit, self.brush)
+                }
+            }
             _ => Ok(false),
         }
     }
@@ -505,9 +553,9 @@ impl Playground {
         if self.centre().z > 212. {
             self.end_drag();
             self.world.remove(self.walker);
-            self.walker = walker(&mut self.world, self.location.start())?;
-            self.yaw = 0.;
-            self.pitch = self.location.pitch();
+            let start;
+            (start, self.yaw, self.pitch) = self.experiment.spawn(self.location);
+            self.walker = walker(&mut self.world, start)?;
         }
         Ok(true)
     }
@@ -524,6 +572,76 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
+    }
+
+    // Pending worker polls advance Rapier but cannot age a joint in the
+    // new model yet. Count solved ticks and bound worker time separately.
+    fn court_steps(
+        p: &mut Playground,
+        c: &mut Controls,
+        mut steps: usize,
+        mut stop: impl FnMut(&Arcade, &Works) -> bool,
+    ) {
+        let start = std::time::Instant::now();
+        while steps > 0 {
+            run(p, c, 1);
+            let arcade = p.arcade.as_ref().unwrap();
+            if stop(arcade, &p.works) {
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 30, "courtyard worker stalled");
+            if arcade.pending() {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            } else {
+                steps -= 1;
+            }
+        }
+    }
+
+    #[test]
+    fn colonnade_brush_can_sever_a_different_post_without_the_preset() {
+        let mut p = Playground::open(Location::Temple).unwrap();
+        p.world.remove(p.walker);
+        p.walker = walker(&mut p.world, DVec3::new(-104., -73., 146.)).unwrap();
+        p.pitch = 0.47;
+        let mut c = Controls::default();
+        for _ in 0..7 {
+            assert!(p.edit(false).unwrap());
+            run(&mut p, &mut c, 1);
+        }
+        court_steps(&mut p, &mut c, 60, |a, _| a.columns().count() < 20);
+        let arcade = p.arcade.as_ref().unwrap();
+        assert_eq!(arcade.columns().count(), 19);
+        assert!(
+            arcade
+                .columns()
+                .all(|(at, _)| (at.x + 82.).abs() > 0.1 || (at.y + 73.).abs() > 0.1)
+        );
+        assert_eq!(arcade.standing(), 3);
+    }
+
+    #[test]
+    fn colonnade_secondary_failure_follows_the_first_detachment() {
+        let mut p = Playground::open(Location::Temple).unwrap();
+        p.experiment = Experiment::Colonnade;
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 60);
+        p.trigger_demo(&mut c);
+        let mut redistributed = false;
+        court_steps(&mut p, &mut c, 300, |arcade, _| {
+            let count = arcade.columns().count();
+            if count == 19 {
+                redistributed |= arcade
+                    .columns()
+                    .any(|(at, b)| at.y > 60. && b.utilization > 1.);
+            }
+            count < 19
+        });
+        let arcade = p.arcade.as_ref().unwrap();
+        assert!(redistributed && p.works.fragments() > 0);
+        assert!(arcade.columns().count() < 19);
+        assert_eq!(arcade.columns().filter(|(at, _)| at.y < 0.).count(), 10);
+        assert_eq!(arcade.standing(), 3);
     }
 
     #[test]
@@ -563,19 +681,10 @@ mod tests {
         assert_eq!(p.works.fragments(), 0);
         c.demolish = true;
         let mut detached = false;
-        for _ in 0..600 {
-            run(&mut p, &mut c, 1);
-            let arcade = p.arcade.as_ref().unwrap();
-            if arcade.standing() == 2 && p.works.secondary_hits() == 0 {
-                detached = true;
-            }
-            if arcade.standing() < 2 {
-                break;
-            }
-            if arcade.pending() {
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-        }
+        court_steps(&mut p, &mut c, 600, |arcade, works| {
+            detached |= arcade.standing() == 2 && works.secondary_hits() == 0;
+            arcade.standing() < 2
+        });
         assert!(detached);
         assert!(p.works.secondary_hits() > 0);
         assert!(p.arcade.as_ref().unwrap().standing() < 2);
@@ -595,12 +704,7 @@ mod tests {
         );
         // The key press coincides with the asynchronous platform edit.
         c.demolish = true;
-        for _ in 0..320 {
-            run(&mut p, &mut c, 1);
-            if p.arcade.as_ref().unwrap().pending() {
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-        }
+        court_steps(&mut p, &mut c, 320, |_, _| false);
         let arcade = p.arcade.as_ref().unwrap();
         assert_eq!(arcade.standing(), 2);
         assert!(p.works.fragments() > 0);
@@ -619,21 +723,14 @@ mod tests {
         c.release = true;
         let mut loaded = false;
         let mut stress_ticks = 0;
-        for _ in 0..420 {
-            run(&mut p, &mut c, 1);
-            let arcade = p.arcade.as_ref().unwrap();
-            if arcade.standing() < 3 {
-                break;
-            }
+        court_steps(&mut p, &mut c, 420, |arcade, _| {
             if arcade.live_newtons() > 1000. {
                 stress_ticks += 1;
             }
             loaded |=
                 arcade.live_newtons() > 1000. && arcade.piers().any(|(_, b)| b.utilization > 1.);
-            if arcade.pending() {
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-        }
+            arcade.standing() < 3
+        });
         assert!(loaded && stress_ticks > 5);
         assert_eq!(p.works.secondary_hits(), 0);
         assert!(p.arcade.as_ref().unwrap().standing() < 3);

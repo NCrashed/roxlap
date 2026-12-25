@@ -223,6 +223,11 @@ impl Viewer {
             return;
         }
         match key {
+            KeyCode::KeyC => {
+                if let Some(arcade) = &mut self.play.arcade {
+                    arcade.cut_column();
+                }
+            }
             KeyCode::KeyV => {
                 self.play.end_drag();
                 self.painting = None;
@@ -366,7 +371,7 @@ impl Viewer {
         for _ in 0..3 {
             self.fragment_frame();
         }
-        self.controls.demolish = true;
+        self.play.trigger_demo(&mut self.controls);
         let deadline = Instant::now() + Duration::from_secs(30);
         let (count, step, first) = loop {
             let start = Instant::now();
@@ -408,7 +413,7 @@ impl Viewer {
         self.renderer.wait_idle();
         self.budget = 0.;
         self.last = Instant::now();
-        self.controls.demolish = true;
+        self.play.trigger_demo(&mut self.controls);
         eprintln!(
             "Foundry cascade {:?}, shadows={}",
             self.renderer.logical_dims(),
@@ -504,10 +509,12 @@ impl Viewer {
     fn cascade_tour(&mut self, dir: &std::path::Path) {
         let mut settled = 0;
         for index in 0..300 {
-            if self.play.location == play::Location::Temple {
+            if self.play.location == play::Location::Temple && !self.play.colonnade() {
                 self.follow_galleries(index);
             }
-            self.controls.demolish = index == 30;
+            if index == 30 {
+                self.play.trigger_demo(&mut self.controls);
+            }
             self.advance(2);
             self.capture(&dir.join(format!("{index:04}.png")));
             if self.play.arcade.as_ref().unwrap().standing() == 0 {

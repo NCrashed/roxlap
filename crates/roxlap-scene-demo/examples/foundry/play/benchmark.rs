@@ -14,6 +14,14 @@ fn step(play: &mut Playground, input: &mut Controls, stalls: &mut usize) -> io::
     Ok(start.elapsed())
 }
 
+fn supported(play: &Playground, arcade: &super::Arcade) -> usize {
+    if play.colonnade() {
+        arcade.columns().count()
+    } else {
+        arcade.standing()
+    }
+}
+
 // Even with no chip budget, a broken pier counts as a commit before
 // the first unsupported span drops.
 fn report_commit(
@@ -26,12 +34,17 @@ fn report_commit(
     let Some(arcade) = &play.arcade else {
         return count > 0;
     };
-    let n = arcade.standing();
+    let n = supported(play, arcade);
     let changed = *standing != Some(n);
     if changed {
         if play.location == super::Location::Temple {
+            let member = if play.colonnade() {
+                "columns"
+            } else {
+                "galleries"
+            };
             println!(
-                "Tick {tick}, {n} galleries left, {count} fragments, {} secondary hits, {:.1} N, step {elapsed:?}",
+                "Tick {tick}, {n} {member} left, {count} fragments, {} secondary hits, {:.1} N, step {elapsed:?}",
                 play.works.secondary_hits(),
                 arcade.live_newtons()
             );
@@ -54,10 +67,10 @@ pub fn bench_demolition() -> io::Result<()> {
         step(&mut play, &mut input, &mut stalls)?;
     }
     stalls = 0;
-    input.demolish = true;
+    play.trigger_demo(&mut input);
     let mut times = Vec::with_capacity(600);
     let mut peak = 0;
-    let mut standing = play.arcade.as_ref().map(super::Arcade::standing);
+    let mut standing = play.arcade.as_ref().map(|a| supported(&play, a));
     let mut commit = None;
     let (mut attempts, mut peak_attempts, mut backlog) = (0, 0, 0);
     let trigger = Instant::now();

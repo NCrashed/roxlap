@@ -81,7 +81,7 @@ fn extract(g: &mut Grid, cells: &[IVec3]) -> (IVec3, VoxelVolume) {
     (origin, v)
 }
 
-pub fn carve(g: &mut Grid, hit: VoxelHit, radius: i32) -> Vec<(IVec3, VoxelVolume)> {
+pub fn cut(g: &mut Grid, hit: VoxelHit, radius: i32) -> Vec<IVec3> {
     let removed: Vec<_> = brush(hit, false, radius)
         .filter(|&p| g.voxel_solid(p))
         .collect();
@@ -89,6 +89,11 @@ pub fn carve(g: &mut Grid, hit: VoxelHit, radius: i32) -> Vec<(IVec3, VoxelVolum
         .voxel_color(hit.cell)
         .unwrap_or(VoxColor::BEDROCK_FALLBACK);
     g.carve_cells_with_colfunc(&removed, |_| face);
+    removed
+}
+
+pub fn carve(g: &mut Grid, hit: VoxelHit, radius: i32) -> Vec<(IVec3, VoxelVolume)> {
+    let removed = cut(g, hit, radius);
     let mut fixed = HashSet::new();
     let mut debris = Vec::new();
     for seed in removed.into_iter().flat_map(|p| FACES.map(|d| p + d)) {

@@ -179,7 +179,10 @@ fn pier_gauges(
     mint: Color32,
 ) {
     let mut previous: Option<Pos2> = None;
-    for (point, state) in arcade.piers() {
+    let posts = arcade
+        .columns()
+        .filter(|(at, b)| b.utilization >= 1. || b.damage() > 0. || (p.colonnade() && at.y > 60.));
+    for (point, state) in arcade.piers().chain(posts) {
         let utilization = state.utilization;
         let damage = state.damage();
         let Some((x, y)) = renderer.project_point(&p.camera(), point.as_vec3().to_array()) else {
@@ -217,8 +220,9 @@ fn pier_gauges(
 fn structure_title(p: &Playground, arcade: &crate::props::cascade::Arcade) -> String {
     if p.location == crate::play::Location::Temple {
         format!(
-            "Court of the Sun    •    {}/3 galleries    •    {:.0} N    •    {} secondary hits",
+            "Court of the Sun    •    {}/3 galleries    •    {}/20 columns    •    {:.0} N    •    {} secondary hits",
             arcade.standing(),
+            arcade.columns().count(),
             arcade.live_newtons(),
             p.works.secondary_hits()
         )
@@ -309,9 +313,9 @@ fn actions(kind: crate::props::Kind) -> &'static str {
 
 fn temple_hint(hanging: bool) -> &'static str {
     if hanging {
-        "B  Cut supports     F  Release weight     V  Edit     R  Reset     F3  Foundry"
+        "B  Cut brackets     C  Cut column     F  Release weight     V  Edit     R  Reset     F3  Foundry"
     } else {
-        "B  Cut supports     V  Edit     R  Reset     F3  Foundry"
+        "B  Cut brackets     C  Cut column     V  Edit     R  Reset     F3  Foundry"
     }
 }
 
@@ -367,7 +371,11 @@ mod tests {
         use crate::play::{Location, Playground};
         let p = Playground::open(Location::Temple).unwrap();
         let title = super::structure_title(&p, p.arcade.as_ref().unwrap());
-        assert!(title.contains("3/3 galleries") && title.contains("0 N"));
+        assert!(
+            title.contains("20/20 columns")
+                && title.contains("3/3 galleries")
+                && title.contains("0 N")
+        );
         assert!(
             super::hint(&p, None, false, 1088.)
                 .0

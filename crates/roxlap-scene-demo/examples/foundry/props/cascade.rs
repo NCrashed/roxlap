@@ -115,10 +115,13 @@ fn spall<'a>(
 #[derive(Clone, Copy)]
 enum Site {
     Aqueduct(Sandstone),
-    Temple { cut_requested: bool },
+    Temple { request: Option<temple::Cut> },
 }
 
+type CutMask = Vec<(IVec3, FractureAction)>;
+
 pub(crate) struct Arcade {
+    remaining: std::collections::VecDeque<CutMask>,
     site: Site,
     grid: GridId,
     pub crushing: Crushing,
@@ -157,6 +160,7 @@ impl Arcade {
             crushing: Crushing::default(),
             model: Masonry::solve(snapshot(g, stone), foundation)?,
             revision: g.mutation_counter(),
+            remaining: std::collections::VecDeque::new(),
             analysis: None,
             job: None,
         };
@@ -198,25 +202,18 @@ impl Arcade {
     }
 
     pub fn pending(&self) -> bool {
-        self.job.is_some() || self.analysis.is_some()
+        self.job.is_some() || self.analysis.is_some() || !self.remaining.is_empty()
     }
 
     fn fracture(&self, grid: &Grid) -> Vec<(IVec3, FractureAction)> {
-        let loose = self.model.loose();
-        if !loose.is_empty() {
-            let material = if matches!(self.site, Site::Temple { .. }) {
-                temple::material
-            } else {
-                material
-            };
-            return loose
+        if !self.model.loose().is_empty() {
+            return self
+                .model
+                .loose()
                 .iter()
                 .map(|&p| (p, FractureAction::Detach(u16::from(material(p.z)))))
                 .collect();
         }
-        let Site::Aqueduct(stone) = self.site else {
-            return temple::failure(&self.model, grid);
-        };
         let mut failed: Vec<_> = self
             .model
             .bearings()
@@ -232,9 +229,14 @@ impl Arcade {
         let other = failed
             .iter()
             .find(|b| (b.peak - first.peak).truncate().length_squared() > 144);
-        spall(first, grid, stone)
-            .chain(other.into_iter().flat_map(|b| spall(b, grid, stone)))
-            .collect()
+        let mut mask = Vec::new();
+        for b in [Some(first), other].into_iter().flatten() {
+            match self.site {
+                Site::Temple { .. } => mask.extend(temple::failure(b, grid)),
+                Site::Aqueduct(stone) => mask.extend(spall(b, grid, stone)),
+            }
+        }
+        mask
     }
 
     pub fn live_newtons(&self) -> f64 {
@@ -249,9 +251,10 @@ impl Arcade {
     ) -> io::Result<bool> {
         if self.revision != g.mutation_counter() {
             self.job = None;
+            self.remaining.clear();
             self.revision = g.mutation_counter();
             self.analysis = Some(match self.site {
-                Site::Temple { .. } => Masonry::prepare(temple::snapshot(g), temple::foundation),
+                Site::Temple { .. } => temple::prepare(g),
                 Site::Aqueduct(stone) => Masonry::prepare(snapshot(g, stone), foundation),
             });
         }
@@ -278,14 +281,15 @@ impl Arcade {
             return Ok(());
         }
         let grid = scene.grid(self.grid).unwrap();
-        let mask = if let Site::Temple {
-            cut_requested: true,
-        } = self.site
+        let mask = if let Some(next) = self.remaining.pop_front() {
+            next
+        } else if let Site::Temple { request } = &mut self.site
+            && let Some(cut) = request.take()
         {
-            self.site = Site::Temple {
-                cut_requested: false,
-            };
-            temple::notch(grid)
+            temple::notch(grid, cut)
+        } else if matches!(self.site, Site::Temple { .. }) && !self.model.loose().is_empty() {
+            self.remaining = temple::batches(self.model.loose(), grid);
+            self.remaining.pop_front().unwrap()
         } else {
             self.fracture(grid)
         };
@@ -318,7 +322,7 @@ impl Arcade {
             match &mut self.site {
                 Site::Aqueduct(_) => notch(scene.grid_mut(self.grid).unwrap()),
                 // Retain a press while an earlier edit is being analysed.
-                Site::Temple { cut_requested } => *cut_requested = true,
+                Site::Temple { request } => *request = Some(temple::Cut::Brackets),
             }
         }
         if !self.update(world, scene.grid(self.grid).unwrap(), loads)? {
@@ -346,7 +350,14 @@ impl Arcade {
         self.job = None;
         let grid = scene.grid(self.grid).unwrap();
         Self::publish(world, works, grid, cut, prepared)?;
-        self.update(world, grid, loads)?;
+        // The solver already excluded every cell in these batches. Our own
+        // removal of a loose member cannot change a surviving load path.
+        // Any other terrain edit invalidates the queue in update().
+        if self.remaining.is_empty() {
+            self.update(world, grid, loads)?;
+        } else {
+            self.revision = grid.mutation_counter();
+        }
         Ok(())
     }
 
@@ -364,7 +375,9 @@ impl Arcade {
         }
         works.eject(world, grid.transform, cut.pieces, prepared, |p| {
             (p.as_dvec3(), DVec3::ZERO)
-        })
+        })?;
+        works.release_mounts(world, grid);
+        Ok(())
     }
 }
 
