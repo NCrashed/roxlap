@@ -95,7 +95,7 @@ impl Playground {
     pub fn sync(
         &mut self,
         r: &mut roxlap_render::SceneRenderer,
-        instances: &mut [roxlap_render::SpriteInstanceId],
+        instances: &mut Vec<roxlap_render::SpriteInstanceId>,
     ) {
         self.works.sync(&self.world, r, instances);
     }
@@ -139,7 +139,11 @@ impl Playground {
     }
 
     fn listen(&mut self) {
-        let Some((bell, tongue)) = self.works.bell else {
+        let Some([Attachment::Local(bell, _), Attachment::Local(tongue, _)]) = self
+            .works
+            .bell
+            .and_then(|j| self.world.joint_attachments(j))
+        else {
             return;
         };
         let impulse = self.world.contact_impulse(bell, tongue) / SCALE;

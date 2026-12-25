@@ -22,7 +22,7 @@ fn face_axes(normal: IVec3) -> (IVec3, IVec3) {
 }
 
 pub struct Volume {
-    grid: Grid,
+    pub grid: Grid,
     half: [u32; 3],
     pub shape: VoxelShape,
     pub scale: f64,
@@ -117,19 +117,52 @@ impl Volume {
         target: Target,
         add: bool,
         radius: i32,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Option<Vec<(BodyId, Self)>>> {
         let changes = self.brush_cells(target.hit, add, radius);
         // Keep the last piece of a mechanism alive for its joints.
         if changes.is_empty() || (!add && changes.len() >= self.shape.count() as usize) {
-            return Ok(false);
+            return Ok(None);
         }
         for p in changes {
             self.grid.set_voxel(p, add.then_some(paint(JADE)));
         }
-        self.shape = bake(&self.grid, self.scale)?;
-        world.set_voxel_shape(target.body, &self.shape, self.kg_per_cell)?;
+        let source = self.grid.chunk(IVec3::ZERO).unwrap();
+        let mut pieces = world
+            .rebuild_voxels(
+                target.body,
+                source,
+                PIVOT.as_dvec3(),
+                self.scale,
+                self.kg_per_cell,
+            )?
+            .into_iter();
+        let main = pieces.next().unwrap();
+        self.shape = main.shape.clone();
         self.dirty = true;
-        Ok(true)
+        if pieces.len() == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let fragments = pieces
+            .map(|part| {
+                let mut grid = Grid::new(GridTransform::identity());
+                grid.chunks.insert(IVec3::ZERO, part.to_chunk(source));
+                (
+                    part.body,
+                    Self {
+                        grid,
+                        half: self.half,
+                        shape: part.shape,
+                        scale: self.scale,
+                        kg_per_cell: self.kg_per_cell,
+                        dirty: false,
+                        private: None,
+                    },
+                )
+            })
+            .collect();
+        let retained = main.to_chunk(source);
+        self.grid.chunks.insert(IVec3::ZERO, retained);
+        Ok(Some(fragments))
     }
 
     pub fn register(&self, r: &mut SceneRenderer) -> SpriteModelId {
@@ -138,6 +171,15 @@ impl Volume {
 
     fn changed_surface(&mut self) -> Option<Kv6> {
         std::mem::take(&mut self.dirty).then(|| crop(&self.grid, self.padded()))
+    }
+
+    pub fn spawn_fragment(&mut self, r: &mut SceneRenderer) -> SpriteInstanceId {
+        let model =
+            r.add_sprite_model_with_materials(&crop(&self.grid, self.padded()), &materials());
+        self.private = Some(model);
+        self.dirty = false;
+        r.add_sprite_instance_posed(model, DynSpriteTransform::default())
+            .unwrap()
     }
 
     // Only the first edit forks a shared mesh. Later uploads keep fixed GPU dimensions.
@@ -202,8 +244,8 @@ mod tests {
             for i in 0..4 {
                 assert!((at.corners[i].distance(at.corners[(i + 1) % 4]) - 1.5).abs() < 1e-8);
             }
-            assert!(!volume.edit(&mut world, at, false, 1).unwrap());
-            assert!(volume.edit(&mut world, at, true, 1).unwrap());
+            assert!(volume.edit(&mut world, at, false, 1).unwrap().is_none());
+            assert!(volume.edit(&mut world, at, true, 1).unwrap().is_some());
             let grown = volume.changed_surface().unwrap();
             assert!(volume.changed_surface().is_none());
             assert_eq!(grown.voxels.len(), 10);
@@ -214,10 +256,10 @@ mod tests {
             assert!(
                 at.corners[0].distance(center - pose.rotation * ((u + v).as_dvec3() * 0.75)) < 1e-8
             );
-            assert!(!volume.edit(&mut world, at, true, 1).unwrap());
+            assert!(volume.edit(&mut world, at, true, 1).unwrap().is_none());
             let mut top = at;
             top.hit.cell += normal;
-            assert!(volume.edit(&mut world, top, false, 1).unwrap());
+            assert!(volume.edit(&mut world, top, false, 1).unwrap().is_some());
             assert_eq!(volume.shape.count(), 1);
         }
     }
@@ -253,7 +295,7 @@ mod tests {
                 },
                 0,
             );
-            assert!(!volume.edit(&mut world, at, true, 0).unwrap());
+            assert!(volume.edit(&mut world, at, true, 0).unwrap().is_none());
         }
     }
 }

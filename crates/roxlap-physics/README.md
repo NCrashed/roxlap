@@ -68,19 +68,43 @@ geometry. **R** restores the scene. The brush acts on solid props, including
 the bell and its clapper. The stone environment and drawn rope lines are
 outside this editor.
 
+Try cutting all the way across a plank in the middle of the bridge.
+The last connecting voxel matters. Once the wood separates, each piece
+moves independently and can be grabbed or cut again. Each wide bridge
+hinge needs both of its fasteners on the same piece. A longitudinal cut
+can leave one hinge on either side. A crosscut between the two iron
+straps releases the hinges. Cables stay on whichever piece retains the pin.
+
 Each prop keeps a local `Grid` with its interior. `VoxelShape::from_chunk`
 merges solid runs into boxes around a fixed pivot. `pick` transforms the
 ray into that local frame. Clear `hit.cell` or fill `hit.cell + hit.normal`
-with `Grid::set_voxel`. Bake again and call `PhysicsWorld::set_voxel_shape`
-with the same body ID and mass per occupied cell. This updates mass and
-inertia and preserves joint attachments. The example uses simple colliders
-until the first edit, except for the hollow bell. Only edited instances
-receive a private, padded sprite model. Subsequent edits refresh its KV6
-surface on either renderer.
+with `Grid::set_voxel`. The example reserves up to 12 extra cells on each
+side in a 64³ volume. It keeps at least one voxel. Edits last until reset
+or exit. The gate and hollow bell start with detailed colliders. Other
+props switch from simple colliders on the first edit.
 
-The example reserves up to 12 extra cells on each side inside a 64³
-authoring volume. It keeps at least one voxel and treats disconnected
-parts as one rigid body. Edits last until reset or exit.
+### Updating the physics world
+
+Use `PhysicsWorld::rebuild_voxels(body, source, pivot, scale, kg_per_cell)`
+after a brush stroke. Use the original mass divided by the original occupied
+cell count for constant density. The method walks overlapping solid runs
+in neighbouring columns. Edge and corner touches keep pieces separate.
+
+* The first `VoxelPiece` is the largest by cell count and keeps `body`.
+  Ties follow the first occupied cell in (y, x, z) order.
+* When there is one piece, keep the source chunk. Otherwise call
+  `piece.to_chunk(source)` for every part before replacing the original.
+  Each part has its own body, collider, mass and inertia. The pivot stays
+  in the original coordinates and each centre of mass inherits the
+  velocity it had on the spinning object.
+* A joint stays with the piece nearest its local anchor. It breaks when
+  the closest remaining solid is over a quarter cell away.
+  Query `joint_attachments` with the original joint ID to update a visual
+  cable or to detect a broken attachment.
+
+`PhysicsWorld::set_voxel_shape` remains available for an intentionally
+rigid compound with fixed attachments. Both APIs update scene queries
+on the next completed physics step.
 
 ## Joints and picking
 
