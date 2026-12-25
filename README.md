@@ -21,8 +21,8 @@ per-architecture SIMD. Dual MIT/Apache-2.0, commercial use included.
 | *Runtime sun + point lights, hard voxel shadows, cel bands* | *Particle fountain + smoke, voxel collision* |
 | ![Doom-style billboards](https://raw.githubusercontent.com/NCrashed/roxlap/master/docs/gallery/doom.gif) | ![transparency](https://raw.githubusercontent.com/NCrashed/roxlap/master/docs/gallery/transparency.gif) |
 | *GIF billboard sprites that cast real shadows* | *Alpha / additive / volumetric voxel materials* |
-| ![skeletal animation](https://raw.githubusercontent.com/NCrashed/roxlap/master/docs/gallery/animation.gif) | ![The Sun Foundry at sunset](https://raw.githubusercontent.com/NCrashed/roxlap/master/docs/gallery/foundry.png) |
-| *KFA rig + `.rkc` character with a flame-clip attachment* | *The Sun Foundry, a walkable physics playground* |
+| ![skeletal animation](https://raw.githubusercontent.com/NCrashed/roxlap/master/docs/gallery/animation.gif) | ![A crate grows a handle that breaks off, then a cut splits a bridge plank](https://raw.githubusercontent.com/NCrashed/roxlap/master/docs/gallery/foundry.gif) |
+| *KFA rig + `.rkc` character with a flame-clip attachment* | *The Sun Foundry · Build, cut and grab moving voxels* |
 
 The first row shows [volumetric lighting](https://ncrashed.github.io/roxlap/lighting.html#light-shafts-in-air-gpu)
 in the same temple at 960×540. Run the GPU example and press **Tab** to
@@ -32,10 +32,10 @@ switch between sunset and moonlight or **Space** to toggle the beams.
 cargo run --release -p roxlap-render --example volumetric_light
 ```
 
-The GIFs come from [`roxlap-scene-demo`](https://ncrashed.github.io/roxlap/demo-tour.html)
+The first five GIFs come from [`roxlap-scene-demo`](https://ncrashed.github.io/roxlap/demo-tour.html)
 at 480×270 with [Bayer-dithered posterization](https://ncrashed.github.io/roxlap/render-pipeline.html).
 
-Walk through [the Sun Foundry](https://github.com/NCrashed/roxlap/tree/master/crates/roxlap-physics#walk-through-the-sun-foundry).
+The last GIF shows live physics in [the Sun Foundry](https://github.com/NCrashed/roxlap/tree/master/crates/roxlap-physics#walk-through-the-sun-foundry).
 Swing the bell, cross a suspended bridge, push the gate and release a
 counterweight to launch a crate. Walk with **WASD**. Hold **left mouse** to
 drag a prop by the point under the reticle and scroll to change its distance.

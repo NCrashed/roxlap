@@ -8,7 +8,7 @@ has one static compound collider. Empty results are cached too.
 
 ## Walk through the Sun Foundry
 
-![The bell, suspended bridge and cargo in the Sun Foundry](../../docs/gallery/foundry.png)
+[![A growing crate and a bridge plank split into separate bodies](../../docs/gallery/foundry.gif)](../../docs/gallery/foundry.png)
 
 ```sh
 cargo run --release -p roxlap-scene-demo --features audio --example foundry
