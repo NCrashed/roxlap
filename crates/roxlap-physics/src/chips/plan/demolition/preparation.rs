@@ -1,21 +1,14 @@
 use super::{
     GridTransform, PhysicsWorld, Scene, TerrainDemolition, TerrainFragments, TerrainMaterials, io,
 };
-use crate::{invalid, worker::Work};
-use std::sync::{
-    Arc,
-    mpsc::{self, Receiver, TryRecvError},
-};
+use crate::{invalid, worker::Task};
 
 type Prepare<T> = Box<dyn FnOnce(&TerrainFragments, GridTransform) -> io::Result<T> + Send>;
 type Output<T> = (TerrainFragments, T);
 
 enum Stage<T> {
     Planning(Prepare<T>),
-    Preparing {
-        pending: Option<Work>,
-        reply: Receiver<io::Result<Output<T>>>,
-    },
+    Preparing(Task<Output<T>>),
     Finished,
 }
 
@@ -25,7 +18,6 @@ enum Stage<T> {
 pub struct AsyncDemolition<T> {
     job: TerrainDemolition,
     stage: Stage<T>,
-    live: Arc<()>,
 }
 
 impl TerrainDemolition {
@@ -42,7 +34,6 @@ impl TerrainDemolition {
         AsyncDemolition {
             job: self,
             stage: Stage::Planning(Box::new(prepare)),
-            live: Arc::new(()),
         }
     }
 }
@@ -59,18 +50,9 @@ impl<T: Send + 'static> AsyncDemolition<T> {
             unreachable!()
         };
         let transform = self.job.transform;
-        let live = Arc::downgrade(&self.live);
-        let (send, reply) = mpsc::sync_channel(1);
-        let work = move || {
-            if live.upgrade().is_some() {
-                let result = prepare(&cut, transform).map(|data| (cut, data));
-                let _ = send.send(result);
-            }
-        };
-        self.stage = Stage::Preparing {
-            pending: Some(Box::new(work)),
-            reply,
-        };
+        self.stage = Stage::Preparing(Task::new(move || {
+            prepare(&cut, transform).map(|data| (cut, data))
+        }));
     }
 
     /// Advance the same support search as [`TerrainDemolition::poll`] without
@@ -110,19 +92,9 @@ impl<T: Send + 'static> AsyncDemolition<T> {
     }
 
     fn collect(&mut self, world: &mut PhysicsWorld) -> io::Result<Option<Output<T>>> {
-        let Stage::Preparing { pending, reply } = &mut self.stage else {
+        let Stage::Preparing(task) = &mut self.stage else {
             return Err(invalid("completed demolition"));
         };
-        if let Some(task) = pending.take() {
-            *pending = world.demolition.submit(task)?;
-            return Ok(None);
-        }
-        match reply.try_recv() {
-            Ok(result) => result.map(Some),
-            Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) => {
-                Err(io::Error::other("demolition preparation failed"))
-            }
-        }
+        task.poll(&mut world.demolition)
     }
 }

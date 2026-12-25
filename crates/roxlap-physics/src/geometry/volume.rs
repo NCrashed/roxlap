@@ -5,7 +5,7 @@ use crate::{invalid, positive};
 use glam::{DVec3, IVec3, UVec3};
 use roxlap_core::GridView;
 use roxlap_scene::{Grid, Solidity, VoxColor, voxel_global};
-use std::{collections::BTreeMap, io};
+use std::{collections::BTreeMap, io, sync::Arc};
 
 #[derive(Clone, Copy, Debug)]
 struct Cell {
@@ -15,11 +15,17 @@ struct Cell {
 
 /// An editable solid in signed, body-local voxel coordinates. Empty space
 /// costs no cells. The rigid-body pivot and scale are supplied at bake time.
+/// Clones share a snapshot until a writer needs a private copy.
 #[derive(Clone, Debug, Default)]
 pub struct VoxelVolume {
+    data: Arc<Storage>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Storage {
     // Match the chunk traversal order so component ties remain deterministic.
     cells: BTreeMap<(i32, i32, i32), Cell>,
-    pub(super) pages: super::pages::Pages,
+    pages: super::pages::Pages,
 }
 
 impl VoxelVolume {
@@ -50,15 +56,23 @@ impl VoxelVolume {
         volume
     }
 
+    fn writable(p: IVec3) -> bool {
+        p.min_element() > i32::MIN && p.max_element() < i32::MAX
+    }
+
     /// Set a solid cell, or carve with `None`. Returns whether the cell changed.
     /// New cells start with material 0. Repainting preserves the material.
     /// The two extreme i32 values are reserved for neighbour and end coordinates.
     pub fn set_voxel(&mut self, p: IVec3, color: Option<VoxColor>) -> bool {
         use std::collections::btree_map::Entry;
+        if self.shared() && self.voxel_color(p) == color {
+            return false;
+        }
         let key = (p.y, p.x, p.z);
         match color {
-            Some(color) if p.min_element() > i32::MIN && p.max_element() < i32::MAX => {
-                match self.cells.entry(key) {
+            Some(color) if Self::writable(p) => {
+                let data = Arc::make_mut(&mut self.data);
+                match data.cells.entry(key) {
                     Entry::Occupied(mut entry) => {
                         return std::mem::replace(&mut entry.get_mut().color, color) != color;
                     }
@@ -66,9 +80,15 @@ impl VoxelVolume {
                         entry.insert(Cell { color, material: 0 });
                     }
                 }
-                self.pages.set(p, true);
+                data.pages.set(p, true);
             }
-            None if self.cells.remove(&key).is_some() => self.pages.set(p, false),
+            None => {
+                let data = Arc::make_mut(&mut self.data);
+                if data.cells.remove(&key).is_none() {
+                    return false;
+                }
+                data.pages.set(p, false);
+            }
             _ => return false,
         }
         true
@@ -77,28 +97,61 @@ impl VoxelVolume {
     /// Physical material ID, independent of colour, brightness and rendering.
     #[must_use]
     pub fn material(&self, p: IVec3) -> Option<u8> {
-        self.cells.get(&(p.y, p.x, p.z)).map(|c| c.material)
+        self.data.cells.get(&(p.y, p.x, p.z)).map(|c| c.material)
     }
 
     /// Assign a material to an occupied cell. False for air or an unchanged ID.
     pub fn set_material(&mut self, p: IVec3, material: u8) -> bool {
-        self.cells
+        if self.shared() && self.material(p).is_none_or(|id| id == material) {
+            return false;
+        }
+        Arc::make_mut(&mut self.data)
+            .cells
             .get_mut(&(p.y, p.x, p.z))
             .is_some_and(|c| std::mem::replace(&mut c.material, material) != material)
     }
 
     /// Assign one physical material to every occupied cell, including the interior.
     pub fn fill_material(&mut self, material: u8) {
-        for cell in self.cells.values_mut() {
+        if self.shared()
+            && self
+                .data
+                .cells
+                .values()
+                .all(|cell| cell.material == material)
+        {
+            return;
+        }
+        for cell in Arc::make_mut(&mut self.data).cells.values_mut() {
             cell.material = material;
         }
     }
 
-    pub(super) fn copy_cell(&mut self, source: &Self, p: IVec3) {
-        let key = (p.y, p.x, p.z);
-        if let Some(&cell) = source.cells.get(&key) {
-            self.cells.insert(key, cell);
-            self.pages.set(p, true);
+    // Avoid copying a large tree and invalidating a pending cut on a no-op.
+    fn shared(&self) -> bool {
+        Arc::strong_count(&self.data) > 1
+    }
+
+    pub(crate) fn same_snapshot(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.data, &other.data)
+    }
+
+    pub(super) fn shapes(&self, pivot: DVec3, scale: f64) -> Vec<VoxelShape> {
+        self.data.pages.shapes(pivot, scale)
+    }
+
+    pub(super) fn subset(&self, cells: impl Iterator<Item = IVec3>) -> Self {
+        let mut data = Storage::default();
+        for p in cells {
+            let key = (p.y, p.x, p.z);
+            if let Some(&cell) = self.data.cells.get(&key) {
+                data.cells.insert(key, cell);
+                data.pages.set(p, true);
+            }
+        }
+        data.pages.inherit(&self.data.pages);
+        Self {
+            data: Arc::new(data),
         }
     }
 
@@ -109,7 +162,8 @@ impl VoxelVolume {
     ) -> impl Iterator<Item = (IVec3, u8)> + '_ {
         let start = (cell.y.saturating_sub(radius), i32::MIN, i32::MIN);
         let end = (cell.y.saturating_add(radius), i32::MAX, i32::MAX);
-        self.cells
+        self.data
+            .cells
             .range(start..=end)
             .filter_map(move |(&(y, x, z), c)| {
                 let at = IVec3::new(x, y, z);
@@ -121,7 +175,7 @@ impl VoxelVolume {
     /// Colour of an occupied cell, including the interior.
     #[must_use]
     pub fn voxel_color(&self, p: IVec3) -> Option<VoxColor> {
-        self.cells.get(&(p.y, p.x, p.z)).map(|c| c.color)
+        self.data.cells.get(&(p.y, p.x, p.z)).map(|c| c.color)
     }
 
     /// Whether this cell contributes to the collision volume.
@@ -132,7 +186,8 @@ impl VoxelVolume {
 
     /// All occupied cells in (y, x, z) order, independent of edit order.
     pub fn cells(&self) -> impl ExactSizeIterator<Item = (IVec3, VoxColor)> + '_ {
-        self.cells
+        self.data
+            .cells
             .iter()
             .map(|(&(y, x, z), &c)| (IVec3::new(x, y, z), c.color))
     }
@@ -146,6 +201,6 @@ impl VoxelVolume {
         if !pivot.is_finite() || !positive(scale) {
             return Err(invalid("invalid voxel pivot or scale"));
         }
-        Ok(self.pages.rigid(pivot, scale))
+        Ok(self.data.pages.rigid(pivot, scale))
     }
 }

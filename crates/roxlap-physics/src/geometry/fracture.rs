@@ -25,12 +25,7 @@ impl VoxelPiece {
     /// coordinates so the pivot, joints and picking rays need no translation.
     #[must_use]
     pub fn to_volume(&self, source: &VoxelVolume) -> VoxelVolume {
-        let mut out = VoxelVolume::default();
-        for p in self.shape.runs().flat_map(|b| b.cells()) {
-            out.copy_cell(source, p);
-        }
-        out.pages.inherit(&source.pages);
-        out
+        source.subset(self.shape.runs().flat_map(|b| b.cells()))
     }
 
     /// Copy a piece returned by [`PhysicsWorld::rebuild_voxels`] from its original chunk.
@@ -132,6 +127,12 @@ fn owner(parts: &[VoxelPiece], point: rp::Vector) -> Option<rp::RigidBodyHandle>
         .map(|(id, _)| id)
 }
 
+impl VoxelVolume {
+    pub(crate) fn pieces(&self, id: BodyId, shape: &VoxelShape) -> Vec<VoxelPiece> {
+        pieces(id, self.shapes(shape.pivot, shape.scale))
+    }
+}
+
 impl PhysicsWorld {
     /// Rebuild one edited rigid body, separating all face-connected components.
     /// Returns pieces by descending voxel count. Copy each with [`VoxelPiece::to_chunk`]
@@ -178,7 +179,7 @@ impl PhysicsWorld {
         kg_per_cell: f64,
     ) -> io::Result<Vec<VoxelPiece>> {
         self.rebuild(id, pivot, scale, kg_per_cell, || {
-            source.pages.shapes(pivot, scale)
+            source.shapes(pivot, scale)
         })
     }
 
@@ -193,13 +194,26 @@ impl PhysicsWorld {
         if !pivot.is_finite() || !positive(scale) {
             return Err(invalid("invalid voxel pivot or scale"));
         }
+        if !self.sim.bodies.contains(id.0) {
+            return Err(invalid("expired body"));
+        }
+        self.install_pieces(id, pieces(id, bake()), kg_per_cell)
+    }
+
+    // Only the simulation thread may publish a split. Sample the live pose,
+    // velocity field and attachments here, even when baking took several ticks.
+    pub(crate) fn install_pieces(
+        &mut self,
+        id: BodyId,
+        mut parts: Vec<VoxelPiece>,
+        kg_per_cell: f64,
+    ) -> io::Result<Vec<VoxelPiece>> {
         let old = self
             .sim
             .bodies
             .get(id.0)
             .ok_or_else(|| invalid("expired body"))?
             .clone();
-        let mut parts = pieces(id, bake());
         let (first, others) = parts
             .split_first_mut()
             .ok_or_else(|| invalid("empty voxel body"))?;

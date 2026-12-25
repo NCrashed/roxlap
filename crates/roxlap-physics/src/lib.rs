@@ -5,6 +5,7 @@
 //! can prepare the same regions without advancing time, including before a teleport.
 //! Use [`PhysicsWorld::step_with_impacts`] and [`PhysicsWorld::fracture_volume`]
 //! for contact-driven cuts with per-voxel [`FractureMaterial`] rules.
+//! For large volumes, [`PhysicsWorld::fracture_async`] prepares the pieces off-thread.
 //! Use [`Impacts::terrain`] with [`TerrainChipping::apply`] to extract
 //! chips from marked regions of fixed terrain.
 //! Use [`TerrainDemolition`] for scripted cuts through several supports at once.
@@ -24,7 +25,9 @@ pub use chips::{
 mod impact;
 pub use impact::{Impact, Impacts, TerrainImpact};
 mod damage;
-pub use damage::{Crack, Fracture, FractureBudget, FractureMaterial, FractureQueue, patterns};
+pub use damage::{
+    AsyncFracture, Crack, Fracture, FractureBudget, FractureMaterial, FractureQueue, patterns,
+};
 mod joint;
 pub use joint::{Attachment, Hit, Joint, JointId};
 mod terrain;
@@ -203,6 +206,8 @@ pub struct PhysicsWorld {
     sim: rp::PhysicsWorld,
     terrain: Terrain,
     demolition: worker::Worker,
+    // At most one current fracture per body, without retaining its snapshot.
+    fractures: std::collections::HashMap<BodyId, std::sync::Weak<()>>,
     fixed: rp::RigidBodyHandle,
 }
 
@@ -226,6 +231,7 @@ impl PhysicsWorld {
             sim,
             terrain: Terrain::new(config)?,
             demolition: worker::Worker::default(),
+            fractures: std::collections::HashMap::new(),
         })
     }
 
@@ -312,6 +318,7 @@ impl PhysicsWorld {
         material: rp::ColliderMaterial,
     ) {
         use std::{collections::HashMap, sync::Arc};
+        self.fractures.remove(&id);
         // Cached pages retain the same shape allocation. Keep the corresponding
         // live collider and its contact history even when a sibling was edited.
         let key = |shape: &rp::SharedShape| Arc::as_ptr(&shape.0).cast::<()>();
@@ -385,6 +392,7 @@ impl PhysicsWorld {
 
     /// Delete a body and its shape. Returns false for an expired handle.
     pub fn remove(&mut self, id: BodyId) -> bool {
+        self.fractures.remove(&id);
         self.sim.remove_body(id.0).is_some()
     }
 

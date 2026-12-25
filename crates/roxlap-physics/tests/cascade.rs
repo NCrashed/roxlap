@@ -190,3 +190,49 @@ fn a_positive_remainder_does_not_admit_a_body_that_would_exceed_it() {
     assert_eq!(queue.pending(), 1);
     assert_eq!(queue.next_batch(&[], lookup, rule, budget)[0].body, b);
 }
+
+#[test]
+fn busy_worker_defers_large_bodies_without_blocking_small_fractures() {
+    let [a, b, c, d] = ids();
+    let shapes = HashMap::from([(a, bar(20)), (b, bar(22)), (c, bar(6)), (d, bar(4))]);
+    let lookup = |id| shapes.get(&id).map(|(g, s)| (g, s));
+    let mut queue = FractureQueue::default();
+    let budget = FractureBudget {
+        bodies: 2,
+        cells: 10,
+    };
+    let hits = [a, b, c, d].map(|id| hit(id, 5.));
+    let small = queue.next_batch_with_limit(&hits, lookup, rule, budget, 6);
+    assert_eq!(small.iter().map(|h| h.body).collect::<Vec<_>>(), [c, d]);
+    assert!(
+        queue
+            .next_batch_with_limit(&[hit(b, 8.)], lookup, rule, budget, 6)
+            .is_empty()
+    );
+    assert_eq!(queue.pending(), 2);
+    for id in [a, b] {
+        let batch = queue.next_batch(&[], lookup, rule, budget);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].body, id);
+        assert_eq!(batch[0].impulse, if id == b { 8. } else { 5. });
+    }
+}
+
+#[test]
+fn a_busy_worker_still_accepts_an_exact_fit() {
+    let [a, b, ..] = ids();
+    let shapes = HashMap::from([(a, bar(11)), (b, bar(10))]);
+    let mut queue = FractureQueue::default();
+    let batch = queue.next_batch_with_limit(
+        &[hit(a, 5.), hit(b, 5.)],
+        |id| shapes.get(&id).map(|(g, s)| (g, s)),
+        rule,
+        FractureBudget {
+            bodies: 2,
+            cells: 16,
+        },
+        10,
+    );
+    assert_eq!(batch[0].body, b);
+    assert_eq!(queue.pending(), 1);
+}

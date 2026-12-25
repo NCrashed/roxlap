@@ -63,7 +63,8 @@ impl FractureQueue {
     /// moving the body preserves it. Keep the same material rules throughout.
     ///
     /// Apply each returned hit immediately with [`crate::PhysicsWorld::fracture_volume`]
-    /// and a one-hit slice. Selection does not evaluate the crack pattern,
+    /// and a one-hit slice, or submit it to [`crate::PhysicsWorld::fracture_async`].
+    /// Selection does not evaluate the crack pattern,
     /// edit geometry or reserve new bodies. Budgets cover attempts, including
     /// patterns that remove no cells.
     #[must_use]
@@ -73,6 +74,22 @@ impl FractureQueue {
         volume: impl Fn(BodyId) -> Option<(&'a VoxelVolume, &'a VoxelShape)>,
         material: impl Fn(u8) -> Option<FractureMaterial<'m>>,
         budget: FractureBudget,
+    ) -> Vec<Impact> {
+        self.next_batch_with_limit(hits, volume, material, budget, usize::MAX)
+    }
+
+    /// Like [`Self::next_batch`], but defer individual bodies above
+    /// `max_body_cells` regardless of remaining batch capacity. Pass
+    /// `budget.cells` while a worker is busy to let small bodies pass. Resume
+    /// normal dispatch when the worker is free so large bodies get a turn.
+    #[must_use]
+    pub fn next_batch_with_limit<'a, 'm>(
+        &mut self,
+        hits: &[Impact],
+        volume: impl Fn(BodyId) -> Option<(&'a VoxelVolume, &'a VoxelShape)>,
+        material: impl Fn(u8) -> Option<FractureMaterial<'m>>,
+        budget: FractureBudget,
+        max_body_cells: usize,
     ) -> Vec<Impact> {
         self.waiting
             .retain(|p| volume(p.crack.hit.body).is_some_and(|(g, s)| p.current(g, s)));
@@ -91,7 +108,7 @@ impl FractureQueue {
                 self.offer(crack, shape);
             }
         }
-        self.dispatch(budget)
+        self.dispatch(budget, max_body_cells)
     }
 
     fn offer(&mut self, crack: Crack, shape: &VoxelShape) {
@@ -113,17 +130,22 @@ impl FractureQueue {
         }
     }
 
-    fn dispatch(&mut self, mut budget: FractureBudget) -> Vec<Impact> {
+    fn dispatch(&mut self, mut budget: FractureBudget, limit: usize) -> Vec<Impact> {
         let mut batch = Vec::new();
+        let mut next = 0;
         while batch.len() < budget.bodies && budget.cells > 0 {
-            let Some(front) = self.waiting.front() else {
+            let Some(front) = self.waiting.get(next) else {
                 break;
             };
+            if front.cells > limit {
+                next += 1;
+                continue;
+            }
             if !batch.is_empty() && front.cells > budget.cells {
                 break;
             }
             budget.cells = budget.cells.saturating_sub(front.cells);
-            batch.push(self.waiting.pop_front().unwrap().crack.hit);
+            batch.push(self.waiting.remove(next).unwrap().crack.hit);
         }
         batch
     }

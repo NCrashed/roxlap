@@ -1,4 +1,6 @@
 //! Host-defined material strength and voxel removal patterns.
+mod preparation;
+pub use preparation::AsyncFracture;
 mod queue;
 use crate::{BodyId, Impact, PhysicsWorld, VoxelPiece, VoxelShape, VoxelVolume, invalid, positive};
 use glam::{DVec3, IVec3};
@@ -40,14 +42,15 @@ pub(crate) fn face_offset(normal: IVec3, d: IVec3) -> IVec3 {
 }
 
 /// A completed fracture. Each piece still uses the original pivot.
-pub struct Fracture {
+pub struct Fracture<T = VoxelPiece> {
     /// Source contact.
     pub crack: Crack,
     /// Removed cells in source coordinates, useful for rendering and particles.
     pub removed: Vec<IVec3>,
-    /// Live bodies in descending size. Before the next edit, extract each
+    /// Live bodies in descending size. For synchronous splits extract each
     /// piece with [`VoxelPiece::to_volume`] if more than one survived.
-    pub pieces: Vec<VoxelPiece>,
+    /// Async splits return the live handle and prepared data for each piece.
+    pub pieces: Vec<T>,
 }
 
 impl VoxelShape {
@@ -98,7 +101,39 @@ impl VoxelShape {
     }
 }
 
+impl VoxelVolume {
+    fn carve(&mut self, crack: Crack, rule: FractureMaterial<'_>) -> Option<Vec<IVec3>> {
+        let removed: Vec<_> = self
+            .nearby(crack.cell, i32::from(rule.radius))
+            .filter(|&(p, id)| {
+                id == crack.material
+                    && (rule.pattern)(&crack, face_offset(crack.normal, p - crack.cell))
+            })
+            .map(|(p, _)| p)
+            .collect();
+        if removed.is_empty() || removed.len() == self.cells().len() {
+            return None;
+        }
+        for &p in &removed {
+            self.set_voxel(p, None);
+        }
+        Some(removed)
+    }
+}
+
 impl PhysicsWorld {
+    fn validate_fracture(
+        &self,
+        body: BodyId,
+        shape: &VoxelShape,
+        kg_per_cell: f64,
+    ) -> io::Result<()> {
+        if self.body(body).is_none() || !positive(kg_per_cell * f64::from(shape.count())) {
+            return Err(invalid("invalid fracture body or mass"));
+        }
+        Ok(())
+    }
+
     /// Use the strongest qualifying contact on this body. Only cells with
     /// the struck material are cut. No matching hit, an empty mask or a
     /// mask erasing the entire body leaves the volume and collider alone.
@@ -116,9 +151,7 @@ impl PhysicsWorld {
         hits: &[Impact],
         lookup: impl Fn(u8) -> Option<FractureMaterial<'a>>,
     ) -> io::Result<Option<Fracture>> {
-        if self.body(body).is_none() || !positive(kg_per_cell * f64::from(shape.count())) {
-            return Err(invalid("invalid fracture body or mass"));
-        }
+        self.validate_fracture(body, shape, kg_per_cell)?;
         let best = hits
             .iter()
             .filter(|h| h.body == body && positive(h.impulse))
@@ -127,20 +160,9 @@ impl PhysicsWorld {
         let Some((crack, rule)) = best else {
             return Ok(None);
         };
-        let removed: Vec<_> = grid
-            .nearby(crack.cell, i32::from(rule.radius))
-            .filter(|&(p, id)| {
-                id == crack.material
-                    && (rule.pattern)(&crack, face_offset(crack.normal, p - crack.cell))
-            })
-            .map(|(p, _)| p)
-            .collect();
-        if removed.is_empty() || removed.len() == grid.cells().len() {
+        let Some(removed) = grid.carve(crack, rule) else {
             return Ok(None);
-        }
-        for &p in &removed {
-            grid.set_voxel(p, None);
-        }
+        };
         let pieces = self.rebuild_volume(body, grid, shape.pivot, shape.scale, kg_per_cell)?;
         Ok(Some(Fracture {
             crack,
