@@ -278,8 +278,9 @@ dispatch. Rebuilding the shape or unloading the body cancels its pending hit.
 The queue stores a weak reference to the shape and does not pin debris.
 
 Foundry uses the default `FractureBudget` of two body attempts and 4,096
-occupied source cells per tick. The first oversized body runs alone to
-guarantee progress. These limits apply to collision-driven fracture attempts.
+occupied source cells per tick. The first oversized body gets its own
+dispatch and goes to the background worker. These limits apply to
+collision-driven fracture attempts.
 They do not cap the number of pieces a pattern produces, manual edits or the
 eight scripted charges. Lower limits can change later contacts and the final
 number of fragments. To compare the queue at different limits, run
@@ -292,6 +293,66 @@ Both flags accept positive integers and work in the interactive demo too.
 The benchmark reports total attempts, peak attempts per tick, maximum queue
 length and remaining work. See the [queue tests](tests/cascade.rs) for
 coalescing, cancellation and budget boundaries.
+
+### Splitting a large moving body in the background
+
+Foundry sends a body larger than `--fracture-cells` to
+[`PhysicsWorld::fracture_async`](src/damage/preparation.rs). The default
+4,096-cell limit puts the 4,928-cell sandstone target on the worker.
+Shoot it with the heavy shot. The glass pane fits the synchronous budget.
+
+The worker evaluates the mask, splits the solid into connected components
+and bakes the colliders. The callback receives each separate volume and
+its matching shape, largest first. [Foundry](../roxlap-scene-demo/examples/foundry/props/targets.rs)
+also prepares the KV6 tiles and GPU mip levels there. For a physics-only
+host, keep the grid and shape as the callback result.
+
+```rust
+use std::task::Poll;
+
+// Submit once, using a single qualified, body-local contact.
+let mut job = world.fracture_async(
+    hit, &prop.grid, &prop.shape, prop.kg_per_cell, rule,
+    |grid, shape| Ok((grid, shape)),
+)?;
+
+// On each successful tick, find the current prop by job.body().
+match job.poll(&mut world, &prop.grid, &prop.shape)? {
+    Poll::Pending => { /* keep the job and continue the simulation */ }
+    Poll::Ready(None) => { /* stale or empty cut, discard the job */ }
+    Poll::Ready(Some(cut)) => {
+        for (id, (grid, shape)) in cut.pieces {
+            // Replace the source and register the other bodies before stepping.
+            install(id, grid, shape);
+        }
+    }
+}
+```
+
+- The intact body moves and collides until publication. Rapier gets the
+  latest pose, velocity field and joint endpoints in one simulation tick.
+  The largest piece keeps the source ID. Installation, joint reassignment
+  and renderer uploads still run on the host.
+- A volume snapshot shares storage until the first write. Editing a shared
+  volume can copy the source. A changed volume, rebaked shape, replaced
+  collider, unloaded body or newer job on the same body invalidates the
+  result. Drop the handle when its prop disappears. A failed callback
+  leaves the live geometry alone.
+- The worker is shared with terrain demolition. One task runs and one can
+  wait in the channel. Keep polling if the channel was full. Foundry keeps
+  one moving-body job, ignores further hits on that source until publication
+  and uses `next_batch_with_limit` to let small bodies pass other large ones.
+  Pending counts include the active job. Completion time can affect later
+  contacts.
+
+The [async tests](tests/async_fracture.rs) cover cancellation, motion and
+live joint transfer. To compare peak time on the simulation thread with
+elapsed time on the same 98,304-cell block, run the opt-in release probe.
+It injects a hit directly, without solving contacts, rendering or audio.
+
+```sh
+cargo test --release -p roxlap-scene-demo --example foundry benchmark_large_fracture -- --ignored --nocapture
+```
 
 ## Chipping static terrain
 

@@ -65,6 +65,7 @@ pub struct Works {
     budget: streaming::Budget,
     pub fracture_budget: roxlap_physics::FractureBudget,
     fractures: roxlap_physics::FractureQueue,
+    splitting: Option<roxlap_physics::AsyncFracture<Volume>>,
     attempts: usize,
     fixed: usize,
     retired: Vec<crate::tiles::Tiles>,
@@ -627,7 +628,7 @@ impl Works {
         Ok(())
     }
 
-    fn add_fragments(&mut self, kind: Kind, fragments: Vec<(BodyId, Volume)>) {
+    fn add_fragments(&mut self, kind: Kind, fragments: impl IntoIterator<Item = (BodyId, Volume)>) {
         self.props
             .extend(fragments.into_iter().map(|(id, volume)| Prop {
                 id,
@@ -752,6 +753,16 @@ impl Works {
 
 #[cfg(test)]
 impl Works {
+    // A headless test can run thirty simulated ticks before a worker gets a turn.
+    pub fn drain_fractures(&mut self, world: &mut PhysicsWorld) {
+        let start = std::time::Instant::now();
+        while self.fracture_load().1 > 0 {
+            self.fractures(world, &[]).unwrap();
+            assert!(start.elapsed().as_secs() < 8, "fracture worker stalled");
+            std::thread::yield_now();
+        }
+    }
+
     pub fn check_demolition_joints(&self, world: &PhysicsWorld) {
         let mut attached = Vec::new();
         for joint in &self.cables {

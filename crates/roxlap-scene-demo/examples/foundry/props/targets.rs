@@ -4,8 +4,10 @@ use super::{
     Body, DVec3, GOLD, Grid, IRON, IVec3, Kind, PhysicsWorld, SceneRenderer, SpanOp, Works, io,
     paint, pose,
 };
+use super::{BodyId, Volume};
 use crate::architecture::{GLASS_RGB, GLASS_X, STONE_X};
 use roxlap_physics::{FractureMaterial, Impact, patterns};
+use std::{collections::HashMap, task::Poll};
 
 const GLASS: u8 = 1;
 
@@ -94,54 +96,129 @@ impl Works {
     }
 
     pub fn fracture_load(&self) -> (usize, usize) {
-        (self.attempts, self.fractures.pending())
+        (
+            self.attempts,
+            self.fractures.pending() + usize::from(self.splitting.is_some()),
+        )
     }
 
-    pub fn fractures(&mut self, world: &mut PhysicsWorld, hits: &[Impact]) -> io::Result<()> {
-        self.attempts = 0;
-        if hits.is_empty() && self.fractures.pending() == 0 {
+    fn finish_split(
+        &mut self,
+        world: &mut PhysicsWorld,
+        targets: &HashMap<BodyId, usize>,
+    ) -> io::Result<()> {
+        let Some(mut job) = self.splitting.take() else {
             return Ok(());
+        };
+        let Some(&index) = targets.get(&job.body()) else {
+            return Ok(()); // Streamed out or cut below the shard limit.
+        };
+        let prop = &mut self.props[index];
+        match job.poll(world, &prop.volume.grid, &prop.volume.shape)? {
+            Poll::Pending => self.splitting = Some(job),
+            Poll::Ready(None) => {}
+            Poll::Ready(Some(cut)) => {
+                let mut pieces = cut.pieces.into_iter();
+                let (_, main) = pieces.next().unwrap();
+                let old = std::mem::replace(&mut prop.volume, main);
+                if old.tiles.is_registered() {
+                    self.retired.push(old.tiles);
+                }
+                prop.fragment |= pieces.len() > 0;
+                let kind = prop.kind;
+                self.add_fragments(kind, pieces);
+            }
         }
+        Ok(())
+    }
+
+    fn fracture_targets(&self) -> HashMap<BodyId, usize> {
         // Streaming can swap-remove props between ticks. Index this tick's
         // live targets once. Fracture only appends, so the indices stay valid.
-        let targets: std::collections::HashMap<_, _> = self
-            .props
+        self.props
             .iter()
             .enumerate()
             .filter(|(_, p)| {
                 (p.kind.fragile() || p.kind == Kind::DEBRIS) && p.volume.shape.count() >= 96
             })
             .map(|(i, p)| (p.id, i))
-            .collect();
-        let batch = self.fractures.next_batch(
-            hits,
-            |id| {
-                let v = &self.props[*targets.get(&id)?].volume;
-                Some((&v.grid, &v.shape))
-            },
-            material,
-            self.fracture_budget,
-        );
+            .collect()
+    }
+
+    pub fn fractures(&mut self, world: &mut PhysicsWorld, hits: &[Impact]) -> io::Result<()> {
+        self.attempts = 0;
+        if hits.is_empty() && self.fracture_load().1 == 0 {
+            return Ok(());
+        }
+        let targets = self.fracture_targets();
+        let busy = self
+            .splitting
+            .as_ref()
+            .map(roxlap_physics::AsyncFracture::body);
+        let lookup = |id| {
+            // These contacts were solved on the intact collider. Never replay
+            // them on a newly committed piece, even on the publication tick.
+            if Some(id) == busy {
+                return None;
+            }
+            let v = &self.props[*targets.get(&id)?].volume;
+            Some((&v.grid, &v.shape))
+        };
+        let batch = if busy.is_some() {
+            self.fractures.next_batch_with_limit(
+                hits,
+                lookup,
+                material,
+                self.fracture_budget,
+                self.fracture_budget.cells,
+            )
+        } else {
+            self.fractures
+                .next_batch(hits, lookup, material, self.fracture_budget)
+        };
+        self.finish_split(world, &targets)?;
         self.attempts = batch.len();
         for hit in batch {
-            let p = &mut self.props[targets[&hit.body]];
-            let v = &mut p.volume;
-            let Some(cut) = world.fracture_volume(
-                p.id,
-                &mut v.grid,
-                &v.shape,
-                v.kg_per_cell,
-                &[hit],
-                material,
-            )?
-            else {
-                continue;
-            };
-            let kind = p.kind;
-            let pieces = v.accept_pieces(cut.pieces, &cut.removed);
-            p.fragment |= !pieces.is_empty();
-            self.add_fragments(kind, pieces);
+            self.fracture_one(world, hit, targets[&hit.body])?;
         }
+        Ok(())
+    }
+
+    fn fracture_one(
+        &mut self,
+        world: &mut PhysicsWorld,
+        hit: Impact,
+        index: usize,
+    ) -> io::Result<()> {
+        let p = &mut self.props[index];
+        let v = &mut p.volume;
+        if v.shape.count() as usize > self.fracture_budget.cells {
+            let (scale, density, backend) = (v.scale, v.kg_per_cell, self.backend);
+            self.splitting = Some(world.fracture_async(
+                hit,
+                &v.grid,
+                &v.shape,
+                density,
+                material,
+                move |grid, shape| {
+                    let mut part = Volume::fragment(grid, shape, scale, density);
+                    if let Some(backend) = backend {
+                        part.tiles.prepare(&part.grid, backend);
+                    }
+                    Ok(part)
+                },
+            )?);
+            return Ok(());
+        }
+        let Some(cut) =
+            world.fracture_volume(p.id, &mut v.grid, &v.shape, v.kg_per_cell, &[hit], material)?
+        else {
+            return Ok(());
+        };
+        let kind = p.kind;
+        let pieces = v.accept_pieces(cut.pieces, &cut.removed);
+        p.fragment |= !pieces.is_empty();
+        self.add_fragments(kind, pieces);
         Ok(())
     }
 
@@ -184,6 +261,127 @@ mod tests {
     use super::super::Prop;
     use super::*;
     use roxlap_physics::Config;
+
+    fn strike_stone(works: &mut Works, world: &mut PhysicsWorld, half: IVec3) -> Impact {
+        let body = Body::cuboid(DVec3::ZERO, half.as_dvec3(), 50.);
+        let id = works
+            .prop(world, body, Kind::STONE, |g| panel(g, half, sandstone))
+            .unwrap();
+        Impact {
+            body: id,
+            other: None,
+            impulse: 24.,
+            speed: 5.,
+            point: DVec3::new(0.5, -f64::from(half.y), 0.5),
+            normal: -DVec3::Y,
+        }
+    }
+
+    #[test]
+    fn large_stone_keeps_moving_until_tiles_and_colliders_can_be_swapped_together() {
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let mut works = Works::default();
+        works.backend = Some(roxlap_render::Backend::Cpu);
+        let hit = strike_stone(&mut works, &mut world, IVec3::new(11, 4, 14));
+        works.fractures(&mut world, &[hit]).unwrap();
+        assert_eq!(works.fracture_load(), (1, 1));
+        assert_eq!(works.count(hit.body), 4928);
+        world.apply_impulse(hit.body, DVec3::X * 50.).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while works.fracture_load().1 > 0 {
+            works.fractures(&mut world, &[hit]).unwrap();
+            assert_eq!(works.fracture_load().0, 0);
+            assert!(std::time::Instant::now() < until);
+            std::thread::yield_now();
+        }
+        assert!(works.props.len() > 1);
+        for p in &works.props {
+            assert!(p.fragment);
+            assert!((world.body(p.id).unwrap().velocity.x - 1.).abs() < 1e-8);
+            assert_eq!(p.volume.grid.cells().len(), p.volume.shape.count() as usize);
+        }
+    }
+
+    #[test]
+    fn small_hits_bypass_a_pending_stone_and_a_removed_stone_never_reappears() {
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let mut works = Works::default();
+        let big = strike_stone(&mut works, &mut world, IVec3::new(11, 4, 14));
+        let next = strike_stone(&mut works, &mut world, IVec3::new(12, 4, 14));
+        let small = strike_stone(&mut works, &mut world, IVec3::new(8, 8, 8));
+        works.fractures(&mut world, &[big, next, small]).unwrap();
+        assert_eq!(works.fracture_load(), (1, 3));
+        assert!(world.remove(big.body));
+        works.props.swap_remove(0);
+        works.fractures(&mut world, &[]).unwrap();
+        assert_eq!(works.fracture_load(), (1, 1));
+        assert!(works.count(small.body) < 4096);
+        assert!(works.kind(big.body).is_none());
+        assert_eq!(works.count(next.body), 5376);
+        works.fractures(&mut world, &[]).unwrap();
+        assert_eq!(works.fracture_load(), (1, 1));
+        works.props.reverse();
+        works.drain_fractures(&mut world);
+        assert!(works.count(next.body) < 5376);
+        assert!(works.kind(big.body).is_none());
+    }
+
+    #[test]
+    fn only_a_split_marks_the_original_as_streamable_debris() {
+        for (split, cells) in [(true, 256), (false, 256), (true, 4096), (false, 4096)] {
+            let mut world = PhysicsWorld::new(Config::default()).unwrap();
+            let mut works = Works::default();
+            works.fracture_budget.cells = cells;
+            let hit = strike_stone(&mut works, &mut world, IVec3::new(16, 5, 1));
+            let grid = &mut works.props[0].volume.grid;
+            grid.fill_material(0);
+            // A glass seam through the block, or just a single glass inlay.
+            for y in -5..5 {
+                for z in -1..=0 {
+                    if split || (y == -5 && z == 0) {
+                        grid.set_material(crate::edit::PIVOT + IVec3::new(0, y, z), GLASS);
+                    }
+                }
+            }
+            works.fractures(&mut world, &[hit]).unwrap();
+            works.drain_fractures(&mut world);
+            assert_eq!(works.count(hit.body), if split { 320 } else { 639 });
+            assert_eq!(works.props.len(), if split { 2 } else { 1 });
+            assert_eq!(works.props[0].fragment, split);
+        }
+    }
+
+    #[test]
+    #[ignore = "release timing probe for one large fracture"]
+    fn benchmark_large_fracture() {
+        use std::time::{Duration, Instant};
+        for run in 0..6 {
+            for cells in [usize::MAX, 4096] {
+                let mut world = PhysicsWorld::new(Config::default()).unwrap();
+                let mut works = Works::default();
+                works.fracture_budget.cells = cells;
+                let hit = strike_stone(&mut works, &mut world, IVec3::new(32, 12, 32));
+                let count = works.count(hit.body);
+                let start = Instant::now();
+                works.fractures(&mut world, &[hit]).unwrap();
+                let submit = start.elapsed();
+                let mut peak = submit;
+                while works.fracture_load().1 > 0 {
+                    std::thread::sleep(Duration::from_micros(500));
+                    let tick = Instant::now();
+                    works.fractures(&mut world, &[]).unwrap();
+                    peak = peak.max(tick.elapsed());
+                    assert!(start.elapsed() < Duration::from_secs(8));
+                }
+                let total = start.elapsed();
+                let sizes: Vec<_> = works.props.iter().map(|p| p.volume.shape.count()).collect();
+                assert!(sizes.len() > 1);
+                println!(
+                    "run={run} cells={cells} source={count} pieces={sizes:?} submit={submit:?} peak={peak:?} total={total:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn cascade_spreads_a_burst_and_tracks_bodies_across_reordering() {

@@ -830,6 +830,7 @@ mod tests {
             let hit = first.expect("the shot should hit the panel");
             assert!(hit.normal.y < -0.99);
             assert!((if heavy { 25.0..45.0 } else { 9.0..16.0 }).contains(&hit.impulse));
+            play.works.drain_fractures(&mut play.world);
             let parts = play.works.bodies(kind);
             let sizes: Vec<_> = parts.iter().map(|&id| play.works.count(id)).collect();
             assert_eq!(parts.len() > 1, breaks, "{kind:?}, {sizes:?}");
