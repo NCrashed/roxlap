@@ -86,6 +86,7 @@
             packages = with pkgs; [
               (rustToolchain.override { targets = [ "x86_64-pc-windows-msvc" ]; })
               cargo-xwin
+              clamav
               llvmPackages.clang-unwrapped
               lld
               llvmPackages.llvm
