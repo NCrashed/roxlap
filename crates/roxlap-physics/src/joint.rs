@@ -136,6 +136,24 @@ impl PhysicsWorld {
         )))
     }
 
+    /// Current endpoints, in the same order as [`Self::connect`]. A cut can
+    /// transfer a local endpoint to a fragment, or remove the link entirely.
+    #[must_use]
+    pub fn joint_attachments(&self, id: JointId) -> Option<[Attachment; 2]> {
+        let j = self.sim.impulse_joints.get(id.0)?;
+        let end = |body, point| {
+            if body == self.fixed {
+                Attachment::World(vec(point))
+            } else {
+                Attachment::Local(BodyId(body), vec(point))
+            }
+        };
+        Some([
+            end(j.body1(), j.data.local_anchor1()),
+            end(j.body2(), j.data.local_anchor2()),
+        ])
+    }
+
     /// Allow contacts between the two linked bodies, e.g. a bell and its clapper.
     /// Returns false for an expired joint.
     pub fn set_joint_contacts(&mut self, id: JointId, enabled: bool) -> bool {

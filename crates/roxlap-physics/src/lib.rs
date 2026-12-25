@@ -6,7 +6,7 @@
 //! See the `physics_lab` and `newtons_cradle` examples.
 
 mod geometry;
-pub use geometry::{VoxelHit, VoxelShape};
+pub use geometry::{VoxelHit, VoxelPiece, VoxelShape};
 mod joint;
 pub use joint::{Attachment, Hit, Joint, JointId};
 mod terrain;

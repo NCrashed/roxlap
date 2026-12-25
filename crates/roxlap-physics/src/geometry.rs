@@ -1,4 +1,7 @@
 //! Build one compound per populated chunk. Keep exact run interiors and cavities.
+mod fracture;
+pub use fracture::VoxelPiece;
+
 use crate::rp;
 use glam::{DVec3, IVec2, IVec3};
 use roxlap_core::{
@@ -117,17 +120,20 @@ impl VoxelShape {
         if !pivot.is_finite() || !crate::positive(scale) {
             return Err(crate::invalid("invalid voxel pivot or scale"));
         }
-        let blocks = runs(v, Solidity::default());
+        Ok(Self::from_runs(runs(v, Solidity::default()), pivot, scale))
+    }
+
+    fn from_runs(blocks: Vec<Block>, pivot: DVec3, scale: f64) -> Option<Self> {
         let count = blocks
             .iter()
             .map(|b| (b.hi - b.lo).as_uvec3().element_product())
             .sum();
-        Ok(compound(blocks, scale, pivot).map(|shape| Self {
+        compound(blocks, scale, pivot).map(|shape| Self {
             shape,
             pivot,
             scale,
             count,
-        }))
+        })
     }
 
     /// Occupied cells, including those hidden inside the model.
