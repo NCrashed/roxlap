@@ -84,6 +84,8 @@ mod tests {
         let sprite_stub = super::sprite_shader_source(false);
         let scene_stub = super::scene_shader_source(false);
         let shaders: &[(&str, &str)] = &[
+            ("volume.wgsl (stub)", &crate::volume::shader_source(false)),
+            ("volume.wgsl (capable)", &crate::volume::shader_source(true)),
             ("sprite_model_dda.wgsl (stub)", &sprite_stub),
             ("scene_dda.wgsl (stub)", &scene_stub),
             ("blit.wgsl", include_str!("../shaders/blit.wgsl")),

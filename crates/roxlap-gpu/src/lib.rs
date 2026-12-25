@@ -52,6 +52,8 @@ mod pending_pick;
 mod readback;
 mod shader_src;
 mod sky;
+mod volume;
+pub use volume::VolumetricLight;
 
 pub use camera::Camera;
 pub use decompress::{BEDROCK_RGB, CHUNK_Z, ChunkUpload, decompress_chunk};
@@ -382,6 +384,7 @@ pub struct GpuRenderer {
     /// [`Self::set_scene_lights`]; [`SceneLights::default`] = no lights
     /// (the pre-DL render). Consumed by `render_scene` each frame.
     scene_lights: SceneLights,
+    volumetric_light: Option<VolumetricLight>,
     /// PF.5 — cached results of the last `pack_scene_lights` (they feed the
     /// per-frame uniform even on pack-skipped frames).
     lights_sun_flags: u32,
@@ -780,7 +783,7 @@ struct SpriteModelUniform {
     /// marcher's per-hit material fetch (an emissive-free palette never
     /// touches the palette there).
     has_emissive: u32,
-    _pad_dl: u32,
+    volume_distance: f32,
     // ── DL.6 — stylized sprite lighting (cel + ramp + flat per voxel) ──
     /// `rgb` = cool unlit end of the sun ramp; `w` unused.
     shadow_tint: [f32; 4],
@@ -1178,12 +1181,13 @@ struct SceneDdaUniform {
     point_light_count: u32,
     /// Shadow-ray step budget (DL.3).
     shadow_max_steps: u32,
-    _pad5: u32,
+    volume_steps: u32,
     /// Shadow-ray origin bias along the surface normal (voxel units).
     shadow_bias: f32,
     /// Sun shadow-ray length cap (world units).
     shadow_max_dist: f32,
-    _pad6: [f32; 2],
+    volume_density: f32,
+    volume_distance: f32,
     /// DL.6 — stylized ramp's cool shadow tint (rgb; w unused).
     shadow_tint: [f32; 4],
     /// DL.6 — cel band count; 0 = smooth (no banding / gradient map).
@@ -1471,6 +1475,7 @@ impl GpuRenderer {
             scene_mip_scan_dist: 64.0,
             scene_side_shades: [[0; 4]; 2],
             scene_lights: SceneLights::default(),
+            volumetric_light: None,
             lights_sun_flags: 0,
             lights_point_count: 0,
             lights_packed_grids: 0,
@@ -1950,6 +1955,7 @@ impl GpuRenderer {
             self.frame_pack = Some(FramePackBuffers::new(&self.device));
         }
         let lights = &self.scene_lights;
+        let volume = VolumetricLight::for_frame(self.volumetric_light, lights, scene.grid_count);
         // Sun dirs ride in the per-frame camera vector — inject every frame.
         inject_grid_sun_dirs(lights, &mut cam_vec);
         let fp = self.frame_pack.as_mut().expect("just built");
@@ -2021,10 +2027,11 @@ impl GpuRenderer {
             sun_flags,
             point_light_count: point_count,
             shadow_max_steps: lights.shadow_max_steps,
-            _pad5: 0,
+            volume_steps: volume.steps,
             shadow_bias: lights.shadow_bias,
             shadow_max_dist: lights.shadow_max_dist,
-            _pad6: [0.0; 2],
+            volume_density: volume.density,
+            volume_distance: volume.max_distance,
             shadow_tint: [
                 lights.shadow_tint[0],
                 lights.shadow_tint[1],
@@ -2190,7 +2197,7 @@ impl GpuRenderer {
                     sun_flags: sprite_sun_flags,
                     point_light_count: sprite_point_count,
                     has_emissive: u32::from(self.sprite_has_emissive),
-                    _pad_dl: 0,
+                    volume_distance: volume.max_distance,
                     shadow_tint: [dl.shadow_tint[0], dl.shadow_tint[1], dl.shadow_tint[2], 0.0],
                     style_bands: dl.style_bands,
                     // XS.4.2 — sprite-shadow (receive) ABI, mirroring the scene
@@ -2291,6 +2298,13 @@ impl GpuRenderer {
             cpass.set_bind_group(0, bg, &[]);
             cpass.dispatch_workgroups(render_w.div_ceil(8), render_h.div_ceil(8), 1);
         }
+        march.scatter(
+            &self.device,
+            &mut encoder,
+            &dda_bg,
+            &uniform,
+            self.sprite_shadows_capable,
+        );
         // RP.1 — resolve pass: box-downfilter framebuffer(march) →
         // resolve_buf(logical). One thread per logical pixel.
         // PF.5 (H6) — with ssaa == 1, posterize off AND no WT.2 tint
@@ -3178,6 +3192,7 @@ pub struct HeadlessSceneRenderer {
     /// surface path). Default = none (baked-only). Set via
     /// [`Self::set_scene_lights`]; lets tests exercise the lit path.
     lights: SceneLights,
+    volumetric_light: Option<VolumetricLight>,
     /// EV — terrain material palette + colour→material map for the render
     /// (mirror of the surface path's `set_scene_terrain_materials`).
     /// Default: all-opaque non-emissive palette + empty map ⇒ the gate
@@ -3260,6 +3275,7 @@ impl HeadlessSceneRenderer {
             depth_readback,
             side_shades: [[0; 4]; 2],
             lights: SceneLights::default(),
+            volumetric_light: None,
             terrain_materials: Box::new(
                 [MaterialGpu {
                     alpha: 1.0,
@@ -3482,6 +3498,7 @@ impl HeadlessSceneRenderer {
         // and builds the point-light buffer (binding 18). Shared with the
         // surface path.
         let dl = self.lights.clone();
+        let volume = VolumetricLight::for_frame(self.volumetric_light, &dl, scene.grid_count);
         inject_grid_sun_dirs(&dl, &mut cam_vec);
         let (packed_lights, sun_flags, point_count) =
             pack_scene_lights(&dl, scene.grid_count as usize);
@@ -3507,7 +3524,7 @@ impl HeadlessSceneRenderer {
             // Fog off: near/far past any reachable t → factor 0.
             fog_color: [0.0, 0.0, 0.0, 1.0e29],
             fog_far: 1.0e30,
-            write_depth: u32::from(want_depth),
+            write_depth: u32::from(want_depth || volume.steps != 0),
             occ_page_words: scene.occupancy_page_words,
             occ_num_pages: scene.occupancy_num_pages,
             mip_scan_dist,
@@ -3544,10 +3561,11 @@ impl HeadlessSceneRenderer {
             sun_flags,
             point_light_count: point_count,
             shadow_max_steps: dl.shadow_max_steps,
-            _pad5: 0,
+            volume_steps: volume.steps,
             shadow_bias: dl.shadow_bias,
             shadow_max_dist: dl.shadow_max_dist,
-            _pad6: [0.0; 2],
+            volume_density: volume.density,
+            volume_distance: volume.max_distance,
             shadow_tint: [dl.shadow_tint[0], dl.shadow_tint[1], dl.shadow_tint[2], 0.0],
             style_bands: dl.style_bands,
             sprite_cast_count: 0, // headless renderer has no sprite pass
@@ -3664,6 +3682,8 @@ impl HeadlessSceneRenderer {
             pass.set_bind_group(0, &bg, &[]);
             pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
         }
+        self.pipeline
+            .scatter(device, &mut enc, &bg, &uniform, false);
         let bytes = u64::from(self.width) * u64::from(self.height) * 4;
         enc.copy_buffer_to_buffer(&self.framebuffer, 0, &self.readback, 0, bytes);
         if want_depth {

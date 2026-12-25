@@ -3109,3 +3109,111 @@ fn streamed_detail_reuses_one_slot_without_losing_the_distant_grid() {
     scene.release_detail(&gpu.queue, 0);
     assert_ne!(view(&scene, false, 0.), view(&full, false, 0.));
 }
+
+#[test]
+fn volumetric_light_respects_occluders_cones_and_camera_depth() {
+    use roxlap_gpu::VolumetricLight;
+    let Some((gpu, _lock)) = try_init() else {
+        return;
+    };
+    let grid = GridUpload {
+        vsid: 32,
+        origin_chunk: [0; 3],
+        chunks_dims: [1; 3],
+        pool_dims: [1; 3],
+        chunks: vec![(
+            [0; 3],
+            decompress_chunk(&floor_with_wall_chunk(32, 16, 18, 70)),
+        )],
+    };
+    let scene = GpuSceneResident::upload(&gpu.device, &SceneUpload { grids: vec![grid] });
+    // The last tile is partial on both axes. The horizontal sun never
+    // illuminates the floor, so every red byte is light in the air.
+    let mut r = HeadlessSceneRenderer::new(&gpu.device, &gpu.queue, 49, 37);
+    let render = |renderer: &HeadlessSceneRenderer, x, z| {
+        let cam = Camera {
+            position: [x, 16.0, z],
+            right: [1.0, 0.0, 0.0],
+            down: [0.0, 1.0, 0.0],
+            forward: [0.0, 0.0, 1.0],
+            fov_y_rad: 0.35,
+        };
+        renderer.render(
+            &gpu.device,
+            &gpu.queue,
+            &scene,
+            &[cam],
+            cam.fov_y_rad,
+            64,
+            0.0,
+        )
+    };
+    let sun = SceneLights {
+        enabled: true,
+        grid_sun_dirs: vec![[1.0, 0.0, 0.0]],
+        sun_color: [1.0, 0.0, 0.0],
+        sun_intensity: 1.0,
+        sun_casts_shadow: true,
+        shadow_strength: 1.0,
+        shadow_max_dist: 100.0,
+        shadow_max_steps: 128,
+        ..SceneLights::default()
+    };
+    r.set_scene_lights(sun.clone());
+    let off = render(&r, 23.0, 80.0);
+    let volume = VolumetricLight {
+        density: 0.03,
+        max_distance: 32.0,
+        steps: 32,
+    };
+    r.set_volumetric_light(Some(volume));
+    let clear = render(&r, 23.0, 80.0);
+    let center = 18 * 49 + 24;
+    let red = |x, z| render(&r, x, z)[center] & 255;
+    assert!(clear.iter().all(|p| p & 255 > 90 && *p >> 24 == 255));
+    // 255 * (1 - exp(-0.03 * min(depth, 32))) at the centre ray.
+    assert!(red(23.0, 80.0).abs_diff(115) <= 1);
+    assert!(red(23.0, 50.0).abs_diff(157) <= 1);
+    assert_eq!(red(10.0, 80.0), 0, "wall blocks light in air");
+    assert!(red(23.0, 99.0) < 12, "near floor clips the integral");
+    // A single slice still covers the full range in uniform light.
+    r.set_volumetric_light(Some(VolumetricLight { steps: 1, ..volume }));
+    assert!((render(&r, 23.0, 50.0)[center] & 255).abs_diff(157) <= 1);
+    r.set_volumetric_light(None);
+    assert_eq!(off, render(&r, 23.0, 80.0));
+    r.set_volumetric_light(Some(volume));
+    r.set_scene_lights(SceneLights {
+        sun_casts_shadow: false,
+        ..sun.clone()
+    });
+    assert_eq!(off, render(&r, 23.0, 80.0), "fill lights add no haze");
+    let spot = |axis| SceneLights {
+        grid_sun_dirs: vec![],
+        grid_point_lights: vec![vec![GpuLight {
+            position: [25.0, 16.0, 90.0],
+            radius: 25.0,
+            color: [0.0, 0.0, 1.0],
+            intensity: 3.0,
+            casts_shadow: true,
+            spot_dir: axis,
+            cos_inner: 0.8,
+            cos_outer: 0.7,
+        }]],
+        ..sun.clone()
+    };
+    r.set_scene_lights(spot([-1.0, 0.0, 0.0]));
+    let blue = |x| (render(&r, x, 80.0)[center] >> 16) & 255;
+    assert!(blue(20.0) > 40);
+    assert_eq!(blue(10.0), 0);
+    r.set_scene_lights(spot([1.0, 0.0, 0.0]));
+    assert_eq!((render(&r, 20.0, 80.0)[center] >> 16) & 255, 0);
+
+    // Remove the cone, and keep the floor outside the light's radius.
+    let mut point = spot([1.0, 0.0, 0.0]);
+    point.grid_point_lights[0][0].cos_outer = -1.0;
+    point.grid_point_lights[0][0].radius = 8.0;
+    r.set_scene_lights(point);
+    let blue = |x| (render(&r, x, 80.0)[center] >> 16) & 255;
+    assert!(blue(20.0) > 5);
+    assert_eq!(blue(12.0), 0);
+}

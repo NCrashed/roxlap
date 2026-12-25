@@ -1253,9 +1253,9 @@ impl GpuBackend {
         self.gpu.set_scene_side_shades(frame.side_shades);
 
         // DL — translate this frame's world-space LightRig into each grid's
-        // local frame and hand it to the GPU (GPU-only; the CPU backend
-        // ignores lights). `None` clears them ⇒ the pre-DL render.
+        // local frame and hand it to the GPU. Only the GPU scatters in air.
         self.sync_lights(scene, frame);
+        self.gpu.set_volumetric_light(frame.volumetric_light);
 
         // TV — mirror the global voxel-material palette to the sprite pass
         // and the terrain palette + colour→material map to the scene pass

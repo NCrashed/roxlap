@@ -6,6 +6,7 @@ use crate::{bgl_storage_entry, bgl_uniform_entry, shader_src::scene_shader_sourc
 
 pub(super) struct MarchPipelines {
     pub(super) bgl: wgpu::BindGroupLayout,
+    pub(super) volume: std::sync::OnceLock<wgpu::ComputePipeline>,
     full: wgpu::ComputePipeline,
     simple: wgpu::ComputePipeline,
 }
@@ -44,7 +45,12 @@ impl MarchPipelines {
         } else {
             full.clone()
         };
-        Self { bgl, full, simple }
+        Self {
+            bgl,
+            full,
+            simple,
+            volume: std::sync::OnceLock::new(),
+        }
     }
 
     pub(super) fn scene(device: &wgpu::Device, capable: bool) -> Self {

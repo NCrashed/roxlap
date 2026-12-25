@@ -95,6 +95,64 @@ instead of plain darkening, which keeps the retro identity instead of
 reading as generic Phong. `bands: 0` is smooth diffuse. Compare them
 live in the Lighting demo scene (`J` toggles, `[`/`]` change bands).
 
+## Light shafts in air (GPU)
+
+Run the temple example from the workspace root with a GPU and a window system.
+
+```sh
+cargo run --release -p roxlap-render --example volumetric_light
+```
+
+**Tab** switches between sunset and moonlight. **Space** toggles the
+scattering pass while keeping the surface lighting unchanged. **Left** and
+**Right** move the camera. **Esc** exits. Append `-- --capture` to write
+`sunset-on.ppm`, `sunset-off.ppm`, `moonlight-on.ppm` and `moonlight-off.ppm`
+in the current directory and exit.
+
+![Low sunlight streams between the columns of the voxel temple](images/volumetric-sunset.png)
+
+A low directional light shines through the openings on the left. At
+night two spotlights shine from the statue's hands. Place each source
+just outside the solid voxels so its own housing doesn't block the beam.
+The emissive orbs are visible even in shadow. The spotlights supply the
+light in the air and on the floor.
+
+![Two blue cones cross above the temple stairs](images/volumetric-moonlight.png)
+
+```rust,noplayground
+{{#include ../../../crates/roxlap-render/examples/volumetric_light/main.rs:moon_beam}}
+```
+
+Set `frame.lights` as above and opt in each frame with
+`frame.volumetric_light = Some(VolumetricLight::default())`.
+The example uses a shorter range and more depth samples for narrow beams.
+
+```rust,noplayground
+{{#include ../../../crates/roxlap-render/examples/volumetric_light/main.rs:scattering}}
+```
+
+- Only shadow casters contribute, including omnidirectional points. The
+  existing four-caster budget applies. Leave fill lights shadowless.
+  The volume tests visibility along the actual light path. Surface
+  `shadow_strength` and cel shading only affect surfaces.
+- `density` controls scattering per world unit. At the default 0.002,
+  100 fully lit units add about 18% of the light's colour × intensity.
+  Scattering is additive. Use distance fog separately to fade surfaces.
+- `max_distance` limits the camera ray (default 256 world units).
+  `shadow_max_dist` independently limits the search towards the sun.
+  Start with `steps: 24`, shorten the range to fit the room, then increase
+  up to 48 if thin shafts break up. Fewer steps reduce shadow queries.
+- Set `None` to skip the pass. The CPU backend ignores this setting.
+  Check `renderer.supports(Feature::VolumetricLight)` for GPU support.
+  The pass needs at least one resident grid and compiles on first use.
+
+The GPU samples the air every eight screen pixels, sharing the results
+within a tile. It interpolates the accumulated light at each pixel's
+opaque terrain or sprite depth before SSAA resolve and colour grading.
+Sky rays use the full range. Very narrow beams can soften or shimmer.
+Transparent layers do not filter the scattering individually. Sprite
+shadows follow the device's existing sprite-shadow support.
+
 ## Materials: transparent voxels
 
 Both backends march rays strictly front-to-back, which makes

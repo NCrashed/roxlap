@@ -162,10 +162,11 @@ struct Uniforms {
     sun_flags: u32,
     point_light_count: u32,
     shadow_max_steps: u32,
-    _pad5: u32,
+    volume_steps: u32,
     shadow_bias: f32,
     shadow_max_dist: f32,
-    _pad6: vec2<f32>,
+    volume_density: f32,
+    volume_distance: f32,
     // DL.6 — stylized lighting: cel banding + gradient-map ramp.
     shadow_tint: vec4<f32>, // rgb = cool unlit end of the sun ramp
     style_bands: u32,       // 0 = smooth; ≥1 = quantize to bands+1 levels

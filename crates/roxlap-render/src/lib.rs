@@ -103,7 +103,9 @@ pub use roxlap_formats::sprite::Sprite;
 pub use roxlap_formats::voxel_clip::{
     DecodeError, DecodedClip, LoopMode, StreamingClip, VoxelClip, VoxelFrame,
 };
-pub use roxlap_gpu::{GpuInitError, GpuRendererSettings, PowerPreference, SceneUploadProgress};
+pub use roxlap_gpu::{
+    GpuInitError, GpuRendererSettings, PowerPreference, SceneUploadProgress, VolumetricLight,
+};
 // Re-exported so hosts can name the [`SceneRenderer::new`] bounds
 // without adding a direct `raw-window-handle` dependency of their own.
 pub use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -1162,6 +1164,8 @@ pub struct FrameParams<'a> {
     /// reinterpreted as the ambient/AO channel; direct light composites
     /// on top (`albedo*ambient + Σ direct`).
     pub lights: Option<LightRig<'a>>,
+    /// GPU scattering in air from shadow-casting lights. Disabled by default.
+    pub volumetric_light: Option<VolumetricLight>,
     /// WT.2 — full-screen colour tint ([`Tint`]), applied by **both**
     /// backends in the resolve step at the logical resolution: after
     /// the SSAA downfilter, BEFORE posterize (grade first, quantize
@@ -1351,6 +1355,7 @@ impl<'a> FrameParams<'a> {
             draw_sprites: true,
             side_shades: [0; 6],
             lights: None,
+            volumetric_light: None,
             tint: None,
             view_cutout: None,
             fow: None,
@@ -1645,6 +1650,7 @@ pub enum Backend {
 /// |---|---|---|
 /// | [`Capture`](Self::Capture) | ✅ | ✅ native (❌ wasm — WebGPU can't block) |
 /// | [`SkyPanorama`](Self::SkyPanorama) | ❌ (use [`FrameParams::sky`]) | ✅ |
+/// | [`VolumetricLight`](Self::VolumetricLight) | ❌ | ✅ |
 /// | [`CarveActiveSprite`](Self::CarveActiveSprite) | ❌ | ✅ |
 /// | [`TranslucentSpriteMaterials`](Self::TranslucentSpriteMaterials) | ✅ | ✅ (TV.3) |
 /// | [`TranslucentTerrain`](Self::TranslucentTerrain) | ✅ | ✅ (TV.6) |
@@ -1658,6 +1664,8 @@ pub enum Feature {
     /// [`SceneRenderer::set_sky_panorama`] uploads a sampled sky (the
     /// CPU backend samples [`FrameParams::sky`] instead).
     SkyPanorama,
+    /// [`FrameParams::volumetric_light`] scatters light in air.
+    VolumetricLight,
     /// [`SceneRenderer::carve_active_sprite`] carves.
     CarveActiveSprite,
     /// Per-voxel / per-instance **sprite** materials composite
@@ -2295,7 +2303,7 @@ impl SceneRenderer {
                 // GPU capture is a blocking readback — native only.
                 !gpu || cfg!(not(target_arch = "wasm32"))
             }
-            Feature::SkyPanorama | Feature::CarveActiveSprite => gpu,
+            Feature::SkyPanorama | Feature::CarveActiveSprite | Feature::VolumetricLight => gpu,
             // Translucency landed on BOTH backends in the TV stage
             // (TV.3 sprites / TV.6 terrain, GPU visually verified);
             // QE.7a shipped this table stale — saying `!gpu` — and the

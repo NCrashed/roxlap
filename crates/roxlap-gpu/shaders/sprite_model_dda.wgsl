@@ -61,7 +61,7 @@ struct Uniform {
     sun_flags: u32,         // bit0 sun enabled, bit2 dynamic lighting active
     point_light_count: u32,
     has_emissive: u32,      // EV: 1 ⇒ consult the material palette per opaque hit
-    _pad_dl1: u32,
+    volume_distance: f32,
     // ── DL.6 — stylized lighting for sprites (cel + ramp + flat per voxel) ──
     shadow_tint: vec4<f32>, // rgb = cool unlit end of the sun ramp
     style_bands: u32,       // 0 = smooth; ≥1 = quantize + gradient-map
@@ -440,7 +440,7 @@ fn march_instance(inst: Instance, inst_idx: u32, ray_dir: vec3<f32>, limit: f32)
 // background the front layers composite over (`has_opaque`/`opaque_color`).
 // Per-span: one alpha layer per contiguous solid run or material change.
 // `limit` is the terrain / nearest-opaque-sprite depth cutoff.
-struct Layers { rgb: vec3<f32>, trans: f32, touched: bool, has_opaque: bool, opaque_color: vec3<f32> };
+struct Layers { rgb: vec3<f32>, trans: f32, touched: bool, has_opaque: bool, opaque_t: f32, opaque_color: vec3<f32> };
 fn march_instance_layers(inst: Instance, inst_idx: u32, ray_dir: vec3<f32>, limit: f32) -> Layers {
     var res: Layers;
     res.rgb = vec3<f32>(0.0);
@@ -530,6 +530,7 @@ fn march_instance_layers(inst: Instance, inst_idx: u32, ray_dir: vec3<f32>, limi
                 // Opaque voxel: the model's own surface — stop, it backs the
                 // translucent layers in front of it within this instance.
                 res.has_opaque = true;
+                res.opaque_t = t_hit;
                 res.opaque_color = lc;
                 res.touched = true;
                 break;
@@ -574,6 +575,13 @@ fn march_instance_layers(inst: Instance, inst_idx: u32, ray_dir: vec3<f32>, limi
     return res;
 }
 
+// Alpha is otherwise always 1. Carry the opaque sprite distance to the
+// scattering pass here, leaving terrain depth intact for picking and lines.
+fn sprite_depth_alpha(t: f32) -> f32 {
+    if (u.volume_distance <= 0.0) { return 1.0; }
+    return min(t / u.volume_distance, 1.0);
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= u.screen_size.x || gid.y >= u.screen_size.y) { return; }
@@ -613,7 +621,7 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         if (any) {
             let col = apply_fog(best_color, best_t);
-            output[pix] = pack4x8unorm(vec4<f32>(col, 1.0));
+            output[pix] = pack4x8unorm(vec4<f32>(col, sprite_depth_alpha(best_t)));
         }
         return;
     }
@@ -657,6 +665,9 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
     // order-independent; alpha-over among overlapping translucents is
     // draw-order (the documented v1 limitation).
     var any_trans = false;
+    // With only transparent layers, the volume pass reads terrain depth
+    // directly. Do not quantize that depth into sprite alpha.
+    var opaque_t = select(u.volume_distance, best_t, any_opaque);
     for (var k: u32 = 0u; k < count; k = k + 1u) {
         let inst_idx = tile_instances[offset + k];
         let inst = instances[inst_idx];
@@ -665,6 +676,7 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (translucent_or_mixed) {
             let lyr = march_instance_layers(inst, inst_idx, ray_dir, best_t);
             if (lyr.touched) {
+                if (lyr.has_opaque) { opaque_t = min(opaque_t, lyr.opaque_t); }
                 let bg = select(comp, lyr.opaque_color, lyr.has_opaque);
                 comp = lyr.rgb + lyr.trans * bg;
                 any_trans = true;
@@ -673,6 +685,6 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     if (any_opaque || any_trans) {
-        output[pix] = pack4x8unorm(vec4<f32>(comp, 1.0));
+        output[pix] = pack4x8unorm(vec4<f32>(comp, sprite_depth_alpha(opaque_t)));
     }
 }
