@@ -129,11 +129,10 @@ impl PhysicsWorld {
         if a == b {
             return Err(invalid("a joint needs two distinct bodies"));
         }
-        Ok(JointId(self.sim.insert_impulse_joint(
-            a,
-            b,
-            joint.build(p, q)?,
-        )))
+        let joint = joint.build(p, q)?;
+        self.movable(a);
+        self.movable(b);
+        Ok(JointId(self.sim.insert_impulse_joint(a, b, joint)))
     }
 
     /// Current endpoints, in the same order as [`Self::connect`]. A cut can
@@ -249,6 +248,7 @@ impl PhysicsWorld {
             &mut link.data.local_frame2
         };
         *frame = fragment.position().inverse() * *frame;
+        self.movable(body.0);
         Ok(true)
     }
 
@@ -271,7 +271,7 @@ impl PhysicsWorld {
         if !impulse.is_finite() || !point.is_finite() {
             return Err(invalid("expected finite impulse and point"));
         }
-        let Some(body) = self.sim.bodies.get_mut(id.0) else {
+        let Some(body) = self.movable(id.0) else {
             return Ok(false);
         };
         body.apply_impulse_at_point(raw(impulse), raw(point), true);
@@ -322,7 +322,7 @@ impl PhysicsWorld {
         let mut active = Active::new();
         let mut stack = Vec::new();
         for (id, b) in self.sim.bodies.iter() {
-            if b.is_dynamic() && self.near_anchor(b, anchors) {
+            if id != self.fixed && self.near_anchor(b, anchors) {
                 active.insert(id);
                 stack.push(id);
             }

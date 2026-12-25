@@ -7,8 +7,11 @@
 //! for contact-driven cuts with per-voxel [`FractureMaterial`] rules.
 //! Use [`Impacts::terrain`] with [`TerrainChipping::apply`] to extract
 //! chips from marked regions of fixed terrain.
+//! Pass free fragments to [`DebrisStream`] for reversible sleep and disk paging.
 //! See the `foundry`, `physics_lab` and `newtons_cradle` examples.
 
+mod debris;
+pub use debris::{Debris, DebrisConfig, DebrisState, DebrisStatus, DebrisStream, RestoredDebris};
 mod geometry;
 pub use geometry::{VoxelHit, VoxelPiece, VoxelShape, VoxelVolume};
 mod chips;
@@ -292,6 +295,7 @@ impl PhysicsWorld {
             return Ok(false);
         };
         let material = *self.sim.colliders[body.colliders()[0]].material();
+        self.movable(id.0);
         self.install_parts(id, voxels, kg_per_cell, material);
         Ok(true)
     }
@@ -368,7 +372,7 @@ impl PhysicsWorld {
         if !impulse.is_finite() {
             return Err(invalid("expected a finite impulse"));
         }
-        let Some(body) = self.sim.bodies.get_mut(id.0) else {
+        let Some(body) = self.movable(id.0) else {
             return Ok(false);
         };
         body.apply_impulse(raw(impulse), true);
@@ -419,12 +423,13 @@ impl PhysicsWorld {
             .bodies
             .iter()
             .filter_map(|(id, b)| {
-                let enabled = b.is_fixed() || active.contains(&id);
-                (enabled != b.is_enabled()).then_some((id, enabled))
+                let wake = active.contains(&id);
+                let enabled = b.is_fixed() || wake;
+                (enabled != b.is_enabled() || (wake && b.is_fixed())).then_some((id, enabled))
             })
             .collect();
         for (id, enabled) in changes {
-            let b = &mut self.sim.bodies[id];
+            let b = self.movable(id).unwrap();
             b.set_enabled(enabled);
             if enabled {
                 b.wake_up(true);

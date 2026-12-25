@@ -14,6 +14,8 @@ categories = ["game-development", "simulation"]
 [dependencies]
 glam.workspace = true
 rapier3d-f64 = "0.36.1"
+rstar = "0.13.1"
+tempfile = { version = "3.27", default-features = false }
 roxlap-core = { path = "../roxlap-core", version = "0.33" }
 roxlap-formats = { path = "../roxlap-formats", version = "0.33" }
 roxlap-scene = { path = "../roxlap-scene", version = "0.33" }
