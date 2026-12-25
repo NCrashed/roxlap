@@ -92,12 +92,8 @@ impl Playground {
         };
         Ok(p)
     }
-    pub fn sync(
-        &mut self,
-        r: &mut roxlap_render::SceneRenderer,
-        instances: &mut Vec<roxlap_render::SpriteInstanceId>,
-    ) {
-        self.works.sync(&self.world, r, instances);
+    pub fn sync(&mut self, r: &mut roxlap_render::SceneRenderer) {
+        self.works.sync(&self.world, r);
     }
 
     fn centre(&self) -> DVec3 {

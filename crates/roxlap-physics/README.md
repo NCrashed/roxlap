@@ -75,25 +75,38 @@ hinge needs both of its fasteners on the same piece. A longitudinal cut
 can leave one hinge on either side. A crosscut between the two iron
 straps releases the hinges. Cables stay on whichever piece retains the pin.
 
-Each prop keeps a local `Grid` with its interior. `VoxelShape::from_chunk`
-merges solid runs into boxes around a fixed pivot. `pick` transforms the
-ray into that local frame. Clear `hit.cell` or fill `hit.cell + hit.normal`
-with `Grid::set_voxel`. The example reserves up to 12 extra cells on each
-side in a 64³ volume. It keeps at least one voxel. Edits last until reset
-or exit. The gate and hollow bell start with detailed colliders. Other
-props switch from simple colliders on the first edit.
+Each prop has a `VoxelVolume` that stores only occupied cells, including
+the interior. Start with `VoxelVolume::default()` or import all chunks of
+a small prop with `VoxelVolume::from_grid(&grid)`. The coordinates are
+signed and local to the prop. Growing through zero or past a chunk edge
+leaves the pivot, existing cells and joint coordinates in place.
+
+Bake the initial shape with `volume.bake(pivot, scale)`. Aim with
+`shape.pick`, then call `volume.set_voxel(hit.cell, None)` to carve or
+`volume.set_voxel(hit.cell + hit.normal, Some(color))` to build. Foundry
+keeps at least one voxel. Reset or exit discards edits. The gate and hollow
+bell start with detailed colliders. Other props switch from simple colliders
+on the first edit.
+
+Untouched crates share a compact model. After the first edit, the CPU and
+GPU renderers draw occupied 32³ regions as separate KV6 instances under
+the same body transform. Subsequent strokes update only touched regions.
+A split rebuilds the affected pieces. Empty regions give up their instances
+and their model slots are reused until reset.
 
 ### Updating the physics world
 
-Use `PhysicsWorld::rebuild_voxels(body, source, pivot, scale, kg_per_cell)`
-after a brush stroke. Use the original mass divided by the original occupied
-cell count for constant density. The method walks overlapping solid runs
-in neighbouring columns. Edge and corner touches keep pieces separate.
+Call `PhysicsWorld::rebuild_volume(body, &volume, pivot, scale, kg_per_cell)`
+once per stroke. Use the original mass divided by the original occupied
+cell count for constant density. Each stroke still checks connectivity and
+rebuilds the collider for the whole edited body. Cost grows with solid cells
+and shape complexity. Leave large static structures in the streamed world.
+Edge and corner touches keep pieces separate.
 
 * The first `VoxelPiece` is the largest by cell count and keeps `body`.
   Ties follow the first occupied cell in (y, x, z) order.
-* When there is one piece, keep the source chunk. Otherwise call
-  `piece.to_chunk(source)` for every part before replacing the original.
+* When there is one piece, keep the source volume. Otherwise call
+  `piece.to_volume(&volume)` for every part before replacing the original.
   Each part has its own body, collider, mass and inertia. The pivot stays
   in the original coordinates and each centre of mass inherits the
   velocity it had on the spinning object.
@@ -102,8 +115,10 @@ in neighbouring columns. Edge and corner touches keep pieces separate.
   Query `joint_attachments` with the original joint ID to update a visual
   cable or to detect a broken attachment.
 
+For a fixed single VXL chunk, `PhysicsWorld::rebuild_voxels` and
+`piece.to_chunk(source)` retain the original chunk and bedrock semantics.
 `PhysicsWorld::set_voxel_shape` remains available for an intentionally
-rigid compound with fixed attachments. Both APIs update scene queries
+rigid compound with fixed attachments. Scene queries update
 on the next completed physics step.
 
 ## Joints and picking
@@ -226,8 +241,9 @@ fn setup() -> std::io::Result<()> {
   anchors and the destination until `is_ready()`. Keep the same list on
   intervening steps. Drop the additional anchor on cancellation or expiry.
   Physics readiness and GPU detail readiness are independent.
-- When a sphere contains a body's centre, all bodies connected to it through
-  joints stay active and request terrain for their predicted motion. World
+- When an anchor sphere intersects a body's world-space bounding box, its
+  whole joint-connected group stays active. Each body requests terrain around
+  its centre of mass to cover the next tick, even after a distant cut. World
   pins never connect separate mechanisms. A group outside all spheres is
   suspended with poses and velocities preserved. Suspension keeps bodies in
   memory. Use `remove` for permanent disposal. Leave room inside the anchors

@@ -1,13 +1,12 @@
 //! Prop-local solids survive a KV6 surface rebuild, including buried voxels.
 use crate::architecture::{EMBER, JADE, paint};
 use glam::{DVec3, IVec3};
-use roxlap_physics::{BodyId, BodyState, PhysicsWorld, VoxelHit, VoxelShape};
-use roxlap_render::{DynSpriteTransform, Kv6, SceneRenderer, SpriteInstanceId, SpriteModelId};
+use roxlap_physics::{BodyId, BodyState, PhysicsWorld, VoxelHit, VoxelShape, VoxelVolume};
+use roxlap_render::{Kv6, SceneRenderer, SpriteModelId};
 use roxlap_scene::{Grid, GridTransform};
 use std::io;
 
-const PIVOT: IVec3 = IVec3::splat(32);
-const MARGIN: u32 = 12;
+pub const PIVOT: IVec3 = IVec3::splat(32);
 
 #[derive(Clone, Copy)]
 pub struct Target {
@@ -22,16 +21,15 @@ fn face_axes(normal: IVec3) -> (IVec3, IVec3) {
 }
 
 pub struct Volume {
-    pub grid: Grid,
+    pub grid: VoxelVolume,
     half: [u32; 3],
     pub shape: VoxelShape,
     pub scale: f64,
     pub kg_per_cell: f64,
-    dirty: bool,
-    private: Option<SpriteModelId>,
+    pub tiles: crate::tiles::Tiles,
 }
 
-pub fn crop(g: &Grid, [a, b, c]: [u32; 3]) -> Kv6 {
+pub fn crop(g: &VoxelVolume, [a, b, c]: [u32; 3]) -> Kv6 {
     Kv6::from_fn(a * 2, b * 2, c * 2, |x, y, z| {
         let cell = PIVOT
             + IVec3::new(
@@ -43,14 +41,8 @@ pub fn crop(g: &Grid, [a, b, c]: [u32; 3]) -> Kv6 {
     })
 }
 
-fn materials() -> [(roxlap_render::Rgb, u8); 2] {
+pub fn materials() -> [(roxlap_render::Rgb, u8); 2] {
     [(paint(EMBER).rgb_part(), 1), (paint(JADE).rgb_part(), 1)]
-}
-
-fn bake(grid: &Grid, scale: f64) -> io::Result<VoxelShape> {
-    let v = grid.chunk(IVec3::ZERO).expect("painted prop");
-    VoxelShape::from_chunk(v, PIVOT.as_dvec3(), scale)?
-        .ok_or_else(|| io::Error::other("empty prop"))
 }
 
 impl Volume {
@@ -62,7 +54,10 @@ impl Volume {
     ) -> io::Result<Self> {
         let mut grid = Grid::new(GridTransform::identity());
         paint_grid(&mut grid);
-        let shape = bake(&grid, scale)?;
+        let grid = VoxelVolume::from_grid(&grid);
+        let shape = grid
+            .bake(PIVOT.as_dvec3(), scale)?
+            .ok_or_else(|| io::Error::other("empty prop"))?;
         let kg_per_cell = mass / f64::from(shape.count());
         Ok(Self {
             grid,
@@ -70,8 +65,7 @@ impl Volume {
             shape,
             scale,
             kg_per_cell,
-            dirty: false,
-            private: None,
+            tiles: crate::tiles::Tiles::default(),
         })
     }
 
@@ -86,24 +80,14 @@ impl Volume {
         Target { body, hit, corners }
     }
 
-    fn padded(&self) -> [u32; 3] {
-        self.half.map(|n| (n + MARGIN).min(32))
-    }
-
-    fn accepts(&self, p: IVec3, extent: IVec3, add: bool) -> bool {
-        let local = p - PIVOT;
-        local.cmpge(-extent).all() && local.cmplt(extent).all() && self.grid.voxel_solid(p) != add
-    }
-
     fn brush_cells(&self, hit: VoxelHit, add: bool, radius: i32) -> Vec<IVec3> {
         let (u, v) = face_axes(hit.normal);
         let center = if add { hit.cell + hit.normal } else { hit.cell };
-        let extent = IVec3::from_array(self.padded().map(|n| n as i32));
         let mut changes = Vec::new();
         for i in -radius..=radius {
             for j in -radius..=radius {
                 let p = center + u * i + v * j;
-                if self.accepts(p, extent, add) {
+                if self.grid.voxel_solid(p) != add {
                     changes.push(p);
                 }
             }
@@ -123,29 +107,31 @@ impl Volume {
         if changes.is_empty() || (!add && changes.len() >= self.shape.count() as usize) {
             return Ok(None);
         }
-        for p in changes {
+        for &p in &changes {
             self.grid.set_voxel(p, add.then_some(paint(JADE)));
         }
-        let source = self.grid.chunk(IVec3::ZERO).unwrap();
         let mut pieces = world
-            .rebuild_voxels(
+            .rebuild_volume(
                 target.body,
-                source,
+                &self.grid,
                 PIVOT.as_dvec3(),
                 self.scale,
                 self.kg_per_cell,
             )?
             .into_iter();
         let main = pieces.next().unwrap();
-        self.shape = main.shape.clone();
-        self.dirty = true;
         if pieces.len() == 0 {
+            self.shape = main.shape;
+            self.tiles.changed(&self.grid, &changes);
             return Ok(Some(Vec::new()));
         }
+
+        // Every piece must read the pre-split colours before replacing the source.
         let fragments = pieces
             .map(|part| {
-                let mut grid = Grid::new(GridTransform::identity());
-                grid.chunks.insert(IVec3::ZERO, part.to_chunk(source));
+                let grid = part.to_volume(&self.grid);
+                let mut tiles = crate::tiles::Tiles::default();
+                tiles.rebuild(&grid);
                 (
                     part.body,
                     Self {
@@ -154,50 +140,19 @@ impl Volume {
                         shape: part.shape,
                         scale: self.scale,
                         kg_per_cell: self.kg_per_cell,
-                        dirty: false,
-                        private: None,
+                        tiles,
                     },
                 )
             })
             .collect();
-        let retained = main.to_chunk(source);
-        self.grid.chunks.insert(IVec3::ZERO, retained);
+        self.grid = main.to_volume(&self.grid);
+        self.shape = main.shape;
+        self.tiles.rebuild(&self.grid);
         Ok(Some(fragments))
     }
 
     pub fn register(&self, r: &mut SceneRenderer) -> SpriteModelId {
         r.add_sprite_model_with_materials(&crop(&self.grid, self.half), &materials())
-    }
-
-    fn changed_surface(&mut self) -> Option<Kv6> {
-        std::mem::take(&mut self.dirty).then(|| crop(&self.grid, self.padded()))
-    }
-
-    pub fn spawn_fragment(&mut self, r: &mut SceneRenderer) -> SpriteInstanceId {
-        let model =
-            r.add_sprite_model_with_materials(&crop(&self.grid, self.padded()), &materials());
-        self.private = Some(model);
-        self.dirty = false;
-        r.add_sprite_instance_posed(model, DynSpriteTransform::default())
-            .unwrap()
-    }
-
-    // Only the first edit forks a shared mesh. Later uploads keep fixed GPU dimensions.
-    pub fn refresh(&mut self, r: &mut SceneRenderer, instance: &mut SpriteInstanceId) {
-        let Some(kv6) = self.changed_surface() else {
-            return;
-        };
-        let materials = materials();
-        if let Some(model) = self.private {
-            r.refresh_sprite_model_with_materials(model, &kv6, &materials);
-        } else {
-            let model = r.add_sprite_model_with_materials(&kv6, &materials);
-            r.remove_sprite_instance(*instance);
-            *instance = r
-                .add_sprite_instance_posed(model, DynSpriteTransform::default())
-                .unwrap();
-            self.private = Some(model);
-        }
     }
 }
 
@@ -217,7 +172,7 @@ mod tests {
             g.set_voxel(PIVOT, Some(paint(EMBER)))
         })
         .unwrap();
-        assert!(volume.changed_surface().is_none());
+        assert!(volume.tiles.take_changes().is_empty());
         assert_eq!(
             materials(),
             [(paint(EMBER).rgb_part(), 1), (paint(JADE).rgb_part(), 1)]
@@ -246,10 +201,12 @@ mod tests {
             }
             assert!(volume.edit(&mut world, at, false, 1).unwrap().is_none());
             assert!(volume.edit(&mut world, at, true, 1).unwrap().is_some());
-            let grown = volume.changed_surface().unwrap();
-            assert!(volume.changed_surface().is_none());
+            let keys = volume.tiles.take_changes();
+            assert_eq!(keys.len(), 1);
+            let grown = crate::tiles::tile_model(&volume.grid, keys[0]);
+            assert!(volume.tiles.take_changes().is_empty());
             assert_eq!(grown.voxels.len(), 10);
-            let half = IVec3::new(14, 15, 16);
+            let half = IVec3::splat(16);
             let pos = (half + normal).as_uvec3();
             assert!(grown.ylen[pos.x as usize][pos.y as usize] > 0);
             let (u, v) = face_axes(normal);
@@ -266,7 +223,7 @@ mod tests {
 
     #[test]
     fn crop_keeps_an_asymmetric_mark_on_the_correct_side_of_the_pivot() {
-        let mut g = Grid::new(GridTransform::identity());
+        let mut g = VoxelVolume::default();
         g.set_voxel(PIVOT + IVec3::new(1, -2, 3), Some(paint(JADE)));
         let kv = crop(&g, [3, 4, 5]);
         assert_eq!(kv.ylen[4][2], 1);
@@ -275,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn building_stops_at_both_sides_of_the_reserved_volume() {
+    fn brush_can_keep_building_past_the_old_reserve_in_all_six_directions() {
         let mut world = PhysicsWorld::new(Config::default()).unwrap();
         let id = world.spawn(Body::ball(DVec3::ZERO, 1., 2.)).unwrap();
         let mut volume = Volume::new([1; 3], 1., 2., |g| {
@@ -283,19 +240,38 @@ mod tests {
         })
         .unwrap();
         assert!((volume.kg_per_cell - 0.25).abs() < 1e-8);
-        for normal in [-IVec3::Y, IVec3::Y] {
-            let cell = PIVOT + normal * 12 + normal.min(IVec3::ZERO);
-            let at = volume.target(
-                id,
-                world.body(id).unwrap(),
-                VoxelHit {
-                    normal,
-                    cell,
-                    distance: 1.,
-                },
-                0,
-            );
-            assert!(volume.edit(&mut world, at, true, 0).unwrap().is_none());
+        for normal in [
+            IVec3::X,
+            -IVec3::X,
+            IVec3::Y,
+            -IVec3::Y,
+            IVec3::Z,
+            -IVec3::Z,
+        ] {
+            for i in 0..40 {
+                let cell = PIVOT + normal * i + normal.min(IVec3::ZERO);
+                let at = volume.target(
+                    id,
+                    world.body(id).unwrap(),
+                    VoxelHit {
+                        normal,
+                        cell,
+                        distance: 1.,
+                    },
+                    0,
+                );
+                assert!(
+                    volume
+                        .edit(&mut world, at, true, 0)
+                        .unwrap()
+                        .is_some_and(|fragments| fragments.is_empty()),
+                    "cannot extend {normal} by layer {}",
+                    i + 1
+                );
+                assert!(volume.grid.voxel_solid(cell + normal));
+            }
         }
+        assert_eq!(volume.shape.count(), 248);
+        assert_eq!(world.body(id).unwrap().position, DVec3::ZERO);
     }
 }

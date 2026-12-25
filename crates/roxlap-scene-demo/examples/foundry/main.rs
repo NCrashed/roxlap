@@ -5,6 +5,7 @@ mod edit;
 mod play;
 mod props;
 mod sound;
+mod tiles;
 mod view;
 
 use play::{Controls, Playground};
@@ -48,7 +49,6 @@ impl Meter {
 
 struct Viewer {
     renderer: SceneRenderer,
-    instances: Vec<roxlap_render::SpriteInstanceId>,
     sky: roxlap_core::sky::Sky,
     window: Arc<Window>,
     play: Playground,
@@ -104,8 +104,8 @@ impl Viewer {
             renderer.adapter_info()
         );
         let sky = view::setup(&mut renderer);
-        let play = Playground::new().expect("build foundry");
-        let instances = play.works.instances(&mut renderer);
+        let mut play = Playground::new().expect("build foundry");
+        play.works.register(&mut renderer);
         let cpu = renderer.backend() == roxlap_render::Backend::Cpu;
         let quality = if std::env::args().any(|a| a == "--native") {
             HEIGHTS.len() - 1
@@ -123,7 +123,6 @@ impl Viewer {
                 since: Instant::now(),
                 frames: 0,
             },
-            instances,
             window,
             renderer,
             sky,
@@ -177,11 +176,17 @@ impl Viewer {
                 self.painting = None;
                 self.play = Playground::new().expect("rebuild foundry");
                 self.renderer.clear_sprites();
-                self.instances = self.play.works.instances(&mut self.renderer);
+                self.play.works.register(&mut self.renderer);
                 self.controls = Controls::default();
                 self.budget = DT;
                 self.last = Instant::now();
             }
+            _ => self.view_key(key),
+        }
+    }
+
+    fn view_key(&mut self, key: KeyCode) {
+        match key {
             KeyCode::Minus | KeyCode::NumpadSubtract => {
                 self.quality = self.quality.saturating_sub(1);
             }
@@ -248,7 +253,7 @@ impl Viewer {
             let strike = self.play.take_strike();
             playback.update(&self.play, strike);
         }
-        self.play.sync(&mut self.renderer, &mut self.instances);
+        self.play.sync(&mut self.renderer);
         let size = self.window.inner_size();
         let scale = (HEIGHTS[self.quality] as f32 / size.height.max(1) as f32).min(1.);
         self.renderer
@@ -358,7 +363,7 @@ impl Viewer {
     }
 
     fn capture(&mut self, path: &std::path::Path) {
-        self.play.sync(&mut self.renderer, &mut self.instances);
+        self.play.sync(&mut self.renderer);
         self.renderer.request_capture();
         view::render(&mut self.renderer, &self.sky, &mut self.play, self.shadows);
         self.renderer.present();

@@ -59,11 +59,13 @@ struct Prop {
 pub struct Works {
     props: Vec<Prop>,
     cables: Vec<JointId>,
+    cable_instances: Vec<SpriteInstanceId>,
+    spare_tiles: Vec<roxlap_render::SpriteModelId>,
     hinges: Vec<JointId>,
     pub latch: Option<JointId>,
     pub bell: Option<JointId>,
 }
-fn pose(pos: DVec3, rot: DQuat, scale: f64) -> DynSpriteTransform {
+pub fn pose(pos: DVec3, rot: DQuat, scale: f64) -> DynSpriteTransform {
     let axis = |v: DVec3| (rot * v * scale).as_vec3().to_array();
     DynSpriteTransform {
         pos: pos.as_vec3().to_array(),
@@ -95,7 +97,7 @@ fn cable_mesh() -> roxlap_render::Kv6 {
             block(g, [31, 31, z], [32, 32, z], GOLD);
         }
     }
-    crate::edit::crop(&grid, [1, 1, 32])
+    crate::edit::crop(&roxlap_physics::VoxelVolume::from_grid(&grid), [1, 1, 32])
 }
 
 fn deck_body(i: usize, p: DVec3, slope: f64) -> Body {
@@ -534,64 +536,49 @@ impl Works {
     pub fn kind(&self, id: BodyId) -> Option<Kind> {
         self.props.iter().find(|p| p.id == id).map(|p| p.kind)
     }
-    pub fn instances(&self, r: &mut SceneRenderer) -> Vec<SpriteInstanceId> {
+    pub fn register(&mut self, r: &mut SceneRenderer) {
         let cable = r.add_sprite_model(&cable_mesh());
-        let mut crate_model = None;
-        let models = self.props.iter().map(|p| {
-            let mut register = || p.volume.register(r);
-            if p.kind == Kind::Cargo {
-                *crate_model.get_or_insert_with(register)
-            } else {
-                register()
-            }
-        });
-        let models = std::iter::repeat_n(cable, self.cables.len())
-            .chain(models)
-            .collect::<Vec<_>>();
-        models
-            .into_iter()
-            .map(|model| {
-                r.add_sprite_instance_posed(model, DynSpriteTransform::default())
+        self.cable_instances = self
+            .cables
+            .iter()
+            .map(|_| {
+                r.add_sprite_instance_posed(cable, DynSpriteTransform::default())
                     .unwrap()
             })
-            .collect()
+            .collect();
+        let mut crate_model = None;
+        for p in &mut self.props {
+            let model = if p.kind == Kind::Cargo {
+                *crate_model.get_or_insert_with(|| p.volume.register(r))
+            } else {
+                p.volume.register(r)
+            };
+            p.volume.tiles.attach(r, model);
+        }
     }
 
-    fn sync_cables(
-        &mut self,
-        world: &PhysicsWorld,
-        r: &mut SceneRenderer,
-        instances: &mut Vec<SpriteInstanceId>,
-    ) {
-        // Cables occupy the prefix. Removing in reverse keeps prop slots aligned.
+    fn sync_cables(&mut self, world: &PhysicsWorld, r: &mut SceneRenderer) {
+        // Keep cable handles paired with their live joints.
         for i in (0..self.cables.len()).rev() {
             if let Some(xf) = cable_pose(world, self.cables[i]) {
-                r.set_sprite_instance_transform(instances[i], xf);
+                r.set_sprite_instance_transform(self.cable_instances[i], xf);
             } else {
                 self.cables.remove(i);
-                r.remove_sprite_instance(instances.remove(i));
+                r.remove_sprite_instance(self.cable_instances.remove(i));
             }
         }
     }
 
-    pub fn sync(
-        &mut self,
-        world: &PhysicsWorld,
-        r: &mut SceneRenderer,
-        instances: &mut Vec<SpriteInstanceId>,
-    ) {
-        self.sync_cables(world, r, instances);
-        for (i, p) in self.props.iter_mut().enumerate() {
-            let slot = self.cables.len() + i;
-            if slot == instances.len() {
-                instances.push(p.volume.spawn_fragment(r));
-            } else {
-                p.volume.refresh(r, &mut instances[slot]);
-            }
-            let b = world.body(p.id).unwrap();
-            r.set_sprite_instance_transform(
-                instances[slot],
-                pose(b.position, b.rotation, p.volume.scale),
+    pub fn sync(&mut self, world: &PhysicsWorld, r: &mut SceneRenderer) {
+        self.sync_cables(world, r);
+        for p in &mut self.props {
+            let body = world.body(p.id).unwrap();
+            p.volume.tiles.sync(
+                &p.volume.grid,
+                body,
+                p.volume.scale,
+                r,
+                &mut self.spare_tiles,
             );
         }
     }

@@ -41,7 +41,8 @@ counterweight to launch a crate. Walk with **WASD**. Hold **left mouse** to
 drag a prop by the point under the reticle and scroll to change its distance.
 Use **E / Q** for a quick push or pull and **F** in the rear courtyard.
 Press **V** to edit a moving prop. Left click carves and right click builds.
-Cut through a bridge plank to separate the pieces and watch the cables
+Grow a handle past the original model bounds or cut it off and edit the
+loose piece. Cut through a bridge plank and watch the cables
 follow their anchors. The bell rings when its clapper hits the shell.
 Omit `--features audio` for a silent build.
 
