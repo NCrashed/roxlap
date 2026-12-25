@@ -47,10 +47,11 @@ takes the rope and bell with it.
 Grow a handle past the original model bounds or cut it off and edit the
 loose piece. Cut through a bridge plank and watch the cables
 follow their anchors. The bell rings when its clapper hits the shell.
-Omit `--features audio` for a silent build.
+Sound is on by default. Linux builds need ALSA development headers.
+Pass `-- --mute` for a quiet run or `--no-default-features` to build without playback.
 
 ```sh
-cargo run --release -p roxlap-scene-demo --features audio --example foundry
+cargo run --release -p roxlap-scene-demo --example foundry
 ```
 
 ## What is Voxlap?

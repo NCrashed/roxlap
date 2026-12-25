@@ -37,6 +37,8 @@ jobs:
         with:
           toolchain: nightly-2026-12-23
           components: rust-src, clippy
+      - name: Install ALSA headers for Foundry
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -99,6 +101,8 @@ jobs:
         with:
           toolchain: nightly-2026-12-23
           components: rust-src
+      - name: Install ALSA headers for Foundry
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - uses: Swatinem/rust-cache@v2
       # `roxlap-sdl-demo` links system SDL3 (`-lSDL3`), which isn't on
       # the runner, and has no tests anyway — exclude it from the test
@@ -107,6 +111,8 @@ jobs:
       # caught. (To link it in CI instead, install SDL3 here where the
       # runner packages it, or add the sdl3 `build-from-source` feature.)
       - run: cargo test --workspace --release --exclude roxlap-sdl-demo
+      - run: cargo test --release -p roxlap-scene-demo --example foundry
+      - run: cargo test --release -p roxlap-scene-demo --example foundry --no-default-features
 
   # PW.2 — architecture matrix: Apple Silicon and Linux aarch64 run
   # the same full test suite as the x86_64 `test` job. Two
@@ -139,6 +145,8 @@ jobs:
         with:
           toolchain: nightly-2026-12-23
           components: rust-src
+      - name: Install ALSA headers for Foundry
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --release --exclude roxlap-sdl-demo
 
@@ -162,6 +170,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95"
+      - name: Install ALSA headers for Foundry
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets
 
@@ -174,6 +184,8 @@ jobs:
         with:
           toolchain: nightly-2026-12-23
           components: rust-src
+      - name: Install ALSA headers for Foundry
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - uses: Swatinem/rust-cache@v2
       # QE — docs.rs builds these crates on every publish; gate broken
       # intra-doc links / bad code fences here instead of finding out

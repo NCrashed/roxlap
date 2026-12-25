@@ -25,7 +25,8 @@ roxlap-formats = { path = "../roxlap-formats", version = "0.33" }
 glam = { workspace = true }
 # AU.2 — pinned MINOR (kira has a history of breaking track-API
 # redesigns: 0.9→0.10→0.12); every kira type stays behind `AudioOut`.
-kira = { version = "0.12", optional = true, default-features = false, features = [
+# The native stream diagnostics use CPAL 0.18 ErrorKind via Kira.
+kira = { version = "0.12.6", optional = true, default-features = false, features = [
     "cpal",
 ] }
 # kira takes positions/orientations as `mint` types; `glam/mint` gives

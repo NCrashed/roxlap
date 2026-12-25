@@ -1,5 +1,5 @@
 //! The Sun Foundry. Walk the suspended deck and push or pull the machinery.
-//! cargo run --release -p roxlap-scene-demo --features audio --example foundry
+//! cargo run --release -p roxlap-scene-demo --example foundry
 mod architecture;
 mod edit;
 mod play;
@@ -58,7 +58,7 @@ struct Viewer {
     keys: HashSet<KeyCode>,
     mouse: bool,
     painting: Option<(MouseButton, Instant)>,
-    #[cfg(feature = "audio")]
+    #[cfg(feature = "foundry-audio")]
     playback: Option<sound::Playback>,
     hud: bool,
     last: Instant,
@@ -72,6 +72,13 @@ impl Viewer {
     fn new(events: &ActiveEventLoop) -> Self {
         let interactive =
             !std::env::args().any(|a| matches!(a.as_str(), "--bench" | "--tour" | "--capture"));
+        let audible = sound::wants_playback(interactive, std::env::args());
+        #[cfg(not(feature = "foundry-audio"))]
+        if audible {
+            eprintln!(
+                "Foundry built without audio. Rebuild with --features foundry-audio to hear the bell."
+            );
+        }
         let window = Arc::new(
             events
                 .create_window(
@@ -133,12 +140,8 @@ impl Viewer {
             keys: HashSet::new(),
             mouse: false,
             painting: None,
-            #[cfg(feature = "audio")]
-            playback: if interactive && !std::env::args().any(|a| a == "--mute") {
-                sound::Playback::open()
-            } else {
-                None
-            },
+            #[cfg(feature = "foundry-audio")]
+            playback: audible.then(sound::Playback::open).flatten(),
             hud: true,
             last: Instant::now(),
             budget: DT,
@@ -249,7 +252,7 @@ impl Viewer {
             }
             self.budget -= DT;
         }
-        #[cfg(feature = "audio")]
+        #[cfg(feature = "foundry-audio")]
         if let Some(playback) = &mut self.playback {
             let strike = self.play.take_strike();
             playback.update(&self.play, strike);

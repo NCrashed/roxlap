@@ -11,6 +11,8 @@
 //! and every host, compiles without the feature (hazard 1: kira's API
 //! churns).
 
+#[cfg(not(target_arch = "wasm32"))]
+use kira::backend::cpal::cpal::ErrorKind;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -98,8 +100,8 @@ struct PoolTrack {
 /// (opens the default output device) and drive it through [`AudioOut`].
 pub struct KiraAudio {
     // Ownership anchor: dropping the manager tears down the audio
-    // thread. Never called after construction — kept alive only.
-    #[allow(dead_code)]
+    // thread. Native hosts can also poll it for output errors.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     manager: AudioManager<DefaultBackend>,
     /// The reverb aux send — its VOLUME is the room wetness (the reverb
     /// itself runs fully wet on the bus). Driven by `apply_listener`.
@@ -235,6 +237,16 @@ impl KiraAudio {
             pool: SourcePool::new(pool_len),
             sounds: Vec::new(),
         })
+    }
+
+    /// Drain recoverable notifications and return the first output failure
+    /// that warrants reopening the device. Native hosts can poll once per
+    /// frame. Playback on a different device needs newly registered sounds.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn take_output_error(&mut self) -> Option<String> {
+        std::iter::from_fn(|| self.manager.backend_mut().pop_error())
+            .find(|error| needs_reopen(error.kind()))
+            .map(|error| error.to_string())
     }
 
     /// Convert a mono [`SoundBuffer`] to kira's stereo-frame static
@@ -408,5 +420,32 @@ impl AudioOut for KiraAudio {
         self.reverb
             .set_damping(f64::from(acoustics.reverb_damping), t);
         self.send.set_volume(mix_to_db(acoustics.reverb_mix), t);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn needs_reopen(kind: ErrorKind) -> bool {
+    !matches!(
+        kind,
+        ErrorKind::Xrun | ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied
+    )
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn keep_a_live_stream_after_an_underrun_or_automatic_reroute() {
+    for kind in [
+        ErrorKind::Xrun,
+        ErrorKind::DeviceChanged,
+        ErrorKind::RealtimeDenied,
+    ] {
+        assert!(!needs_reopen(kind));
+    }
+    for kind in [
+        ErrorKind::BackendError,
+        ErrorKind::DeviceNotAvailable,
+        ErrorKind::StreamInvalidated,
+    ] {
+        assert!(needs_reopen(kind));
     }
 }

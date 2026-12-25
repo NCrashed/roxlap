@@ -53,9 +53,8 @@
             # AU.2: `roxlap-audio`'s optional `kira` feature uses cpal,
             # whose `alsa-sys` links libasound on Linux (pkg-config at
             # build via `buildInputs`, `libasound.so` at runtime here).
-            # The feature is off by default, so a plain `cargo build`
-            # (and CI) never touches ALSA — only
-            # `--features kira` / the audio_probe example do.
+            # The Foundry example enables Kira by default. Standalone
+            # roxlap-audio builds still opt into playback explicitly.
             alsa-lib
           ];
 

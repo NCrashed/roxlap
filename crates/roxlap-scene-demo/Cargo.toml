@@ -48,10 +48,11 @@ egui = { version = "0.38", features = ["default_fonts"] }
 egui-winit = "0.38"
 
 [features]
-# AU2.3 — audible playback for the Audio scene (kira backend; the
-# scene's live numbers work without it). Off by default, mirroring
-# the cave demo: a plain build never pulls in an audio device.
-audio = ["roxlap-audio/kira"]
+# Foundry rings by default. Keep the main demo's Audio tab opt-in,
+# and support builds without a native output stack via --no-default-features.
+default = ["foundry-audio"]
+foundry-audio = ["roxlap-audio/kira"]
+audio = ["foundry-audio"]
 
 [lints]
 workspace = true

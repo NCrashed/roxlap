@@ -11,7 +11,7 @@ has one static compound collider. Empty results are cached too.
 [![A growing crate and a bridge plank split into separate bodies](../../docs/gallery/foundry.gif)](../../docs/gallery/foundry.png)
 
 ```sh
-cargo run --release -p roxlap-scene-demo --features audio --example foundry
+cargo run --release -p roxlap-scene-demo --example foundry
 ```
 
 Click to look around. Aim at the bell on the left and press **Q**.
@@ -36,9 +36,17 @@ comes from the same collision world, including the 72 kg walker.
 | − / +, L | Change render resolution, toggle sun shadows |
 | H, Tab, Esc | Toggle HUD, toggle pointer capture, quit |
 
-The `audio` feature uses the existing Kira backend and needs ALSA headers on
-Linux. Omit it for a silent build. Pass `-- --mute` to skip opening the audio
-device. The playground still runs if no device is available.
+Foundry enables spatial playback by default. Linux builds need ALSA
+development headers (`libasound2-dev` on Debian or Ubuntu, included in
+`nix develop`). The original `--features audio` command still works.
+Use `--no-default-features` to build without playback or append `-- --mute`
+to skip opening the device. Offline tours, captures and benchmarks also
+skip the device.
+
+Look for `Foundry audio ready` on stderr. If the default output is
+unavailable, Foundry keeps running and retries in the background with
+a delay that grows from 100 ms to 4 s. Strike the bell again after the
+device connects. Impacts during an outage are discarded.
 
 The [interactive host](../roxlap-scene-demo/examples/foundry/) keeps the window
 and renderer dependencies out of the physics crate. It renders moving parts as

@@ -1,18 +1,24 @@
 //! One synthesized strike, reused by the spatial backend and offline tour.
+#[cfg(feature = "foundry-audio")]
+mod output;
 use crate::play::Strike;
-#[cfg(feature = "audio")]
+#[cfg(feature = "foundry-audio")]
 use roxlap_audio::{AudioOut, KiraAudio, SoundKey, listener_orientation};
 use roxlap_audio::{SoundBuffer, synth};
 
 const RATE: u32 = 48_000;
 
+pub fn wants_playback(interactive: bool, mut args: impl Iterator<Item = String>) -> bool {
+    interactive && !args.any(|a| matches!(a.as_str(), "--mute" | "--silent"))
+}
+
 // The spatial backend measures distance in metres. Occlusion uses scene units.
-#[cfg(any(feature = "audio", test))]
+#[cfg(any(feature = "foundry-audio", test))]
 fn metres(position: glam::DVec3) -> glam::DVec3 {
     position / crate::play::SCALE
 }
 
-#[cfg(any(feature = "audio", test))]
+#[cfg(any(feature = "foundry-audio", test))]
 fn response(
     scene: &roxlap_scene::Scene,
     listener: glam::DVec3,
@@ -28,31 +34,46 @@ fn response(
     params
 }
 
-#[cfg(feature = "audio")]
+#[cfg(feature = "foundry-audio")]
 pub struct Playback {
-    audio: KiraAudio,
-    bell: SoundKey,
+    output: output::Output<(KiraAudio, SoundKey)>,
 }
 
-#[cfg(feature = "audio")]
+#[cfg(feature = "foundry-audio")]
 impl Playback {
     pub fn open() -> Option<Self> {
-        let mut audio = KiraAudio::new()
-            .map_err(|e| eprintln!("Foundry audio disabled ({e})"))
-            .ok()?;
-        let bell = audio.register(&synth::bell(RATE));
-        Some(Self { audio, bell })
+        output::Output::start(|| {
+            let mut audio = KiraAudio::new().map_err(|e| e.to_string())?;
+            let bell = audio.register(&synth::bell(RATE));
+            Ok((audio, bell))
+        })
+        .map(|output| Self { output })
+        .inspect_err(|e| eprintln!("Foundry could not start audio worker ({e})"))
+        .ok()
     }
 
     pub fn update(&mut self, play: &crate::play::Playground, strike: Option<Strike>) {
+        let Some((audio, bell)) = self.output.get() else {
+            return;
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(reason) = audio.take_output_error() {
+            self.output.failed(reason);
+            return;
+        }
         let cam = play.camera();
         let listener = glam::DVec3::from_array(cam.pos);
         let orientation =
             listener_orientation(cam.right.into(), cam.down.into(), cam.forward.into());
-        self.audio.set_listener(metres(listener), orientation);
+        audio.set_listener(metres(listener), orientation);
         if let Some(strike) = strike {
             let params = response(&play.scene, listener, strike);
-            self.audio.play(self.bell, metres(strike.at), Some(&params));
+            if audio
+                .play(*bell, metres(strike.at), Some(&params))
+                .is_none()
+            {
+                eprintln!("Foundry could not start bell voice");
+            }
         }
     }
 }
@@ -94,6 +115,16 @@ impl Recording {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_audible_interactive_runs_open_a_device() {
+        let args = || ["foundry", "--cpu"].into_iter().map(String::from);
+        assert!(wants_playback(true, args()));
+        assert!(!wants_playback(false, args()));
+        for mute in ["--mute", "--silent"] {
+            assert!(!wants_playback(true, args().chain([mute.into()])));
+        }
+    }
 
     #[test]
     fn spatial_audio_converts_distance_and_applies_impact_gain() {
