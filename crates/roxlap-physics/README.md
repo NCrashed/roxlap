@@ -402,6 +402,17 @@ Append `--bench-demolition` to print the waves and step times without
 a renderer, or `--tour NEW_DIRECTORY` to capture a silent sequence of
 PNGs at 30 frames per simulated second.
 
+To measure the whole frame during a collapse, run from a graphical session.
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --cascade --bench --masonry-seed=1
+```
+
+The hidden window warms up, triggers the same cut as **B**, and prints ten
+one-second samples of FPS, p95 frame time and peak resident fragments. Check
+the reported backend and internal resolution. Compare with `--no-shadows`
+or `--cpu` on the same display. Audio stays off during benchmarks.
+
 ### Deriving load paths from voxels
 
 The [aqueduct host](../roxlap-scene-demo/examples/foundry/props/cascade.rs)

@@ -389,8 +389,49 @@ impl Viewer {
         );
     }
 
+    // Use the ordinary elapsed-time accumulator, including physics catch-up,
+    // uploads, the HUD and presentation. A single tick is not a window frame.
+    fn bench_cascade(&mut self) {
+        for _ in 0..5 {
+            self.draw();
+        }
+        self.renderer.wait_idle();
+        self.budget = 0.;
+        self.last = Instant::now();
+        self.controls.demolish = true;
+        eprintln!(
+            "Foundry cascade {:?}, shadows={}",
+            self.renderer.logical_dims(),
+            self.shadows
+        );
+        let mut frames = Vec::new();
+        for second in 1..=10 {
+            let start = Instant::now();
+            let mut peak = 0;
+            frames.clear();
+            loop {
+                let t = Instant::now();
+                self.draw();
+                frames.push(t.elapsed());
+                peak = peak.max(self.play.works.fragments());
+                if start.elapsed() >= Duration::from_secs(1) {
+                    break;
+                }
+            }
+            self.renderer.wait_idle();
+            let fps = frames.len() as f64 / start.elapsed().as_secs_f64();
+            frames.sort_unstable();
+            let p95 = frames[(frames.len() * 95).div_ceil(100) - 1];
+            eprintln!("sample {second:2}, {fps:.1} fps, p95 {p95:?}, peak {peak} fragments");
+        }
+    }
+
     fn bench(&mut self) {
         self.advance(180);
+        if self.play.arcade.is_some() {
+            self.bench_cascade();
+            return;
+        }
         let mut times = Vec::new();
         // Keep the bell swinging instead of timing a fully sleeping scene.
         self.play.yaw = -0.61;
