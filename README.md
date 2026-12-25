@@ -14,19 +14,26 @@ per-architecture SIMD. Dual MIT/Apache-2.0, commercial use included.
 
 ![sample render from roxlap](https://raw.githubusercontent.com/NCrashed/roxlap/master/docs/screenshot.png)
 
-| ![dynamic lighting](https://raw.githubusercontent.com/NCrashed/roxlap/master/docs/gallery/lighting.gif) | ![particles](https://raw.githubusercontent.com/NCrashed/roxlap/master/docs/gallery/particles.gif) |
+| ![Golden sunbeams pass between the temple columns](https://raw.githubusercontent.com/NCrashed/roxlap/master/docs/book/src/images/volumetric-sunset.png) | ![Two blue beams from the statue's hands cross above the stairs](https://raw.githubusercontent.com/NCrashed/roxlap/master/docs/book/src/images/volumetric-moonlight.png) |
 |:--:|:--:|
+| *Volumetric sunlight through the colonnade at sunset* | *Moonlight from the statue's hands* |
+| ![dynamic lighting](https://raw.githubusercontent.com/NCrashed/roxlap/master/docs/gallery/lighting.gif) | ![particles](https://raw.githubusercontent.com/NCrashed/roxlap/master/docs/gallery/particles.gif) |
 | *Runtime sun + point lights, hard voxel shadows, cel bands* | *Particle fountain + smoke, voxel collision* |
 | ![Doom-style billboards](https://raw.githubusercontent.com/NCrashed/roxlap/master/docs/gallery/doom.gif) | ![transparency](https://raw.githubusercontent.com/NCrashed/roxlap/master/docs/gallery/transparency.gif) |
 | *GIF billboard sprites that cast real shadows* | *Alpha / additive / volumetric voxel materials* |
 | ![skeletal animation](https://raw.githubusercontent.com/NCrashed/roxlap/master/docs/gallery/animation.gif) | |
 | *KFA rig + `.rkc` character with a flame-clip attachment* | |
 
-*(All captured from `roxlap-scene-demo` at a fixed 480×270 logical
-resolution with Bayer-dithered posterize — the [render
-pipeline](https://ncrashed.github.io/roxlap/render-pipeline.html)'s
-retro look. Every scene is in the [demo
-tour](https://ncrashed.github.io/roxlap/demo-tour.html).)*
+The first row shows [volumetric lighting](https://ncrashed.github.io/roxlap/lighting.html#light-shafts-in-air-gpu)
+in the same temple at 960×540. Run the GPU example and press **Tab** to
+switch between sunset and moonlight or **Space** to toggle the beams.
+
+```sh
+cargo run --release -p roxlap-render --example volumetric_light
+```
+
+The GIFs come from [`roxlap-scene-demo`](https://ncrashed.github.io/roxlap/demo-tour.html)
+at 480×270 with [Bayer-dithered posterization](https://ncrashed.github.io/roxlap/render-pipeline.html).
 
 ## What is Voxlap?
 
