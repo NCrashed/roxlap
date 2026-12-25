@@ -24,7 +24,7 @@ pub use chips::{
 mod impact;
 pub use impact::{Impact, Impacts, TerrainImpact};
 mod damage;
-pub use damage::{Crack, Fracture, FractureMaterial, patterns};
+pub use damage::{Crack, Fracture, FractureBudget, FractureMaterial, FractureQueue, patterns};
 mod joint;
 pub use joint::{Attachment, Hit, Joint, JointId};
 mod terrain;

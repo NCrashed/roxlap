@@ -1,6 +1,8 @@
 //! Host-defined material strength and voxel removal patterns.
+mod queue;
 use crate::{BodyId, Impact, PhysicsWorld, VoxelPiece, VoxelShape, VoxelVolume, invalid, positive};
 use glam::{DVec3, IVec3};
+pub use queue::{FractureBudget, FractureQueue};
 use std::io;
 
 /// Rule for one voxel material. Leave a material out of the lookup to make it

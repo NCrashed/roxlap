@@ -26,10 +26,15 @@ pub fn bench_demolition() -> io::Result<()> {
     let mut times = Vec::with_capacity(600);
     let mut peak = 0;
     let mut commit = None;
+    let (mut attempts, mut peak_attempts, mut backlog) = (0, 0, 0);
     let trigger = Instant::now();
     for tick in 1..=600 {
         let elapsed = step(&mut play, &mut input, &mut stalls)?;
         times.push(elapsed);
+        let (processed, waiting) = play.works.fracture_load();
+        attempts += processed;
+        peak_attempts = peak_attempts.max(processed);
+        backlog = backlog.max(waiting);
         let count = play.works.fragments();
         if commit.is_none() {
             if count == 0 {
@@ -51,6 +56,10 @@ pub fn bench_demolition() -> io::Result<()> {
     );
     println!(
         "Commit tick {tick} after {delay:?}, step {cost:?}, {bodies} resident fragments, peak {peak}, {stalls} retries"
+    );
+    println!(
+        "Fractures {attempts} attempts, peak {peak_attempts}/tick, peak queue {backlog}, {} pending",
+        play.works.fracture_load().1
     );
     println!(
         "p50 {:?}, p95 {:?}, p99 {:?}, max {:?}",

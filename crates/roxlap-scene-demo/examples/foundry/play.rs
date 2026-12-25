@@ -83,9 +83,36 @@ fn physics_radius(mut args: impl Iterator<Item = String>) -> io::Result<f64> {
     }
 }
 
+fn fracture_budget(
+    args: impl Iterator<Item = impl AsRef<str>>,
+) -> io::Result<roxlap_physics::FractureBudget> {
+    let mut budget = roxlap_physics::FractureBudget::default();
+    for arg in args {
+        let Some((name, value)) = arg.as_ref().split_once('=') else {
+            continue;
+        };
+        let limit = match name {
+            "--fractures-per-tick" => &mut budget.bodies,
+            "--fracture-cells" => &mut budget.cells,
+            _ => continue,
+        };
+        *limit = value
+            .parse::<std::num::NonZeroUsize>()
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("expected a positive integer for {name}"),
+                )
+            })?
+            .get();
+    }
+    Ok(budget)
+}
+
 impl Playground {
     pub fn new() -> io::Result<Self> {
         let physics_radius = physics_radius(std::env::args())?;
+        let fracture_budget = fracture_budget(std::env::args())?;
         let scene = architecture::build();
         let chips = crate::props::stonework::configure(scene.grids().next().unwrap().0);
         let mut world = PhysicsWorld::with_paged_terrain(Config {
@@ -94,6 +121,7 @@ impl Playground {
             ..Config::default()
         })?;
         let mut works = Works::install(&mut world)?;
+        works.fracture_budget = fracture_budget;
         if let Some(limit) =
             std::env::args().find_map(|s| s.strip_prefix("--max-debris=").map(str::parse))
         {
@@ -407,6 +435,22 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn cascade_limits_accept_positive_counts() {
+        let limits =
+            fracture_budget(["--fractures-per-tick=3", "--fracture-cells=8000"].into_iter())
+                .unwrap();
+        assert_eq!((limits.bodies, limits.cells), (3, 8000));
+        for arg in [
+            "--fractures-per-tick=0",
+            "--fractures-per-tick=bad",
+            "--fracture-cells=0",
+            "--fracture-cells=-1",
+        ] {
+            assert!(fracture_budget([arg].into_iter()).is_err());
+        }
+    }
+
     #[test]
     fn physics_radius_defaults_to_230_and_accepts_positive_scene_units() {
         let parse =

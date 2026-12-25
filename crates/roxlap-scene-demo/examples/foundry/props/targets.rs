@@ -93,23 +93,45 @@ impl Works {
         Ok(())
     }
 
+    pub fn fracture_load(&self) -> (usize, usize) {
+        (self.attempts, self.fractures.pending())
+    }
+
     pub fn fractures(&mut self, world: &mut PhysicsWorld, hits: &[Impact]) -> io::Result<()> {
-        if hits.is_empty() {
+        self.attempts = 0;
+        if hits.is_empty() && self.fractures.pending() == 0 {
             return Ok(());
         }
-        // Keep small shards intact. Only bodies present before this tick can split.
-        for i in 0..self.props.len() {
-            let p = &mut self.props[i];
-            if !(p.kind.fragile() || p.kind == Kind::DEBRIS) || p.volume.shape.count() < 96 {
-                continue;
-            }
+        // Streaming can swap-remove props between ticks. Index this tick's
+        // live targets once. Fracture only appends, so the indices stay valid.
+        let targets: std::collections::HashMap<_, _> = self
+            .props
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                (p.kind.fragile() || p.kind == Kind::DEBRIS) && p.volume.shape.count() >= 96
+            })
+            .map(|(i, p)| (p.id, i))
+            .collect();
+        let batch = self.fractures.next_batch(
+            hits,
+            |id| {
+                let v = &self.props[*targets.get(&id)?].volume;
+                Some((&v.grid, &v.shape))
+            },
+            material,
+            self.fracture_budget,
+        );
+        self.attempts = batch.len();
+        for hit in batch {
+            let p = &mut self.props[targets[&hit.body]];
             let v = &mut p.volume;
             let Some(cut) = world.fracture_volume(
                 p.id,
                 &mut v.grid,
                 &v.shape,
                 v.kg_per_cell,
-                hits,
+                &[hit],
                 material,
             )?
             else {
@@ -162,6 +184,78 @@ mod tests {
     use super::super::Prop;
     use super::*;
     use roxlap_physics::Config;
+
+    #[test]
+    fn cascade_spreads_a_burst_and_tracks_bodies_across_reordering() {
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let mut works = Works::default();
+        works.fracture_budget.bodies = 2;
+        let half = IVec3::new(4, 1, 3);
+        let mut hits = Vec::new();
+        for n in 0..24 {
+            let body = Body::cuboid(DVec3::X * (20. * f64::from(n)), half.as_dvec3(), 1.);
+            let id = works
+                .prop(&mut world, body, Kind::GLASS, |g| panel(g, half, pane))
+                .unwrap();
+            hits.push(Impact {
+                body: id,
+                other: None,
+                impulse: 2.,
+                speed: 5.,
+                point: DVec3::new(0.5, -1., 0.5),
+                normal: -DVec3::Y,
+            });
+        }
+        works.fractures(&mut world, &hits).unwrap();
+        assert_eq!(works.fracture_load(), (2, 22));
+        works.props.reverse();
+        for i in 1..12 {
+            works.fractures(&mut world, &[]).unwrap();
+            assert_eq!(works.fracture_load(), (2, 22 - 2 * i));
+            for (index, hit) in hits.iter().enumerate() {
+                assert_eq!(works.count(hit.body) < 96, index < (i + 1) * 2);
+            }
+        }
+        works.fractures(&mut world, &[]).unwrap();
+        assert_eq!(works.fracture_load(), (0, 0));
+    }
+
+    #[test]
+    fn cascade_processes_the_last_detached_slab_on_a_quiet_tick() {
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let mut works = Works::default();
+        works.install_targets(&mut world).unwrap();
+        let glass = &works.props[0];
+        let first = Impact {
+            body: glass.id,
+            other: None,
+            impulse: 2.,
+            speed: 5.,
+            point: DVec3::new(0.5, -1., 0.5),
+            normal: -DVec3::Y,
+        };
+        let slab = crate::edit::Volume::debris(glass.volume.grid.clone(), 1.).unwrap();
+        works
+            .detach(
+                &mut world,
+                roxlap_scene::GridTransform::identity(),
+                IVec3::ZERO,
+                slab,
+                DVec3::ZERO,
+            )
+            .unwrap();
+        let second = Impact {
+            body: works.bodies(Kind::DEBRIS)[0],
+            ..first
+        };
+        works.fracture_budget.bodies = 1;
+        works.fractures(&mut world, &[first, second]).unwrap();
+        assert_eq!(works.fracture_load(), (1, 1));
+        assert_eq!(works.bodies(Kind::DEBRIS).len(), 1);
+        works.fractures(&mut world, &[]).unwrap();
+        assert_eq!(works.fracture_load(), (1, 0));
+        assert_eq!(works.bodies(Kind::DEBRIS).len(), 8);
+    }
 
     #[test]
     fn another_hit_can_split_a_shard_but_spares_small_chips() {

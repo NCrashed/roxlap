@@ -244,6 +244,55 @@ cut. The [Foundry example](../roxlap-scene-demo/examples/foundry/props/targets.r
 lets pieces break again and skips automatic cuts below 96 cells. The
 [contact tests](tests/impact.rs) also show how to capture a custom mask.
 
+### Limiting chain reactions
+
+[`FractureQueue`](src/damage/queue.rs) spreads bursts of impacts across
+successful physics ticks. Keep one queue per world. Call `next_batch`
+even on quiet ticks so pending contacts can run. Supply a lookup from
+live body IDs to their current volume and baked shape. Return `None` for
+unloaded or ineligible bodies.
+
+```rust
+// targets maps BodyId to a prop with grid, shape and kg_per_cell.
+// Keep queue and budget across ticks. Select before changing any bodies.
+let batch = queue.next_batch(
+    impacts.as_slice(),
+    |id| targets.get(&id).map(|p| (&p.grid, &p.shape)),
+    rule,
+    budget,
+);
+for hit in batch {
+    let prop = targets.get_mut(&hit.body).unwrap();
+    let cut = world.fracture_volume(
+        hit.body, &mut prop.grid, &prop.shape, prop.kg_per_cell, &[hit], rule,
+    )?;
+    // Install each surviving piece in the host, as for a manual cut.
+}
+```
+
+Only contacts that meet the struck material's threshold enter the queue.
+Each body keeps its place and its strongest qualifying hit. The latest
+contact wins ties. Contact coordinates are body-local, so a moving fragment
+can finish its turn. The queue checks the original shape and material before
+dispatch. Rebuilding the shape or unloading the body cancels its pending hit.
+The queue stores a weak reference to the shape and does not pin debris.
+
+Foundry uses the default `FractureBudget` of two body attempts and 4,096
+occupied source cells per tick. The first oversized body runs alone to
+guarantee progress. These limits apply to collision-driven fracture attempts.
+They do not cap the number of pieces a pattern produces, manual edits or the
+eight scripted charges. Lower limits can change later contacts and the final
+number of fragments. To compare the queue at different limits, run
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --bench-demolition --fractures-per-tick=1 --fracture-cells=1024
+```
+
+Both flags accept positive integers and work in the interactive demo too.
+The benchmark reports total attempts, peak attempts per tick, maximum queue
+length and remaining work. See the [queue tests](tests/cascade.rs) for
+coalescing, cancellation and budget boundaries.
+
 ## Chipping static terrain
 
 `Impacts::terrain()` identifies the struck grid, chunk, grid-local cell and
