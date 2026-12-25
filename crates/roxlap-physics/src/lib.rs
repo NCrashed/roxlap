@@ -12,13 +12,14 @@
 //! See the `foundry`, `physics_lab` and `newtons_cradle` examples.
 
 mod debris;
+mod worker;
 pub use debris::{Debris, DebrisConfig, DebrisState, DebrisStatus, DebrisStream, RestoredDebris};
 mod geometry;
 pub use geometry::{VoxelHit, VoxelPiece, VoxelShape, VoxelVolume};
 mod chips;
 pub use chips::{
-    ChipLimits, ChipMaterial, FractureAction, TerrainChipping, TerrainCut, TerrainDemolition,
-    TerrainFragments, TerrainMaterials, TerrainPiece, TerrainVoxel,
+    AsyncDemolition, ChipLimits, ChipMaterial, FractureAction, TerrainChipping, TerrainCut,
+    TerrainDemolition, TerrainFragments, TerrainMaterials, TerrainPiece, TerrainVoxel,
 };
 mod impact;
 pub use impact::{Impact, Impacts, TerrainImpact};
@@ -201,6 +202,7 @@ fn pose(pos: DVec3, rot: DQuat) -> rp::Pose {
 pub struct PhysicsWorld {
     sim: rp::PhysicsWorld,
     terrain: Terrain,
+    demolition: worker::Worker,
     fixed: rp::RigidBodyHandle,
 }
 
@@ -223,6 +225,7 @@ impl PhysicsWorld {
             fixed,
             sim,
             terrain: Terrain::new(config)?,
+            demolition: worker::Worker::default(),
         })
     }
 

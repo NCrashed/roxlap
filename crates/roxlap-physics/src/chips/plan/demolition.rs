@@ -1,9 +1,11 @@
 //! Staged, all-or-nothing edits for scripted destruction.
+mod preparation;
 use super::{
     ChipLimits, FractureAction, GridId, IVec3, Plan, Probe, Read, Reads, TerrainFragments,
     TerrainMaterials,
 };
 use crate::{PhysicsWorld, chips::Loading, invalid};
+pub use preparation::AsyncDemolition;
 use roxlap_scene::{GridTransform, Scene, SceneInstance, VoxColor, voxel_split};
 use std::{collections::BTreeMap, io};
 
@@ -103,12 +105,42 @@ impl TerrainDemolition {
         materials: &TerrainMaterials,
         visits: usize,
     ) -> io::Result<Option<TerrainFragments>> {
+        let Some(mut cut) = self.plan_step(world, scene, materials, visits)? else {
+            return Ok(None);
+        };
+        self.commit(world, scene, materials, &mut cut);
+        Ok(Some(cut))
+    }
+
+    fn commit(
+        &mut self,
+        world: &mut PhysicsWorld,
+        scene: &mut Scene,
+        materials: &TerrainMaterials,
+        cut: &mut TerrainFragments,
+    ) {
+        self.reads = None;
+        cut.commit(world, scene, self.id, materials, VoxColor::BEDROCK_FALLBACK);
+    }
+
+    fn validate(&self, scene: &Scene, visits: usize) -> io::Result<()> {
         if visits == 0 {
             return Err(invalid("expected a positive demolition visit budget"));
         }
         if !self.is_current(scene) {
             return Err(invalid("stale or completed demolition"));
         }
+        Ok(())
+    }
+
+    fn plan_step(
+        &mut self,
+        world: &PhysicsWorld,
+        scene: &Scene,
+        materials: &TerrainMaterials,
+        visits: usize,
+    ) -> io::Result<Option<TerrainFragments>> {
+        self.validate(scene, visits)?;
         let grid = scene.grid(self.id).unwrap();
         let reads = self.reads.as_mut().unwrap();
         if !self.loading.ready()? {
@@ -129,12 +161,7 @@ impl TerrainDemolition {
                 Ok(None)
             }
             Ok(false) => Ok(None),
-            Ok(true) => {
-                let mut cut = self.plan.take().unwrap().fragments;
-                self.reads = None;
-                cut.commit(world, scene, self.id, materials, VoxColor::BEDROCK_FALLBACK);
-                Ok(Some(cut))
-            }
+            Ok(true) => Ok(Some(self.plan.take().unwrap().fragments)),
         }
     }
 }

@@ -374,11 +374,47 @@ if let Some(cut) = job.poll(&mut world, &mut scene, &chips.materials, 2048)? {
   the job. Check `is_current` to decide whether to restart. Drop an
   unfinished job to cancel it. A completed job cannot be replayed.
 
+### Preparing fragments in the background
+
+Call [`prepare_async`](src/chips/plan/demolition/preparation.rs) on the job
+before polling to prepare the shapes and application data for one cut on
+a worker. The original `poll` remains available for small cuts.
+
+```rust
+let mut pending = job.prepare_async(|cut, transform| {
+    let mut shapes = Vec::with_capacity(cut.pieces.len());
+    for piece in &cut.pieces {
+        let (origin, cells) = piece.to_volume(glam::IVec3::ZERO);
+        let shape = cells.bake(glam::DVec3::ZERO, transform.voxel_world_size)?;
+        shapes.push((origin, cells, shape));
+    }
+    Ok(shapes)
+});
+
+// Poll on the simulation thread. Continue stepping while this returns None.
+if let Some((cut, shapes)) = pending.poll(&mut world, &mut scene, &chips.materials, 2048)? {
+    // The grid and collision pages now match this cut. Install the bodies
+    // and transfer their joints here, before the next physics step.
+}
+```
+
+The callback runs once for the batch. It sees the planned pieces before
+the edit, so `rebuilt_pages` is still zero there. It must return owned,
+thread-safe data and should have no external effects. A world starts its
+worker on demand. One batch runs and one can wait in its queue. Further
+jobs retain their data at the caller until polled again. Bound the number
+of handles your game keeps pending. Dropping a handle skips queued work or
+discards a running callback's result. It cannot interrupt the callback.
+A failed preparation or stale read leaves the terrain untouched.
+
 [Foundry's charge pattern](../roxlap-scene-demo/examples/foundry/props/demolition.rs)
 clears space above and below each splinter so it cannot wedge under a beam.
-It visits at most 2,048 support cells per fixed tick and preserves the
-existing joint policy and free-chip budget. Run the same collapse without
-a display, sound device or renderer using
+It visits at most 2,048 support cells per fixed tick. The worker bakes
+collision shapes, KV6 tiles and, on GPU, their material data and mip chains.
+The main thread rechecks the free-chip budget, installs bodies and joints,
+emits dust and uploads models. Mounted parts and detached supports always
+fall. An intervening terrain edit restarts the batch. A reset drops it.
+Run the same collapse without a display, sound device or renderer using
 
 ```sh
 cargo run --release -p roxlap-scene-demo --example foundry -- --bench-demolition
@@ -386,11 +422,14 @@ cargo run --release -p roxlap-scene-demo --example foundry -- --bench-demolition
 
 After 180 warm-up ticks the benchmark times 600 ticks including the trigger,
 terrain edits, rigid bodies, secondary impacts, streaming and any retries.
-It prints the first tick with fragments, peak resident fragment count and
-step time percentiles. Try `--max-debris=0` or `--physics-radius=115` to
-compare policies. These measurements exclude particle emission and GPU
-uploads. See [the transaction tests](tests/demolition.rs) for cancellation,
-seams, stale masks and search limits.
+Until fragments appear it paces ticks at 60 Hz so the worker gets real
+time to run. The trigger-to-collapse delay includes pacing. Step times
+exclude pacing. It prints the first tick with fragments, peak resident
+fragment count and step time percentiles. Try `--max-debris=0` or
+`--physics-radius=115` to compare policies. These measurements exclude
+particle emission, visual model preparation and GPU uploads.
+See [the transaction tests](tests/demolition.rs) for cancellation, seams,
+stale masks and search limits.
 
 ## Streaming debris
 

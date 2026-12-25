@@ -318,3 +318,178 @@ fn a_cold_page_inside_the_flood_resumes_without_losing_the_far_end() {
     assert_eq!(beam.cells.last().unwrap().at, at - IVec3::X * 8);
     assert!(scene.grid(id).unwrap().voxel_solid(at + IVec3::X));
 }
+
+fn wait_for<T: Send + 'static>(
+    job: &mut roxlap_physics::AsyncDemolition<T>,
+    world: &mut PhysicsWorld,
+    scene: &mut Scene,
+) -> std::io::Result<(roxlap_physics::TerrainFragments, T)> {
+    let start = Instant::now();
+    loop {
+        if let Some(done) = job.poll(world, scene, &TerrainMaterials::default(), 100)? {
+            return Ok(done);
+        }
+        assert!(start.elapsed() < Duration::from_secs(8));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn preparation_keeps_the_structure_intact_and_publishes_once() {
+    let (mut scene, id, [a, b]) = frame();
+    let mut world = PhysicsWorld::new(Config::default()).unwrap();
+    let materials = TerrainMaterials::default();
+    let (started, ready) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let mut job = TerrainDemolition::new(&scene, id, [(a, Crush), (b, Crush)], limits())
+        .unwrap()
+        .prepare_async(move |cut, transform| {
+            started.send(std::thread::current().id()).unwrap();
+            gate.recv_timeout(Duration::from_secs(8)).unwrap();
+            Ok((cut.pieces[0].cells.len(), transform))
+        });
+    assert!(job.poll(&mut world, &mut scene, &materials, 0).is_err());
+    assert!(
+        job.poll(&mut world, &mut scene, &materials, 100)
+            .unwrap()
+            .is_none()
+    );
+    assert_ne!(
+        ready.recv_timeout(Duration::from_secs(8)).unwrap(),
+        std::thread::current().id()
+    );
+    assert!(
+        job.poll(&mut world, &mut scene, &materials, 1)
+            .unwrap()
+            .is_none()
+    );
+    assert!(job.is_current(&scene));
+    assert!(scene.grid(id).unwrap().voxel_solid(a));
+    release.send(()).unwrap();
+    let (cut, prepared) = wait_for(&mut job, &mut world, &mut scene).unwrap();
+    assert_eq!(prepared, (10, GridTransform::identity()));
+    assert_eq!(cut.dust.len(), 2);
+    assert!(!scene.grid(id).unwrap().voxel_solid(b));
+    assert!(!job.is_current(&scene));
+    assert!(job.poll(&mut world, &mut scene, &materials, 100).is_err());
+}
+
+#[test]
+fn a_concurrent_edit_or_failed_preparation_cannot_carve_terrain() {
+    let (mut scene, id, [a, b]) = frame();
+    let mut world = PhysicsWorld::new(Config::default()).unwrap();
+    let (finished, ready) = std::sync::mpsc::channel();
+    let mut job = TerrainDemolition::new(&scene, id, [(a, Crush)], limits())
+        .unwrap()
+        .prepare_async(move |_, _| {
+            finished.send(()).unwrap();
+            Ok(())
+        });
+    assert!(
+        job.poll(&mut world, &mut scene, &TerrainMaterials::default(), 100)
+            .unwrap()
+            .is_none()
+    );
+    ready.recv_timeout(Duration::from_secs(8)).unwrap();
+    scene.grid_mut(id).unwrap().set_voxel(b, None);
+    assert!(!job.is_current(&scene));
+    assert!(wait_for(&mut job, &mut world, &mut scene).is_err());
+    let mut failed = TerrainDemolition::new(&scene, id, [(a, Crush)], limits())
+        .unwrap()
+        .prepare_async(|_, _| Err::<(), _>(std::io::Error::other("bad shape")));
+    assert_eq!(
+        wait_for(&mut failed, &mut world, &mut scene)
+            .err()
+            .unwrap()
+            .to_string(),
+        "bad shape"
+    );
+    assert!(!failed.is_current(&scene));
+    assert!(scene.grid(id).unwrap().voxel_solid(a));
+}
+
+#[test]
+fn dropping_queued_work_skips_it_and_full_queue_retries_without_blocking() {
+    let (mut scene, id, [a, b]) = frame();
+    let mut world = PhysicsWorld::new(Config::default()).unwrap();
+    let materials = TerrainMaterials::default();
+    let plan = || TerrainDemolition::new(&scene, id, [(a, Crush)], limits()).unwrap();
+    let (release, gate) = std::sync::mpsc::channel();
+    let (started, ready) = std::sync::mpsc::channel();
+    let mut first = plan().prepare_async(move |_, _| {
+        started.send(()).unwrap();
+        gate.recv_timeout(Duration::from_secs(8)).unwrap();
+        Ok(())
+    });
+    let (ran, check) = std::sync::mpsc::channel();
+    let mut second = plan().prepare_async(move |_, _| {
+        ran.send(()).unwrap();
+        Ok(())
+    });
+    let mut third = TerrainDemolition::new(&scene, id, [(b, Crush)], limits())
+        .unwrap()
+        .prepare_async(|_, _| Ok(()));
+    assert!(
+        first
+            .poll(&mut world, &mut scene, &materials, 100)
+            .unwrap()
+            .is_none()
+    );
+    ready.recv_timeout(Duration::from_secs(8)).unwrap();
+    for job in [&mut second, &mut third] {
+        assert!(
+            job.poll(&mut world, &mut scene, &materials, 100)
+                .unwrap()
+                .is_none()
+        );
+    }
+    drop(first);
+    drop(second);
+    release.send(()).unwrap();
+    wait_for(&mut third, &mut world, &mut scene).unwrap();
+    assert!(check.try_recv().is_err());
+    assert!(scene.grid(id).unwrap().voxel_solid(a));
+    assert!(!scene.grid(id).unwrap().voxel_solid(b));
+}
+
+#[test]
+fn a_panicking_preparation_does_not_disable_future_demolitions() {
+    let (mut scene, id, [a, b]) = frame();
+    let mut world = PhysicsWorld::new(Config::default()).unwrap();
+    let mut failed = TerrainDemolition::new(&scene, id, [(a, Crush)], limits())
+        .unwrap()
+        .prepare_async(|_, _| -> std::io::Result<()> { panic!("failed callback") });
+    let mut next = TerrainDemolition::new(&scene, id, [(b, Crush)], limits())
+        .unwrap()
+        .prepare_async(|_, _| Ok(()));
+    assert!(wait_for(&mut failed, &mut world, &mut scene).is_err());
+    assert!(!failed.is_current(&scene));
+    wait_for(&mut next, &mut world, &mut scene).unwrap();
+    assert!(scene.grid(id).unwrap().voxel_solid(a));
+    assert!(!scene.grid(id).unwrap().voxel_solid(b));
+}
+
+#[test]
+fn an_uncollected_reply_does_not_hold_up_the_next_cut() {
+    let (mut scene, id, [a, b]) = frame();
+    let mut world = PhysicsWorld::new(Config::default()).unwrap();
+    let job = |at| {
+        TerrainDemolition::new(&scene, id, [(at, Crush)], limits())
+            .unwrap()
+            .prepare_async(|_, _| Ok(()))
+    };
+    let mut first = job(a);
+    let mut second = job(b);
+    assert!(
+        first
+            .poll(&mut world, &mut scene, &TerrainMaterials::default(), 100)
+            .unwrap()
+            .is_none()
+    );
+    wait_for(&mut second, &mut world, &mut scene).unwrap();
+    // The second commit has changed a shared chunk. Even a fully prepared
+    // earlier job must now reject its old result.
+    assert!(wait_for(&mut first, &mut world, &mut scene).is_err());
+    assert!(scene.grid(id).unwrap().voxel_solid(a));
+    assert!(!scene.grid(id).unwrap().voxel_solid(b));
+}

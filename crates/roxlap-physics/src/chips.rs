@@ -3,7 +3,7 @@
 mod plan;
 use crate::{PhysicsWorld, TerrainImpact, geometry::PAGE, positive};
 use glam::IVec3;
-pub use plan::TerrainDemolition;
+pub use plan::{AsyncDemolition, TerrainDemolition};
 use roxlap_scene::{Grid, GridId, Scene, VoxColor, archive::ArchivedChunk, voxel_split};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},

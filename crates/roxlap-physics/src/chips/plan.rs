@@ -5,7 +5,7 @@ use super::{
     TerrainPiece, TerrainVoxel,
 };
 use crate::{TerrainImpact, damage::face_offset};
-pub use demolition::TerrainDemolition;
+pub use demolition::{AsyncDemolition, TerrainDemolition};
 use glam::IVec3;
 use roxlap_scene::{
     CHUNK_SIZE_Z, Grid, GridId, Solidity, VoxColor, archive::ArchivedChunk, voxel_split,
