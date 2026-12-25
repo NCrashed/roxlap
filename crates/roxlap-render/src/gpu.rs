@@ -14,6 +14,7 @@
 // transform) and prints a u64 byte count as MiB — both deliberate.
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 
+use roxlap_gpu::sprite_model::SpriteLod;
 use std::collections::HashMap;
 pub(crate) mod detail;
 pub(crate) mod upload;
@@ -492,7 +493,7 @@ impl GpuBackend {
     /// before any `set_sprites`. Mirrors the new chain into the host-side
     /// `sprite_model_ids` / `sprite_models_tpl`.
     pub(crate) fn add_model(&mut self, kv6: &Kv6) -> usize {
-        self.add_model_chain(build_sprite_model(kv6), kv6)
+        self.add_model_chain(SpriteLod::new(build_sprite_model(kv6), 4), kv6)
     }
 
     /// Register a model whose voxels carry per-voxel material ids (TV.3),
@@ -505,15 +506,15 @@ impl GpuBackend {
         kv6: &Kv6,
         material_map: &[(Rgb, u8)],
     ) -> usize {
-        self.add_model_chain(build_sprite_model_with_materials(kv6, material_map), kv6)
+        self.add_model_chain(crate::prepared_sprite::lod(kv6, material_map), kv6)
     }
 
     /// Shared body of [`Self::add_model`] / [`Self::add_model_with_materials`]:
     /// add the model's LOD chain to the resident registry + mirror the host
     /// template.
-    fn add_model_chain(&mut self, model: roxlap_gpu::SpriteModel, kv6: &Kv6) -> usize {
+    pub(crate) fn add_model_chain(&mut self, model: SpriteLod, kv6: &Kv6) -> usize {
         let mut registry = self.sprite_registry.take().unwrap_or_default();
-        let chain_id = registry.add_lod(model, 4);
+        let chain_id = registry.add_prepared_lod(model);
         // `gpu.add_sprite_model` establishes residency (zero-instance
         // upload) if none yet, else appends just this chain's volume.
         self.gpu.add_sprite_model(&registry, chain_id);

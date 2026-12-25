@@ -304,6 +304,26 @@ impl SpriteInstanceTransform {
     }
 }
 
+/// A complete mip chain built without a device or a mutable registry.
+/// Move it to the render thread for [`SpriteModelRegistry::add_prepared_lod`].
+pub struct SpriteLod(Vec<SpriteModel>);
+
+impl SpriteLod {
+    /// Include the finest level even for a zero limit. Stop at 1³.
+    #[must_use]
+    pub fn new(model: SpriteModel, max_levels: u32) -> Self {
+        let mut levels = vec![model];
+        for _ in 1..max_levels {
+            let previous = levels.last().unwrap();
+            if previous.dims == [1, 1, 1] {
+                break;
+            }
+            levels.push(previous.downsample());
+        }
+        Self(levels)
+    }
+}
+
 /// A registry of sprite models. Instances reference a model by
 /// `model_id`, which is a **LOD chain** id: each chain holds one or
 /// more concrete mip levels (finest first; GPU.10.4), and the renderer
@@ -345,15 +365,12 @@ impl SpriteModelRegistry {
     /// [`SpriteModel::downsample`] of the previous; stops early once a
     /// level collapses to 1³). Returns its `model_id`.
     pub fn add_lod(&mut self, model: SpriteModel, max_levels: u32) -> u32 {
-        let mut levels = vec![self.push_entry(model.clone())];
-        let mut cur = model;
-        for _ in 1..max_levels.max(1) {
-            if cur.dims == [1, 1, 1] {
-                break;
-            }
-            cur = cur.downsample();
-            levels.push(self.push_entry(cur.clone()));
-        }
+        self.add_prepared_lod(SpriteLod::new(model, max_levels))
+    }
+
+    /// Append all precomputed levels, returning the new model id.
+    pub fn add_prepared_lod(&mut self, chain: SpriteLod) -> u32 {
+        let levels = chain.0.into_iter().map(|m| self.push_entry(m)).collect();
         let id = self.chains.len() as u32;
         self.chains.push(levels);
         id
@@ -2741,6 +2758,31 @@ mod tests {
         // TV — grew 64 → 80 with the per-instance material id + alpha_mul
         // (+ 8 bytes pad to keep the 16-byte std430 stride).
         assert_eq!(std::mem::size_of::<SpriteInstanceGpu>(), 80);
+    }
+
+    #[test]
+    fn prepared_chain_appends_all_levels_and_preserves_materials() {
+        let model = build_sprite_model_with_materials(&kv6_unsorted(), &[(Rgb(0xbb), 3)]);
+        let prepared = std::thread::spawn(move || SpriteLod::new(model, 8))
+            .join()
+            .unwrap();
+        let mut reg = SpriteModelRegistry::new();
+        let other = reg.add_lod(build_sprite_model(&kv6_unsorted()), 0);
+        let id = reg.add_prepared_lod(prepared);
+        assert_eq!(reg.chains[other as usize], [0]);
+        assert_eq!(reg.chains[id as usize], [1, 2, 3, 4]);
+        let limited = reg.add_lod(build_sprite_model(&kv6_unsorted()), 2);
+        assert_eq!(reg.chains[limited as usize], [5, 6]);
+        for (i, dims) in [[2, 1, 8], [1, 1, 4], [1, 1, 2], [1, 1, 1]]
+            .into_iter()
+            .enumerate()
+        {
+            let level = &reg.entries[i + 1];
+            assert_eq!(level.dims, dims);
+            assert!(!level.colors.is_empty());
+            assert_eq!(level.materials.len(), level.colors.len());
+            assert!(level.materials.contains(&3));
+        }
     }
 
     #[test]

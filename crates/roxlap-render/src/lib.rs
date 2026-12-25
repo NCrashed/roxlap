@@ -64,6 +64,8 @@ mod light;
 /// Particle system over dynamic sprite instances (stage PS) — see
 /// `docs/porting/PORTING-PARTICLES.md`.
 mod particles;
+mod prepared_sprite;
+pub use prepared_sprite::PreparedSpriteModel;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
