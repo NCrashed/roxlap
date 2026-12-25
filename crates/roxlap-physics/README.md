@@ -6,6 +6,67 @@ terrain chunks to build and which bodies can move. A dedicated thread loads
 archive pages and merges solid voxel runs into boxes. A chunk with geometry
 has one static compound collider. Empty results are cached too.
 
+## Walk through the Sun Foundry
+
+![The bell, suspended bridge and cargo in the Sun Foundry](../../docs/gallery/foundry.png)
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry
+```
+
+Click to look around. Swing the bell on the left, hit the top crate on the
+right and walk over the twelve planks. Aim near the brass handle to open
+the gate. In the courtyard beyond, press **F** to release the weight from
+the last link. The beam throws the crate on its opposite end. Every movement
+comes from the same collision world, including the 72 kg walker.
+
+| Input | Action |
+|---|---|
+| WASD, mouse or arrows, Space | Walk, look, jump |
+| Left click or E, right click or Q | Push or pull at the point under the reticle, up to 5 m away |
+| F, R | Release the weight in the rear courtyard, reset all mechanisms |
+| − / +, L | Change render resolution, toggle sun shadows |
+| H, Tab, Esc | Toggle HUD, toggle pointer capture, quit |
+
+The [interactive host](../roxlap-scene-demo/examples/foundry/) keeps the window
+and renderer dependencies out of the physics crate. It renders moving parts as
+posed KV6 instances. One collision grid holds the masonry. The title shows
+measured FPS and the internal resolution. The default height is 270 pixels
+on low-power GPUs, 540 on other GPUs and 216 on CPU. Add `-- --cpu` to
+force software rendering, `-- --native` for window resolution, or
+`-- --no-shadows` to skip direct sun shadows. CPU starts with shadows off.
+
+From a graphical session, append `-- --bench` for 300 fixed ticks with the
+bell in motion, then a short window benchmark with five warm-up and 24 timed
+frames. Physics timings include movement, queries and terrain selection.
+Frame timing includes the HUD, presentation and a final GPU wait. For a
+full-resolution still use `-- --capture` (`foundry.png`). The optional
+`-- --tour NEW_DIRECTORY` records a reproducible 30 fps sequence of PNGs.
+It advances the same controls by two completed physics ticks per frame.
+Readback and PNG encoding make this slower than live play.
+
+## Joints and picking
+
+`PhysicsWorld::connect` takes two `Attachment` values and a `Joint`.
+`World(p)` pins a point in world space. `Local(body, offset)` uses the
+body's coordinates, with lengths in scene units. Start a `Ball` or a
+`Hinge` with coincident anchors. A hinge expects aligned local axes
+and ordered signed limits in radians. A `Rope` only limits separation.
+The line between its endpoints has no collision shape. Use jointed bodies
+for a chain that can strike other objects. Direct neighbours ignore mutual
+contacts while connected. `disconnect` cuts a link. Removing a body also
+removes its links.
+
+`ray` queries the last completed step. Pass the walker's ID to exclude it.
+A terrain hit has no body and occludes objects behind it. Use
+`apply_impulse_at` with the hit point for torque. The rotation-locked
+`UprightCapsule` starts at identity orientation. Its total height is twice
+the sum of `half_segment` and `radius`. The example uses a downward ray for
+jumping. This is a simple dynamic walker without stair climbing or ledge
+assistance.
+
+## Headless examples
+
 | Crates on a floor cut across two chunks | Newton's cradle, one ball released |
 |---|---|
 | ![Five crates fall when their support is removed](../../docs/gallery/physics-lab.gif) | ![Five pendulums with Hertz contact](../../docs/gallery/newtons-cradle.gif) |
@@ -88,10 +149,12 @@ fn setup() -> std::io::Result<()> {
   anchors and the destination until `is_ready()`. Keep the same list on
   intervening steps. Drop the additional anchor on cancellation or expiry.
   Physics readiness and GPU detail readiness are independent.
-- A body is active when its centre lies in at least one sphere. Outside all
-  spheres it is suspended with its pose and velocity preserved. Suspension
-  keeps the body in memory. Use `remove` for permanent disposal. Make
-  anchors large enough to contain interacting groups.
+- When a sphere contains a body's centre, all bodies connected to it through
+  joints stay active and request terrain for their predicted motion. World
+  pins never connect separate mechanisms. A group outside all spheres is
+  suspended with poses and velocities preserved. Suspension keeps bodies in
+  memory. Use `remove` for permanent disposal. Leave room inside the anchors
+  for interactions between objects that touch without a joint.
 - Only `query_grids` contribute terrain. Mark visual twins `presentation_only`
   to avoid self-collision. Bind their transforms to solved body poses and
   account for the model pivot, as in [physics_lab](examples/physics_lab.rs).
@@ -110,7 +173,7 @@ fn setup() -> std::io::Result<()> {
   has the scene's ordinary implicit-air meaning. For procedural grids the
   host must finish generation around all active anchors before stepping.
   Keep collider inputs versioned when reusing coordinates. The adapter does
-  not run the character controller, persist distant bodies or model joints
-  yet. Grid replacement outside normal edit APIs requires a fresh world.
+  not run the scene character controller or persist distant bodies. Grid
+  replacement outside normal edit APIs requires a fresh world.
 
 See [the measurements and design notes](../../docs/porting/PORTING-PHYSICS.md).

@@ -1,0 +1,429 @@
+//! Rigid bodies drive compact KV6 instances. Each cable spans two attachment points.
+use crate::architecture::{EMBER, GOLD, IRON, JADE, TEAL, WOOD, block, paint};
+use glam::{DQuat, DVec3, IVec3};
+use roxlap_physics::{
+    Attachment::{Local, World},
+    Body, BodyId, Joint, JointId, PhysicsWorld,
+};
+use roxlap_render::{DynSpriteTransform, Kv6, SceneRenderer, SpriteInstanceId};
+use roxlap_scene::{Grid, GridTransform, SpanOp};
+use std::io;
+
+const PIN: DVec3 = DVec3::new(-80., -44., 100.);
+const PLANKS: usize = 12;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Deck,
+    Gate,
+    Bell,
+    Cargo,
+    Balance,
+    Chain,
+    Weight,
+}
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Deck => "Bridge",
+            Self::Gate => "Copper gate",
+            Self::Bell => "Foundry bell",
+            Self::Cargo => "Cargo",
+            Self::Balance => "Balance beam",
+            Self::Chain => "Chain",
+            Self::Weight => "Counterweight",
+        }
+    }
+}
+struct Prop {
+    id: BodyId,
+    model: Kv6,
+    kind: Kind,
+}
+struct Cable {
+    from: DVec3,
+    to: BodyId,
+    offset: DVec3,
+}
+#[derive(Default)]
+pub struct Works {
+    props: Vec<Prop>,
+    cables: Vec<Cable>,
+    pub latch: Option<JointId>,
+}
+// Crop the authoring volume around its pivot. Empty space is expensive
+// when dozens of independently rotated models overlap on screen.
+fn model(half: [u32; 3], paint_grid: impl FnOnce(&mut Grid)) -> Kv6 {
+    let mut g = Grid::new(GridTransform::identity());
+    paint_grid(&mut g);
+    let [a, b, c] = half;
+    Kv6::from_fn(a * 2, b * 2, c * 2, |x, y, z| {
+        g.voxel_color(IVec3::new(
+            (32 + x - a) as i32,
+            (32 + y - b) as i32,
+            (32 + z - c) as i32,
+        ))
+    })
+}
+
+fn pose(pos: DVec3, rot: DQuat, scale: f64) -> DynSpriteTransform {
+    let axis = |v: DVec3| (rot * v * scale).as_vec3().to_array();
+    DynSpriteTransform {
+        pos: pos.as_vec3().to_array(),
+        right: axis(DVec3::X),
+        up: axis(DVec3::Y),
+        forward: axis(DVec3::Z),
+    }
+}
+
+fn plank(g: &mut Grid, i: usize) {
+    let colors = [0xd0_83_48, 0xb0_5e_39, 0xd9_90_51, 0xc9_79_3f];
+    block(g, [28, 14, 30], [35, 49, 33], colors[i % 4]);
+    block(g, [28, 14, 30], [28, 49, 33], WOOD);
+    for y in [15, 46] {
+        block(g, [28, y, 30], [35, y + 2, 33], IRON);
+        block(g, [31, y + 1, 29], [32, y + 1, 30], GOLD);
+    }
+    let y = 20 + (i * 7 % 12) as i32;
+    block(g, [33, y, 30], [33, y + 10, 30], 0xae_63_35);
+}
+
+fn gate(g: &mut Grid) {
+    block(g, [30, 16, 11], [33, 47, 52], WOOD);
+    for i in 0..8 {
+        block(
+            g,
+            [30, 16 + i * 4, 11],
+            [33, 18 + i * 4, 52],
+            if i % 2 == 0 { 0xa9_48_28 } else { 0xbe_5c_2f },
+        );
+    }
+    for y in [16, 45] {
+        block(g, [29, y, 11], [34, y + 2, 52], IRON);
+        block(g, [29, y + 1, 11], [34, y + 1, 52], GOLD);
+    }
+    for z in [12, 20, 43, 50] {
+        block(g, [29, 16, z], [34, 47, z + 1], GOLD);
+        for y in [18, 25, 38, 45] {
+            block(g, [28, y, z], [35, y, z + 1], IRON);
+        }
+    }
+    for d in -8i32..=8 {
+        let r = 8 - d.abs();
+        for y in [32 - r, 32 + r] {
+            block(g, [29, y, 32 + d], [34, y, 32 + d], GOLD);
+        }
+    }
+    block(g, [27, 30, 30], [36, 34, 34], TEAL);
+    block(g, [26, 31, 31], [37, 33, 33], JADE);
+    block(g, [27, 42, 29], [36, 43, 35], GOLD);
+}
+
+fn bell(g: &mut Grid) {
+    for z in -11i32..=10 {
+        let radius = match z {
+            -11..=-8 => 3,
+            -7..=-5 => 7,
+            5.. => 11,
+            _ => 9,
+        };
+        let col = match z {
+            -11 | -6 | 1 | 5 | 9 => GOLD,
+            -1 | 7 => JADE,
+            _ => TEAL,
+        };
+        for y in -radius..=radius {
+            let x = f64::from(radius * radius - y * y).sqrt() as i32;
+            block(g, [32 - x, 32 + y, 32 + z], [32 + x, 32 + y, 32 + z], col);
+        }
+    }
+    g.set_sphere(IVec3::new(32, 32, 43), 3, Some(paint(GOLD)));
+}
+
+fn cargo(g: &mut Grid) {
+    g.set_rect_with_colfunc(
+        IVec3::splat(25),
+        IVec3::splat(38),
+        SpanOp::Insert,
+        |x, y, z| {
+            let edge = |n| !(27..37).contains(&n);
+            let rim = [x, y, z].into_iter().filter(|&v| edge(v)).count();
+            let cross = (x == 25 || x == 38) && (y == z || y + z == 63)
+                || (y == 25 || y == 38) && (x == z || x + z == 63);
+            paint(if rim == 3 {
+                GOLD
+            } else if rim == 2 {
+                WOOD
+            } else if cross {
+                0xff_cd_75
+            } else if z % 3 == 0 {
+                0xaf_5a_33
+            } else {
+                0xd7_80_3b
+            })
+        },
+    );
+}
+
+fn balance(g: &mut Grid) {
+    block(g, [21, 2, 30], [42, 61, 33], TEAL);
+    for y in [2, 10, 31, 52, 60] {
+        block(g, [21, y, 30], [42, y + 1, 33], GOLD);
+    }
+    for x in [21, 41] {
+        block(g, [x, 2, 30], [x + 1, 61, 33], IRON);
+    }
+    for y in [5, 55] {
+        block(g, [26, y, 30], [37, y + 3, 30], EMBER);
+    }
+}
+
+impl Works {
+    fn prop(
+        &mut self,
+        world: &mut PhysicsWorld,
+        body: Body,
+        kind: Kind,
+        paint_grid: impl FnOnce(&mut Grid),
+    ) -> io::Result<BodyId> {
+        let id = world.spawn(body)?;
+        let half = match kind {
+            Kind::Deck => [4, 18, 3],
+            Kind::Bell => [12, 12, 15],
+            Kind::Cargo => [7, 7, 7],
+            Kind::Balance => [11, 30, 2],
+            Kind::Gate => [6, 16, 21],
+            Kind::Chain => [3, 3, 4],
+            Kind::Weight => [10, 10, 10],
+        };
+        self.props.push(Prop {
+            id,
+            model: model(half, paint_grid),
+            kind,
+        });
+        Ok(id)
+    }
+
+    fn rope(
+        &mut self,
+        world: &mut PhysicsWorld,
+        from: DVec3,
+        to: BodyId,
+        offset: DVec3,
+        length: f64,
+    ) -> io::Result<()> {
+        world.connect(World(from), Local(to, offset), Joint::Rope { length })?;
+        self.cables.push(Cable { from, to, offset });
+        Ok(())
+    }
+
+    fn bridge(&mut self, world: &mut PhysicsWorld) -> io::Result<()> {
+        // A little extra length lets the deck sag between its pins.
+        let reach = DVec3::X * 4.04;
+        let hinge = Joint::Hinge {
+            axis: DVec3::Y,
+            limits: [-0.42, 0.42],
+        };
+        let mut previous = World(DVec3::new(-48., 0., 162.));
+        for i in 0..PLANKS {
+            let x = i as f64 * 8. - 44.;
+            let p = DVec3::new(x, 0., 162.);
+            let id = self.prop(
+                world,
+                Body::cuboid(p, DVec3::new(3.77, 18., 1.95), 14.),
+                Kind::Deck,
+                |g| plank(g, i),
+            )?;
+            world.connect(previous, Local(id, -reach), hinge)?;
+            previous = Local(id, reach);
+            if i == 4 || i == 7 {
+                for side in [-1., 1.] {
+                    let from = DVec3::new(54. * x.signum(), 22. * side, 122.);
+                    let offset = DVec3::new(0., 16. * side, -2.);
+                    let length = from.distance(p + offset + DVec3::Z * 5.5);
+                    self.rope(world, from, id, offset, length)?;
+                }
+            }
+        }
+        world.connect(previous, World(DVec3::new(48., 0., 162.)), hinge)?;
+        Ok(())
+    }
+
+    // A real chain supports the hammer. Release the last joint and let
+    // gravity, contacts and the beam's lever arms determine the launch.
+    fn drop_hammer(&mut self, world: &mut PhysicsWorld) -> io::Result<()> {
+        let pin = DVec3::new(f64::from(crate::architecture::HAMMER_X), 21., 84.);
+        let half = DVec3::Z * 4.;
+        let mut last = World(pin);
+        for i in 0..3 {
+            let at = pin + half * f64::from(2 * i + 1);
+            let id = self.prop(
+                world,
+                Body::cuboid(at, DVec3::new(1.6, 1.6, 3.8), 6.),
+                Kind::Chain,
+                |g| {
+                    let point = |u, v, z| if i % 2 == 0 { [u, v, z] } else { [v, u, z] };
+                    for x in [29, 33] {
+                        block(g, point(x, 31, 28), point(x + 1, 32, 35), GOLD);
+                    }
+                    for z in [28, 35] {
+                        block(g, point(29, 31, z), point(34, 32, z), IRON);
+                    }
+                },
+            )?;
+            world.connect(last, Local(id, -half), Joint::Ball)?;
+            last = Local(id, half);
+        }
+        let weight = self.prop(
+            world,
+            Body::ball(pin + DVec3::Z * 33., 9., 75.),
+            Kind::Weight,
+            |g| {
+                g.set_sphere_with_colfunc(IVec3::splat(32), 9, SpanOp::Insert, |x, y, z| {
+                    let d = (z - 32).abs();
+                    paint(if d == 2 {
+                        GOLD
+                    } else if d < 2 || (x + y) % 11 == 0 {
+                        EMBER
+                    } else {
+                        IRON
+                    })
+                });
+            },
+        )?;
+        self.latch = Some(world.connect(last, Local(weight, -DVec3::Z * 9.), Joint::Ball)?);
+        self.prop(
+            world,
+            Body::cuboid(
+                DVec3::new(f64::from(crate::architecture::HAMMER_X), -20., 140.),
+                DVec3::splat(6.95),
+                6.,
+            ),
+            Kind::Cargo,
+            cargo,
+        )?;
+        Ok(())
+    }
+
+    pub fn install(world: &mut PhysicsWorld) -> io::Result<Self> {
+        let mut works = Self::default();
+        works.bridge(world)?;
+        let door = DVec3::new(101., 0., 137.);
+        let id = works.prop(
+            world,
+            Body::cuboid(door, DVec3::new(2., 16., 21.), 38.),
+            Kind::Gate,
+            gate,
+        )?;
+        let half = DVec3::Y * 16.;
+        world.connect(
+            World(door - half),
+            Local(id, -half),
+            Joint::Hinge {
+                axis: DVec3::Z,
+                limits: [-1.6, 1.6],
+            },
+        )?;
+        let id = works.prop(
+            world,
+            Body::ball(PIN + DVec3::Z * 37., 10., 32.),
+            Kind::Bell,
+            bell,
+        )?;
+        works.rope(world, PIN, id, -DVec3::Z * 10., 27.)?;
+        for (x, y, z) in [
+            (-78., 36., 153.),
+            (-78., 51., 153.),
+            (-78., 36., 139.),
+            (-78., 51., 139.),
+            (-78., 43., 125.),
+            (-94., 51., 153.),
+        ] {
+            works.prop(
+                world,
+                Body::cuboid(DVec3::new(x, y, z), DVec3::splat(6.95), 14.),
+                Kind::Cargo,
+                cargo,
+            )?;
+        }
+        let pivot = DVec3::new(f64::from(crate::architecture::HAMMER_X), 0., 150.);
+        let id = works.prop(
+            world,
+            Body::cuboid(pivot, DVec3::new(11., 30., 2.), 26.),
+            Kind::Balance,
+            balance,
+        )?;
+        world.connect(
+            World(pivot),
+            Local(id, DVec3::ZERO),
+            Joint::Hinge {
+                axis: DVec3::X,
+                limits: [-0.26, 0.26],
+            },
+        )?;
+        works.drop_hammer(world)?;
+        Ok(works)
+    }
+
+    pub fn kind(&self, id: BodyId) -> Option<Kind> {
+        self.props.iter().find(|p| p.id == id).map(|p| p.kind)
+    }
+    pub fn instances(&self, r: &mut SceneRenderer) -> Vec<SpriteInstanceId> {
+        let cable = model([1, 1, 32], |g| {
+            block(g, [31, 31, 0], [32, 32, 63], 0xba_71_3c);
+            for z in (0..64).step_by(5) {
+                block(g, [31, 31, z], [32, 32, z], GOLD);
+            }
+        });
+        let mut instances = Vec::new();
+        let mut crate_model = None;
+        for p in &self.props {
+            let mut register = || {
+                r.add_sprite_model_with_materials(
+                    &p.model,
+                    &[(paint(EMBER).rgb_part(), 1), (paint(JADE).rgb_part(), 1)],
+                )
+            };
+            let m = if p.kind == Kind::Cargo {
+                *crate_model.get_or_insert_with(register)
+            } else {
+                register()
+            };
+            instances.push(
+                r.add_sprite_instance_posed(m, DynSpriteTransform::default())
+                    .unwrap(),
+            );
+        }
+        let m = r.add_sprite_model(&cable);
+        for _ in &self.cables {
+            instances.push(
+                r.add_sprite_instance_posed(m, DynSpriteTransform::default())
+                    .unwrap(),
+            );
+        }
+        instances
+    }
+
+    pub fn sync(
+        &self,
+        world: &PhysicsWorld,
+        r: &mut SceneRenderer,
+        instances: &[SpriteInstanceId],
+    ) {
+        let bodies = self.props.iter().map(|p| {
+            let b = world.body(p.id).unwrap();
+            pose(b.position, b.rotation, 1.)
+        });
+        let cables = self.cables.iter().map(|c| {
+            let b = world.body(c.to).unwrap();
+            let delta = b.position + b.rotation * c.offset - c.from;
+            pose(
+                c.from + delta * 0.5,
+                DQuat::from_rotation_arc(DVec3::Z, delta.normalize_or(DVec3::Z)),
+                delta.length().max(0.01) / 64.,
+            )
+        });
+        for (&id, xf) in instances.iter().zip(bodies.chain(cables)) {
+            r.set_sprite_instance_transform(id, xf);
+        }
+    }
+}

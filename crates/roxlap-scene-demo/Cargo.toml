@@ -55,3 +55,6 @@ audio = ["roxlap-audio/kira"]
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+roxlap-physics = { path = "../roxlap-physics" }

@@ -1,0 +1,245 @@
+//! Copper, glazed tile and limestone. All dimensions are in sixteenths of a metre.
+use glam::IVec3;
+use roxlap_scene::{Grid, GridTransform, Scene, SpanOp, VoxColor};
+
+pub const HAMMER_X: i32 = 174;
+pub const GOLD: u32 = 0xf3_b7_54;
+pub const TEAL: u32 = 0x21_86_87;
+pub const IRON: u32 = 0x28_37_46;
+pub const EMBER: u32 = 0xff_86_27;
+pub const JADE: u32 = 0x64_ff_dd;
+pub const WOOD: u32 = 0x78_4032;
+const STONE: u32 = 0xd6_ac_80;
+const CLIFF: u32 = 0x64_51_6a;
+const SHADE: u32 = 0x86_48_41;
+
+pub fn paint(rgb: u32) -> VoxColor {
+    VoxColor(0x8000_0000 | rgb)
+}
+pub fn block(g: &mut Grid, a: [i32; 3], b: [i32; 3], rgb: u32) {
+    g.set_rect(a.into(), b.into(), Some(paint(rgb)));
+}
+
+fn bank(g: &mut Grid, x0: i32, x1: i32) {
+    block(g, [x0, -80, 161], [x1, 79, 167], CLIFF);
+    block(g, [x0, -80, 163], [x1, 79, 164], GOLD);
+    g.set_rect_with_colfunc(
+        IVec3::new(x0, -80, 160),
+        IVec3::new(x1, 79, 160),
+        SpanOp::Insert,
+        |x, y, _| {
+            let hash = (x * 71 + y * 43 + x * y * 3).rem_euclid(9) as u32;
+            let seam = x.rem_euclid(16) == 0 || y.rem_euclid(16) == 0;
+            let edge = matches!(y, -18 | 17);
+            let diamond = (x.rem_euclid(32) - 16).abs() + y.abs();
+            let tile = if edge || diamond == 10 || diamond < 3 {
+                GOLD
+            } else if seam {
+                0x83_62_62
+            } else if (-16..16).contains(&y) {
+                if (x / 8).rem_euclid(2) == 0 {
+                    0x45_76_79
+                } else {
+                    0x49_7e_7b
+                }
+            } else if (x.div_euclid(16) + y.div_euclid(16)).rem_euclid(2) == 0 {
+                STONE
+            } else {
+                0xc8_99_74
+            };
+            paint(tile + hash * 0x01_01_01)
+        },
+    );
+    for x in (x0..=x1 - 15).step_by(16) {
+        for y in (-80..80).step_by(16) {
+            let taper = (x * 13 + y * 51).rem_euclid(21);
+            block(
+                g,
+                [x + 1, y + 1, 168],
+                [x + 14, y + 14, 195 + taper],
+                if taper < 10 { CLIFF } else { 0x50_43_5e },
+            );
+            block(g, [x + 3, y + 3, 188], [x + 12, y + 12, 210 + taper], IRON);
+        }
+    }
+    for y in [-77, 76] {
+        block(g, [x0, y - 1, 151], [x1, y + 1, 159], SHADE);
+        block(g, [x0, y - 2, 149], [x1, y + 2, 150], STONE);
+        for x in (x0 + 6..x1).step_by(32) {
+            block(g, [x - 3, y - 3, 142], [x + 3, y + 3, 159], CLIFF);
+            block(g, [x - 4, y - 4, 141], [x + 4, y + 4, 142], GOLD);
+            block(g, [x - 2, y - 2, 138], [x + 2, y + 2, 140], TEAL);
+        }
+    }
+}
+
+fn pillar(g: &mut Grid, x: i32, y: i32, top: i32) {
+    for (z, r, h, color) in [
+        (top, 8, 3, TEAL),
+        (top + 3, 7, 2, GOLD),
+        (top + 5, 6, 3, SHADE),
+        (top + 8, 5, 142 - top, STONE),
+        (150, 6, 3, GOLD),
+        (153, 7, 4, SHADE),
+        (157, 8, 3, CLIFF),
+    ] {
+        block(g, [x - r, y - r, z], [x + r, y + r, z + h - 1], color);
+    }
+    for d in [-3, 0, 3] {
+        block(g, [x - 5, y + d, top + 9], [x - 5, y + d, 148], 0xac_73_57);
+    }
+}
+
+// A sun wheel of brass and enamel, with eight long rays and a pierced rim.
+fn dial(g: &mut Grid) {
+    for y in -35i32..=35 {
+        for z in -35i32..=35 {
+            let r = y * y + z * z;
+            let (a, b) = (y.abs(), z.abs());
+            let spoke = a.min(b) <= 1 || (a - b).abs() <= 1;
+            let color = if r <= 7 * 7 {
+                EMBER
+            } else if r <= 10 * 10
+                || (21 * 21..24 * 24).contains(&r)
+                || (28 * 28..30 * 30).contains(&r)
+                || spoke && r < 35 * 35
+            {
+                GOLD
+            } else if r < 21 * 21 && (a - b).abs() < 4 {
+                JADE
+            } else if r < 28 * 28 {
+                TEAL
+            } else {
+                continue;
+            };
+            let x = if r <= 100 {
+                88
+            } else if color == GOLD {
+                90
+            } else {
+                92
+            };
+            block(g, [x, y, 73 + z], [96, y, 73 + z], color);
+        }
+    }
+}
+
+fn gate(g: &mut Grid) {
+    for s in [-1, 1] {
+        block(g, [97, s * 19, 76], [105, s * 77, 159], SHADE);
+        block(g, [94, s * 19, 103], [108, s * 20, 159], GOLD);
+        for (x, y, top) in [(100, 28, 49), (101, 65, 68), (155, 65, 85)] {
+            pillar(g, x, s * y, top);
+        }
+        // Cut-out arcade and a pair of silk pennants.
+        g.set_rect(
+            IVec3::new(95, s * 38, 100),
+            IVec3::new(106, s * 55, 149),
+            None,
+        );
+        for i in 0..5 {
+            block(
+                g,
+                [96, s * (38 + i), 99 - i],
+                [106, s * (55 - i), 99 - i],
+                TEAL,
+            );
+        }
+        block(g, [92, s * 35, 149], [110, s * 57, 151], STONE);
+        for y in 38..=55i32 {
+            let d = (2 * y - 93).abs() / 2;
+            block(
+                g,
+                [89, s * y, 78],
+                [90, s * y, 121 - d],
+                if d >= 8 { GOLD } else { TEAL },
+            );
+            for z in [99 - d, 99 + d, 116 - d] {
+                block(g, [88, s * y, z], [89, s * y, z + 1], GOLD);
+            }
+        }
+        block(g, [91, s * 23, 70], [110, s * 74, 76], TEAL);
+        block(g, [89, s * 23, 73], [110, s * 74, 74], GOLD);
+        for j in 0..6 {
+            let y = 31 - 3 * j;
+            block(
+                g,
+                [92, s * y, 42 - j * 3],
+                [109, s * (y + 4), 50 - j * 3],
+                if j % 2 == 0 { TEAL } else { IRON },
+            );
+        }
+    }
+    block(g, [97, -28, 47], [106, 28, 114], CLIFF);
+    for (z, r, c) in [
+        (109, 24, TEAL),
+        (112, 21, GOLD),
+        (46, 36, TEAL),
+        (43, 38, GOLD),
+        (39, 40, IRON),
+    ] {
+        block(g, [91, -r, z], [111, r, z + 2], c);
+    }
+    dial(g);
+}
+
+fn pylons(g: &mut Grid) {
+    for x in [-54, 54] {
+        for y in [-22, 22] {
+            for (z, r, h, c) in [
+                (111, 1, 5, GOLD),
+                (116, 3, 3, TEAL),
+                (119, 4, 2, GOLD),
+                (121, 3, 31, WOOD),
+                (125, 3, 2, GOLD),
+                (149, 4, 2, GOLD),
+                (152, 5, 8, IRON),
+            ] {
+                block(g, [x - r, y - r, z], [x + r, y + r, z + h - 1], c);
+            }
+            block(g, [x - 2, y - 2, 112], [x + 2, y + 2, 115], EMBER);
+            block(g, [x - 4, y - 1, 131], [x + 4, y + 1, 139], TEAL);
+            block(g, [x - 4, y, 133], [x + 4, y, 137], JADE);
+        }
+    }
+    // Gallows over the bell. The crossbeam sits above the physics pin.
+    for y in [-62, -26] {
+        block(g, [-82, y - 2, 93], [-78, y + 2, 159], WOOD);
+        for z in [97, 112, 151] {
+            block(g, [-83, y - 3, z], [-77, y + 3, z + 2], GOLD);
+        }
+    }
+    block(g, [-84, -68, 89], [-76, -20, 96], TEAL);
+    block(g, [-85, -69, 89], [-75, -19, 90], GOLD);
+    block(g, [-82, -46, 97], [-78, -42, 100], IRON);
+}
+
+pub fn build() -> Scene {
+    let mut scene = Scene::new();
+    let id = scene.add_grid(GridTransform::identity());
+    let g = scene.grid_mut(id).unwrap();
+    bank(g, -160, -49);
+    bank(g, 48, 191);
+    gate(g);
+    pylons(g);
+    let x = HAMMER_X;
+    for y in [-43, 43] {
+        pillar(g, x, y, 79);
+        block(g, [x - 6, y - 5, 95], [x - 6, y + 5, 122], TEAL);
+        for i in -4i32..=4 {
+            block(
+                g,
+                [x - 7, y + i, 103 + i.abs()],
+                [x - 7, y + i, 105 + i.abs()],
+                GOLD,
+            );
+        }
+    }
+    block(g, [x - 5, -54, 74], [x + 5, 54, 79], TEAL);
+    block(g, [x - 6, -56, 73], [x + 6, 56, 74], GOLD);
+    block(g, [x - 3, 18, 80], [x + 3, 24, 83], IRON);
+    // A bronze fulcrum in the rear courtyard.
+    block(g, [x - 11, -3, 155], [x + 10, 2, 159], IRON);
+    block(g, [x - 12, -1, 153], [x + 11, 0, 155], GOLD);
+    scene
+}

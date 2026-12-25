@@ -2968,6 +2968,7 @@ dependencies = [
  "roxlap-audio",
  "roxlap-core",
  "roxlap-formats",
+ "roxlap-physics",
  "roxlap-render",
  "roxlap-scene",
  "winit",

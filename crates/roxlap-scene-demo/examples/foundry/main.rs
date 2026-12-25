@@ -1,0 +1,398 @@
+//! The Sun Foundry. Walk the suspended deck and push or pull the machinery.
+//! cargo run --release -p roxlap-scene-demo --example foundry
+mod architecture;
+mod play;
+mod props;
+mod view;
+
+use play::{Controls, Playground};
+use roxlap_physics::DT;
+use roxlap_render::{BackendPreference, RenderOptions, SceneRenderer};
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use winit::{
+    application::ApplicationHandler,
+    dpi::PhysicalSize,
+    event::{DeviceEvent, DeviceId, MouseButton, WindowEvent},
+    event_loop::{ActiveEventLoop, EventLoop},
+    keyboard::{KeyCode, PhysicalKey},
+    window::{CursorGrabMode, Window, WindowId},
+};
+
+// Keep the physical window and HUD at native size, even on a large desktop.
+const HEIGHTS: [u32; 7] = [180, 216, 270, 360, 450, 540, u32::MAX];
+
+struct Meter {
+    since: Instant,
+    frames: u32,
+}
+impl Meter {
+    fn update(&mut self, window: &Window, renderer: &SceneRenderer, shadows: bool) {
+        self.frames += 1;
+        let elapsed = self.since.elapsed().as_secs_f64();
+        if elapsed >= 1. {
+            let (w, h) = renderer.logical_dims();
+            let fps = f64::from(self.frames) / elapsed;
+            let sun = if shadows { "on" } else { "off" };
+            window.set_title(&format!("The Sun Foundry   |   {:?}   {fps:.0} FPS   |   {w} × {h}  [− / +]    Shadows {sun}  [L]",renderer.backend()));
+            self.frames = 0;
+            self.since = Instant::now();
+        }
+    }
+}
+
+struct Viewer {
+    renderer: SceneRenderer,
+    instances: Vec<roxlap_render::SpriteInstanceId>,
+    sky: roxlap_core::sky::Sky,
+    window: Arc<Window>,
+    play: Playground,
+    gui: egui::Context,
+    controls: Controls,
+    keys: HashSet<KeyCode>,
+    mouse: bool,
+    hud: bool,
+    last: Instant,
+    budget: f64,
+    quality: usize,
+    shadows: bool,
+    meter: Meter,
+}
+
+impl Viewer {
+    fn new(events: &ActiveEventLoop) -> Self {
+        let window = Arc::new(
+            events
+                .create_window(
+                    Window::default_attributes()
+                        .with_visible(
+                            !std::env::args()
+                                .any(|a| matches!(a.as_str(), "--bench" | "--tour" | "--capture")),
+                        )
+                        .with_title("The Sun Foundry   |   Roxlap Physics")
+                        .with_inner_size(PhysicalSize::new(1088, 612)),
+                )
+                .unwrap(),
+        );
+        let size = window.inner_size();
+        let backend = if std::env::args().any(|a| a == "--cpu") {
+            BackendPreference::Cpu
+        } else {
+            BackendPreference::PreferGpu
+        };
+        let mut renderer = SceneRenderer::try_new(
+            window.clone(),
+            (size.width, size.height),
+            &RenderOptions {
+                backend,
+                gpu_chunk_upload_budget: 0,
+                gpu_mip_scan_dist: 0.,
+                ..RenderOptions::default()
+            },
+        )
+        .expect("open renderer");
+        eprintln!(
+            "Foundry {:?} {:?}",
+            renderer.backend(),
+            renderer.adapter_info()
+        );
+        let sky = view::setup(&mut renderer);
+        let play = Playground::new().expect("build foundry");
+        let instances = play.works.instances(&mut renderer);
+        let cpu = renderer.backend() == roxlap_render::Backend::Cpu;
+        let quality = if std::env::args().any(|a| a == "--native") {
+            HEIGHTS.len() - 1
+        } else if cpu {
+            1
+        } else if renderer.is_low_power() {
+            2
+        } else {
+            5
+        };
+        Self {
+            quality,
+            shadows: !cpu && !std::env::args().any(|a| a == "--no-shadows"),
+            meter: Meter {
+                since: Instant::now(),
+                frames: 0,
+            },
+            instances,
+            window,
+            renderer,
+            sky,
+            play,
+            gui: egui::Context::default(),
+            controls: Controls::default(),
+            keys: HashSet::new(),
+            mouse: false,
+            hud: true,
+            last: Instant::now(),
+            budget: DT,
+        }
+    }
+    fn grab(&mut self, grab: bool) {
+        self.mouse = if grab {
+            self.window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined))
+                .is_ok()
+        } else {
+            let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+            false
+        };
+        self.window.set_cursor_visible(!self.mouse);
+    }
+    fn look(&mut self, dx: f64, dy: f64) {
+        self.play.yaw += dx;
+        self.play.pitch = (self.play.pitch + dy).clamp(-1.45, 1.45);
+    }
+    fn press(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::KeyE => self.controls.push = 1.,
+            KeyCode::KeyQ => self.controls.push = -1.,
+            KeyCode::Space => self.controls.jump = true,
+            KeyCode::KeyF => self.controls.release = true,
+            KeyCode::KeyR => {
+                self.play = Playground::new().expect("rebuild foundry");
+                self.controls = Controls::default();
+                self.budget = DT;
+                self.last = Instant::now();
+            }
+            KeyCode::Minus | KeyCode::NumpadSubtract => {
+                self.quality = self.quality.saturating_sub(1);
+            }
+            KeyCode::Equal | KeyCode::NumpadAdd => {
+                self.quality = (self.quality + 1).min(HEIGHTS.len() - 1);
+            }
+            KeyCode::KeyL => self.shadows = !self.shadows,
+            KeyCode::KeyH => self.hud = !self.hud,
+            KeyCode::Tab => self.grab(!self.mouse),
+            _ => {}
+        }
+    }
+
+    fn draw(&mut self) {
+        let now = Instant::now();
+        let elapsed = (now - self.last).as_secs_f64().min(0.1);
+        self.last = now;
+        let axis = |a, b| f64::from(self.keys.contains(&a)) - f64::from(self.keys.contains(&b));
+        self.controls.forward = axis(KeyCode::KeyW, KeyCode::KeyS);
+        self.controls.right = axis(KeyCode::KeyD, KeyCode::KeyA);
+        self.look(
+            axis(KeyCode::ArrowRight, KeyCode::ArrowLeft) * elapsed * 1.8,
+            axis(KeyCode::ArrowDown, KeyCode::ArrowUp) * elapsed * 1.4,
+        );
+        self.budget = (self.budget + elapsed).min(6. * DT);
+        while self.budget >= DT {
+            if !self.play.tick(&mut self.controls).expect("advance physics") {
+                break;
+            }
+            self.budget -= DT;
+        }
+        self.play.sync(&mut self.renderer, &self.instances);
+        let size = self.window.inner_size();
+        let scale = (HEIGHTS[self.quality] as f32 / size.height.max(1) as f32).min(1.);
+        self.renderer
+            .set_render_resolution(roxlap_render::RenderResolution::Scale(scale));
+        view::render(&mut self.renderer, &self.sky, &mut self.play, self.shadows);
+        self.meter
+            .update(&self.window, &self.renderer, self.shadows);
+        if self.hud {
+            view::overlay(
+                &self.gui,
+                &mut self.renderer,
+                &self.play,
+                self.mouse,
+                [size.width, size.height],
+            );
+        } else {
+            self.renderer.present();
+        }
+    }
+
+    fn bench(&mut self) {
+        self.advance(180);
+        let mut times = Vec::new();
+        // Keep the bell swinging instead of timing a fully sleeping scene.
+        self.play.yaw = -0.61;
+        self.controls.push = 1.;
+        self.advance(1);
+        self.play.yaw = 0.;
+        for _ in 0..300 {
+            let start = Instant::now();
+            self.advance(1);
+            times.push(start.elapsed());
+        }
+        times.sort_unstable();
+        eprintln!("physics median {:?}, p95 {:?}", times[149], times[284]);
+        for _ in 0..5 {
+            self.draw();
+        }
+        self.renderer.wait_idle();
+        let start = Instant::now();
+        for _ in 0..24 {
+            self.draw();
+        }
+        self.renderer.wait_idle();
+        let seconds = start.elapsed().as_secs_f64();
+        eprintln!(
+            "window {:?} {:.1} fps, {:.2} ms/frame",
+            self.renderer.logical_dims(),
+            24. / seconds,
+            seconds * 1000. / 24.
+        );
+    }
+
+    fn advance(&mut self, ticks: usize) {
+        let start = Instant::now();
+        for _ in 0..ticks {
+            while !self.play.tick(&mut self.controls).unwrap() {
+                assert!(start.elapsed() < Duration::from_secs(30));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    // Repeatable gallery run. Drive the real walker through the same controls
+    // as the window. Only successful physics steps count towards a frame.
+    fn tour(&mut self, dir: &std::path::Path) {
+        std::fs::create_dir(dir).expect("choose a new directory for the tour");
+        self.advance(180);
+        for frame in 0..410 {
+            let ease = |start: f64, duration: f64| {
+                let t = ((f64::from(frame) - start) / duration).clamp(0., 1.);
+                t * t * (3. - 2. * t)
+            };
+            self.play.yaw = -0.61 * ease(12., 28.) + 1.12 * ease(68., 46.) - 0.51 * ease(140., 28.);
+            self.play.pitch =
+                0.03 + 0.29 * (ease(178., 28.) - ease(218., 31.)) - 0.045 * ease(300., 19.);
+            self.controls.push = match frame {
+                44 => -1.,
+                116 | 283 => 1.,
+                _ => 0.,
+            };
+            self.controls.forward =
+                f64::from((166..280).contains(&frame) || (301..336).contains(&frame));
+            self.controls.release = frame == 355;
+            self.advance(2);
+            self.capture(&dir.join(format!("{frame:04}.png")));
+        }
+    }
+
+    fn capture(&mut self, path: &std::path::Path) {
+        self.play.sync(&mut self.renderer, &self.instances);
+        self.renderer.request_capture();
+        view::render(&mut self.renderer, &self.sky, &mut self.play, self.shadows);
+        self.renderer.present();
+        let (pixels, w, h) = self.renderer.take_capture().expect("native capture");
+        let out = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+        let mut encoder = png::Encoder::new(out, w, h);
+        encoder.set_color(png::ColorType::Rgb);
+        let bytes: Vec<_> = pixels
+            .into_iter()
+            .flat_map(|p| {
+                let [_, r, g, b] = p.to_be_bytes();
+                [r, g, b]
+            })
+            .collect();
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&bytes)
+            .unwrap();
+    }
+}
+
+#[derive(Default)]
+struct App(Option<Viewer>);
+impl ApplicationHandler for App {
+    fn resumed(&mut self, events: &ActiveEventLoop) {
+        if self.0.is_some() {
+            return;
+        }
+        let mut v = Viewer::new(events);
+        if std::env::args().any(|a| a == "--bench") {
+            v.bench();
+            events.exit();
+            self.0 = Some(v);
+            return;
+        }
+        let mut args = std::env::args_os();
+        if args.any(|a| a == "--tour") {
+            let dir = args.next().expect("--tour requires a new output directory");
+            v.tour(std::path::Path::new(&dir));
+            events.exit();
+        } else if std::env::args().any(|a| a == "--capture") {
+            v.advance(180);
+            v.capture(std::path::Path::new("foundry.png"));
+            events.exit();
+        }
+        self.0 = Some(v);
+    }
+    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        if let Some(v) = &mut self.0
+            && v.mouse
+            && let DeviceEvent::MouseMotion { delta: (x, y) } = event
+        {
+            v.look(x * 0.0025, y * 0.0025);
+        }
+    }
+    fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        let Some(v) = &mut self.0 else {
+            return;
+        };
+        match event {
+            WindowEvent::CloseRequested => events.exit(),
+            WindowEvent::Resized(size) => {
+                v.renderer.resize(size.width.max(1), size.height.max(1));
+            }
+            WindowEvent::Focused(false) => {
+                v.grab(false);
+                v.keys.clear();
+                v.controls = Controls::default();
+            }
+            WindowEvent::MouseInput { button, state, .. } if state.is_pressed() => {
+                if !v.mouse {
+                    v.grab(true);
+                } else if button == MouseButton::Left {
+                    v.controls.push = 1.;
+                } else if button == MouseButton::Right {
+                    v.controls.push = -1.;
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(key) = event.physical_key {
+                    if event.state.is_pressed() {
+                        if key == KeyCode::Escape {
+                            events.exit();
+                        } else if v.keys.insert(key) {
+                            v.press(key);
+                        }
+                    } else {
+                        v.keys.remove(&key);
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                v.draw();
+                v.window.request_redraw();
+            }
+            _ => {}
+        }
+    }
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        if let Some(v) = &mut self.0 {
+            v.renderer.wait_idle();
+        }
+    }
+}
+
+fn main() {
+    EventLoop::new()
+        .unwrap()
+        .run_app(&mut App::default())
+        .unwrap();
+}
