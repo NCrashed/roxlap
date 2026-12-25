@@ -98,6 +98,43 @@ pub fn impact(sample_rate: u32) -> SoundBuffer {
     }
 }
 
+/// A bronze bell struck once. Slightly split resonances beat against one
+/// another as the upper modes decay into the low hum. Four seconds of mono PCM.
+#[must_use]
+pub fn bell(sample_rate: u32) -> SoundBuffer {
+    // Frequency, onset amplitude, decay rate in inverse seconds.
+    const MODES: [(f32, f32, f32); 9] = [
+        (174.0, 0.125, 1.10),
+        (346.5, 0.18, 1.24),
+        (347.7, 0.11, 1.38),
+        (414.3, 0.12, 1.65),
+        (521.8, 0.06, 2.4),
+        (696.0, 0.16, 2.1),
+        (699.1, 0.08, 2.65),
+        (1025.0, 0.07, 3.8),
+        (1542.0, 0.05, 6.4),
+    ];
+    let mut noise = Lcg(0xBE11);
+    let samples = (0..sample_rate as usize * 4)
+        .map(|i| {
+            #[allow(clippy::cast_precision_loss)]
+            let t = i as f32 / sample_rate as f32;
+            let ring: f32 = MODES
+                .iter()
+                .map(|&(hz, gain, decay)| {
+                    gain * (std::f32::consts::TAU * hz * t).sin() * (-decay * t).exp()
+                })
+                .sum();
+            let strike = noise.next() * 0.15 * (-190. * t).exp();
+            (ring + strike) * (1. - (-1100. * t).exp()) * ((4. - t) * 20.).min(1.)
+        })
+        .collect();
+    SoundBuffer {
+        sample_rate,
+        samples,
+    }
+}
+
 /// A crystal hum: a softly beating detuned sine pair, seamlessly
 /// loopable (both partials complete an integer number of cycles).
 #[must_use]
@@ -167,5 +204,20 @@ mod tests {
         assert_eq!(shot(SR), shot(SR));
         assert_eq!(impact(SR), impact(SR));
         assert_eq!(hum(SR), hum(SR));
+    }
+    #[test]
+    fn bell_has_a_clear_onset_and_a_long_fading_tail() {
+        let sound = super::bell(24_000);
+        assert_eq!(sound.sample_rate, 24_000);
+        assert_eq!(sound.samples.len(), 96_000);
+        assert_eq!(sound.samples[0], 0.);
+        // Pin the seeded hammer transient and the fade into silence.
+        assert!((0.114..0.118).contains(&sound.samples[33]));
+        let peak = |part: &[f32]| part.iter().map(|s| s.abs()).fold(0., f32::max);
+        assert!(sound.samples.iter().all(|s| s.is_finite() && s.abs() <= 1.));
+        assert!(peak(&sound.samples[..1200]) > 0.35);
+        assert!(peak(&sound.samples[24_000..]) > 0.03);
+        assert!(peak(&sound.samples[84_000..]) < 0.01);
+        assert!(peak(&sound.samples[95_990..]) < 0.00005);
     }
 }
