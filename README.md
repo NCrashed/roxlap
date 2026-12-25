@@ -42,7 +42,8 @@ drag a prop by the point under the reticle and scroll to change its distance.
 Use **E / Q** for a quick push or pull and **F** in the rear courtyard.
 Press **V** to edit. Left click carves terrain or props. Right click adds
 voxels to a prop. Saw through a wooden bridge post below its cable to drop
-the near end of the deck.
+the near end of the deck. Cut both bell posts and the falling crossbeam
+takes the rope and bell with it.
 Grow a handle past the original model bounds or cut it off and edit the
 loose piece. Cut through a bridge plank and watch the cables
 follow their anchors. The bell rings when its clapper hits the shell.

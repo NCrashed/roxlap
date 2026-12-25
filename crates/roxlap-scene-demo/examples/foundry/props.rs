@@ -1,6 +1,6 @@
 //! Rigid bodies drive compact KV6 instances. Each cable spans two attachment points.
 use crate::architecture::{EMBER, GOLD, IRON, JADE, TEAL, WOOD, block, paint};
-use crate::edit::{Target, Volume};
+use crate::edit::{PIVOT, Target, Volume};
 use glam::{DQuat, DVec3, IVec3};
 use roxlap_physics::{
     Attachment::{Local, World},
@@ -39,6 +39,12 @@ struct Prop {
     volume: Volume,
     kind: Kind,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OnCut {
+    Release,
+    FollowFragment,
+}
+
 #[derive(Default)]
 pub struct Works {
     props: Vec<Prop>,
@@ -46,7 +52,7 @@ pub struct Works {
     cable_instances: Vec<SpriteInstanceId>,
     spare_tiles: Vec<roxlap_render::SpriteModelId>,
     hinges: Vec<JointId>,
-    supports: Vec<(JointId, IVec3)>,
+    supports: Vec<(JointId, IVec3, OnCut)>,
     pub latch: Option<JointId>,
     pub bell: Option<JointId>,
 }
@@ -60,12 +66,13 @@ pub fn pose(pos: DVec3, rot: DQuat, scale: f64) -> DynSpriteTransform {
     }
 }
 
-fn cable_pose(world: &PhysicsWorld, link: JointId) -> Option<DynSpriteTransform> {
-    let [World(from), Local(to, offset)] = world.joint_attachments(link)? else {
-        return None;
-    };
-    let b = world.body(to)?;
-    let delta = b.position + b.rotation * offset - from;
+fn link_pose(world: &PhysicsWorld, link: JointId) -> Option<DynSpriteTransform> {
+    let [from, to] = world.joint_attachments(link)?.map(|end| match end {
+        World(point) => Some(point),
+        Local(id, offset) => world.body(id).map(|b| b.position + b.rotation * offset),
+    });
+    let from = from?;
+    let delta = to? - from;
     Some(pose(
         from + delta * 0.5,
         DQuat::from_rotation_arc(DVec3::Z, delta.normalize_or(DVec3::Z)),
@@ -272,10 +279,11 @@ impl Works {
         to: BodyId,
         offset: DVec3,
         length: f64,
+        on_cut: OnCut,
     ) -> io::Result<()> {
         let joint = world.connect(World(from), Local(to, offset), Joint::Rope { length })?;
         self.cables.push(joint);
-        self.supports.push((joint, from.as_ivec3()));
+        self.supports.push((joint, from.as_ivec3(), on_cut));
         Ok(())
     }
 
@@ -296,6 +304,7 @@ impl Works {
                     id,
                     offset,
                     from.distance(p.with_z(167.5) + offset),
+                    OnCut::Release,
                 )?;
             }
         }
@@ -338,9 +347,9 @@ impl Works {
             let hinge = self.hinges[end];
             for side in [-1, 1] {
                 self.supports
-                    .push((hinge, IVec3::new(54 * sign, 22 * side, 122)));
+                    .push((hinge, IVec3::new(54 * sign, 22 * side, 122), OnCut::Release));
                 self.supports
-                    .push((hinge, IVec3::new(bank, 16 * side, 162)));
+                    .push((hinge, IVec3::new(bank, 16 * side, 162), OnCut::Release));
             }
         }
     }
@@ -361,7 +370,8 @@ impl Works {
             )?;
             let joint = world.connect(last, Local(id, -half), Joint::Ball)?;
             if i == 0 {
-                self.supports.push((joint, pin.as_ivec3() - IVec3::Z));
+                self.supports
+                    .push((joint, pin.as_ivec3() - IVec3::Z, OnCut::Release));
             }
             last = Local(id, half);
         }
@@ -404,7 +414,8 @@ impl Works {
                 limits: [-1.6, 1.6],
             },
         )?;
-        self.supports.push((hinge, IVec3::new(101, -19, 137)));
+        self.supports
+            .push((hinge, IVec3::new(101, -19, 137), OnCut::Release));
         Ok(())
     }
 
@@ -417,7 +428,14 @@ impl Works {
             bell,
         )?;
         world.set_damping(id, 0.8, 1.6)?;
-        self.rope(world, PIN, id, -DVec3::Z * radius, 37. - radius)?;
+        self.rope(
+            world,
+            PIN,
+            id,
+            -DVec3::Z * radius,
+            37. - radius,
+            OnCut::FollowFragment,
+        )?;
         let tongue = self.prop(
             world,
             Body::ball(PIN + DVec3::Z * 44., 3., 2.4),
@@ -472,7 +490,7 @@ impl Works {
         )?;
         works
             .supports
-            .push((hinge, pivot.as_ivec3() + IVec3::Z * 3));
+            .push((hinge, pivot.as_ivec3() + IVec3::Z * 3, OnCut::Release));
         works.drop_hammer(world)?;
         Ok(works)
     }
@@ -514,13 +532,14 @@ impl Works {
             body.rotation = transform.rotation;
             let id = world.spawn(body)?;
             world.set_voxel_shape(id, &volume.shape, volume.kg_per_cell)?;
+            self.transfer_mounts(world, id, origin, &volume)?;
             self.props.push(Prop {
                 id,
                 volume,
                 kind: Kind::DEBRIS,
             });
         }
-        self.supports.retain(|&(joint, cell)| {
+        self.supports.retain(|&(joint, cell, _)| {
             if !grid.voxel_solid(cell) {
                 world.disconnect(joint);
             }
@@ -529,6 +548,22 @@ impl Works {
         self.hinges
             .retain(|&j| world.joint_attachments(j).is_some());
         Ok(true)
+    }
+
+    fn transfer_mounts(
+        &mut self,
+        world: &mut PhysicsWorld,
+        id: BodyId,
+        origin: IVec3,
+        volume: &Volume,
+    ) -> io::Result<()> {
+        // Only a surviving mounting cell can take a world pin with it.
+        for (joint, _, _) in self.supports.extract_if(.., |&mut (_, cell, rule)| {
+            rule == OnCut::FollowFragment && volume.grid.voxel_solid(PIVOT + cell - origin)
+        }) {
+            world.transfer_pin(joint, id)?;
+        }
+        Ok(())
     }
 
     pub fn edit(
@@ -610,7 +645,7 @@ impl Works {
     fn sync_cables(&mut self, world: &PhysicsWorld, r: &mut SceneRenderer) {
         // Keep cable handles paired with their live joints.
         for i in (0..self.cables.len()).rev() {
-            if let Some(xf) = cable_pose(world, self.cables[i]) {
+            if let Some(xf) = link_pose(world, self.cables[i]) {
                 r.set_sprite_instance_transform(self.cable_instances[i], xf);
             } else {
                 self.cables.remove(i);
@@ -702,6 +737,108 @@ mod tests {
                 )
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn both_posts_release_the_intact_bell_frame() {
+        let mut scene = crate::architecture::build();
+        let grid_id = scene.query_grids().next().unwrap().0;
+        let mut world = PhysicsWorld::new(Config {
+            units_per_meter: 16.,
+            ..Config::default()
+        })
+        .unwrap();
+        let mut works = Works::default();
+        works.hang_bell(&mut world).unwrap();
+        let grid = scene.grid_mut(grid_id).unwrap();
+        for y in [-62, -26] {
+            assert!(works.bodies(Kind::DEBRIS).is_empty());
+            let hit = VoxelHit {
+                cell: IVec3::new(-80, y, 155),
+                normal: IVec3::NEG_Z,
+                distance: 0.,
+            };
+            assert!(works.carve(&mut world, grid, hit, 2).unwrap());
+        }
+        let debris = works.bodies(Kind::DEBRIS);
+        assert_eq!(debris.len(), 1);
+        assert!(!grid.voxel_solid(PIN.as_ivec3()));
+        let frame = debris[0];
+        assert_eq!(works.count(frame), 7200);
+        let rope = works.cables[0];
+        let Some([Local(a, offset), Local(b, end)]) = world.joint_attachments(rope) else {
+            panic!("the bell must remain tied to the falling frame");
+        };
+        assert_eq!(a, frame);
+        assert_eq!(Some(Kind::BELL), works.kind(b));
+        let point = |world: &PhysicsWorld, id, offset: DVec3| {
+            let pose = world.body(id).unwrap();
+            pose.position + pose.rotation * offset
+        };
+        assert!(point(&world, a, offset).distance(PIN) < 1e-8);
+        assert!((point(&world, b, end).distance(PIN) - 29.).abs() < 1e-8);
+        // Later terrain strokes must not release a transferred rope.
+        let hit = VoxelHit {
+            cell: IVec3::new(-80, -26, 156),
+            normal: IVec3::NEG_Z,
+            distance: 0.,
+        };
+        assert!(works.carve(&mut world, grid, hit, 0).unwrap());
+        world
+            .apply_impulse_at(frame, DVec3::X * 2200., PIN)
+            .unwrap();
+        for _ in 0..90 {
+            step(&mut world, &scene, PIN);
+        }
+        let start = point(&world, a, offset);
+        let finish = point(&world, b, end);
+        assert!(start.distance(PIN) > 2.);
+        assert!(start.distance(finish) < 30.);
+        let cable = link_pose(&world, rope).unwrap();
+        let mid = DVec3::from(cable.pos.map(f64::from));
+        assert!(mid.distance((start + finish) * 0.5) < 1e-4);
+        let delta = DVec3::from(cable.forward.map(f64::from)) * 64.;
+        assert!(delta.distance(finish - start) < 1e-4);
+        assert!(world.joint_attachments(works.bell.unwrap()).is_some());
+
+        // Cut the moving iron hanger above the pin. The rope now belongs to
+        // the smaller piece, even though the big frame kept its BodyId.
+        let hit = VoxelHit {
+            cell: PIVOT + offset.round().as_ivec3() - IVec3::Z * 2,
+            normal: IVec3::Z,
+            distance: 0.,
+        };
+        let target = Target {
+            body: frame,
+            hit,
+            corners: [DVec3::ZERO; 4],
+        };
+        assert!(works.edit(&mut world, target, false, 2).unwrap());
+        let Some([Local(hanger, _), Local(bell, _)]) = world.joint_attachments(rope) else {
+            panic!("rope lost during the second cut");
+        };
+        assert_ne!(hanger, frame);
+        assert_eq!(works.count(hanger), 50);
+        assert_eq!(bell, b);
+    }
+
+    #[test]
+    fn removing_the_mount_itself_breaks_even_a_persistent_rope() {
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let mut works = Works::default();
+        works.hang_bell(&mut world).unwrap();
+        let mut grid = Grid::new(GridTransform::identity());
+        let cell = PIN.as_ivec3();
+        grid.set_rect(cell - IVec3::X, cell + IVec3::X, Some(paint(IRON)));
+        let hit = VoxelHit {
+            cell,
+            normal: IVec3::Z,
+            distance: 0.,
+        };
+        assert!(works.carve(&mut world, &mut grid, hit, 0).unwrap());
+        assert_eq!(works.bodies(Kind::DEBRIS).len(), 2);
+        assert!(world.joint_attachments(works.cables[0]).is_none());
+        assert!(world.joint_attachments(works.bell.unwrap()).is_some());
     }
 
     #[test]
@@ -869,7 +1006,7 @@ mod tests {
             _ => panic!("expected a live cable"),
         };
         assert_eq!(to(&world, 0), piece);
-        let xf = cable_pose(&world, works.cables[0]).unwrap();
+        let xf = link_pose(&world, works.cables[0]).unwrap();
         let b = world.body(piece).unwrap();
         let point = b.position + b.rotation * DVec3::new(0., -16., -2.);
         let mid = DVec3::from(xf.pos.map(f64::from));
@@ -922,7 +1059,7 @@ mod tests {
         assert!(matches!(world.joint_attachments(left),Some([_,Local(b,_)]) if b==piece));
         assert!(matches!(world.joint_attachments(right),Some([Local(b,_),_]) if b==id));
         assert_eq!(works.hinges.len(), PLANKS + 1);
-        assert!(cable_pose(&world, left).is_none());
+        assert!(!works.cables.contains(&left));
     }
 
     #[test]

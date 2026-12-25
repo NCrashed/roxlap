@@ -39,7 +39,7 @@ impl Selection {
 
 // Bound the search per adjacent component. A large bank stays in the scene.
 // A cell visited by an earlier unfinished search also leads to that bank.
-const MAX_LOOSE: usize = 4096;
+const MAX_LOOSE: usize = 8192;
 const FACES: [IVec3; 6] = [
     IVec3::X,
     IVec3::NEG_X,
@@ -136,6 +136,20 @@ mod tests {
         let corners = selection.corners();
         assert!((corners.iter().sum::<DVec3>() / 4.).distance(center) < 1e-8);
         assert!((corners[1].distance(corners[0]) - 6.).abs() < 1e-8);
+    }
+
+    #[test]
+    fn search_limit_includes_the_last_voxel_and_leaves_larger_islands_in_place() {
+        let mut grid = Grid::new(GridTransform::identity());
+        let last = IVec3::new(31, 31, 7);
+        grid.set_rect(IVec3::ZERO, last, Some(paint(JADE)));
+        let (cells, loose) = island(&grid, IVec3::ZERO, &HashSet::new());
+        assert!(loose);
+        assert_eq!(cells.len(), MAX_LOOSE);
+        grid.set_voxel(last + IVec3::Z, Some(paint(JADE)));
+        let (cells, loose) = island(&grid, IVec3::ZERO, &HashSet::new());
+        assert!(!loose);
+        assert_eq!(cells.len(), MAX_LOOSE);
     }
 
     #[test]

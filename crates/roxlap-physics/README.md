@@ -77,8 +77,15 @@ end hinge needs both posts and both bearing seats. Severing a post
 releases its rope and that end hinge. The other rope catches the deck.
 Cut the second post on the same bank to drop the deck farther.
 
+### Cutting the bell frame
+
+Cut across both wooden uprights below the gold bands. The complete frame
+comes down with the bell still tied to the iron hanger. Cut through the
+hanger to separate it from the beam, or carve away the pin itself to drop
+the bell. The clapper stays attached to the shell.
+
 Foundry checks the six face neighbours of the removed cells. A detached
-island of up to 4096 solid voxels becomes an editable body. Larger
+island of up to 8192 solid voxels becomes an editable body. Larger
 components stay in the terrain to bound the search per component. This is
 a budget for this example. The underlying scene edits still cross chunk
 boundaries. Terrain cuts invalidate rendering and physics through the
@@ -170,6 +177,14 @@ collisions at the clapper's ball joint. After each successful step,
 `contact_impulse` gives the normal impulse for this pair. A threshold and
 a short cooldown suppress rattling during sustained contact. `disconnect`
 cuts a link. Removing a body also removes its links.
+
+When a terrain island becomes a body, choose what happens to each mount.
+Foundry uses `OnCut::Release` for the bridge and `OnCut::FollowFragment`
+for the bell rope. Call `transfer_pin(joint, fragment)` if the island
+contains the mounting voxel. This converts the world end of the joint
+to a local frame without moving the anchor or rotating its axes. The
+handle stays valid, so future edits can transfer that end again. Call
+`disconnect` if the mount breaks or the brush removed its voxel.
 
 For a spring grip, convert the hit point to the body's local frame with
 `rotation.conjugate() * (hit.point - position)`. Connect `World(hit.point)`
