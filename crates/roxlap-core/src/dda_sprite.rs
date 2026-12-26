@@ -988,7 +988,7 @@ pub fn draw_sprite_dense_shaded(
     // rects stay serial — per-sprite rayon overhead would dominate.
     let rows = rect.3.saturating_sub(rect.1) as usize;
     let cols = rect.2.saturating_sub(rect.0) as usize;
-    const SPRITE_PAR_MIN_PIXELS: usize = 64 * 64;
+    const SPRITE_PAR_MIN_PIXELS: usize = 32 * 32;
     // Lit colours only repeat when a voxel covers a few pixels: compare the
     // screen rect with the sprite's largest side.
     let [dx, dy, dz] = dense.dims.map(|d| d as usize);

@@ -896,8 +896,11 @@ pub fn apply_lighting_with_cache(
         })
         .collect();
 
+    // A column takes well under a microsecond: hand them out in batches, or
+    // small edits spend their time on scheduling.
     columns
         .par_iter_mut()
+        .with_min_len(8)
         .for_each_init(Vec::new, |nearby, (x, y, column)| {
             if lightmode >= 2 {
                 nearby.clear();

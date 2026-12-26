@@ -1803,10 +1803,10 @@ pub fn render_dda_parallel(
     // PF.7 (C5) — small fixed bands + rayon work-stealing instead of one
     // equal band per thread: sky-heavy rows finish instantly while
     // horizon/terrain rows dominate, so an equal split left threads idle
-    // for the tail of every frame. 8 rows amortises the per-band
+    // for the tail of every frame. 4 rows amortise the per-band
     // `Sampler` construction while staying fine-grained enough to
     // balance. Bit-identical (pixels are independent; rows disjoint).
-    const BAND: usize = 8;
+    const BAND: usize = 4;
     let rows = y0 as usize * pitch_pixels..y1 as usize * pitch_pixels;
     // The last row may stop at its last pixel instead of the full pitch.
     let rows = rows.start..rows.end.min(fb.len());
