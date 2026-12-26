@@ -1,35 +1,14 @@
-//! Scene-level rendering — drives `roxlap_core::opticast::opticast`
-//! across the grids of a [`Scene`].
+//! Scene-level CPU rendering: runs the DDA renderer over the grids of a
+//! [`Scene`].
 //!
-//! Two entry points:
+//! - [`render_scene_composed_frame`] draws any scene. Each grid renders into
+//!   a temporary buffer pair, which is merged into the output by per-pixel
+//!   min-z. The other `render_scene_composed*` functions forward to it.
+//! - [`render_scene`] draws straight into the output, so it is only correct
+//!   for a single grid. Useful for tests and sanity checks.
 //!
-//! - [`render_scene_composed`] (recommended for multi-grid scenes):
-//!   per grid, allocates a temporary framebuffer + zbuffer, runs
-//!   opticast into the temp, then merges into the shared output via
-//!   per-pixel min-z. Correctly composites overlapping grid output.
-//! - [`render_scene`] (single-grid trusting caller): writes every
-//!   grid directly into the shared rasterizer. For single-grid
-//!   scenes this matches a direct opticast call byte-for-byte; for
-//!   multi-grid it's last-grid-wins (sky writes from grid B
-//!   overwrite grid A's hits). Useful for tests / single-grid
-//!   sanity checks.
-//!
-//! ## S4B.2.e: Approach B multi-chunk dispatch
-//!
-//! Both APIs route per-grid rendering through
-//! [`crate::Grid::chunk_xy_backing`] → [`roxlap_core::ChunkGrid`] →
-//! [`roxlap_core::GridView::from_chunk_grid`] → `opticast`.
-//! `opticast`'s prelude looks up the camera's chunk via
-//! [`roxlap_core::GridView::chunk_at_xy`]; the grouscan column-step
-//! swaps the active per-chunk `(slab_buf, column_offsets)` when
-//! rays cross a chunk-XY boundary. The combined-world stitch
-//! (Approach C, S4.0..S4.2) is no longer in the render path — the
-//! lighting bake still uses it until S4B.4 lands a per-chunk bake.
-//!
-//! Per-grid rotation (S5) and per-grid LOD (S6) plug in at the
-//! same dispatch point: rotate the world camera into grid-local
-//! before the chunk-grid lookup, then dispatch coarse / fine /
-//! billboard based on grid-camera distance.
+//! Per grid, the world camera is moved into grid-local voxel space, so the
+//! ray march always sees an axis-aligned chunk grid.
 
 // `fb` / `zb` (framebuffer / zbuffer) and the `_fb` / `_zb` suffixes
 // throughout this module are voxlap-canonical pairs — drilling them
@@ -37,20 +16,24 @@
 #![allow(clippy::similar_names)]
 
 use glam::DVec3;
-use roxlap_core::Camera;
-use roxlap_core::dda::{CpuLights, CpuPointLight, DdaEnv, render_dda_parallel};
+use roxlap_core::dda::{
+    CpuCutout, CpuLights, CpuPointLight, DdaEnv, FowStyler, render_dda_parallel,
+};
 use roxlap_core::opticast::OpticastSettings;
 use roxlap_core::sky::Sky;
 use roxlap_formats::color::Rgb;
 use roxlap_formats::material::MaterialTable;
 
-use crate::billboard::{self, BillboardCache, DEFAULT_RESOLUTION as BILLBOARD_RESOLUTION};
-use crate::chunks;
+use crate::billboard::{
+    self, BillboardCache, BillboardSnapshot, DEFAULT_RESOLUTION as BILLBOARD_RESOLUTION,
+};
+use crate::chunks::ChunkXyBacking;
 use crate::lod::Lod;
 use crate::occluder::SceneOccluder;
 use crate::{CHUNK_SIZE_XY, GridId, GridTransform, Scene};
-use roxlap_core::{CompositeOccluder, WorldOccluder, WorldShadowCtx};
+use roxlap_core::{Camera, ChunkGrid, CompositeOccluder, GridView, WorldOccluder, WorldShadowCtx};
 use std::collections::HashMap;
+use std::ops::Range;
 
 /// Sentinel colour stamped into a `render_sky = false` grid's
 /// temporary framebuffer wherever the rasterizer would have drawn
@@ -139,9 +122,8 @@ fn scale_depth_rect(zb: &mut [f32], pitch_pixels: usize, rect: ScreenRect, voxel
     }
     #[allow(clippy::cast_possible_truncation)]
     let vws2 = (voxel_world_size * voxel_world_size) as f32;
-    for y in rect.y0..rect.y1 {
-        let row = y as usize * pitch_pixels;
-        for d in &mut zb[row + rect.x0 as usize..row + rect.x1 as usize] {
+    for row in rect.rows(pitch_pixels) {
+        for d in &mut zb[row] {
             // INFINITY · vws² == INFINITY (vws > 0), so misses stay misses.
             *d *= vws2;
         }
@@ -203,6 +185,48 @@ fn grid_world_bounds(grid: &crate::Grid) -> (DVec3, f64) {
     let vws = grid.transform.voxel_world_size;
     let centre = grid.transform.origin + grid.transform.rotation * (b.centre * vws);
     (centre, b.radius * vws)
+}
+
+/// The part of a grid's shading environment both render paths share: sky,
+/// fog, side shades and the cutaway clip. Everything else is off.
+///
+/// Fog is on iff `fog.max_scan_dist > 0`. Opaque fog ends the ray, so its
+/// distance is scaled like the scan cutoff (see [`scale_world_dist_f32`]).
+fn grid_env<'a>(grid: &crate::Grid, fog: CpuFog, sky: Option<&'a Sky>) -> DdaEnv<'a> {
+    let (fog_color, fog_max_dist) = if fog.max_scan_dist > 0 {
+        #[allow(clippy::cast_precision_loss)]
+        let dist = fog.max_scan_dist as f32;
+        let vws = grid.transform.voxel_world_size;
+        (fog.color, scale_world_dist_f32(dist, vws))
+    } else {
+        (0, 0.0)
+    };
+    DdaEnv {
+        sky,
+        fog_color,
+        fog_max_dist,
+        side_shades: fog.side_shades,
+        z_clip: grid.z_clip,
+        ..DdaEnv::default()
+    }
+}
+
+/// XS.1 — pair the scene-wide occluder with a grid's local→world transform,
+/// so its shadow rays are tested against every grid.
+fn world_shadow_ctx<'a>(
+    occluder: &'a dyn WorldOccluder,
+    transform: &GridTransform,
+) -> WorldShadowCtx<'a> {
+    // World image of a grid-local axis.
+    let col = |axis: DVec3| (transform.rotation * axis).as_vec3().to_array();
+    #[allow(clippy::cast_possible_truncation)]
+    WorldShadowCtx {
+        occluder,
+        // SC.2 — the origin stays at full f64 precision.
+        origin: transform.origin.to_array(),
+        cols: [col(DVec3::X), col(DVec3::Y), col(DVec3::Z)],
+        voxel_world_size: transform.voxel_world_size as f32,
+    }
 }
 
 /// CPU.1 — transform world-space dynamic lights into a grid's local frame
@@ -434,6 +458,25 @@ pub fn cutout_grid_local(
     (local, plane)
 }
 
+/// OC — the frame's view cutout in a grid's voxel frame. The margin is a
+/// linear distance, so it divides by `vws`, not by the `vws²` of ray depth;
+/// the cone angles do not change.
+#[allow(clippy::cast_possible_truncation)]
+fn grid_local_cutout(cutout: &SceneViewCutout, transform: &GridTransform) -> CpuCutout {
+    let (focus, focus_z) = cutout_grid_local(
+        DVec3::from_array(cutout.focus_world),
+        cutout.z_bias,
+        transform,
+    );
+    CpuCutout {
+        focus_local: focus.as_vec3().to_array(),
+        tan_outer: cutout.tan_outer,
+        tan_inner: cutout.tan_inner,
+        margin: (f64::from(cutout.margin) / transform.voxel_world_size) as f32,
+        focus_z,
+    }
+}
+
 /// Outcome of a [`render_scene`] / [`render_scene_composed`] call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderOutcome {
@@ -446,53 +489,37 @@ pub enum RenderOutcome {
     Empty,
 }
 
-/// Render every grid in `scene` directly into `(fb, zb)` — no
-/// per-grid temp buffer, no compose merge. For multi-grid scenes
-/// this is last-grid-wins (later grids' opticast writes overwrite
-/// earlier grids' pixels indiscriminately, including sky), so it's
-/// only correct for single-grid scenes.
-///
-/// Use this when you have one grid and want the byte-stable
-/// PR.3: pick the cheapest `GridView` constructor that matches the
-/// grid's chunk layout.
-///
-/// Trivial-single-chunk grids (1 chunk at index `(0, 0, 0)`) bypass
-/// the multi-chunk rasterizer path: `GridView::from_single_vxl`
-/// leaves `chunk_grid = None`, so `phase_after_delete_kept_presync`
-/// takes the cheaper single-chunk branch instead of doing
-/// `chunk_at_xyz` + IVec2-equality + `Option::is_some` per
-/// column-step. Markers / pickups / small ships qualify.
-///
-/// Multi-chunk grids (ground, larger ships) fall through to
-/// `from_chunk_grid` with the supplied `ChunkGrid`.
-fn single_chunk_fast_path<'a>(
-    backing: &'a chunks::ChunkXyBacking<'a>,
-    cg: &'a roxlap_core::ChunkGrid<'a>,
-) -> roxlap_core::GridView<'a> {
-    if backing.chunks_x == 1
-        && backing.chunks_y == 1
-        && backing.chunks_z == 1
+impl RenderOutcome {
+    fn from_count(grids_drawn: usize) -> Self {
+        if grids_drawn == 0 {
+            Self::Empty
+        } else {
+            Self::Rendered { grids_drawn }
+        }
+    }
+}
+
+/// PR.3 — the cheapest `GridView` for a grid's chunk layout. A grid with a
+/// single chunk at `(0, 0, 0)` uses that chunk's own view and skips the
+/// per-step chunk lookup of the multi-chunk path.
+fn grid_view<'a>(backing: &ChunkXyBacking<'a>, chunk_grid: &'a ChunkGrid<'a>) -> GridView<'a> {
+    if let [Some(single)] = backing.chunks[..]
         && backing.origin_chunk_xy == [0, 0]
         && backing.origin_chunk_z == 0
     {
-        // chunk_xyz_backing populates each `Vec<Option<GridView>>`
-        // slot via `GridView::from_single_vxl`, which leaves
-        // `chunk_grid = None`. Reuse that directly.
-        if let Some(single) = backing.chunks[0] {
-            return single;
-        }
+        return single;
     }
-    roxlap_core::GridView::from_chunk_grid(cg, CHUNK_SIZE_XY)
+    GridView::from_chunk_grid(chunk_grid, CHUNK_SIZE_XY)
 }
 
-/// matches-direct-opticast property — the test suite uses it as a
-/// sanity check that the combined-world stitch + render harness
-/// doesn't drift vs. a raw `opticast` call.
+/// Render every grid in `scene` directly into `(fb, zb)` — no
+/// per-grid temp buffer, no compose merge. For multi-grid scenes
+/// this is last-grid-wins (each grid clears the buffers first), so it's
+/// only correct for single-grid scenes. Unlit and opaque-only: lights,
+/// materials and the view cutout need the composed path.
 ///
-/// Caller pre-fills `fb` with the desired sky colour and `zb` with
-/// any value (typically `0.0` matching the per-chunk renderer's
-/// convention or `f32::INFINITY` for compose-friendly init); the
-/// rasterizer overwrites both per pixel that gets a hit.
+/// Each drawn grid resets `fb` to black and `zb` to [`f32::INFINITY`].
+/// Without any populated grid both buffers are left untouched.
 #[allow(clippy::too_many_arguments)]
 pub fn render_scene(
     fb: &mut [u32],
@@ -512,114 +539,35 @@ pub fn render_scene(
 
     let mut grids_drawn = 0usize;
     for (_id, grid) in scene.render_grids_mut() {
-        // S4B.2.e: Approach B render path. World → grid-local
-        // camera transform doesn't need a voxel-offset adjustment
-        // anymore — Approach B's chunks live at their signed
-        // (chx, chy) indices and `chunk_at_xy` handles negative-
-        // index lookups natively.
-        //
-        // S5.0: per-grid arbitrary rotation. The local camera is
-        // built by `world_camera_to_grid_local` — translation +
-        // inverse-rotation of the basis. Identity rotation keeps
-        // this byte-identical to the pre-S5 translate-only form.
-        // DDA.7: refresh the cross-frame brick cache (needs `&mut grid`)
-        // before borrowing the grid immutably for `backing`.
+        // Needs `&mut grid`, so it runs before `backing` borrows the grid.
         let dda_mip = grid.ensure_dda_bricks(0);
         let Some(backing) = grid.chunk_xyz_backing() else {
-            // Empty grid (no populated chz=0 chunks) — skip.
             continue;
         };
-        let local_cam = world_camera_to_grid_local(camera, &grid.transform);
-        let cg = roxlap_core::ChunkGrid {
-            chunks: &backing.chunks,
-            origin_chunk_xy: backing.origin_chunk_xy,
-            origin_chunk_z: backing.origin_chunk_z,
-            chunks_x: backing.chunks_x,
-            chunks_y: backing.chunks_y,
-            chunks_z: backing.chunks_z,
-        };
-        let grid_view = single_chunk_fast_path(&backing, &cg);
-        // DDA backend. The direct path doesn't pre-fill, so seed sky
-        // (black) + far depth here — DDA leaves misses untouched.
-        for px in fb.iter_mut() {
-            *px = 0;
-        }
-        for d in zb.iter_mut() {
-            *d = f32::INFINITY;
-        }
-        let fog_on = fog.max_scan_dist > 0;
-        // SC — opticast writes WORLD/vws² depth under a scaled basis, so the
-        // ray-terminating world thresholds (scan cutoff + opaque fog) are
-        // divided by vws² to fire at the intended world range. Identity at
-        // vws == 1.0 (byte-identical). See `scale_world_dist_f32`.
+        let chunk_grid = backing.chunk_grid();
+        fb.fill(0);
+        zb.fill(f32::INFINITY);
+
         let vws = grid.transform.voxel_world_size;
-        #[allow(clippy::cast_precision_loss)]
-        let env = DdaEnv {
-            sky,
-            fog_color: if fog_on { fog.color } else { 0 },
-            fog_max_dist: if fog_on {
-                scale_world_dist_f32(fog.max_scan_dist.max(1) as f32, vws)
-            } else {
-                0.0
-            },
-            side_shades: fog.side_shades,
-            // The direct (non-composed) path is opaque-only; terrain
-            // materials flow through render_scene_composed_with_materials.
-            materials: None,
-            terrain_materials: &[],
-            // The direct path is unlit (lighting flows through the composed
-            // path); keep it on the baked-byte shade.
-            lights: CpuLights::default(),
-            world_shadow: None,
-            // CA.0 — per-grid cutaway clip (unread until CA.1).
-            z_clip: grid.z_clip,
-            // OC — the view cutout flows through the composed path only
-            // (per-frame facade state, like lights); the direct path
-            // renders uncut.
-            cutout: None,
-            fow: None,
-        };
-        // Scan-cutoff copy (identity at vws == 1.0 → same &settings).
-        let grid_settings;
-        let ray_settings = if (vws - 1.0).abs() <= f64::EPSILON {
-            settings
-        } else {
-            grid_settings = OpticastSettings {
-                max_scan_dist: scale_scan_dist_i32(settings.max_scan_dist, vws),
-                ..*settings
-            };
-            &grid_settings
+        let ray_settings = OpticastSettings {
+            max_scan_dist: scale_scan_dist_i32(settings.max_scan_dist, vws),
+            ..*settings
         };
         render_dda_parallel(
-            &local_cam,
-            ray_settings,
-            grid_view,
+            &world_camera_to_grid_local(camera, &grid.transform),
+            &ray_settings,
+            grid_view(&backing, &chunk_grid),
             fb,
             zb,
             pitch_pixels,
-            &env,
+            &grid_env(grid, fog, sky),
             &grid.dda_brick_cache,
             dda_mip,
         );
-        // SC — opticast wrote VOXEL-unit depth (the camera is voxel-frame);
-        // scale it back to WORLD so the buffer is world-consistent (this
-        // path clears + renders per grid, so only this grid's pixels are
-        // present). No-op at vws == 1.0. INFINITY misses stay misses.
-        if (vws - 1.0).abs() > f64::EPSILON {
-            // world = written · vws² (see `scale_depth_rect`).
-            #[allow(clippy::cast_possible_truncation)]
-            let vws2 = (vws * vws) as f32;
-            for d in zb.iter_mut() {
-                *d *= vws2;
-            }
-        }
+        scale_depth_rect(zb, pitch_pixels, ScreenRect::full(width, height), vws);
         grids_drawn += 1;
     }
-    if grids_drawn == 0 {
-        RenderOutcome::Empty
-    } else {
-        RenderOutcome::Rendered { grids_drawn }
-    }
+    RenderOutcome::from_count(grids_drawn)
 }
 
 /// Per-pixel "min-z wins" merge of `(temp_fb, temp_zb)` into
@@ -664,6 +612,21 @@ struct ScreenRect {
 }
 
 impl ScreenRect {
+    fn full(width: u32, height: u32) -> Self {
+        Self {
+            x0: 0,
+            x1: width,
+            y0: 0,
+            y1: height,
+        }
+    }
+
+    /// Index range of each row in a buffer with row stride `pitch`.
+    fn rows(self, pitch: usize) -> impl Iterator<Item = Range<usize>> {
+        (self.y0 as usize..self.y1 as usize)
+            .map(move |y| y * pitch + self.x0 as usize..y * pitch + self.x1 as usize)
+    }
+
     fn is_empty(self) -> bool {
         self.x0 >= self.x1 || self.y0 >= self.y1
     }
@@ -718,20 +681,23 @@ fn project_sphere_to_screen(
     })
 }
 
-/// Fill each `rect` row of a `u32` buffer (row stride `pitch`) with
-/// `val` — the scissored analogue of `slice.fill(val)`.
-fn fill_rect_u32(buf: &mut [u32], pitch: usize, rect: ScreenRect, val: u32) {
-    for y in rect.y0..rect.y1 {
-        let row = y as usize * pitch;
-        buf[row + rect.x0 as usize..row + rect.x1 as usize].fill(val);
+/// Fill each `rect` row of a buffer (row stride `pitch`) with `val` — the
+/// scissored analogue of `slice.fill(val)`.
+fn fill_rect<T: Copy>(buf: &mut [T], pitch: usize, rect: ScreenRect, val: T) {
+    for row in rect.rows(pitch) {
+        buf[row].fill(val);
     }
 }
 
-/// Fill each `rect` row of an `f32` buffer (row stride `pitch`) with `val`.
-fn fill_rect_f32(buf: &mut [f32], pitch: usize, rect: ScreenRect, val: f32) {
-    for y in rect.y0..rect.y1 {
-        let row = y as usize * pitch;
-        buf[row + rect.x0 as usize..row + rect.x1 as usize].fill(val);
+/// Give every [`SKY_MASK_SENTINEL`] pixel in `rect` infinite depth, so the
+/// compose drops it.
+fn mask_sky(fb: &[u32], zb: &mut [f32], pitch: usize, rect: ScreenRect) {
+    for row in rect.rows(pitch) {
+        for (&px, z) in fb[row.clone()].iter().zip(&mut zb[row]) {
+            if px == SKY_MASK_SENTINEL {
+                *z = f32::INFINITY;
+            }
+        }
     }
 }
 
@@ -791,36 +757,15 @@ pub struct SceneRenderScratch {
     eff_mips: HashMap<GridId, u32>,
 }
 
-/// Render every grid in `scene` with per-grid temporary buffers +
-/// z-buffer composition. The canonical multi-grid scene render
-/// path.
+/// Render every grid in `scene`, merging them by per-pixel min-z.
 ///
-/// Algorithm:
-/// 1. Caller pre-fills `fb` with the desired sky colour and `zb`
-///    with [`f32::INFINITY`] (so any rendered pixel wins the
-///    initial composition).
-/// 2. For each grid, allocate a temporary `(temp_fb, temp_zb)` of
-///    the same size, pre-fill them with sky / `INFINITY`, and run
-///    `opticast` into them via a `ScalarRasterizer` over the
-///    temporary buffers AND the grid's combined-world view (S4.0).
-/// 3. Merge the temporary buffers into the shared `(fb, zb)` via
-///    [`compose_into`] — closer pixels (smaller `z`) win.
+/// The caller pre-fills `fb` with the sky colour and `zb` with
+/// [`f32::INFINITY`]. `pitch_pixels` is the row stride in pixels, and
+/// `width` × `height` must equal the length of both buffers. `sky` is an
+/// optional textured sky; `None` ⇒ solid `sky_color`.
 ///
-/// Pixel correctness across overlapping grids: sky pixels emerge
-/// with `z` = `gxmax` / `i32::MAX` (a very large value), so they
-/// always lose to any hit. Hits compete on actual perpendicular
-/// distance — the closer grid's surface is what gets composited.
-///
-/// `pitch_pixels` is the framebuffer's row stride in pixels (×4 for
-/// bytes). `width` × `height` must equal `fb.len()` /
-/// `zb.len()`. `sky` is the optional textured sky resource the
-/// rasterizer threads through to `phase_startsky`; `None` ⇒ solid
-/// `pool.skycast` fill.
-///
-/// **Heap allocation per call:** two `Vec` allocations per grid (a
-/// temp framebuffer and zbuffer). For repeated frame rendering an
-/// owned scratch struct that pre-allocates these is the obvious
-/// optimisation; deferred until profiling shows it matters.
+/// Allocates its temporary buffers on every call. For repeated frames use
+/// [`render_scene_composed_frame`] with a kept [`SceneRenderScratch`].
 #[allow(clippy::too_many_arguments)]
 pub fn render_scene_composed(
     fb: &mut [u32],
@@ -839,7 +784,7 @@ pub fn render_scene_composed(
     params.fog = fog;
     params.sky_color = sky_color;
     params.sky = sky;
-    render_scene_composed_scissored(
+    render_scene_composed_frame(
         fb,
         zb,
         pitch_pixels,
@@ -847,7 +792,6 @@ pub fn render_scene_composed(
         height,
         scene,
         &params,
-        true,
         &mut SceneRenderScratch::default(),
     )
 }
@@ -877,23 +821,22 @@ pub fn render_scene_composed_with_materials(
     // grids-only shadows.
     sprite_occluder: Option<&dyn WorldOccluder>,
 ) -> RenderOutcome {
-    let mut params = ComposedFrameParams::new(camera, settings);
-    params.fog = fog;
-    params.sky_color = sky_color;
-    params.sky = sky;
-    params.materials = materials;
-    params.terrain_materials = terrain_materials;
-    params.lights = lights;
-    params.sprite_occluder = sprite_occluder;
-    render_scene_composed_scissored(
+    render_scene_composed_with_materials_scratch(
         fb,
         zb,
         pitch_pixels,
         width,
         height,
+        fog,
         scene,
-        &params,
-        true,
+        camera,
+        settings,
+        sky_color,
+        sky,
+        materials,
+        terrain_materials,
+        lights,
+        sprite_occluder,
         &mut SceneRenderScratch::default(),
     )
 }
@@ -930,17 +873,7 @@ pub fn render_scene_composed_with_materials_scratch(
     params.terrain_materials = terrain_materials;
     params.lights = lights;
     params.sprite_occluder = sprite_occluder;
-    render_scene_composed_scissored(
-        fb,
-        zb,
-        pitch_pixels,
-        width,
-        height,
-        scene,
-        &params,
-        true,
-        scratch,
-    )
+    render_scene_composed_frame(fb, zb, pitch_pixels, width, height, scene, &params, scratch)
 }
 
 /// Backing implementation of [`render_scene_composed`] with the
@@ -981,465 +914,188 @@ fn render_scene_composed_scissored(
     let pixel_count = (width as usize) * (height as usize);
     debug_assert_eq!(fb.len(), pixel_count);
 
-    let mut grids_drawn = 0usize;
-    // PF.7 (C6) — size (don't clear) the temp pair: every pixel the
-    // render reads inside a grid's rect is `fill_rect_*`-initialised for
-    // that grid first, and `compose_rect` reads only within the rect, so
-    // stale contents outside are never observed. This removes two
-    // full-frame allocations AND their initialising writes per call.
-    let scratch = &mut *scratch;
+    // PF.7 (C6) — size (don't clear) the temp pair: every pixel the render
+    // reads inside a grid's rect is filled for that grid first, so stale
+    // contents are never observed.
     scratch.temp_fb.resize(pixel_count, 0);
     scratch.temp_zb.resize(pixel_count, f32::INFINITY);
-    let temp_fb = &mut scratch.temp_fb[..pixel_count];
-    let temp_zb = &mut scratch.temp_zb[..pixel_count];
+    let temp_fb = &mut scratch.temp_fb[..];
+    let temp_zb = &mut scratch.temp_zb[..];
 
-    // XS.1 — phase A (`&mut`): materialise the per-frame caches the render
-    // reads — DDA brick caches (Near/Mid) and Far-tier billboard impostors —
-    // and record each grid's effective DDA mip. Hoisting these out of the
-    // render loop lets phase B run over `&Scene` immutably, so the cross-grid
-    // shadow occluder (which also borrows the scene) can coexist with it.
-    let cam_world = DVec3::from_array(camera.pos);
-    let eff_mips = &mut scratch.eff_mips;
+    // XS.1 — everything needing `&mut` grids happens here, so the loop below
+    // can share the scene with the cross-grid shadow occluder.
+    let cam_pos = DVec3::from_array(camera.pos);
+    prepare_grid_caches(scene, cam_pos, &mut scratch.eff_mips);
+    let scene: &Scene = scene;
+
+    // XS.1 / XS.2 — what shadow rays test: every grid plus the sprites.
+    // `None` (shadows off, or nothing to cast) ⇒ single-grid shadows.
+    let shadows_on = lights.enabled
+        && lights.shadow_strength > 0.0
+        && (lights.sun_casts_shadow || lights.points.iter().any(|p| p.casts_shadow));
+    let sprite_occluder = sprite_occluder.filter(|_| shadows_on);
+    let grid_occluder = shadows_on
+        .then(|| SceneOccluder::build(scene, fow))
+        .filter(|o| !o.is_empty());
+    let composite;
+    let occluder: Option<&dyn WorldOccluder> = match (&grid_occluder, sprite_occluder) {
+        (Some(a), Some(b)) => {
+            composite = CompositeOccluder { a, b };
+            Some(&composite)
+        }
+        (Some(g), None) => Some(g),
+        (None, s) => s,
+    };
+
+    let mut grids_drawn = 0usize;
+    for (grid_id, grid) in scene.render_grids() {
+        if grid.select_lod(cam_pos) == Lod::Far {
+            // S6.3 — Far grids blit a pre-rendered impostor instead.
+            let (centre, radius) = grid_world_bounds(grid);
+            if let Some(snapshot) = nearest_impostor(grid, cam_pos - centre) {
+                billboard::billboard_blit_into(
+                    fb,
+                    zb,
+                    pitch_pixels,
+                    width,
+                    height,
+                    snapshot,
+                    centre,
+                    radius,
+                    camera,
+                    settings,
+                );
+                grids_drawn += 1;
+            }
+            continue;
+        }
+
+        let Some(backing) = grid.chunk_xyz_backing() else {
+            continue;
+        };
+        let (centre, radius) = grid_world_bounds(grid);
+        if out_of_scan_range(camera, centre, radius, settings.max_scan_dist) {
+            continue;
+        }
+
+        // Confine the render, temp reset and compose to the screen rect the
+        // grid projects to (conservative, so no pixel changes). `None` means
+        // the camera is inside or near the sphere: render full-frame.
+        let rect = scissor
+            .then(|| project_sphere_to_screen(camera, centre, radius, settings))
+            .flatten()
+            .unwrap_or(ScreenRect::full(width, height));
+        if rect.is_empty() {
+            continue;
+        }
+
+        // S5.2 — a grid with `render_sky = false` (a rotating ship) must not
+        // draw sky: its lookup would rotate with the grid. Its misses keep a
+        // sentinel colour that `mask_sky` drops before the compose.
+        let (sky, miss_color) = if grid.render_sky {
+            (sky, sky_color)
+        } else {
+            (None, SKY_MASK_SENTINEL)
+        };
+        fill_rect(temp_fb, pitch_pixels, rect, miss_color);
+        fill_rect(temp_zb, pitch_pixels, rect, f32::INFINITY);
+
+        let vws = grid.transform.voxel_world_size;
+        let mut ray_settings = settings
+            .with_y_range(rect.y0, rect.y1)
+            .with_x_range(rect.x0, rect.x1);
+        ray_settings.max_scan_dist = scale_scan_dist_i32(settings.max_scan_dist, vws);
+
+        // FW.2 — fog-of-war styling for the twin grid only.
+        let fow_styler = fow
+            .filter(|(fow_grid, _)| *fow_grid == grid_id)
+            .map(|(_, f)| crate::fow::FowRender::new(f));
+        let env = DdaEnv {
+            materials,
+            terrain_materials,
+            lights: grid_local_lights(
+                &lights,
+                &grid.transform,
+                &mut scratch.lights,
+                Some((centre, radius)),
+            ),
+            world_shadow: occluder.map(|o| world_shadow_ctx(o, &grid.transform)),
+            cutout: view_cutout.map(|c| grid_local_cutout(c, &grid.transform)),
+            fow: fow_styler.as_ref().map(|s| s as &dyn FowStyler),
+            ..grid_env(grid, fog, sky)
+        };
+        let chunk_grid = backing.chunk_grid();
+        render_dda_parallel(
+            &world_camera_to_grid_local(camera, &grid.transform),
+            &ray_settings,
+            grid_view(&backing, &chunk_grid),
+            temp_fb,
+            temp_zb,
+            pitch_pixels,
+            &env,
+            &grid.dda_brick_cache,
+            scratch.eff_mips.get(&grid_id).copied().unwrap_or(0),
+        );
+        scale_depth_rect(temp_zb, pitch_pixels, rect, vws);
+        if !grid.render_sky {
+            mask_sky(temp_fb, temp_zb, pitch_pixels, rect);
+        }
+        compose_rect(fb, zb, temp_fb, temp_zb, pitch_pixels, rect);
+        grids_drawn += 1;
+    }
+    RenderOutcome::from_count(grids_drawn)
+}
+
+/// Build the caches this frame's render reads: impostors for Far grids, DDA
+/// bricks for the rest. Records each Near/Mid grid's effective mip.
+fn prepare_grid_caches(scene: &mut Scene, cam_pos: DVec3, eff_mips: &mut HashMap<GridId, u32>) {
     eff_mips.clear();
     for (id, grid) in scene.render_grids_mut() {
-        let lod = grid.select_lod(cam_world);
-        if lod == Lod::Far {
-            // CA — a cache built under a different cutaway clip is
-            // stale: rebuilding here (not only in `set_grid_z_clip`)
-            // also catches hosts that write `grid.z_clip` directly.
-            let stale_clip = grid
-                .billboards
-                .as_ref()
-                .is_some_and(|c| c.built_z_clip != grid.z_clip);
-            if grid.chunk_count() > 0 && (grid.billboards.is_none() || stale_clip) {
-                let cache = BillboardCache::build(grid, BILLBOARD_RESOLUTION);
-                grid.billboards = Some(cache);
-            }
-            continue; // Far blits an impostor; no brick cache / mip needed.
-        }
-        let mut levels = match lod {
+        let mut levels = match grid.select_lod(cam_pos) {
+            Lod::Near => 1,
             Lod::Mid => grid.lod_thresholds.mid_mip_levels.unwrap_or(1),
-            Lod::Near | Lod::Far => 1,
+            Lod::Far => {
+                // CA — also rebuild a cache made under another cutaway clip:
+                // hosts can write `grid.z_clip` directly.
+                let fresh = grid
+                    .billboards
+                    .as_ref()
+                    .is_some_and(|c| c.built_z_clip == grid.z_clip);
+                if grid.chunk_count() > 0 && !fresh {
+                    grid.billboards = Some(BillboardCache::build(grid, BILLBOARD_RESOLUTION));
+                }
+                continue;
+            }
         };
         if let Some(cap) = grid.mip_levels_override {
             levels = levels.min(cap);
         }
         eff_mips.insert(id, grid.ensure_dda_bricks(levels.saturating_sub(1)));
     }
+}
 
-    // Reborrow immutably for phase B + the shadow occluder.
-    let scene: &Scene = scene;
-
-    // XS.1 — cross-grid hard shadows: build the world-space scene occluder
-    // once when shadows are actually active (a caster flagged + non-zero
-    // strength), so the shadow ray at a terrain hit tests every grid, not
-    // just the one it hit. `None` ⇒ the single-grid `SamplerShadow` path.
-    let shadows_on = lights.enabled
-        && lights.shadow_strength > 0.0
-        && (lights.sun_casts_shadow || lights.points.iter().any(|p| p.casts_shadow));
-    let grid_occ = shadows_on
-        .then(|| SceneOccluder::build(scene, fow))
-        .filter(|o| !o.is_empty());
-    // XS.2 — combine the grid occluder with the sprite occluder (sprites cast
-    // onto terrain). `composite_store` backs the borrow when both are present.
-    let composite_store;
-    let active_occluder: Option<&dyn WorldOccluder> = if shadows_on {
-        match (grid_occ.as_ref(), sprite_occluder) {
-            (Some(g), Some(s)) => {
-                composite_store = CompositeOccluder { a: g, b: s };
-                Some(&composite_store)
-            }
-            (Some(g), None) => Some(g),
-            (None, Some(s)) => Some(s),
-            (None, None) => None,
-        }
-    } else {
-        None
-    };
-
-    for (grid_id, grid) in scene.render_grids() {
-        // S6.0/S6.1: per-grid LOD tier dispatch. The picker keys
-        // off the grid's `lod_thresholds` and the world-space
-        // camera. Default thresholds are `always_near` so every
-        // grid lands on `Lod::Near` and the framebuffer stays
-        // byte-identical to the pre-S6 path.
-        //
-        // S6.1: `Mid` applies the grid's `mid_mip_levels` /
-        // `mid_mip_scan_dist` overrides (if `Some`) on top of the
-        // base settings, biasing the grid into coarser mips. With
-        // both `None`, Mid renders identically to Near (graceful
-        // degrade — callers opt into the Mid plumbing via
-        // `LodThresholds::from_radius_with_mid_mip`).
-        //
-        // S6.3: `Far` skips the opticast path entirely — render
-        // dispatches into the billboard impostor blit (below). The
-        // LOD enum is computed before `chunk_xyz_backing` because
-        // the Far branch needs `&mut grid` for the lazy cache
-        // populate, which conflicts with the `&grid` lifetime
-        // backing's tied to.
-        let lod = grid.select_lod(DVec3::from_array(camera.pos));
-
-        if lod == Lod::Far {
-            // S6.3: Far-tier billboard blit. The impostor cache was built in
-            // phase A (above); this immutable pass only reads it.
-            //
-            // Empty grids have nothing to impostor; skip.
-            if grid.chunk_count() == 0 {
-                continue;
-            }
-            // Grid bounds → world-space centre + radius (SC.3 folds in vws).
-            let (centre_world, world_radius) = grid_world_bounds(grid);
-            // Query direction = unit vector from grid centre TO
-            // camera, in grid-local space (snapshots' `view_dir`s
-            // live in that frame).
-            let cam_pos = DVec3::from_array(camera.pos);
-            let centre_to_cam_world = cam_pos - centre_world;
-            let ctc_len = centre_to_cam_world.length();
-            if !ctc_len.is_finite() || ctc_len < 1e-9 {
-                // Camera essentially at grid centre — pick_nearest
-                // is ill-defined. Skip; a future frame at a
-                // resolvable pose will render normally.
-                continue;
-            }
-            let query_dir_world = centre_to_cam_world / ctc_len;
-            let query_dir_local = grid.transform.world_dir_to_local(query_dir_world);
-            // Cache was populated in phase A for non-empty Far grids; if it's
-            // somehow absent, skip (a future frame re-enters Far and builds).
-            let Some(cache) = grid.billboards.as_ref() else {
-                continue;
-            };
-            // pick_nearest only returns None for empty caches; the phase-A
-            // build produced a 26-snapshot cache so this resolves.
-            let Some(snapshot) = cache.pick_nearest(query_dir_local) else {
-                continue;
-            };
-            billboard::billboard_blit_into(
-                fb,
-                zb,
-                pitch_pixels,
-                width,
-                height,
-                snapshot,
-                centre_world,
-                world_radius,
-                camera,
-                settings,
-            );
-            grids_drawn += 1;
-            continue;
-        }
-
-        // S4B.2.e: Approach B render path. See `render_scene`'s
-        // body for the camera transform + ChunkGrid construction
-        // commentary; the only difference is this writes to
-        // (temp_fb, temp_zb) and composes via `compose_into`.
-        // S5.0: per-grid rotation flows via the shared helper.
-        //
-        // DDA.7: refresh the cross-frame brick cache (needs `&mut grid`)
-        // before the immutable `backing` borrow. Render mip by LOD tier:
-        // Near = full detail, Mid = coarser (clamped to built mips).
-        // Mid tier: coarsen by the grid's `mid_mip_levels` override
-        // (a level count → uniform DDA mip `n-1`). No override ⇒ mip
-        // 0, i.e. byte-identical to Near (the override is opt-in).
-        // Effective DDA mip: the brick cache was ensured in phase A; reuse the
-        // mip it resolved (Near/Mid grids are recorded; default 0 otherwise).
-        let dda_eff_mip = eff_mips.get(&grid_id).copied().unwrap_or(0);
-        let Some(backing) = grid.chunk_xyz_backing() else {
-            continue;
-        };
-
-        // Skip a grid no ray can reach. Rays stop by depth along the view
-        // direction, not by straight-line distance, which is larger towards
-        // the screen edges. A grid wholly behind the camera has no depth to
-        // compare, so distance decides there.
-        let (centre_world, world_radius) = grid_world_bounds(grid);
-        let to_centre = centre_world - DVec3::from_array(camera.pos);
-        let depth = to_centre.dot(DVec3::from_array(camera.forward));
-        let max_depth = f64::from(settings.max_scan_dist);
-        let behind = depth + world_radius < 0.0;
-        if depth - world_radius > max_depth
-            || behind && to_centre.length() - world_radius > max_depth
-        {
-            continue;
-        }
-
-        // Per-grid screen-space scissor: confine this grid's opticast +
-        // temp reset + compose to the true screen rect its projection
-        // spans, and skip the grid entirely when it projects fully
-        // off-screen on either axis. `project_sphere_to_screen` is
-        // conservative (over-estimates the footprint), so the rendered
-        // pixels stay byte-identical to the full-frame path — only the
-        // work shrinks.
-        //
-        // PF.13 (C7) — the horizontal extent now clips the render too.
-        // The historical full-width-only constraint guarded the deleted
-        // voxlap radar's column-indexed `angstart` (never reset per
-        // grid, so x-clipping read stale entries at extreme poses); the
-        // DDA renderer's pixels are fully independent, so the x band is
-        // as safe as the long-proven y band. Small grids (markers,
-        // pickups, ships) stop paying full-width rows of render + fill
-        // + compose. `None` (camera inside/near the sphere) renders
-        // full-frame; `scissor = false` disables it all for the
-        // byte-identity regression test.
-        let full_rect = ScreenRect {
-            x0: 0,
-            x1: width,
-            y0: 0,
-            y1: height,
-        };
-        let rect = if scissor {
-            match project_sphere_to_screen(camera, centre_world, world_radius, settings) {
-                // Off-screen on either axis → the grid can't appear.
-                Some(r) if r.is_empty() => continue,
-                Some(r) => r,
-                None => full_rect,
-            }
-        } else {
-            full_rect
-        };
-
-        // S5.2-followup: per-grid sky opt-out. Grids with
-        // `render_sky = false` (e.g. a rotating ship) must not
-        // contribute sky pixels — the grid-local sky lookup
-        // rotates with the grid and visibly fights the world's
-        // sky during compose. Implementation: stamp a sentinel
-        // colour into temp_fb everywhere the rasterizer would
-        // paint sky, then walk the buffer post-opticast and
-        // mark sentinel pixels as `INFINITY` in temp_zb so
-        // [`compose_into`]'s min-z test always drops them.
-        let owns_sky = grid.render_sky;
-        let local_sky_color = if owns_sky {
-            sky_color
-        } else {
-            SKY_MASK_SENTINEL
-        };
-
-        // Reset temp to sky / INFINITY so each grid starts fresh —
-        // only within the grid's screen rect (opticast writes nothing
-        // outside it, and the rect-limited compose reads nothing there).
-        fill_rect_u32(temp_fb, pitch_pixels, rect, local_sky_color);
-        fill_rect_f32(temp_zb, pitch_pixels, rect, f32::INFINITY);
-
-        let local_cam = world_camera_to_grid_local(camera, &grid.transform);
-        let cg = roxlap_core::ChunkGrid {
-            chunks: &backing.chunks,
-            origin_chunk_xy: backing.origin_chunk_xy,
-            origin_chunk_z: backing.origin_chunk_z,
-            chunks_x: backing.chunks_x,
-            chunks_y: backing.chunks_y,
-            chunks_z: backing.chunks_z,
-        };
-        let grid_view = single_chunk_fast_path(&backing, &cg);
-
-        // Build the per-grid settings by layering three opt-in
-        // overrides on top of the caller's `settings`:
-        //
-        //   1. (S6.1) `lod_thresholds.mid_mip_levels` /
-        //      `mid_mip_scan_dist` — applied iff `lod == Mid`.
-        //      Biases the grid into coarser mips via the existing
-        //      multi-mip path. None ⇒ Mid degrades to Near's
-        //      settings (graceful).
-        //   2. (S5.2-followup) `Grid::mip_levels_override` — global
-        //      per-grid cap applied at ALL tiers. Preserves the
-        //      ship anti-axis-aligned-beam workaround through Mid
-        //      tier (so a rotating ship pinned at mip-0 stays at
-        //      mip-0 even when distant).
-        //
-        // Layer order: Mid overrides first, then global cap. Both
-        // mip_levels overrides are clamped to `[1, base.mip_levels]`
-        // since the base is the maximum the renderer can use
-        // (chunk's `chunk_mips`-min logic inside scalar_rasterizer
-        // applies further per-chunk).
-        let per_grid_settings;
-        let active_settings = {
-            let base_mip_levels = settings.mip_levels;
-            let base_mip_scan = settings.mip_scan_dist;
-            let lod_mip_levels = match lod {
-                Lod::Mid => grid.lod_thresholds.mid_mip_levels,
-                Lod::Near | Lod::Far => None,
-            };
-            let lod_mip_scan = match lod {
-                Lod::Mid => grid.lod_thresholds.mid_mip_scan_dist,
-                Lod::Near | Lod::Far => None,
-            };
-            let global_mip_cap = grid.mip_levels_override;
-            let needs_override =
-                lod_mip_levels.is_some() || lod_mip_scan.is_some() || global_mip_cap.is_some();
-            if needs_override {
-                // Resolve mip_levels: start with base, apply LOD
-                // override (clamped to base), then apply global cap.
-                let mut mip_levels =
-                    lod_mip_levels.map_or(base_mip_levels, |n| n.clamp(1, base_mip_levels));
-                if let Some(cap) = global_mip_cap {
-                    mip_levels = mip_levels.min(cap.clamp(1, base_mip_levels));
-                }
-                // Resolve mip_scan_dist: LOD override clamps to
-                // `min(base, override)` — the override only makes
-                // transitions kick in CLOSER, never farther. The
-                // renderer floors at 4 internally so we don't
-                // bottom-clamp here.
-                let mip_scan_dist = lod_mip_scan.map_or(base_mip_scan, |d| base_mip_scan.min(d));
-                per_grid_settings = OpticastSettings {
-                    mip_levels,
-                    mip_scan_dist,
-                    ..*settings
-                };
-                &per_grid_settings
-            } else {
-                settings
-            }
-        };
-
-        // PF.13 (C7) — 2D scissor: restrict the render to the grid's
-        // true screen rect. The y strip is the long-proven path; the x
-        // band joins it now that the radar-era `angstart` fragility is
-        // gone (see the rect computation above). Byte-identical to the
-        // full frame when the rect is `0..width × 0..height`.
-        // SC — the scan cutoff (`max_scan_dist`) is a WORLD distance the ray
-        // compares against its WORLD/vws² depth, so it is divided by vws² for
-        // the ray to reach the intended world range (a fine grid would
-        // otherwise be clipped short). Identity at vws == 1.0 (byte-identical).
-        // The world-space distance cull above uses the *unscaled* setting.
-        let vws = grid.transform.voxel_world_size;
-        let mut scissored = (*active_settings)
-            .with_y_range(rect.y0, rect.y1)
-            .with_x_range(rect.x0, rect.x1);
-        scissored.max_scan_dist = scale_scan_dist_i32(scissored.max_scan_dist, vws);
-        // DDA backend. temp_fb / temp_zb are already pre-filled with
-        // sky / INFINITY for this grid's rect, so a miss with no
-        // textured sky yields the correct solid sky.
-        //
-        // Fog is config-driven: on iff the caller set `max_scan_dist > 0`
-        // in `fog`. Off → no blend, so exact-colour tests and unfogged
-        // hosts are unaffected. Linear ramp toward the configured fog
-        // colour over `max_scan_dist`. Sky texture is suppressed for
-        // `!owns_sky` grids so the textured-sky branch doesn't bypass
-        // the sentinel.
-        let fog_on = fog.max_scan_dist > 0;
-        // CPU.1 — transform the world lights into this grid's local frame
-        // (the reused point scratch lives for the grid's render below).
-        // PF.7 — lights that can't reach the grid's bounding sphere are
-        // culled (`bounds`/`centre_world` computed for the distance cull
-        // above).
-        let local_lights = grid_local_lights(
-            &lights,
-            &grid.transform,
-            &mut scratch.lights,
-            Some((centre_world, world_radius)),
-        );
-        // XS.1 — cross-grid shadows: hand the shade the scene-wide occluder
-        // plus this grid's local→world transform, so a grid-local shadow ray
-        // is lifted to world space and tested against every grid. `cols[i]`
-        // is the world image of grid-local axis `i` (the rotation's columns).
-        let world_shadow = active_occluder.map(|occ| {
-            let r = grid.transform.rotation;
-            let col = |v: DVec3| {
-                let w = r * v;
-                w.as_vec3().to_array()
-            };
-            let o = grid.transform.origin;
-            #[allow(clippy::cast_possible_truncation)]
-            WorldShadowCtx {
-                occluder: occ,
-                // SC.2 — keep the grid world origin at full f64 precision.
-                origin: [o.x, o.y, o.z],
-                cols: [col(DVec3::X), col(DVec3::Y), col(DVec3::Z)],
-                // SC.2 — caster vws: the shade's grid-local voxel ray scales
-                // to world by this before the scene-wide occlusion test.
-                voxel_world_size: grid.transform.voxel_world_size as f32,
-            }
-        });
-        // FW.2 — fog-of-war styling for the twin grid only. Built as a
-        // loop-local so `DdaEnv` can borrow it as `&dyn FowStyler`; every
-        // other grid gets `None` (byte-identical). The mask is grid-local
-        // and the twin shares the real grid's voxel coordinates, so the
-        // hit's grid-local voxel indexes it directly.
-        let fow_styler = fow
-            .filter(|(fid, _)| *fid == grid_id)
-            .map(|(_, f)| crate::fow::FowRender::new(f));
-        #[allow(clippy::cast_precision_loss)]
-        let env = DdaEnv {
-            sky: if owns_sky { sky } else { None },
-            fog_color: if fog_on { fog.color } else { 0 },
-            // SC — opaque-fog distance also terminates the ray, so it is
-            // divided by vws² alongside the scan cutoff (identity at vws==1.0).
-            fog_max_dist: if fog_on {
-                scale_world_dist_f32(fog.max_scan_dist.max(1) as f32, vws)
-            } else {
-                0.0
-            },
-            side_shades: fog.side_shades,
-            materials,
-            terrain_materials,
-            lights: local_lights,
-            world_shadow,
-            // CA.0 — per-grid cutaway clip (unread until CA.1).
-            z_clip: grid.z_clip,
-            // OC.0 — the frame's view cutout in this grid's terms:
-            // world focus → grid-local voxel coordinates exactly like
-            // the light transforms above; the reveal distance is a
-            // LINEAR world→voxel conversion (`/vws`, hazard 3 — the
-            // per-cell rule measures Euclidean cell distances, not
-            // opticast's `vws²` ray depth); the cone half-angles are
-            // rotation/scale-invariant and pass through.
-            cutout: view_cutout.map(|c| {
-                // The SHARED world→grid conversion (both backends'
-                // facades call it — see [`cutout_grid_local`]).
-                let (local_focus, focus_z) =
-                    cutout_grid_local(DVec3::from_array(c.focus_world), c.z_bias, &grid.transform);
-                #[allow(clippy::cast_possible_truncation)]
-                roxlap_core::dda::CpuCutout {
-                    focus_local: local_focus.as_vec3().to_array(),
-                    tan_outer: c.tan_outer,
-                    tan_inner: c.tan_inner,
-                    margin: (f64::from(c.margin) / vws) as f32,
-                    focus_z,
-                }
-            }),
-            fow: fow_styler
-                .as_ref()
-                .map(|s| s as &dyn roxlap_core::dda::FowStyler),
-        };
-        // Effective render mip + brick cache were prepared above
-        // (DDA.6 uniform per-grid mip, DDA.7 cross-frame cache).
-        render_dda_parallel(
-            &local_cam,
-            &scissored,
-            grid_view,
-            temp_fb,
-            temp_zb,
-            pitch_pixels,
-            &env,
-            &grid.dda_brick_cache,
-            dda_eff_mip,
-        );
-        // SC — voxel-unit depth → world, so the cross-grid min-z compose
-        // below is world-comparable across grids of different scale.
-        // No-op at vws == 1.0 (byte-identical).
-        scale_depth_rect(temp_zb, pitch_pixels, rect, grid.transform.voxel_world_size);
-
-        if !owns_sky {
-            // Mask sentinel pixels so compose drops them — only within
-            // the grid's rect (opticast wrote nothing outside it).
-            for y in rect.y0..rect.y1 {
-                let row = y as usize * pitch_pixels;
-                for i in row + rect.x0 as usize..row + rect.x1 as usize {
-                    if temp_fb[i] == SKY_MASK_SENTINEL {
-                        temp_zb[i] = f32::INFINITY;
-                    }
-                }
-            }
-        }
-
-        compose_rect(fb, zb, temp_fb, temp_zb, pitch_pixels, rect);
-        grids_drawn += 1;
+/// The impostor of a Far grid that best matches the view direction.
+/// `centre_to_cam` is in world space. `None` for an empty grid, or when the
+/// camera sits on the centre and no direction is defined.
+fn nearest_impostor(grid: &crate::Grid, centre_to_cam: DVec3) -> Option<&BillboardSnapshot> {
+    let dist = centre_to_cam.length();
+    if grid.chunk_count() == 0 || !dist.is_finite() || dist < 1e-9 {
+        return None;
     }
+    let view_dir = grid.transform.world_dir_to_local(centre_to_cam / dist);
+    grid.billboards.as_ref()?.pick_nearest(view_dir)
+}
 
-    if grids_drawn == 0 {
-        RenderOutcome::Empty
-    } else {
-        RenderOutcome::Rendered { grids_drawn }
-    }
+/// Whether no ray can reach the sphere `(centre, radius)`. Rays stop by depth
+/// along the view direction, not by straight-line distance, which is larger
+/// towards the screen edges. A sphere wholly behind the camera has no depth
+/// to compare, so distance decides there.
+fn out_of_scan_range(camera: &Camera, centre: DVec3, radius: f64, max_scan_dist: i32) -> bool {
+    let to_centre = centre - DVec3::from_array(camera.pos);
+    let depth = to_centre.dot(DVec3::from_array(camera.forward));
+    let max_depth = f64::from(max_scan_dist);
+    let behind = depth + radius < 0.0;
+    depth - radius > max_depth || behind && to_centre.length() - radius > max_depth
 }
 
 #[cfg(test)]

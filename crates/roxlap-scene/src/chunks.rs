@@ -727,6 +727,20 @@ pub struct ChunkXyBacking<'a> {
     pub chunks_z: u32,
 }
 
+impl ChunkXyBacking<'_> {
+    /// The borrowed form [`roxlap_core::GridView::from_chunk_grid`] takes.
+    pub(crate) fn chunk_grid(&self) -> roxlap_core::ChunkGrid<'_> {
+        roxlap_core::ChunkGrid {
+            chunks: &self.chunks,
+            origin_chunk_xy: self.origin_chunk_xy,
+            origin_chunk_z: self.origin_chunk_z,
+            chunks_x: self.chunks_x,
+            chunks_y: self.chunks_y,
+            chunks_z: self.chunks_z,
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

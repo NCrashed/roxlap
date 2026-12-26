@@ -226,14 +226,7 @@ impl BillboardCache {
             // Empty grid → render all-sky and move on (no chunks
             // means `chunk_xyz_backing` returns None).
             if let Some(backing) = grid.chunk_xyz_backing() {
-                let cg = roxlap_core::ChunkGrid {
-                    chunks: &backing.chunks,
-                    origin_chunk_xy: backing.origin_chunk_xy,
-                    origin_chunk_z: backing.origin_chunk_z,
-                    chunks_x: backing.chunks_x,
-                    chunks_y: backing.chunks_y,
-                    chunks_z: backing.chunks_z,
-                };
+                let cg = backing.chunk_grid();
                 let grid_view = roxlap_core::GridView::from_chunk_grid(&cg, CHUNK_SIZE_XY);
                 let settings = snapshot_settings(resolution, d, r, max_scan_dist);
                 // DDA render: no textured sky, so a miss leaves the
