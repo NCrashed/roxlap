@@ -992,10 +992,7 @@ impl Grid {
         }
         // QE.5a — persisted edits win over regeneration.
         if let Some((vxl, version)) = self.store.as_ref().and_then(|store| store.load(chunk_idx)) {
-            self.chunks.insert(chunk_idx, vxl);
-            self.restore_chunk_version(chunk_idx, version);
-            self.note_chunk_set_changed();
-            self.billboards = None; // same invalidation as below
+            self.install_chunk(chunk_idx, vxl, Some(version));
             return true;
         }
         let Some(generator) = self.generator.as_ref() else {
@@ -1009,15 +1006,22 @@ impl Grid {
             return false;
         }
         let chunk = generator.generate(chunk_idx);
-        self.chunks.insert(chunk_idx, chunk);
-        self.note_chunk_set_changed();
-        // S7.4: a fresh chunk grows the populated AABB → the
-        // bounding sphere shifts/expands → existing impostor
-        // projections become wrong. Match the eviction (S7.1) +
-        // edit (S6.2) invalidation contract and drop the cache.
-        // Next Far-tier render rebuilds lazily.
-        self.billboards = None;
+        self.install_chunk(chunk_idx, chunk, None);
         true
+    }
+
+    /// Put a streamed-in chunk into an empty slot. `restored_version` is
+    /// the persisted edit version of a chunk from the [`ChunkStore`], so
+    /// that consumers see it as edited content (QE.5a).
+    fn install_chunk(&mut self, idx: IVec3, vxl: Vxl, restored_version: Option<u64>) {
+        self.chunks.insert(idx, vxl);
+        if let Some(version) = restored_version {
+            self.restore_chunk_version(idx, version);
+        }
+        self.note_chunk_set_changed();
+        // S7.4: a new chunk can grow the bounding sphere, which makes the
+        // impostor projections wrong. The next Far-tier render rebuilds.
+        self.billboards = None;
     }
 
     /// FW.4 — the grid's XY FOOTPRINT as grid-local cell (mip-0 voxel)
@@ -1485,20 +1489,7 @@ impl Scene {
                 // declined); the pending entry is already cleared.
                 continue;
             };
-            grid.chunks.insert(result.chunk_idx, vxl);
-            if let Some(version) = result.restored_version {
-                // QE.5a — a store-restored chunk keeps its persisted
-                // edit version (consumers see it as edited content).
-                grid.restore_chunk_version(result.chunk_idx, version);
-            }
-            grid.note_chunk_set_changed();
-            // S7.4: same invalidation contract as the sync
-            // `ensure_chunk_generated` path — installing a new
-            // chunk can grow the bounding sphere, so the
-            // billboard impostor cache must be rebuilt on next
-            // Far entry. Lazy: only one cache wipe per drain
-            // batch, the Far render rebuilds afterwards.
-            grid.billboards = None;
+            grid.install_chunk(result.chunk_idx, vxl, result.restored_version);
         }
 
         // 2. Per-grid: eviction first, then dispatch. Doing evict
@@ -1606,63 +1597,35 @@ fn evict_grid_chunks_with_cam(grid: &mut Grid, cam_local: DVec3) {
         return;
     }
     let r_sq = radius.r_evict * radius.r_evict;
+    let too_far = |idx: &IVec3| streaming::chunk_aabb_dist_sq(cam_local, *idx) > r_sq;
+
+    // S7.3: forget in-flight tasks past r_evict. They can't be cancelled,
+    // but without a ticket their results are dropped on arrival.
+    grid.pending_gen.retain(|idx| !too_far(idx));
+    grid.gen_tickets.retain(|idx, _| !too_far(idx));
+
     let to_evict: Vec<IVec3> = grid
         .chunks
         .keys()
-        .filter(|&&idx| streaming::chunk_aabb_dist_sq(cam_local, idx) > r_sq)
+        .filter(|idx| too_far(idx))
         .copied()
         .collect();
-    // S7.3: also evict pending in-flight tasks past r_evict so the
-    // drain pass doesn't install a chunk that's no longer wanted.
-    // We don't have a way to cancel the rayon task, but we can
-    // drop the pending_gen entry so the result is dropped on
-    // arrival.
-    let to_evict_pending: Vec<IVec3> = grid
-        .pending_gen
-        .iter()
-        .filter(|&&idx| streaming::chunk_aabb_dist_sq(cam_local, idx) > r_sq)
-        .copied()
-        .collect();
-    if to_evict.is_empty() && to_evict_pending.is_empty() {
-        return;
-    }
-    for idx in &to_evict {
-        // QE.5a — an edited chunk (version != 0) is handed to the
-        // ChunkStore before it drops, so the edits survive evict +
-        // re-stream. Pristine generator output (version 0) is
-        // regenerable and skips the store.
-        if let Some(store) = grid.store.as_ref() {
-            let version = grid.chunk_version(*idx);
-            if version != 0
-                && let Some(vxl) = grid.chunks.get(idx)
-            {
-                store.store(*idx, vxl, version);
-            }
+    for idx in to_evict {
+        let version = grid.chunk_version(idx);
+        // S7.2/QE.3b: drop the version and dirty extent too, so both maps
+        // stay bounded. A re-streamed chunk restarts at version 0.
+        grid.forget_chunk_tracking(idx);
+        let vxl = grid.chunks.remove(&idx).expect("listed above");
+        // QE.5a — an edited chunk goes to the ChunkStore, so the edits
+        // survive evict + re-stream. Pristine generator output (version 0)
+        // is regenerable and skips the store.
+        if version != 0
+            && let Some(store) = &grid.store
+        {
+            store.store(idx, &vxl, version);
         }
-        grid.chunks.remove(idx);
         grid.note_chunk_set_changed();
-        // S7.2/QE.3b: drop the chunk's version + dirty-extent tracking
-        // so both maps stay bounded. A future re-stream of the same idx
-        // restarts at 0 — that's fine because any in-flight gen-result
-        // tagged with the pre-eviction version is unreachable (no chunk
-        // to install onto) and gets discarded by the new "version
-        // still 0" check anyway. (A stored edited chunk re-enters with
-        // its persisted version via the QE.5a load path instead.)
-        grid.forget_chunk_tracking(*idx);
-        // S7.3: drop pending entry for the same chunk too. If a
-        // background task is still running, its result will be
-        // dropped on arrival (was_pending = false).
-        grid.pending_gen.remove(idx);
-        grid.gen_tickets.remove(idx);
-    }
-    for idx in &to_evict_pending {
-        grid.pending_gen.remove(idx);
-        grid.gen_tickets.remove(idx);
-    }
-    if !to_evict.is_empty() {
-        // Bounding sphere can shrink → impostor projections would
-        // be wrong on next Far render. Clear lazily; the next
-        // Far-tier pass repopulates via BillboardCache::build.
+        // The bounding sphere can shrink, see `Grid::install_chunk`.
         grid.billboards = None;
     }
 }
@@ -1675,28 +1638,19 @@ where
     F: FnMut(IVec3),
 {
     let r_sq = r_active * r_active;
-    let sxy = f64::from(CHUNK_SIZE_XY);
-    let sz = f64::from(CHUNK_SIZE_Z);
+    let size = CHUNK_SIZE.as_dvec3();
     // Half-extent in chunk units; ceil to be conservative so any
     // chunk whose AABB clips the radius gets considered. `+1`
     // covers the half-open chunk-AABB upper edge plus the case
     // where the camera sits exactly on a chunk boundary and the
     // closest chunk is one index off.
-    #[allow(clippy::cast_possible_truncation)]
-    let r_chunks_xy = (r_active / sxy).ceil() as i32 + 1;
-    #[allow(clippy::cast_possible_truncation)]
-    let r_chunks_z = (r_active / sz).ceil() as i32 + 1;
-    #[allow(clippy::cast_possible_truncation)]
-    let cx_chunk = (cam_local.x / sxy).floor() as i32;
-    #[allow(clippy::cast_possible_truncation)]
-    let cy_chunk = (cam_local.y / sxy).floor() as i32;
-    #[allow(clippy::cast_possible_truncation)]
-    let cz_chunk = (cam_local.z / sz).floor() as i32;
-    // A distant destination can saturate the coordinate cast above.
-    let span = |c: i32, r| c.saturating_sub(r)..=c.saturating_add(r);
-    for chz in span(cz_chunk, r_chunks_z) {
-        for chy in span(cy_chunk, r_chunks_xy) {
-            for chx in span(cx_chunk, r_chunks_xy) {
+    let reach = (r_active / size).ceil().as_ivec3() + 1;
+    // A distant destination can saturate this cast.
+    let centre = (cam_local / size).floor().as_ivec3();
+    let (lo, hi) = (centre.saturating_sub(reach), centre.saturating_add(reach));
+    for chz in lo.z..=hi.z {
+        for chy in lo.y..=hi.y {
+            for chx in lo.x..=hi.x {
                 let idx = IVec3::new(chx, chy, chz);
                 if streaming::chunk_aabb_dist_sq(cam_local, idx) <= r_sq {
                     f(idx);
@@ -1734,11 +1688,8 @@ fn dispatch_grid_async(
     }
     let cam_local = grid.transform.world_to_local(camera_world_pos);
     for_each_chunk_in_radius(cam_local, radius.r_active, |idx| {
-        if grid.has_chunk(idx) {
-            return; // already present
-        }
-        if grid.pending_gen.contains(&idx) {
-            return; // already in flight
+        if grid.has_chunk(idx) || grid.pending_gen.contains(&idx) {
+            return; // already present or in flight
         }
         // S7.6+: respect the generator's per-chunk filter — same
         // contract as `Grid::ensure_chunk_generated` (sync helper).
