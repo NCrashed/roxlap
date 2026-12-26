@@ -5,7 +5,7 @@
 //! the renderer multiplies into the RGB — see [`crate::dda`]'s `shade`)
 //! from the engine's current `LightSrc` set + lightmode.
 //!
-//! Two modes:
+//! Three modes:
 //! - `lightmode == 1`: cheap directional bake — every voxel gets
 //!   shading from a single fixed sun direction:
 //!   `(n.y * 0.5 + n.z) * 64 + 103.5` clamped to `[0, 255]`.
@@ -15,6 +15,8 @@
 //!   `h = surface_normal · light_delta` (front-lit faces contribute;
 //!   back faces are skipped). Subtracted from a base
 //!   `(n.y * 0.5 + n.z) * 16 + 47.5`.
+//! - `lightmode == 3`: ambient occlusion, see
+//!   [`EstNormCache::ambient_occlusion`].
 //!
 //! The surface normal `n` comes from [`EstNormCache::estnorm`] — the
 //! occupancy gradient of a voxel's 5×5×5 neighbourhood.
@@ -161,9 +163,7 @@ pub(crate) fn expandbit256(column: &[u8], bits: &mut ColumnBits) {
         src_idx += (next_len * RECORD) as usize;
     }
 
-    // Pad the rest of the buffer with `word`'s tail value (in C the
-    // post-loop word is whatever the last `v[1]` partial-set
-    // produced; remaining whole-words flush as solid `-1`).
+    // Flush the word in progress; everything below the last slab is solid.
     if bitpos <= bits.len() as i32 * 32 {
         while dst_idx < bits.len() {
             bits[dst_idx] = word;
@@ -353,7 +353,7 @@ impl AoTable {
 /// `(x1 - x0 + 2*RAD) × (y1 - y0 + 2*RAD)` columns. Decoding each
 /// column to a bitset once turns the estnorm 5×5×5 neighbourhood query
 /// into O(1) bit tests. A 448×448 bake (extending to 452×452 with
-/// padding) needs about 6.4 MB.
+/// padding) needs about 6.5 MB.
 pub struct EstNormCache {
     /// Per-column bit arrays. `bits[yidx * width + xidx]` is the
     /// solid/air bitset of column `(origin_x + xidx, origin_y + yidx)`.
@@ -611,7 +611,7 @@ impl EstNormCache {
     /// are calibrated to that orientation. On a flat surface the solid
     /// half-space cancels laterally and leaves `n` along the inward
     /// axis. An all-solid or all-air neighbourhood gives `n = 0` →
-    /// `(0, 0, 0)`, which the lighting math treats as unlit.
+    /// `(0, 0, 0)`, which leaves only the base brightness.
     ///
     /// `(x, y)` must lie inside the cache's `[x0..x1) × [y0..y1)` region
     /// (the padded border supplies the ±2 neighbours); `z` is
@@ -681,13 +681,11 @@ impl EstNormCache {
     }
 }
 
-/// Bake per-voxel lighting into the world's brightness bytes.
-/// Bakes per-voxel brightness over a 3D bounding box.
+/// Bake per-voxel brightness over a 3D bounding box.
 ///
 /// Walks every visible voxel inside `[x0..x1) × [y0..y1) ×
-/// [z0..z1)` and rewrites its alpha byte (the brightness channel
-/// the rasterizer mulhi'es against `kv6colmul` modulators) under
-/// the current `lightmode` + `lights` state.
+/// [z0..z1)` and rewrites its brightness byte (the high byte of the
+/// packed colour) from `lightmode` and `lights`.
 ///
 /// - `lightmode == 0`: no-op (fast return).
 /// - `lightmode == 1`: directional sun-style bake — every visible
@@ -703,10 +701,9 @@ impl EstNormCache {
 ///   inside corners darken (see [`EstNormCache::ambient_occlusion`]).
 ///   The retro stylized lighting reads this byte as its ambient fill.
 ///
-/// The bbox is padded by `ESTNORMRAD` on each side internally
-/// to give estnorm enough neighbourhood; that's done here too.
-/// `lights` should match the engine's full `vx5.lightsrc[]` —
-/// the function skips the ones out of a column's range.
+/// The box is grown by `ESTNORMRAD` on each side, because an edit inside
+/// it also changes the normals of voxels near it. Lights out of a
+/// column's range are skipped.
 ///
 /// Mutates `world_data` in place. Caller is responsible for any
 /// `column_offsets` / `vsid` invariants.
@@ -1019,9 +1016,7 @@ fn compute_brightness(
     lights: &[(&LightSrc, f32)],
 ) -> u8 {
     if lightmode < POINT_LIGHTS {
-        // Directional path: single fixed sun direction
-        // direction baked into a hardcoded coefficient pair.
-        // i = (tp.y * 0.5 + tp.z) * 64 + 103.5, clamped to [0, 255].
+        // Directional path: the coefficients are a fixed sun direction.
         let f = (tp[1] * 0.5 + tp[2]) * 64.0 + 103.5;
         f as u8 // `as` clamps to 0..=255
     } else {

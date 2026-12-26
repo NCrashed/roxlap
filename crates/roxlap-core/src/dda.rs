@@ -8,16 +8,15 @@
 //! mip beams, cross-chunk virtual-column complexity). See
 //! `PORTING-DDA.md` for the full stage plan.
 //!
-//! **Stage status — DDA.6 (per-grid distance mip) + DDA.7 (tile
-//! parallelism).** Each pixel casts one ray over the grid's full voxel
+//! Each pixel casts one ray over the grid's full voxel
 //! box ([`GridView::voxel_bounds`], spanning every chunk in XY **and**
 //! Z) via a 3D-DDA (Amanatides–Woo). A uniform render mip (chosen per
 //! grid by LOD distance, clamped by [`effective_mip`] to a level every
 //! chunk has built) coarsens the cell size to `2^mip` mip-0 voxels and
 //! samples mip-`mip` data — the ray stays in mip-0 units so depth and
-//! fog are exact. `BrickMaps` (one occupancy map per populated chunk,
-//! at the render mip) are built once per frame and shared immutably; a
-//! `Cursor` resolves each cell to its chunk and brick-gates the
+//! fog are exact. A [`BrickCache`] keeps one occupancy map per populated
+//! chunk and mip, rebuilt only when the chunk changes; a `Cursor`
+//! resolves each cell to its chunk and brick-gates the
 //! [`GridView::surface_color_mip`] slab walk, caching the current chunk
 //! so air costs an O(1) bit test. [`render_dda_parallel`] splits the
 //! frame into disjoint rayon bands — bit-identical to sequential since
@@ -26,7 +25,7 @@
 //! [`DdaEnv::fog_color`] (`apply_fog`); misses sample the
 //! [`DdaEnv::sky`] panorama (`sample_sky`) or keep the solid pre-fill.
 //!
-//! Buffer conventions match the rest of the engine so this backend is
+//! Buffer conventions match the rest of the engine:
 //! colour is packed `0x80RRGGBB`; depth is perpendicular distance from
 //! the camera with **smaller = closer** (so the scene compositor's
 //! min-z merge works directly on the z-buffer this writes).
@@ -400,8 +399,7 @@ pub(crate) mod prof {
 ///
 /// The renderer only *reads* the baked byte — it computes no normals
 /// itself, so per-impact relight is free (re-bake the chunk and the
-/// byte updates). The estnorm bake that produces the byte is the
-/// voxlap-derived piece slated for a clean-room rewrite in DDA.10.
+/// byte updates). The byte comes from [`crate::world_lighting`].
 ///
 /// `bright_sub` is the per-face `side_shades` reduction (DDA.5): voxlap
 /// subtracts it from the brightness byte before the multiply, so a
@@ -508,7 +506,7 @@ pub(crate) trait ShadowTester {
 /// direction); implementations narrow to f32 only at their voxel-frame entry.
 ///
 /// `Sync` because [`DdaEnv`] (which borrows it) is shared across the
-/// rayon strip workers in [`render_dda_parallel`]; the occluder is a
+/// rayon workers of [`render_dda_parallel`]; the occluder is a
 /// read-only borrow of the scene, so this holds.
 pub trait WorldOccluder: Sync {
     /// `true` iff any solid voxel in the scene blocks the segment from
@@ -825,10 +823,8 @@ pub fn render_sky_fill(
     settings: &OpticastSettings,
     sky: &Sky,
 ) {
-    // PF.7 (C6) — rayon rows: this was a full-frame single-threaded pass
-    // with an `acos` + `atan2` per background pixel (an entire serial
-    // frame on sky-dominant views). Rows are disjoint (`by_ref` chunks of
-    // the framebuffer); `zb` is read-only. Bit-identical.
+    // PF.7 (C6) — rows in parallel: an `acos` + `atan2` per background pixel
+    // is slow on sky-dominant views.
     fb.par_chunks_mut(pitch_pixels)
         .take(height as usize)
         .enumerate()
@@ -851,12 +847,10 @@ pub fn render_sky_fill(
 /// `(px - hx)·right + (py - hy)·down + hz·forward`.
 ///
 /// This is the exact ray `camera_math::derive` bakes into its corner
-/// vectors (`corn[0]` is `pixel (0, 0)`'s direction), so the DDA
-/// renderer samples the same rays the voxlap path's frustum is built
-/// from. The direction is **not** normalised — callers that need a
-/// unit ray (and a true Euclidean distance) normalise themselves;
-/// DDA.1 will track perpendicular distance via the forward-projection
-/// instead, matching the engine's z-buffer convention.
+/// vectors (`corn[0]` is `pixel (0, 0)`'s direction). The direction is
+/// **not** normalised: the renderer gets perpendicular depth from the ray
+/// parameter and `dir · forward`. Callers that need a unit ray normalise it
+/// themselves.
 #[must_use]
 pub fn pixel_ray(
     cs: &CameraState,
@@ -914,19 +908,12 @@ const BRICK_LOG2: u32 = 3;
 const SUPER: i32 = 1 << SUPER_LOG2;
 const SUPER_LOG2: u32 = 2 * BRICK_LOG2;
 
-/// Per-chunk brick occupancy map for two-level DDA empty-space skip
-/// (Substage DDA.3).
+/// Brick occupancy of one chunk at one mip (Substage DDA.3).
 ///
-/// One bit per `BRICK³` block of the active chunk, set iff any voxel in
-/// the block is solid. The ray steps the coarse brick grid (8× longer
-/// strides) and only descends into a per-voxel walk inside occupied
-/// bricks, so a ray through open air crosses ~`length / 8` empty bricks
-/// instead of `length` air voxels — each of which would otherwise walk
-/// the column slab chain via `surface_color`.
-///
-/// Built per frame from a [`GridView`] in [`render_dda`]. A persistent
-/// per-chunk cache with edit-driven invalidation (locked decision #2 in
-/// `PORTING-DDA.md`) is a later perf refinement.
+/// One bit per `BRICK³` block, set iff any voxel in the block is solid. A
+/// ray jumps over empty blocks whole, and an air voxel in an occupied chunk
+/// costs a bit test instead of a walk of the column's slab chain. Kept
+/// across frames by [`BrickCache`].
 #[derive(Debug)]
 pub(crate) struct BrickMap {
     /// Brick counts along x / y / z (one entry per `BRICK³` cells).
@@ -1826,9 +1813,8 @@ pub fn render_dda_parallel(
     // PF.7 (C5) — small fixed bands + rayon work-stealing instead of one
     // equal band per thread: sky-heavy rows finish instantly while
     // horizon/terrain rows dominate, so an equal split left threads idle
-    // for the tail of every frame. 4 rows amortise the per-band
-    // setup while staying fine-grained enough to
-    // balance. Bit-identical (pixels are independent; rows disjoint).
+    // for the tail of every frame. 4 rows amortise the per-band setup
+    // while staying fine-grained enough to balance.
     const BAND: usize = 4;
     fb[rows.clone()]
         .par_chunks_mut(BAND * pitch_pixels)
