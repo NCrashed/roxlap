@@ -1048,7 +1048,6 @@ fn shade_lit(
     // vws` restores the intended 1.5-voxel offset without overshooting a
     // nearby occluder (scaling by the coarse-mip factor too would push the
     // origin metres off a big grid and skip past a low-hovering caster).
-    // vws == 1 ⇒ × 1, byte-identical.
     let vws = grid_cameras[g].world_origin.w;
     // Stylized rays start at the voxel centre, which at a coarse mip is
     // further below the face: add that extra depth, or they start in solid.

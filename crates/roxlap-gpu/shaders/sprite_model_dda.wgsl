@@ -222,8 +222,7 @@ fn inverse3(a: mat3x3<f32>) -> mat3x3<f32> {
 // **smooth** (`style_bands == 0`) and **stylized** (`≥ 1`): the sun key +
 // point factors quantize (cel) and the banded sun key gradient-maps
 // `shadow_tint` (cool) → sun colour (warm), sampled **flat per voxel** (at the
-// world voxel centre). No kv6colmul in this path and no sprite shadows
-// (deferred). Used only when `sun_flags` bit 2 is set; else the marcher keeps
+// world voxel centre). No kv6colmul in this path. Used only when `sun_flags` bit 2 is set; else the marcher keeps
 // `model_color` (flat / kv6colmul), unchanged.
 // PF.3 — `vidx` is pre-computed by the hit site (single rank scan per hit).
 fn shade_sprite_lit(m: ModelMeta, vidx: u32, p: vec3<i32>, inst: Instance, ray_dir: vec3<f32>, t_hit: f32, n_model: vec3<f32>) -> vec3<f32> {
@@ -243,12 +242,12 @@ fn shade_sprite_lit(m: ModelMeta, vidx: u32, p: vec3<i32>, inst: Instance, ray_d
         }
         return albedo * u.ambient_color.rgb; // ambient-only flat cutout
     }
-    // Surface normal from the DDA hit FACE (model-local), rotated to world.
-    // `inv` is world→model and may carry the sprite's scale, so points use
-    // its real inverse and normals its transpose, renormalised. The face
-    // normal is robust (no dependence on the model's per-voxel `dir` table,
-    // which procedural/clip kv6 may not populate) and matches the terrain +
-    // CPU paths — flat per voxel-face (the retro look).
+    // Surface normal from the DDA hit FACE (model-local). It is robust (no
+    // dependence on the model's per-voxel `dir` table, which procedural/clip
+    // kv6 may not populate) and matches the terrain + CPU paths — flat per
+    // voxel-face (the retro look).
+    // `inv` is world→model and may be scaled: points go to world through its
+    // inverse, normals through its transpose, renormalised.
     let inv = mat3x3<f32>(inst.inv_rot0.xyz, inst.inv_rot1.xyz, inst.inv_rot2.xyz);
     let m2w = inverse3(inv);
     var n_world = normalize(transpose(inv) * n_model);
