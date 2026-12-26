@@ -59,10 +59,10 @@ impl Layers {
         alpha: f32,
         path_len: impl FnOnce() -> f32,
     ) -> Option<f32> {
-        if material.mode == BlendMode::Volumetric {
-            Some(1.0 - (1.0 - alpha).powf(path_len()))
-        } else {
-            (!self.in_solid || mat_id != self.last_mat).then_some(alpha)
+        match material.mode {
+            BlendMode::Volumetric => Some(1.0 - (1.0 - alpha).powf(path_len())),
+            _ if self.in_solid && mat_id == self.last_mat => None, // same layer
+            _ => Some(alpha),
         }
     }
 

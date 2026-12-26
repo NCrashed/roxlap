@@ -658,12 +658,10 @@ pub(crate) fn shade_dynamic(
     let sun_key = if l.sun {
         let sun_dir = Vec3::from(l.sun_dir);
         let ndl = n.dot(sun_dir).max(0.0);
-        if ndl > 0.0 && l.sun_casts_shadow {
-            let occ = shadow.is_some_and(|s| s.occluded(shadow_origin, sun_dir, l.shadow_max_dist));
-            if occ { ndl * in_shadow } else { ndl }
-        } else {
-            ndl
-        }
+        let occluded = ndl > 0.0
+            && l.sun_casts_shadow
+            && shadow.is_some_and(|s| s.occluded(shadow_origin, sun_dir, l.shadow_max_dist));
+        if occluded { ndl * in_shadow } else { ndl }
     } else {
         0.0
     };
@@ -1359,13 +1357,10 @@ impl SamplerShadow<'_, '_> {
     /// centre, matching the primary ray's lookup.
     #[inline]
     fn fow_hidden(&self, cellc: [i32; 3]) -> bool {
-        let Some(styler) = self.fow else {
-            return false;
-        };
-        matches!(
-            fow_verdict_at(styler, cellc, self.cursor.sampler.mip),
-            FowVerdict::Hide
-        )
+        self.fow.is_some_and(|styler| {
+            let verdict = fow_verdict_at(styler, cellc, self.cursor.sampler.mip);
+            matches!(verdict, FowVerdict::Hide)
+        })
     }
 }
 
@@ -1546,9 +1541,16 @@ fn cell_walk_skip(
             let verdict = env.fow.map_or(FowVerdict::LIVE, |styler| {
                 fow_verdict_at(styler, walk.cell, cursor.sampler.mip)
             });
-            (!matches!(verdict, FowVerdict::Hide)).then_some((color, verdict))
+            match verdict {
+                FowVerdict::Hide => None,
+                FowVerdict::Show {
+                    dynamic,
+                    dim,
+                    desaturate,
+                } => Some((color, dynamic, dim, desaturate)),
+            }
         });
-        if let Some((color, fow_verdict)) = cell_hit {
+        if let Some((color, fow_dynamic, dim, desaturate)) = cell_hit {
             let bright_sub = side_shade_sub(env, walk.last_axis, walk.step);
             // PF.7 (C4) — one colour→material scan per hit: resolve the id
             // and the material together. EV.1 hoisted this above the shade
@@ -1577,14 +1579,9 @@ fn cell_walk_skip(
             // the surrounding walls stays consistent: FW.2 review #6).
             // `Show { dynamic: true }` (visible, and the no-fow default
             // `LIVE`) keeps the full path bit-identical.
-            let fow_dynamic = match fow_verdict {
-                FowVerdict::Show { dynamic, .. } => dynamic,
-                FowVerdict::Hide => true, // unreachable: Hide was filtered out
-            };
             let shaded = if m.emissive > 0 {
                 emissive_shade(color, m.emissive)
             } else if fow_dynamic && env.lights.enabled {
-                let casts = shadow_casts;
                 // Pick the shadow oracle: the scene-wide one (cross-grid +
                 // sprites, XS.1) when present, else the single-grid Sampler;
                 // `None` when no caster is flagged, so the rig stays
@@ -1592,20 +1589,22 @@ fn cell_walk_skip(
                 // exactly one is borrowed for the `shade_lit_cpu` call.
                 let world_sh;
                 let sampler_sh;
-                let tester: Option<&dyn ShadowTester> = if !casts {
-                    None
-                } else if let Some(ctx) = env.world_shadow {
-                    world_sh = WorldShadow { ctx };
-                    Some(&world_sh)
-                } else {
-                    sampler_sh = SamplerShadow {
-                        cursor: *cursor,
-                        cell_size,
-                        lo_c,
-                        hi_c,
-                        fow: env.fow,
-                    };
-                    Some(&sampler_sh)
+                let tester: Option<&dyn ShadowTester> = match (shadow_casts, env.world_shadow) {
+                    (false, _) => None,
+                    (true, Some(ctx)) => {
+                        world_sh = WorldShadow { ctx };
+                        Some(&world_sh)
+                    }
+                    (true, None) => {
+                        sampler_sh = SamplerShadow {
+                            cursor: *cursor,
+                            cell_size,
+                            lo_c,
+                            hi_c,
+                            fow: env.fow,
+                        };
+                        Some(&sampler_sh)
+                    }
                 };
                 shade_lit_cpu(
                     color,
@@ -1623,12 +1622,7 @@ fn cell_walk_skip(
             // FW.2 — the memory / FOV-edge taper on the surface colour,
             // BEFORE distance fog (fog is atmospheric, applied to the
             // styled surface). Identity for a full-visible cell.
-            let styled = match fow_verdict {
-                FowVerdict::Show {
-                    dim, desaturate, ..
-                } => fow_style(shaded, dim, desaturate),
-                FowVerdict::Hide => shaded,
-            };
+            let styled = fow_style(shaded, dim, desaturate);
             let lit = apply_fog(styled, depth.max(0.0), env);
             if m.is_opaque() {
                 // Opaque surface: the background. Return the first hit verbatim

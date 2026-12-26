@@ -623,13 +623,13 @@ impl VoxelShader<'_> {
     fn color(&self, faces: &mut FaceCache, walk: &GridWalk, idx: usize, emissive: u8) -> u32 {
         let color = self.dense.col[idx];
         let lights = self.ctx.map(|c| &c.lights).filter(|l| l.enabled);
-        let lit = if emissive > 0 {
-            emissive_shade(color, emissive)
-        } else if let Some(lights) = lights {
-            let n = walk.normal();
-            faces.get(idx, n, || self.light(color, n.into(), walk.cell, lights))
-        } else {
-            shade(color, 0)
+        let lit = match (emissive, lights) {
+            (1.., _) => emissive_shade(color, emissive),
+            (0, Some(lights)) => {
+                let n = walk.normal();
+                faces.get(idx, n, || self.light(color, n.into(), walk.cell, lights))
+            }
+            (0, None) => shade(color, 0),
         };
         tint_packed(lit, self.ctx.map_or(0x00FF_FFFF, |c| c.tint))
     }

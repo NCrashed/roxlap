@@ -921,68 +921,49 @@ fn shade_column(
     cache: &EstNormCache,
     ao: AoParams,
 ) {
-    let mut v_off: usize = 0;
-    // cstat = false ⇒ top-of-slab phase (floor colours); true ⇒
-    // ceiling-of-next-slab phase (bottom of current slab's solid
-    // mass, visible from the air pocket below).
-    let mut cstat = false;
-    loop {
-        let (sz0, sz1, voxel_byte_offset_signed): (i32, i32, isize);
-        if cstat {
-            // Ceiling colours of the next slab — must read v[0]
-            // BEFORE advancing v_off.
-            if v_off + 2 >= column.len() {
-                break;
-            }
-            let v0 = i32::from(column[v_off]);
-            let v1 = i32::from(column[v_off + 1]);
-            let v2 = i32::from(column[v_off + 2]);
-            let prev_offset = v2 - v1 - v0 + 2; // ceilnum from getcube convention
-            if v0 == 0 {
-                break;
-            }
-            v_off += (v0 as usize) * 4;
-            if v_off + 3 >= column.len() {
-                break;
-            }
-            let v3 = i32::from(column[v_off + 3]);
-            sz1 = v3;
-            sz0 = prev_offset + sz1;
-            voxel_byte_offset_signed = (v_off as isize) + 3 - ((sz1 as isize) << 2);
-            cstat = false;
-        } else {
-            // Floor colours of the current slab. Voxel z=v[1]..=v[2].
-            // Alpha byte at offset (z - v[1]) * 4 + 7 from header
-            // (header is 4 bytes, voxel record is 4 bytes BGRA, +3
-            // for alpha). The formula encodes this as
-            // `(z << 2) + offs` with `offs = 7 - (v[1] << 2)`.
-            if v_off + 2 >= column.len() {
-                break;
-            }
-            let v1 = i32::from(column[v_off + 1]);
-            let v2 = i32::from(column[v_off + 2]);
-            sz0 = v1;
-            sz1 = v2 + 1;
-            voxel_byte_offset_signed = (v_off as isize) + 7 - ((sz0 as isize) << 2);
-            cstat = true;
-        }
+    // Slab header: length in 4-byte units (0 for the last slab), then the
+    // first and last z of the floor colours, which follow the header.
+    let mut at = 0;
+    while let Some(&[len, top, bottom, ..]) = column.get(at..) {
+        // A run of voxels, and where the alpha byte of the voxel at z = 0 would
+        // be: voxel records are 4 bytes, so voxel z has it 4z further.
+        let [top, bottom] = [top, bottom].map(i32::from);
+        let floor = (top..bottom + 1, at as i32 + 7 - top * 4);
 
-        let lo = sz0.max(z_lo);
-        let hi = sz1.min(z_hi);
-        for z in lo..hi {
-            // AO.0 — `lightmode == 3` bakes ambient occlusion into the byte
-            // (the DL ambient/AO channel; normal-free); other modes use the
-            // estnorm surface normal for the directional / point-light bake.
-            let brightness = if lightmode == 3 {
-                ao_byte(cache, x, y, z, ao)
-            } else {
-                let normal = cache.estnorm(x, y, z);
-                compute_brightness(x, y, z, normal, lightmode, lights)
-            };
-            let byte_off = voxel_byte_offset_signed + ((z as isize) << 2);
-            if byte_off >= 0 && (byte_off as usize) < column.len() {
-                column[byte_off as usize] = brightness;
+        // The slab ends with the ceiling colours of the next one, whose
+        // header says (byte 3) at which z that ceiling ends.
+        at += usize::from(len) * 4;
+        let ceiling = match column.get(at..) {
+            Some(&[_, _, _, end, ..]) if len != 0 => {
+                let end = i32::from(end);
+                let count = i32::from(len) - (bottom - top + 2);
+                Some((end - count..end, at as i32 + 3 - end * 4))
             }
+            _ => None,
+        };
+        let is_last = ceiling.is_none();
+
+        for (zs, alpha_0) in [floor, ceiling.unwrap_or_default()] {
+            for z in zs.start.max(z_lo)..zs.end.min(z_hi) {
+                // AO.0 — `lightmode == 3` bakes ambient occlusion into the byte
+                // (the DL ambient/AO channel; normal-free); other modes use the
+                // estnorm surface normal for the directional / point-light bake.
+                let brightness = match lightmode {
+                    3 => ao_byte(cache, x, y, z, ao),
+                    _ => {
+                        let normal = cache.estnorm(x, y, z);
+                        compute_brightness(x, y, z, normal, lightmode, lights)
+                    }
+                };
+                if let Ok(at) = usize::try_from(alpha_0 + z * 4)
+                    && let Some(alpha) = column.get_mut(at)
+                {
+                    *alpha = brightness;
+                }
+            }
+        }
+        if is_last {
+            break;
         }
     }
 }
