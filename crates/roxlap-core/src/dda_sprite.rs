@@ -520,10 +520,6 @@ fn tint_packed(color: u32, tint: u32) -> u32 {
     (color & 0xff00_0000) | (mul(16) << 16) | (mul(8) << 8) | mul(0)
 }
 
-/// roxlap world up — voxlap z-down, so up is `-z`. Used by
-/// [`SpriteLightMode::WorldUp`] as a fixed shading normal.
-const SPRITE_WORLD_UP: Vec3 = Vec3::NEG_Z;
-
 /// Per-instance billboard lighting mode (BB.2b), decoded from the sprite
 /// `flags` (bits 6/7). Controls the surface normal / direct-light handling at
 /// the sprite shade site so a camera-facing billboard needn't suffer the
@@ -577,7 +573,8 @@ fn shade_dynamic_mode(
         |n, lights, tester| shade_dynamic(albedo, 1.0, n, center, shadow_offset, lights, tester);
     match mode {
         SpriteLightMode::FaceNormal => lit(n_world, lights, tester),
-        SpriteLightMode::WorldUp => lit(SPRITE_WORLD_UP, lights, tester),
+        // voxlap is z-down, so up is `-z`.
+        SpriteLightMode::WorldUp => lit(Vec3::NEG_Z, lights, tester),
         SpriteLightMode::AmbientOnly => {
             let amb = CpuLights {
                 sun: false,
@@ -876,17 +873,6 @@ pub fn draw_sprite_dense_shaded(
         return 0;
     };
     let pos = Vec3::from(pos);
-    let pivot = Vec3::from(dense.pivot);
-    let cam_forward = Vec3::from(cam.forward);
-    let shader = VoxelShader {
-        dense,
-        basis,
-        minv,
-        pos,
-        light_mode: SpriteLightMode::from_flags(flags),
-        ctx: shade_ctx.as_ref(),
-    };
-    let no_z = flags & SPRITE_FLAG_NO_Z != 0;
 
     // Screen bounding box from the 8 corners of the local voxel box.
     let Some(rect) = project_screen_rect(dense, pos, basis, cam, settings, width, height) else {
@@ -899,9 +885,20 @@ pub fn draw_sprite_dense_shaded(
         shade_ctx.filter(|s| !dense.mat.is_empty() || !s.materials.get(s.material).is_opaque());
 
     // The camera position is the origin of every ray.
-    let origin_local = minv * (Vec3::from(cam.pos) - pos) + pivot;
+    let origin_local = minv * (Vec3::from(cam.pos) - pos) + Vec3::from(dense.pivot);
     let packets = Packets::new(dense, cam, settings, minv, origin_local);
     let origin_local = origin_local.to_array();
+
+    let shader = VoxelShader {
+        dense,
+        basis,
+        minv,
+        pos,
+        light_mode: SpriteLightMode::from_flags(flags),
+        ctx: shade_ctx.as_ref(),
+    };
+    let cam_forward = Vec3::from(cam.forward);
+    let no_z = flags & SPRITE_FLAG_NO_Z != 0;
 
     debug_assert_eq!(fb.len(), zb.len());
     // PF.8 — draws one row of the sprite's screen rect; rows are separate
@@ -914,7 +911,6 @@ pub fn draw_sprite_dense_shaded(
             let world_dir = || Vec3::from(pixel_ray(cam, settings, px, py).1);
             // World ray → sprite-local voxel space.
             let local_dir = || minv * world_dir();
-            let (pixel, pixel_z) = (&mut fb[px as usize], &mut zb[px as usize]);
 
             let first = if let Some(packets) = &packets {
                 let ray = (px - rect.0) as usize % 8;
@@ -928,6 +924,7 @@ pub fn draw_sprite_dense_shaded(
             let Some(walk) = first else {
                 continue;
             };
+            let (pixel, pixel_z) = (&mut fb[px as usize], &mut zb[px as usize]);
 
             if let Some(ctx) = &layers {
                 // ---- translucent: accumulate front-to-back ----
@@ -982,19 +979,20 @@ pub fn draw_sprite_dense_shaded(
         }
         written
     };
-    // PF.8 — the sprite pass was entirely single-threaded after the
-    // rayon-parallel terrain; large footprints (a close-up character,
-    // a big translucent volume) now use the same worker pool. Small
-    // rects stay serial — per-sprite rayon overhead would dominate.
     let rows = rect.3.saturating_sub(rect.1) as usize;
     let cols = rect.2.saturating_sub(rect.0) as usize;
-    const SPRITE_PAR_MIN_PIXELS: usize = 32 * 32;
     // Lit colours only repeat when a voxel covers a few pixels: compare the
     // screen rect with the sprite's largest side.
     let [dx, dy, dz] = dense.dims.map(|d| d as usize);
     let largest_side = (dx * dy).max(dy * dz).max(dx * dz);
     let lit = shade_ctx.is_some_and(|s| s.lights.enabled);
     let new_cache = || FaceCache::new(lit && rows * cols >= 4 * largest_side);
+
+    // PF.8 — the sprite pass was entirely single-threaded after the
+    // rayon-parallel terrain; large footprints (a close-up character,
+    // a big translucent volume) now use the same worker pool. Small
+    // rects stay serial — per-sprite rayon overhead would dominate.
+    const SPRITE_PAR_MIN_PIXELS: usize = 32 * 32;
     if rows >= 2 && rows * cols >= SPRITE_PAR_MIN_PIXELS {
         fb.par_chunks_mut(pitch_pixels)
             .zip(zb.par_chunks_mut(pitch_pixels))

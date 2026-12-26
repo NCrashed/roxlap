@@ -189,7 +189,6 @@ impl Rays {
     ) -> Self {
         let inf = _mm256_set1_ps(f32::INFINITY);
         let zero = _mm256_setzero_si256();
-        let stride = [dense.dims[1] * dense.dims[2], dense.dims[2], 1];
         let mut rays = Self {
             cell: [zero; 3],
             index: zero,
@@ -220,6 +219,7 @@ impl Rays {
             );
         }
 
+        let stride = [dense.dims[1] * dense.dims[2], dense.dims[2], 1];
         for a in 0..3 {
             let start = _mm256_set1_ps(origin[a]);
             let stride = _mm256_set1_epi32(stride[a]);

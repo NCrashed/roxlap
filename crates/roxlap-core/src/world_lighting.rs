@@ -98,7 +98,6 @@ pub(crate) fn expandbit256(column: &[u8], bits: &mut [u32; 8]) {
     let mut dst_idx: usize = 0;
     let mut bitpos: i32 = 32;
     let mut word: u32 = 0;
-    let nbits: i32 = (bits.len() as i32) * 32;
 
     // First iteration: jump straight to the v[1] transition (no
     // preceding slab whose v[3] we'd need to flush).
@@ -152,7 +151,7 @@ pub(crate) fn expandbit256(column: &[u8], bits: &mut [u32; 8]) {
     // Pad the rest of the buffer with `word`'s tail value (in C the
     // post-loop word is whatever the last `v[1]` partial-set
     // produced; remaining whole-words flush as solid `-1`).
-    if bitpos <= nbits {
+    if bitpos <= bits.len() as i32 * 32 {
         while dst_idx < bits.len() {
             bits[dst_idx] = word;
             dst_idx += 1;
@@ -856,13 +855,6 @@ pub fn apply_lighting_with_cache(
         return;
     }
 
-    // Each light with `1 / r³`, the bias that makes its contribution reach
-    // exactly zero at its radius.
-    let lights: Vec<(&LightSrc, f32)> = lights
-        .iter()
-        .map(|l| (l, 1.0 / (l.r2.sqrt() * l.r2)))
-        .collect();
-
     // Byte extents of the region's columns. Edited columns are scattered in
     // the slab pool, so `column_offsets[i + 1]` is not where column `i`
     // ends: walk its slab chain.
@@ -893,6 +885,13 @@ pub fn apply_lighting_with_cache(
             let column = take(len);
             (x, y, column)
         })
+        .collect();
+
+    // Each light with `1 / r³`, the bias that makes its contribution reach
+    // exactly zero at its radius.
+    let lights: Vec<(&LightSrc, f32)> = lights
+        .iter()
+        .map(|l| (l, 1.0 / (l.r2.sqrt() * l.r2)))
         .collect();
 
     // A column takes well under a microsecond: hand them out in batches, or

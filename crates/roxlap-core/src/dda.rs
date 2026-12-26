@@ -647,12 +647,9 @@ pub(crate) fn shade_dynamic(
     l: &CpuLights<'_>,
     shadow: Option<&dyn ShadowTester>,
 ) -> u32 {
-    let styled = l.bands > 0;
     // CPU.2 — shadow ray origin: bias off the surface along the normal to
-    // avoid self-shadow acne (shared by every caster). Light kept in
-    // shadow = `1 - shadow_strength` (1.0 ⇒ shadows effectively off).
+    // avoid self-shadow acne (shared by every caster).
     let shadow_origin = sample + n * shadow_offset;
-    let in_shadow = 1.0 - l.shadow_strength;
 
     // Sun key (0..1): N·L × shadow factor.
     let sun_key = if l.sun {
@@ -661,14 +658,18 @@ pub(crate) fn shade_dynamic(
         let occluded = ndl > 0.0
             && l.sun_casts_shadow
             && shadow.is_some_and(|s| s.occluded(shadow_origin, sun_dir, l.shadow_max_dist));
-        if occluded { ndl * in_shadow } else { ndl }
+        if occluded {
+            ndl * (1.0 - l.shadow_strength)
+        } else {
+            ndl
+        }
     } else {
         0.0
     };
 
     // Base term: ambient + sun. Smooth = additive; stylized = gradient map.
     let sun_color = Vec3::from(l.sun_color);
-    let lit = if styled {
+    let lit = if l.bands > 0 {
         let cool = Vec3::from(l.shadow_tint);
         let warm = sun_color * l.sun_intensity;
         albedo * ((cool + (warm - cool) * cel_band(sun_key, l.bands)) * ao)
@@ -700,6 +701,7 @@ fn add_points(
     shadow_origin: Vec3,
     shadow: Option<&dyn ShadowTester>,
 ) -> Vec3 {
+    // Light kept in shadow (1.0 ⇒ shadows effectively off).
     let in_shadow = 1.0 - l.shadow_strength;
     // Point lights (flat per voxel). CPU.2 — a flagged caster's shadow ray
     // marches to the light; an occluded sample keeps `in_shadow` of it.
@@ -912,6 +914,9 @@ pub(crate) fn intersect_aabb(
 /// Brick edge length in voxels — one occupancy bit per `BRICK³` block.
 const BRICK: i32 = 8;
 
+/// Super-brick edge in cells (`BRICK` bricks per axis).
+const SUPER: i32 = BRICK * BRICK;
+
 /// Per-chunk brick occupancy map for two-level DDA empty-space skip
 /// (Substage DDA.3).
 ///
@@ -941,9 +946,6 @@ pub(crate) struct BrickMap {
     /// is set.
     super_bits: Box<[u64]>,
 }
-
-/// Super-brick edge in cells (`BRICK` bricks per axis).
-const SUPER: i32 = BRICK * BRICK;
 
 impl BrickMap {
     /// Scan every mip-`mip` column of `grid`, building brick + super-
@@ -1373,6 +1375,71 @@ fn fow_verdict_at(styler: &dyn FowStyler, cell: [i32; 3], mip: u32) -> FowVerdic
     styler.verdict(v.x, v.y, v.z)
 }
 
+/// [`CpuCutout`] prepared for one primary ray.
+struct Keyhole {
+    cutout: CpuCutout,
+    eye: Vec3,
+    /// Cone axis: unit vector from the eye to the focus.
+    axis: Vec3,
+    /// The focus plane in mip-cells.
+    plane_z: i32,
+}
+
+impl Keyhole {
+    fn new(cutout: CpuCutout, eye: [f32; 3], mip: u32) -> Self {
+        let eye = Vec3::from(eye);
+        let to_focus = Vec3::from(cutout.focus_local) - eye;
+        let len = to_focus.length();
+        Self {
+            cutout,
+            eye,
+            // A focus at the eye cuts nothing (the facade's margin fold
+            // prevents it anyway).
+            axis: if len > 1e-6 {
+                to_focus / len
+            } else {
+                Vec3::ZERO
+            },
+            // `>> mip` floors, same as the GPU kernel (OC.2 parity gate).
+            plane_z: cutout.focus_z >> mip,
+        }
+    }
+
+    /// Whether solid `cell` reads as air: it is above the focus plane, and its
+    /// centre is inside the tapered cone and closer than the character column.
+    /// Decided per cell, so cubes are cut whole.
+    #[inline]
+    fn hides(&self, cell: [i32; 3], cell_size: f32) -> bool {
+        // Cheap test first: the cone costs two square roots.
+        if cell[2] >= self.plane_z {
+            return false;
+        }
+        let c = &self.cutout;
+        let center = (IVec3::from(cell).as_vec3() + 0.5) * cell_size;
+        let d = center - self.eye;
+        let along = d.dot(self.axis);
+        if along <= 0.0 {
+            return false; // behind the eye
+        }
+        let d2 = d.length_squared();
+        let tan_c = ((d2 - along * along).max(0.0)).sqrt() / along;
+        // Radial taper: full reveal inside the inner cone, linear to zero at
+        // the outer cone (a hard edge when the two coincide — the
+        // subnormal-free max keeps the degenerate division finite).
+        let s = ((c.tan_outer - tan_c) / (c.tan_outer - c.tan_inner).max(f32::MIN_POSITIVE))
+            .clamp(0.0, 1.0);
+        // Column-hugging reveal (see [`CpuCutout::margin`]): reference = the
+        // nearest character-column point at the cell's own height — the plane
+        // z (feet) mirrored around the focus gives the column top (head).
+        let plane = c.focus_z as f32;
+        let top = 2.0 * c.focus_local[2] - plane;
+        let rz = center.z.clamp(top.min(plane), top.max(plane));
+        let column = Vec3::from(c.focus_local).with_z(rz);
+        let ref_dist = (column - self.eye).length();
+        d2.sqrt() < (ref_dist - c.margin).max(0.0) * s
+    }
+}
+
 /// Walk mip-cells along the ray within `[lo_c, hi_c)` and return the
 /// first solid hit, with leak-free empty-space skipping (DDA.7 redux).
 ///
@@ -1406,28 +1473,9 @@ fn cell_walk_skip(
     max_dist: f32,
     env: &DdaEnv<'_>,
 ) -> Option<Hit> {
-    // OC.1 — the cutout's focus plane in mip-cells (arithmetic `>> mip`
-    // floors — CA.1's exact formula; the OC.2 parity gate pins this
-    // against the GPU kernel's pair). `i32::MIN` when no cutout: no
-    // real cell index is ever below it, mirroring `z_clip_mip` — the
-    // whole per-cell cone test below stays behind this one compare.
-    let cut_z_mip = env
+    let keyhole = env
         .cutout
-        .map_or(i32::MIN, |c| c.focus_z >> cursor.sampler.mip);
-    // OC.1 — the keyhole cone axis: eye → focus, unit, grid-local.
-    // Ray-invariant (`origin` is the camera for every primary ray),
-    // computed once per ray for free. A focus at the eye degenerates
-    // to "cut nothing" (the facade's margin fold prevents it anyway).
-    let eye = Vec3::from(origin);
-    let cut_axis = env.cutout.map_or(Vec3::ZERO, |c| {
-        let to_focus = Vec3::from(c.focus_local) - eye;
-        let len = to_focus.length();
-        if len > 1e-6 {
-            to_focus / len
-        } else {
-            Vec3::ZERO
-        }
-    });
+        .map(|c| Keyhole::new(c, origin, cursor.sampler.mip));
 
     let mut walk = GridWalk::enter_box(lo_c, hi_c, origin, dir, cell_size, (t_enter, t_exit));
     let skip = BoxSkip::new(origin, dir, cell_size);
@@ -1486,55 +1534,16 @@ fn cell_walk_skip(
         // Occupied brick: dense per-cell surface test.
         #[cfg(test)]
         prof::CELLS.set(prof::CELLS.get() + 1);
-        // OC.1 — keyhole hide rule (view cutout), decided per CELL by
-        // its centre (whole cubes in or out — no sub-cell fragments;
-        // see [`CpuCutout`]): a HIT cell above the focus plane whose
-        // centre lies inside the tapered eye→focus cone closer than
-        // the character column reads as air for this PRIMARY ray only
-        // (`SamplerShadow` shares `Cursor::hit`, so shadows still see
-        // the wall — a view aid, not CA's "world as if removed").
-        // Order matters twice: the occupancy/surface test runs FIRST,
-        // so the cone math (two sqrt) prices only actual solid hits —
-        // never the far more numerous marched air cells above the
-        // plane; and inside the filter the z compare leads, never-true
-        // when the cutout is off (`cut_z_mip == i32::MIN`).
-        // OC keyhole hide + FW.2 fog verdict, both evaluated only on a
-        // solid hit (inside the `.and_then`, after the occupancy test — the
-        // "price the rule on real hits only" pattern). Review perf #2 —
-        // the KEYHOLE is checked first: its cheap `cut_z_mip` gate
-        // short-circuits (never-true when the cutout is off), so a hit
-        // the keyhole discards never pays the fog verdict's dyn-call +
-        // band scan + tile lookup. The fog verdict runs only for cells
-        // the keyhole keeps, and comes out next to the colour.
+        // OC keyhole hide + FW.2 fog verdict, both evaluated only on a solid
+        // hit: the marched air cells are far more numerous. The keyhole goes
+        // first, so a cell it hides never pays for the fog verdict's dyn-call,
+        // band scan and tile lookup. It only affects this PRIMARY ray:
+        // `SamplerShadow` shares `Cursor::hit`, so shadows still see the wall
+        // (a view aid, not CA's "world as if removed").
         let cell_hit = cursor.hit(walk.cell).and_then(|color| {
-            let keyhole_hides = walk.cell[2] < cut_z_mip
-                && env.cutout.is_some_and(|c| {
-                    let center = (IVec3::from(walk.cell).as_vec3() + 0.5) * cell_size;
-                    let d = center - eye;
-                    let along = d.dot(cut_axis);
-                    if along <= 0.0 {
-                        return false; // behind the eye
-                    }
-                    let d2 = d.length_squared();
-                    let tan_c = ((d2 - along * along).max(0.0)).sqrt() / along;
-                    // Radial taper: full reveal inside the inner cone,
-                    // linear to zero at the outer cone (a hard edge when
-                    // the two coincide — the subnormal-free max keeps the
-                    // degenerate division finite).
-                    let s = ((c.tan_outer - tan_c)
-                        / (c.tan_outer - c.tan_inner).max(f32::MIN_POSITIVE))
-                    .clamp(0.0, 1.0);
-                    // Column-hugging reveal (see [`CpuCutout::margin`]):
-                    // reference = the nearest character-column point at
-                    // the cell's own height — the plane z (feet) mirrored
-                    // around the focus gives the column top (head).
-                    let plane = c.focus_z as f32;
-                    let top = 2.0 * c.focus_local[2] - plane;
-                    let rz = center.z.clamp(top.min(plane), top.max(plane));
-                    let column = Vec3::from(c.focus_local).with_z(rz);
-                    let ref_dist = (column - eye).length();
-                    d2.sqrt() < (ref_dist - c.margin).max(0.0) * s
-                });
+            let keyhole_hides = keyhole
+                .as_ref()
+                .is_some_and(|k| k.hides(walk.cell, cell_size));
             if keyhole_hides {
                 return None;
             }
@@ -1551,7 +1560,6 @@ fn cell_walk_skip(
             }
         });
         if let Some((color, fow_dynamic, dim, desaturate)) = cell_hit {
-            let bright_sub = side_shade_sub(env, walk.last_axis, walk.step);
             // PF.7 (C4) — one colour→material scan per hit: resolve the id
             // and the material together. EV.1 hoisted this above the shade
             // so the emissive branch can bypass lighting entirely; with no
@@ -1564,6 +1572,7 @@ fn cell_walk_skip(
                 }
                 _ => (Material::OPAQUE, 0),
             };
+            let bright_sub = side_shade_sub(env, walk.last_axis, walk.step);
             // CPU.1 — dynamic lighting (flat per voxel) when a rig is active;
             // else the baked-byte `shade` path (byte-identical). CPU.2 — a
             // sun/point shadow march reuses this same `cursor` (occupancy +
@@ -1812,6 +1821,11 @@ pub fn render_dda_parallel(
         settings.hz,
     );
 
+    let sampler = Sampler::new(&grid, cache, mip, env.z_clip);
+    let rows = y0 as usize * pitch_pixels..y1 as usize * pitch_pixels;
+    // The last row may stop at its last pixel instead of the full pitch.
+    let rows = rows.start..rows.end.min(fb.len());
+
     // PF.7 (C5) — small fixed bands + rayon work-stealing instead of one
     // equal band per thread: sky-heavy rows finish instantly while
     // horizon/terrain rows dominate, so an equal split left threads idle
@@ -1819,10 +1833,6 @@ pub fn render_dda_parallel(
     // setup while staying fine-grained enough to
     // balance. Bit-identical (pixels are independent; rows disjoint).
     const BAND: usize = 4;
-    let sampler = Sampler::new(&grid, cache, mip, env.z_clip);
-    let rows = y0 as usize * pitch_pixels..y1 as usize * pitch_pixels;
-    // The last row may stop at its last pixel instead of the full pitch.
-    let rows = rows.start..rows.end.min(fb.len());
     fb[rows.clone()]
         .par_chunks_mut(BAND * pitch_pixels)
         .zip(zb[rows].par_chunks_mut(BAND * pitch_pixels))
