@@ -52,6 +52,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   evicted and streamed back in while its first generation is still running.
 - A grid added after loading a snapshot with a wrong `next_grid_id` no longer
   replaces a restored grid.
+- `CharacterBody` now stands, jumps and slides correctly on scaled, rotated
+  and fractionally placed grids. It could stop short of a surface there and
+  never count as grounded. Bodies with a zero radius or a very small height
+  also move and collide properly.
 
 ## [0.33.0] — 2026-12-10
 

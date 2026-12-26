@@ -388,8 +388,8 @@ impl CharacterBody {
     /// `wish · walk_speed` at the ground/air accel rate; gravity;
     /// jump if grounded; then the displacement is applied in
     /// substeps of at most `radius` per axis (the no-tunnel
-    /// guarantee), each substep moving x, then y, then z, clamping
-    /// flush against the blocking cell plane and zeroing that
+    /// guarantee), each substep moving x, then y, then z, stopping
+    /// in contact with whatever blocks and zeroing that
     /// velocity component on contact — unless a grounded horizontal
     /// block steps up a ledge ([`CharacterDef::step_up`]). +z contact
     /// grounds the body; −z contact is a head bump.
@@ -618,7 +618,10 @@ impl CharacterBody {
             return true;
         }
 
-        let max_step = self.def.radius.min(0.5);
+        // At most half the box's width and its whole height, so that
+        // consecutive poses leave no gap. The floor keeps a point-sized
+        // body moving.
+        let max_step = self.def.radius.min(self.def.height).clamp(0.01, 0.5);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let substeps = ((disp.abs().max_element() / max_step).ceil() as u32).clamp(1, MAX_SUBSTEPS);
         if disp.abs().max_element() > f64::from(MAX_SUBSTEPS) * max_step {
@@ -714,45 +717,55 @@ impl CharacterBody {
         box_overlaps_solid(scene, bmin, bmax, self.def.solidity)
     }
 
-    /// Move the feet along `axis` by `delta`; on block, clamp flush
-    /// (`SKIN` off the integer cell plane the leading face crossed)
-    /// or, if even the clamped pose probes solid (rotated-grid
-    /// geometry — its planes aren't world-axis planes), reject the
-    /// axis move entirely (the demos' behaviour). Returns `true` if
-    /// the axis was blocked.
+    /// Move the feet along `axis` by `delta`. On a block, stop in contact:
+    /// clear, but with something solid at most `2·SKIN` ahead, which is
+    /// what [`Self::ground_probe`] reaches. Returns `true` if the axis was
+    /// blocked.
     fn move_axis(&mut self, scene: &Scene, axis: usize, delta: f64) -> bool {
         if delta == 0.0 {
             return false;
         }
-        let mut candidate = self.pos;
-        candidate[axis] += delta;
-        if !self.blocked_at(scene, candidate) {
-            self.pos = candidate;
+        let mut dir = DVec3::ZERO;
+        dir[axis] = delta.signum();
+        let start = self.pos;
+        let blocked_after = |d: f64| self.blocked_at(scene, start + dir * d);
+        if !blocked_after(delta.abs()) {
+            self.pos[axis] += delta;
             return false;
         }
 
-        // Leading-face offset from the feet position along this axis.
-        let (min_off, max_off) = {
-            let (bmin, bmax) = self.box_at(DVec3::ZERO);
-            (bmin[axis], bmax[axis])
-        };
+        // Most surfaces lie on whole world coordinates (unscaled grids at
+        // whole positions): try `SKIN` off the cell plane that the leading
+        // face crossed.
+        let (box_min, box_max) = self.box_at(DVec3::ZERO);
         let clamped = if delta > 0.0 {
-            // Leading face = max face; it entered cell
-            // `floor(face)` — rest SKIN before that plane.
-            (candidate[axis] + max_off).floor() - SKIN - max_off
+            let face = box_max[axis];
+            (start[axis] + delta + face).floor() - SKIN - face
         } else {
-            // Leading face = min face; the entered cell's far
-            // boundary is `floor(face) + 1`.
-            (candidate[axis] + min_off).floor() + 1.0 + SKIN - min_off
+            let face = box_min[axis];
+            (start[axis] + delta + face).floor() + 1.0 + SKIN - face
         };
-        let mut flush = self.pos;
-        flush[axis] = clamped;
-        // Never clamp *past* the attempted move, and only accept a
-        // pose the probe agrees is clear.
-        let overshoots = (clamped - self.pos[axis]).abs() > delta.abs() + SKIN;
-        if !overshoots && !self.blocked_at(scene, flush) {
-            self.pos = flush;
+        // A body already closer than SKIN is moved back a little.
+        let advance = (clamped - start[axis]) * dir[axis];
+        if (-SKIN..=delta.abs()).contains(&advance)
+            && !blocked_after(advance)
+            && blocked_after(advance + 2.0 * SKIN)
+        {
+            self.pos[axis] = clamped;
+            return true;
         }
+
+        // Scaled, offset or rotated grid: close in on the surface.
+        let (mut clear, mut blocked) = (0.0, delta.abs());
+        while blocked - clear > SKIN {
+            let mid = f64::midpoint(clear, blocked);
+            if blocked_after(mid) {
+                blocked = mid;
+            } else {
+                clear = mid;
+            }
+        }
+        self.pos[axis] += dir[axis] * clear;
         true
     }
 }
@@ -816,6 +829,73 @@ mod tests {
         );
         assert_eq!(body.vel().z, 0.0);
         assert!(!body.hit_head());
+    }
+
+    /// Contact has to work wherever the surface is, not only on whole
+    /// world coordinates.
+    #[test]
+    fn stands_and_jumps_on_any_grid_placement() {
+        let still = WalkInput::default();
+        for (vws, yaw) in [(1.0, 0.0), (0.25, 0.0), (0.4, 0.0), (1.0, 0.6)] {
+            for offset in [0.0, 0.05, 0.35, 0.6, 0.95] {
+                let mut transform = GridTransform::at_scale(DVec3::splat(offset), vws);
+                transform.rotation = glam::DQuat::from_rotation_z(yaw);
+                let mut scene = Scene::new();
+                let id = scene.add_grid(transform);
+                let layer = (10.0 / vws) as i32;
+                scene.grid_mut(id).unwrap().set_rect(
+                    IVec3::new(-20, -20, layer),
+                    IVec3::new(20, 20, layer),
+                    Some(VoxColor(0x8080_8080)),
+                );
+                let place = format!("vws {vws} yaw {yaw} offset {offset}");
+
+                let mut body = CharacterBody::new(CharacterDef::default());
+                let floor = f64::from(layer) * vws + offset;
+                body.teleport(DVec3::new(0.3, 0.3, floor - 1.5));
+                for _ in 0..60 {
+                    body.walk(&scene, DT, still);
+                }
+                for _ in 0..60 {
+                    body.walk(&scene, DT, still);
+                    assert!(body.on_ground(), "{place}");
+                }
+                let gap = floor - body.pos().z;
+                assert!((0.0..=2.0 * SKIN).contains(&gap), "{place}: gap {gap}");
+                let jump = WalkInput {
+                    jump: true,
+                    ..still
+                };
+                body.walk(&scene, DT, jump);
+                assert!(body.vel().z < 0.0, "{place}: no jump");
+            }
+        }
+    }
+
+    /// Neither a point-sized nor a very flat body breaks the substep rule.
+    #[test]
+    fn tiny_bodies_land_on_a_thin_floor() {
+        let mut scene = Scene::new();
+        let id = scene.add_grid(GridTransform::at_scale(DVec3::ZERO, 0.1));
+        scene.grid_mut(id).unwrap().set_rect(
+            IVec3::new(-20, -20, 100),
+            IVec3::new(20, 20, 100),
+            Some(VoxColor(0x8080_8080)),
+        );
+        for (radius, height) in [(0.0, 1.8), (0.4, 0.05), (0.02, 0.05)] {
+            let mut body = CharacterBody::new(CharacterDef {
+                radius,
+                height,
+                ..CharacterDef::default()
+            });
+            body.teleport(DVec3::new(0.35, 0.35, 5.0));
+            for _ in 0..120 {
+                body.walk(&scene, DT, WalkInput::default());
+            }
+            let z = body.pos().z;
+            assert!(body.on_ground(), "r {radius} h {height}: z {z}");
+            assert!((z - 10.0).abs() < 0.01, "r {radius} h {height}: z {z}");
+        }
     }
 
     #[test]
