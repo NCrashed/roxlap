@@ -1,22 +1,10 @@
 //! Front-to-back compositing of translucent voxels along one ray, shared by
-//! terrain and sprites, plus the colour packing it needs.
+//! terrain and sprites.
 
 use glam::Vec3;
 use roxlap_formats::material::{BlendMode, Material};
 
-/// Unpack `0x__RRGGBB` to `0..1` channels; the high byte is dropped.
-#[inline]
-pub(crate) fn rgb_to_f32(c: u32) -> Vec3 {
-    let ch = |shift: u32| ((c >> shift) & 0xff) as f32;
-    Vec3::new(ch(16), ch(8), ch(0)) / 255.0
-}
-
-/// Repack `0..1` channels (clamped) into `0x80RRGGBB`.
-#[inline]
-pub(crate) fn f32_to_rgb(c: Vec3) -> u32 {
-    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-    0x8000_0000 | (q(c.x) << 16) | (q(c.y) << 8) | q(c.z)
-}
+use crate::color::{f32_to_rgb, rgb_to_f32};
 
 /// The translucent layers one ray has gone through so far.
 pub(crate) struct Layers {
@@ -92,17 +80,6 @@ mod tests {
 
     const RED: u32 = 0x80_FF_00_00;
     const BLUE: u32 = 0x80_00_00_FF;
-
-    #[test]
-    fn colours_survive_the_round_trip() {
-        for v in 0..=255u32 {
-            let c = 0x8000_0000 | (v << 16) | ((255 - v) << 8) | (v / 2);
-            assert_eq!(f32_to_rgb(rgb_to_f32(c)), c);
-            assert_eq!(f32_to_rgb(rgb_to_f32(c & 0x00FF_FFFF)), c);
-        }
-        let out_of_range = Vec3::new(-1.0, 2.0, 0.0);
-        assert_eq!(f32_to_rgb(out_of_range), 0x80_00_FF_00);
-    }
 
     #[test]
     fn layers_blend_front_to_back() {

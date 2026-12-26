@@ -33,7 +33,7 @@ roxlap-formats = { path = "../roxlap-formats", version = "0.33" }
 rayon = { workspace = true }
 
 # Vector and matrix math.
-glam = { version = "0.34", default-features = false, features = ["std", "f64", "i32"] }
+glam = { version = "0.34", default-features = false, features = ["std", "f64", "i32", "u32"] }
 
 [dev-dependencies]
 # R6.0e: integration test loads the gzipped oracle.vxl fixture and

@@ -38,9 +38,10 @@ use rayon::prelude::*;
 
 use crate::Camera;
 use crate::camera_math::{self, CameraState};
+use crate::color::{NEUTRAL, brightness, channels, f32_to_rgb, full_bright, pack, rgb_to_f32};
 use crate::grid_view::GridView;
-use crate::grid_walk::{BoxSkip, GridWalk};
-use crate::layers::{Layers, f32_to_rgb, rgb_to_f32};
+use crate::grid_walk::{BoxSkip, GridWalk, PARALLEL};
+use crate::layers::Layers;
 use crate::opticast::OpticastSettings;
 use crate::sky::Sky;
 use roxlap_formats::Rgb;
@@ -165,13 +166,11 @@ pub fn fow_style(color: u32, dim: f32, desaturate: f32) -> u32 {
     if dim == 1.0 && desaturate == 0.0 {
         return color;
     }
-    let hi = color & 0xff00_0000;
-    let r = ((color >> 16) & 0xff) as f32;
-    let g = ((color >> 8) & 0xff) as f32;
-    let b = (color & 0xff) as f32;
-    let luma = 0.299 * r + 0.587 * g + 0.114 * b;
-    let mix = |c: f32| ((c + (luma - c) * desaturate) * dim).clamp(0.0, 255.0) as u32;
-    hi | (mix(r) << 16) | (mix(g) << 8) | mix(b)
+    let rgb = channels(color).as_vec3();
+    let luma = rgb.dot(Vec3::new(0.299, 0.587, 0.114));
+    let styled = (rgb + (luma - rgb) * desaturate) * dim;
+    let styled = styled.clamp(Vec3::ZERO, Vec3::splat(255.0));
+    pack(brightness(color), styled.as_uvec3())
 }
 
 /// OC.0 — the view cutout as one grid's render pass consumes it, fully
@@ -409,9 +408,7 @@ pub(crate) mod prof {
 /// shaded face is uniformly darker. `0` = no side shading.
 #[inline]
 pub(crate) fn shade(color: u32, bright_sub: u32) -> u32 {
-    let a = ((color >> 24) & 0xff).saturating_sub(bright_sub);
-    let ch = |shift: u32| -> u32 { ((((color >> shift) & 0xff) * a) >> 7).min(255) };
-    0x8000_0000 | (ch(16) << 16) | (ch(8) << 8) | ch(0)
+    scale(color, brightness(color).saturating_sub(bright_sub))
 }
 
 /// EV.1 — shade an **emissive** voxel: the baked brightness byte, the
@@ -422,9 +419,14 @@ pub(crate) fn shade(color: u32, bright_sub: u32) -> u32 {
 /// caller as for any other hit.
 #[inline]
 pub(crate) fn emissive_shade(color: u32, emissive: u8) -> u32 {
-    let a = 128 + u32::from(emissive >> 1);
-    let ch = |shift: u32| -> u32 { ((((color >> shift) & 0xff) * a) >> 7).min(255) };
-    0x8000_0000 | (ch(16) << 16) | (ch(8) << 8) | ch(0)
+    scale(color, NEUTRAL + u32::from(emissive >> 1))
+}
+
+/// `color` times `factor / NEUTRAL`, each channel clamped.
+#[inline]
+fn scale(color: u32, factor: u32) -> u32 {
+    let rgb = channels(color).map(|c| (c * factor / NEUTRAL).min(255));
+    pack(NEUTRAL, rgb)
 }
 
 // CPU.1 — cel quantization: snap a 0..1 factor to `bands + 1` levels.
@@ -473,7 +475,7 @@ fn spot_cone(ldir: Vec3, axis: Vec3, cos_inner: f32, cos_outer: f32) -> f32 {
 #[inline]
 fn face_normal_cpu(axis: usize, step: [i32; 3]) -> Vec3 {
     let mut n = [0.0f32; 3];
-    if axis < 3 {
+    if axis < GridWalk::NO_AXIS {
         n[axis] = -(step[axis] as f32);
     } else {
         n[2] = -1.0;
@@ -620,8 +622,7 @@ fn shade_lit_cpu(
     l: &CpuLights<'_>,
     shadow: Option<&dyn ShadowTester>,
 ) -> u32 {
-    let a_b = ((color >> 24) & 0xff).saturating_sub(bright_sub);
-    let ao = a_b as f32 / 128.0;
+    let ao = brightness(color).saturating_sub(bright_sub) as f32 / NEUTRAL as f32;
     let n = face_normal_cpu(axis, step);
     // Voxel centre (grid-local) — flat per-voxel sample point.
     let center = (IVec3::from(cellc).as_vec3() + 0.5) * cell_size;
@@ -746,14 +747,8 @@ fn apply_fog(color: u32, depth: f32, env: &DdaEnv<'_>) -> u32 {
         return color;
     }
     let f = ((depth / env.fog_max_dist).clamp(0.0, 1.0) * 256.0) as u32; // 0..256
-    let g = 256 - f;
-    let fog = env.fog_color;
-    let mix = |shift: u32| -> u32 {
-        let src = (color >> shift) & 0xff;
-        let dst = (fog >> shift) & 0xff;
-        ((src * g + dst * f) >> 8).min(255)
-    };
-    0x8000_0000 | (mix(16) << 16) | (mix(8) << 8) | mix(0)
+    let rgb = channels(color) * (256 - f) + channels(env.fog_color) * f;
+    pack(NEUTRAL, rgb / 256)
 }
 
 /// Finalize a translucent terrain ray that exited the grid (sky). Returns
@@ -767,7 +762,7 @@ fn finalize_exit(layers: &Layers, env: &DdaEnv<'_>, dir: [f32; 3], dist: f32) ->
     }
     let bg = match env.sky {
         Some(s) => sample_sky(s, dir),
-        None => 0x8000_0000 | (env.fog_color & 0x00ff_ffff),
+        None => full_bright(env.fog_color),
     };
     Some(Hit {
         color: layers.over(bg),
@@ -787,7 +782,7 @@ fn sample_sky(sky: &Sky, dir: [f32; 3]) -> u32 {
     let dir = Vec3::from(dir);
     let len = dir.length();
     if len < 1e-9 {
-        return 0x8000_0000;
+        return full_bright(0);
     }
     let d = dir / len;
     let xsiz_full = sky.lat.len().max(1) as i32; // original column count
@@ -808,7 +803,7 @@ fn sample_sky(sky: &Sky, dir: [f32; 3]) -> u32 {
     };
     let idx = (y * xsiz_full + x) as usize;
     let px = sky.pixels.get(idx).copied().unwrap_or(0) as u32;
-    0x8000_0000 | (px & 0x00ff_ffff)
+    full_bright(px)
 }
 
 /// Fill the panorama [`Sky`] into every **background** pixel — one whose
@@ -891,7 +886,7 @@ pub(crate) fn intersect_aabb(
     let mut t0 = 0.0f32;
     let mut t1 = f32::INFINITY;
     for a in 0..3 {
-        if dir[a].abs() < 1e-9 {
+        if dir[a].abs() < PARALLEL {
             // Ray parallel to this slab — must already be inside it.
             if o[a] < lo[a] || o[a] > hi[a] {
                 return None;
@@ -912,10 +907,12 @@ pub(crate) fn intersect_aabb(
 }
 
 /// Brick edge length in voxels — one occupancy bit per `BRICK³` block.
-const BRICK: i32 = 8;
+const BRICK: i32 = 1 << BRICK_LOG2;
+const BRICK_LOG2: u32 = 3;
 
 /// Super-brick edge in cells (`BRICK` bricks per axis).
-const SUPER: i32 = BRICK * BRICK;
+const SUPER: i32 = 1 << SUPER_LOG2;
+const SUPER_LOG2: u32 = 2 * BRICK_LOG2;
 
 /// Per-chunk brick occupancy map for two-level DDA empty-space skip
 /// (Substage DDA.3).
@@ -1061,7 +1058,7 @@ impl BrickCache {
     #[must_use]
     pub fn brick_occupied_at(&self, chunk: [i32; 3], mip: u32, cell: [i32; 3]) -> Option<bool> {
         self.get(chunk, mip)
-            .map(|m| m.occupied([cell[0] >> 3, cell[1] >> 3, cell[2] >> 3]))
+            .map(|m| m.occupied(cell.map(|c| c >> BRICK_LOG2)))
     }
 
     /// PF.9 — like [`Self::brick_occupied_at`] for the `SUPER`³ (64³ at
@@ -1069,7 +1066,7 @@ impl BrickCache {
     #[must_use]
     pub fn super_occupied_at(&self, chunk: [i32; 3], mip: u32, cell: [i32; 3]) -> Option<bool> {
         self.get(chunk, mip)
-            .map(|m| m.occupied_super([cell[0] >> 6, cell[1] >> 6, cell[2] >> 6]))
+            .map(|m| m.occupied_super(cell.map(|c| c >> SUPER_LOG2)))
     }
 }
 
@@ -1264,7 +1261,7 @@ impl<'a> Cursor<'a> {
         let chunk = self.chunk(index);
         let occupied = chunk
             .bricks
-            .is_some_and(|bm| bm.occupied((loc >> 3u32).to_array()));
+            .is_some_and(|bm| bm.occupied((loc >> BRICK_LOG2).to_array()));
         if !occupied {
             return None;
         }
@@ -1283,13 +1280,13 @@ impl<'a> Cursor<'a> {
         let (index, loc) = self.sampler.locate(c);
         let bricks = self.chunk(index).bricks;
         if self.sampler.has_super
-            && !bricks.is_some_and(|b| b.occupied_super((loc >> 6u32).to_array()))
+            && !bricks.is_some_and(|b| b.occupied_super((loc >> SUPER_LOG2).to_array()))
         {
-            Some(6)
+            Some(SUPER_LOG2)
         } else if self.sampler.has_brick
-            && !bricks.is_some_and(|b| b.occupied((loc >> 3u32).to_array()))
+            && !bricks.is_some_and(|b| b.occupied((loc >> BRICK_LOG2).to_array()))
         {
-            Some(3)
+            Some(BRICK_LOG2)
         } else {
             None
         }
@@ -1507,7 +1504,7 @@ fn cell_walk_skip(
         // wall. Both correct and the dominant perf win for foggy worlds —
         // it caps every ray's length at the fog distance.
         if env.fog_max_dist > 0.0 && depth >= env.fog_max_dist {
-            let fog = 0x8000_0000 | (env.fog_color & 0x00ff_ffff);
+            let fog = full_bright(env.fog_color);
             let color = if layers.touched {
                 layers.over(fog)
             } else {
@@ -1671,7 +1668,7 @@ fn cell_walk_skip(
 /// looks at (a `+step` crossing enters through the low / `-` face).
 #[inline]
 fn side_shade_sub(env: &DdaEnv<'_>, axis: usize, step: [i32; 3]) -> u32 {
-    if axis >= 3 {
+    if axis >= GridWalk::NO_AXIS {
         return 0;
     }
     let face = axis * 2 + usize::from(step[axis] < 0);

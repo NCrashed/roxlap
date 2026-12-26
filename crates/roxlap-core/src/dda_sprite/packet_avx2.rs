@@ -9,13 +9,10 @@ use std::arch::x86_64::*;
 
 use glam::{Mat3, Vec3};
 
-use super::SpriteDense;
+use super::{LANES, SpriteDense};
 use crate::camera_math::CameraState;
-use crate::grid_walk::GridWalk;
+use crate::grid_walk::{GridWalk, PARALLEL};
 use crate::opticast::OpticastSettings;
-
-/// Below this a ray counts as parallel to an axis (as in `GridWalk`).
-const PARALLEL: f32 = 1e-9;
 
 /// One sprite draw's rays, 8 pixels at a time.
 pub(super) struct Packets<'a> {
@@ -83,8 +80,7 @@ fn cast8(packets: &Packets, px: u32, py: u32) -> Option<Hits> {
 
     let mut rays = Rays::start(dense, origin, dir, t_enter, t_exit);
     let mut hit = _mm256_setzero_ps();
-    let max_steps = dense.dims.iter().sum::<i32>() + 8;
-    for _ in 0..max_steps {
+    for _ in 0..dense.max_steps() {
         active = _mm256_and_ps(active, rays.inside(dense.dims));
         if none(active) {
             break;
@@ -329,13 +325,13 @@ impl Rays {
 pub(super) struct Hits {
     /// Bit `i` is set if ray `i` hit a voxel.
     mask: i32,
-    cell: [[i32; 8]; 3],
-    step: [[i32; 8]; 3],
-    t: [f32; 8],
-    t_exit: [f32; 8],
-    t_max: [[f32; 8]; 3],
-    t_delta: [[f32; 8]; 3],
-    last_axis: [i32; 8],
+    cell: [[i32; LANES]; 3],
+    step: [[i32; LANES]; 3],
+    t: [f32; LANES],
+    t_exit: [f32; LANES],
+    t_max: [[f32; LANES]; 3],
+    t_delta: [[f32; LANES]; 3],
+    last_axis: [i32; LANES],
 }
 
 impl Hits {
@@ -381,12 +377,12 @@ fn none(mask: __m256) -> bool {
     _mm256_movemask_ps(mask) == 0
 }
 
-fn ints(v: __m256i) -> [i32; 8] {
+fn ints(v: __m256i) -> [i32; LANES] {
     // SAFETY: same size, and every bit pattern is a valid `i32`.
     unsafe { std::mem::transmute(v) }
 }
 
-fn floats(v: __m256) -> [f32; 8] {
+fn floats(v: __m256) -> [f32; LANES] {
     // SAFETY: same size, and every bit pattern is a valid `f32`.
     unsafe { std::mem::transmute(v) }
 }

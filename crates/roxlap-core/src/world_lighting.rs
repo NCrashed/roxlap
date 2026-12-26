@@ -21,11 +21,25 @@
 
 use glam::{IVec2, IVec3, Vec3};
 use rayon::prelude::*;
+use roxlap_formats::edit::MAXZDIM;
 
+use crate::color::NEUTRAL;
 use crate::engine::LightSrc;
 
-/// World z is one byte → `0..MAXZDIM` (256) voxels tall.
-pub(crate) const MAXZDIM: i32 = 256;
+// Values of `lightmode`. 1 is the directional bake; everything from
+// `POINT_LIGHTS` up except `AMBIENT_OCCLUSION` bakes point lights.
+const UNLIT: u32 = 0;
+const POINT_LIGHTS: u32 = 2;
+const AMBIENT_OCCLUSION: u32 = 3;
+
+/// Bytes per slab record: a header or one voxel colour.
+const RECORD: i32 = 4;
+/// Where the alpha (brightness) byte is in a voxel colour.
+const ALPHA: i32 = 3;
+
+/// One column's voxels, a bit each: bit `z` is set if it is solid.
+type ColumnBits = [u32; COLUMN_WORDS];
+const COLUMN_WORDS: usize = MAXZDIM as usize / 32;
 
 /// Estnorm neighbourhood radius. The surface normal at a voxel is
 /// estimated from the solid/air pattern in the surrounding
@@ -84,8 +98,7 @@ pub(crate) const fn xbsceil(k: usize) -> u32 {
 /// Decode a `.vxl` slab column into a 256-bit "voxel solid" bitset,
 /// low-bit-first / low-z-first.
 ///
-/// The output `bits` is a `[u32; 8]` (= 256 bits = `MAXZDIM` z
-/// levels); bit `z` is set iff the voxel at depth `z` in this column is
+/// In the output, bit `z` is set iff the voxel at depth `z` in this column is
 /// solid (including the hidden interior between a slab's coloured top
 /// and the next slab). This is a straight read of the `.vxl` column
 /// layout: each slab record's byte 1 is its top z (air→solid) and byte
@@ -93,7 +106,7 @@ pub(crate) const fn xbsceil(k: usize) -> u32 {
 /// transitions are flushed as all-air (`0`) or all-solid (`!0`); the
 /// word holding a transition gets a partial mask via
 /// [`xbsflor`] / [`xbsceil`].
-pub(crate) fn expandbit256(column: &[u8], bits: &mut [u32; 8]) {
+pub(crate) fn expandbit256(column: &[u8], bits: &mut ColumnBits) {
     let mut src_idx: usize = 0;
     let mut dst_idx: usize = 0;
     let mut bitpos: i32 = 32;
@@ -145,7 +158,7 @@ pub(crate) fn expandbit256(column: &[u8], bits: &mut [u32; 8]) {
         if next_len == 0 {
             break;
         }
-        src_idx += (next_len as usize) * 4;
+        src_idx += (next_len * RECORD) as usize;
     }
 
     // Pad the rest of the buffer with `word`'s tail value (in C the
@@ -162,30 +175,35 @@ pub(crate) fn expandbit256(column: &[u8], bits: &mut [u32; 8]) {
 
 /// Read bit `z` (`0..256`) of a `[u32; 8]` z-column bitset.
 #[inline]
-pub(crate) fn bit256(bits: &[u32; 8], z: usize) -> bool {
+pub(crate) fn bit256(bits: &ColumnBits, z: usize) -> bool {
     (bits[z >> 5] >> (z & 31)) & 1 != 0
 }
 
-// The neighbourhood masks below hold exactly 5x5x5 voxels.
+/// Side of the neighbourhood, and how many voxels it has.
+const CUBE: i32 = 2 * ESTNORMRAD + 1;
+const CUBE_VOXELS: usize = CUBE.pow(3) as usize;
+// The masks and `sum_offsets` are made for 5x5x5 voxels.
 const _: () = assert!(ESTNORMRAD == 2);
 
 /// Bit of the voxel at offset `(dx, dy, dz)`, each `-2..=2`, in a
 /// 5x5x5 neighbourhood mask. Ascending bits follow the `dy, dx, dz` loops.
 const fn cube_bit(dx: i32, dy: i32, dz: i32) -> usize {
-    ((dy + 2) * 25 + (dx + 2) * 5 + (dz + 2)) as usize
+    let [x, y, z] = [dx + ESTNORMRAD, dy + ESTNORMRAD, dz + ESTNORMRAD];
+    ((y * CUBE + x) * CUBE + z) as usize
 }
 
 /// Inverse of [`cube_bit`]: `[dx, dy, dz]`.
 const fn cube_offset(bit: usize) -> [i32; 3] {
     let b = bit as i32;
-    [b / 5 % 5 - 2, b / 25 - 2, b % 5 - 2]
+    let [x, y, z] = [b / CUBE % CUBE, b / (CUBE * CUBE), b % CUBE];
+    [x - ESTNORMRAD, y - ESTNORMRAD, z - ESTNORMRAD]
 }
 
 /// The inner 3x3x3 voxels (offsets `-1..=1`).
 const INNER_CUBE: u128 = {
     let mut mask = 0;
     let mut bit = 0;
-    while bit < 125 {
+    while bit < CUBE_VOXELS {
         let [dx, dy, dz] = cube_offset(bit);
         if dx.abs() <= 1 && dy.abs() <= 1 && dz.abs() <= 1 {
             mask |= 1 << bit;
@@ -204,8 +222,8 @@ const Z_OFFSET: [u128; 3] = offset_digits(2);
 const fn offset_digits(axis: usize) -> [u128; 3] {
     let mut masks = [0; 3];
     let mut bit = 0;
-    while bit < 125 {
-        let value = cube_offset(bit)[axis] + 2;
+    while bit < CUBE_VOXELS {
+        let value = cube_offset(bit)[axis] + ESTNORMRAD;
         let mut k = 0;
         while k < 3 {
             if (value >> k) & 1 != 0 {
@@ -224,7 +242,7 @@ fn sum_offsets(cube: u128, digits: &[u128; 3]) -> i32 {
     let count = |mask: u128| (cube & mask).count_ones() as i32;
     // Digits are worth 1, 2 and 4. They encode `offset + 2`, so take the 2
     // back off once per solid voxel.
-    count(digits[0]) + 2 * count(digits[1]) + 4 * count(digits[2]) - 2 * count(!0)
+    count(digits[0]) + 2 * count(digits[1]) + 4 * count(digits[2]) - ESTNORMRAD * count(!0)
 }
 
 /// One side of a voxel, as neighbourhood masks.
@@ -236,21 +254,23 @@ struct AoFace {
     front: u128,
 }
 
+const FACES: usize = 6;
+
 /// Ambient occlusion lookups for one radius.
 struct AoTable {
-    faces: [AoFace; 6],
-    /// Sum of the front weights of all exposed faces, by 6-bit face mask.
-    total: [f32; 64],
+    faces: [AoFace; FACES],
+    /// Sum of the front weights of all exposed faces, by face mask.
+    total: [f32; 1 << FACES],
 }
 
 /// Tables for radius 1 and 2.
 static AO_TABLES: [AoTable; 2] = [AoTable::new(1), AoTable::new(2)];
 
 /// `1 / distance` of each neighbour, by [`cube_bit`].
-static AO_WEIGHTS: [f32; 125] = {
-    let mut weights = [0.0; 125];
+static AO_WEIGHTS: [f32; CUBE_VOXELS] = {
+    let mut weights = [0.0; CUBE_VOXELS];
     let mut bit = 0;
-    while bit < 125 {
+    while bit < CUBE_VOXELS {
         weights[bit] = ao_weight(bit);
         bit += 1;
     }
@@ -289,13 +309,13 @@ impl AoTable {
         let mut faces = [AoFace {
             neighbour: 0,
             front: 0,
-        }; 6];
+        }; FACES];
         let mut f = 0;
-        while f < 6 {
+        while f < FACES {
             let [x, y, z] = dirs[f];
             faces[f].neighbour = 1 << cube_bit(x, y, z);
             let mut bit = 0;
-            while bit < 125 {
+            while bit < CUBE_VOXELS {
                 let [dx, dy, dz] = cube_offset(bit);
                 let in_reach = dx.abs() <= radius && dy.abs() <= radius && dz.abs() <= radius;
                 if in_reach && dx * x + dy * y + dz * z > 0 {
@@ -307,11 +327,11 @@ impl AoTable {
         }
 
         // Add in face order, then bit order: float sums depend on the order.
-        let mut total = [0.0; 64];
+        let mut total = [0.0; 1 << FACES];
         let mut exposed = 0;
-        while exposed < 64 {
+        while exposed < 1 << FACES {
             let mut f = 0;
-            while f < 6 {
+            while f < FACES {
                 let mut front = if (exposed >> f) & 1 != 0 {
                     faces[f].front
                 } else {
@@ -337,7 +357,7 @@ impl AoTable {
 pub struct EstNormCache {
     /// Per-column bit arrays. `bits[yidx * width + xidx]` is the
     /// solid/air bitset of column `(origin_x + xidx, origin_y + yidx)`.
-    bits: Box<[[u32; 8]]>,
+    bits: Box<[ColumnBits]>,
     /// Top-left of the cache window in world coords (= original
     /// `x0 - RAD`).
     origin_x: i32,
@@ -430,7 +450,7 @@ impl EstNormCache {
                 let col = yi * cache.width + xi;
 
                 if let Some(column) = column_reader(x, y, -1) {
-                    let mut tmp = [0u32; 8];
+                    let mut tmp = [0; COLUMN_WORDS];
                     expandbit256(column, &mut tmp);
                     for i in 0..pad {
                         // world z = -1 - i  ⇐  neighbour z-local MAXZDIM-1-i.
@@ -443,7 +463,7 @@ impl EstNormCache {
                 // the implicit `z < 0 → air` boundary.
 
                 if let Some(column) = column_reader(x, y, 1) {
-                    let mut tmp = [0u32; 8];
+                    let mut tmp = [0; COLUMN_WORDS];
                     expandbit256(column, &mut tmp);
                     for i in 0..pad {
                         // world z = MAXZDIM + i  ⇐  neighbour z-local i.
@@ -490,7 +510,7 @@ impl EstNormCache {
         let width = (pad_x1 - pad_x0) as usize;
         let height = (pad_y1 - pad_y0) as usize;
 
-        let mut bits = vec![[0u32; 8]; width * height].into_boxed_slice();
+        let mut bits = vec![[0; COLUMN_WORDS]; width * height].into_boxed_slice();
         for yi in 0..height {
             let y = pad_y0 + yi as i32;
             for xi in 0..width {
@@ -538,8 +558,7 @@ impl EstNormCache {
             return true;
         }
         let col = &self.bits[yi * self.width + xi];
-        let z = z as usize;
-        (col[z >> 5] >> (z & 31)) & 1 != 0
+        bit256(col, z as usize)
     }
 
     /// Which voxels within `R` of `(cx, cy, z)` are solid, one bit each
@@ -552,9 +571,9 @@ impl EstNormCache {
             let mut row = 0;
             for dx in -R..=R {
                 let five = self.five_voxels((cx + dx) as usize, (cy + dy) as usize, z);
-                row |= five << (5 * (dx + 2));
+                row |= five << (CUBE * (dx + ESTNORMRAD));
             }
-            cube |= u128::from(row) << cube_bit(-2, dy, -2);
+            cube |= u128::from(row) << cube_bit(-ESTNORMRAD, dy, -ESTNORMRAD);
         }
         // Each column read covers dz = -2..=2; drop the ends for radius 1.
         if R == 1 { cube & INNER_CUBE } else { cube }
@@ -563,20 +582,21 @@ impl EstNormCache {
     /// The voxels `z - 2 ..= z + 2` of one column, as the low 5 bits.
     #[inline]
     fn five_voxels(&self, xi: usize, yi: usize, z: i32) -> u32 {
-        if z < 2 || z + 2 >= MAXZDIM {
+        let first = z - ESTNORMRAD;
+        if first < 0 || first + CUBE > MAXZDIM {
             // Reaches past the top or bottom: ask voxel by voxel.
-            return (0..5).fold(0, |bits, i| {
-                bits | (u32::from(self.solid(xi, yi, z - 2 + i)) << i)
+            return (0..CUBE).fold(0, |bits, i| {
+                bits | (u32::from(self.solid(xi, yi, first + i)) << i)
             });
         }
         // The 5 bits may span two words, so join them before shifting.
-        // For the last word `& 7` wraps, but then the 5 bits fit in `low`.
+        // For the last word `%` wraps, but then the 5 bits fit in `low`.
         let col = &self.bits[yi * self.width + xi];
-        let first = (z - 2) as usize;
+        let first = first as usize;
         let word = first / 32;
-        let low = u64::from(col[word & 7]);
-        let high = u64::from(col[(word + 1) & 7]);
-        ((low | (high << 32)) >> (first % 32)) as u32 & 0b1_1111
+        let low = u64::from(col[word % COLUMN_WORDS]);
+        let high = u64::from(col[(word + 1) % COLUMN_WORDS]);
+        ((low | (high << 32)) >> (first % 32)) as u32 & ((1 << CUBE) - 1)
     }
 
     /// Estimate the surface orientation at solid voxel `(x, y, z)` as
@@ -703,7 +723,7 @@ pub fn update_lighting(
     lightmode: u32,
     lights: &[LightSrc],
 ) {
-    if lightmode == 0 {
+    if lightmode == UNLIT {
         return;
     }
     let vsid_i = vsid as i32;
@@ -771,7 +791,7 @@ pub fn update_lighting_chunk<'r>(
     lightmode: u32,
     lights: &[LightSrc],
 ) {
-    if lightmode == 0 {
+    if lightmode == UNLIT {
         return;
     }
     let target_vsid_i = target_vsid as i32;
@@ -851,7 +871,7 @@ pub fn apply_lighting_with_cache(
     lights: &[LightSrc],
     ao: AoParams,
 ) {
-    if lightmode == 0 || x0 >= x1 || y0 >= y1 || z0 >= z1 {
+    if lightmode == UNLIT || x0 >= x1 || y0 >= y1 || z0 >= z1 {
         return;
     }
 
@@ -900,7 +920,7 @@ pub fn apply_lighting_with_cache(
         .par_iter_mut()
         .with_min_len(8)
         .for_each_init(Vec::new, |nearby, (x, y, column)| {
-            if lightmode >= 2 {
+            if lightmode >= POINT_LIGHTS {
                 nearby.clear();
                 nearby.extend(lights.iter().filter(|(l, _)| reaches_column(l, *x, *y)));
             }
@@ -926,18 +946,18 @@ fn shade_column(
     let mut at = 0;
     while let Some(&[len, top, bottom, ..]) = column.get(at..) {
         // A run of voxels, and where the alpha byte of the voxel at z = 0 would
-        // be: voxel records are 4 bytes, so voxel z has it 4z further.
+        // be; voxel z has it z records further.
         let [top, bottom] = [top, bottom].map(i32::from);
-        let floor = (top..bottom + 1, at as i32 + 7 - top * 4);
+        let floor = (top..bottom + 1, at as i32 + RECORD + ALPHA - top * RECORD);
 
         // The slab ends with the ceiling colours of the next one, whose
         // header says (byte 3) at which z that ceiling ends.
-        at += usize::from(len) * 4;
+        at += (i32::from(len) * RECORD) as usize;
         let ceiling = match column.get(at..) {
             Some(&[_, _, _, end, ..]) if len != 0 => {
                 let end = i32::from(end);
                 let count = i32::from(len) - (bottom - top + 2);
-                Some((end - count..end, at as i32 + 3 - end * 4))
+                Some((end - count..end, at as i32 + ALPHA - end * RECORD))
             }
             _ => None,
         };
@@ -949,13 +969,13 @@ fn shade_column(
                 // (the DL ambient/AO channel; normal-free); other modes use the
                 // estnorm surface normal for the directional / point-light bake.
                 let brightness = match lightmode {
-                    3 => ao_byte(cache, x, y, z, ao),
+                    AMBIENT_OCCLUSION => ao_byte(cache, x, y, z, ao),
                     _ => {
                         let normal = cache.estnorm(x, y, z);
                         compute_brightness(x, y, z, normal, lightmode, lights)
                     }
                 };
-                if let Ok(at) = usize::try_from(alpha_0 + z * 4)
+                if let Ok(at) = usize::try_from(alpha_0 + z * RECORD)
                     && let Some(alpha) = column.get_mut(at)
                 {
                     *alpha = brightness;
@@ -975,7 +995,7 @@ fn shade_column(
 fn ao_byte(cache: &EstNormCache, x: i32, y: i32, z: i32, params: AoParams) -> u8 {
     let ao = cache.ambient_occlusion(x, y, z, params.radius);
     let factor = (1.0 - params.strength * ao).max(params.min_floor);
-    (128.0 * factor) as u8
+    (NEUTRAL as f32 * factor) as u8
 }
 
 /// Whether a light can touch any voxel of column `(x, y)`: its horizontal
@@ -998,7 +1018,7 @@ fn compute_brightness(
     lightmode: u32,
     lights: &[(&LightSrc, f32)],
 ) -> u8 {
-    if lightmode < 2 {
+    if lightmode < POINT_LIGHTS {
         // Directional path: single fixed sun direction
         // direction baked into a hardcoded coefficient pair.
         // i = (tp.y * 0.5 + tp.z) * 64 + 103.5, clamped to [0, 255].

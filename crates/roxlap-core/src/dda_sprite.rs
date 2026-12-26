@@ -33,12 +33,13 @@ use roxlap_formats::voxel_clip::{DecodedClip, VoxelFrame};
 use std::sync::Arc;
 
 use crate::camera_math::CameraState;
+use crate::color::{brightness, channels, f32_to_rgb, full_bright, pack, rgb_to_f32};
 use crate::dda::{
     CpuLights, ShadowTester, WorldOccluder, WorldShadow, WorldShadowCtx, emissive_shade,
     intersect_aabb, pixel_ray, shade, shade_dynamic,
 };
 use crate::grid_walk::GridWalk;
-use crate::layers::{Layers, f32_to_rgb, rgb_to_f32};
+use crate::layers::Layers;
 use crate::opticast::OpticastSettings;
 
 #[cfg(target_arch = "x86_64")]
@@ -77,19 +78,12 @@ mod packet {
 }
 use packet::Packets;
 
+/// Rays per packet.
+const LANES: usize = 8;
+
 /// Near-plane parameter: voxels nearer than this (camera-forward) are
 /// dropped, keeping the pinhole divide finite.
 const NEAR_Z: f32 = 1.0;
-
-/// Force a packed voxel colour to full brightness for the flat-lit
-/// clean-room sprite path. KV6 / voxel-clip colours carry voxlap's
-/// `dir`/shading slot in the high byte (some `0x80`, some `0x00`), not
-/// the 0..128 brightness [`shade`] expects, so a raw value can render
-/// black; we render every sprite voxel at its authored RGB.
-#[inline]
-fn full_bright(col: u32) -> u32 {
-    (col & 0x00ff_ffff) | 0x8000_0000
-}
 
 // Accumulate the half-open occupied box while decoding. Large editable
 // pages often contain just a couple of cells after a fracture.
@@ -163,6 +157,8 @@ impl SpriteDense {
                         let idx = ((x as i32 * dims[1] + y as i32) * dims[2] + z) as usize;
                         occupied.include([x as i32, y as i32, z]);
                         occ[idx] = true;
+                        // The high byte is voxlap's shading slot here (often 0),
+                        // not a brightness: draw the colour as authored.
                         col[idx] = full_bright(v.col);
                     }
                 }
@@ -509,15 +505,10 @@ pub struct SpriteShade<'a> {
 /// tint (`0x00FF_FFFF`) returns `color` unchanged. Mirrors the GPU `apply_tint`.
 #[inline]
 fn tint_packed(color: u32, tint: u32) -> u32 {
-    if tint & 0x00FF_FFFF == 0x00FF_FFFF {
+    if full_bright(tint) == full_bright(Rgb::WHITE.0) {
         return color;
     }
-    let mul = |shift: u32| {
-        let c = (color >> shift) & 0xff;
-        let t = (tint >> shift) & 0xff;
-        ((c * t) / 255) & 0xff
-    };
-    (color & 0xff00_0000) | (mul(16) << 16) | (mul(8) << 8) | mul(0)
+    pack(brightness(color), channels(color) * channels(tint) / 255)
 }
 
 /// Per-instance billboard lighting mode (BB.2b), decoded from the sprite
@@ -628,7 +619,7 @@ impl VoxelShader<'_> {
             }
             (0, None) => shade(color, 0),
         };
-        tint_packed(lit, self.ctx.map_or(0x00FF_FFFF, |c| c.tint))
+        tint_packed(lit, self.ctx.map_or(Rgb::WHITE.0, |c| c.tint))
     }
 
     /// Dynamic light on one voxel face, flat over the face. Shading is in
@@ -913,7 +904,7 @@ pub fn draw_sprite_dense_shaded(
             let local_dir = || minv * world_dir();
 
             let first = if let Some(packets) = &packets {
-                let ray = (px - rect.0) as usize % 8;
+                let ray = (px - rect.0) as usize % LANES;
                 if ray == 0 {
                     hits = packets.cast8(px, py);
                 }

@@ -25,13 +25,14 @@
 //!
 //! See `project_s4_b_plan.md` for the full sub-substage plan.
 
+use roxlap_formats::edit::MAXZDIM;
 use roxlap_formats::vxl::Vxl;
 
 /// Z extent of a single chunk's slab table, in voxels. Voxlap's
 /// slab byte format encodes z as `u8`, so each chunk covers exactly
 /// 256 voxels along Z. Tall worlds stack chunks vertically (see
 /// `memory/project_s4b_6_z_stacking_plan.md`).
-pub const CHUNK_SIZE_Z: u32 = 256;
+pub const CHUNK_SIZE_Z: u32 = MAXZDIM as u32;
 
 /// Per-frame, zero-copy borrow of one grid's voxel world — the
 /// `(vsid, slab_buf, column_offsets, mip_base_offsets)` tuple the DDA
@@ -400,7 +401,7 @@ impl<'a> GridView<'a> {
     ) -> Option<roxlap_formats::VoxColor> {
         let top = self.voxel_run_top_mip(x, y, z, mip)?;
         match self.voxel_color_raw_mip(x, y, z, mip) {
-            Some(c) if c.0 & 0x00ff_ffff != 0 => Some(c),
+            Some(c) if c.rgb_part().0 != 0 => Some(c),
             // Explicit zero-RGB record = untextured-air sentinel
             // (GPU `decompress_column` parity).
             Some(_) => None,
@@ -408,7 +409,7 @@ impl<'a> GridView<'a> {
                 u32::try_from(top)
                     .ok()
                     .and_then(|t| self.voxel_color_raw_mip(x, y, t, mip))
-                    .filter(|c| c.0 & 0x00ff_ffff != 0)
+                    .filter(|c| c.rgb_part().0 != 0)
                     .unwrap_or(roxlap_formats::VoxColor::BEDROCK_FALLBACK),
             ),
         }
@@ -440,7 +441,7 @@ impl<'a> GridView<'a> {
     ) -> Option<roxlap_formats::VoxColor> {
         // Zero RGB = empty-chunk placeholder → untextured.
         self.voxel_color_raw_mip(x, y, z, mip)
-            .filter(|c| c.0 & 0x00ff_ffff != 0)
+            .filter(|c| c.rgb_part().0 != 0)
     }
 
     /// CT.6 — like [`Self::voxel_color_mip`] but WITHOUT the zero-RGB

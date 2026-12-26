@@ -5,6 +5,9 @@
 
 use glam::{IVec3, Vec3};
 
+/// A direction component below this counts as parallel to the axis.
+pub(crate) const PARALLEL: f32 = 1e-9;
+
 /// Index of the axis with the smallest `t_max` (the next boundary the
 /// ray crosses).
 #[inline]
@@ -59,12 +62,12 @@ impl GridWalk {
             last_axis: Self::NO_AXIS,
         };
         for a in 0..3 {
-            if dir[a] > 1e-9 {
+            if dir[a] > PARALLEL {
                 walk.step[a] = 1;
                 let boundary = (cell[a] + 1) as f32 * cell_size;
                 walk.t_max[a] = (boundary - origin[a]) / dir[a];
                 walk.t_delta[a] = cell_size / dir[a];
-            } else if dir[a] < -1e-9 {
+            } else if dir[a] < -PARALLEL {
                 walk.step[a] = -1;
                 let boundary = cell[a] as f32 * cell_size;
                 walk.t_max[a] = (boundary - origin[a]) / dir[a];
@@ -95,7 +98,7 @@ impl GridWalk {
         let mut entry_axis = Self::NO_AXIS;
         let mut entry_t = 0.0;
         for a in 0..3 {
-            if dir[a].abs() <= 1e-9 {
+            if dir[a].abs() <= PARALLEL {
                 continue;
             }
             let near = if dir[a] > 0.0 { lo[a] } else { hi[a] };
