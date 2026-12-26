@@ -22,11 +22,13 @@ use std::collections::BTreeMap;
 use glam::IVec3;
 use roxlap_formats::color::VoxColor;
 use roxlap_formats::edit::{
-    ScumCtx, insslab, set_cube, set_rect, set_rect_with_colfunc, set_sphere,
-    set_sphere_with_colfunc,
+    ScumCtx, Vspan, insslab, set_cube, set_rect, set_rect_with_colfunc, set_spans_with_colfunc,
+    set_sphere, set_sphere_with_colfunc,
 };
 
 use crate::Grid;
+use roxlap_formats::vxl::Vxl;
+
 use crate::addr::{CHUNK_SIZE, GridLocalPos, voxel_split};
 
 /// Re-export of [`roxlap_formats::edit::SpanOp`] so scene callers can
@@ -62,39 +64,40 @@ impl Grid {
     ///
     /// [`Vxl`]: roxlap_formats::vxl::Vxl
     pub fn set_voxel(&mut self, voxel: IVec3, color: Option<VoxColor>) {
-        // S6.2: any edit invalidates the billboard impostor cache;
-        // S6.3 will rebuild on next Far-tier use.
+        let (chunk, at) = voxel_split(voxel);
+        let at = at.as_ivec3();
+        self.edit_chunk(chunk, op_for(color), at, at, |vxl| {
+            set_cube(vxl, at.x, at.y, at.z, color);
+        });
+    }
+
+    /// Run `edit` on one chunk and record the change. `lo..=hi` is the
+    /// chunk-local extent of the edit; it may reach outside the chunk.
+    ///
+    /// Inserts materialise a missing chunk. Carves skip it, since implicit
+    /// air has nothing to remove, and leave its version alone.
+    fn edit_chunk(
+        &mut self,
+        idx: IVec3,
+        op: SpanOp,
+        lo: IVec3,
+        hi: IVec3,
+        edit: impl FnOnce(&mut Vxl),
+    ) {
+        // S6.2: any edit invalidates the billboard impostor cache; the
+        // next Far-tier render rebuilds it.
         self.billboards = None;
-        let (chunk_idx, in_chunk) = voxel_split(voxel);
-        if color.is_some() {
-            let vxl = self.ensure_chunk(chunk_idx);
-            #[allow(clippy::cast_possible_wrap)]
-            set_cube(
-                vxl,
-                in_chunk.x as i32,
-                in_chunk.y as i32,
-                in_chunk.z as i32,
-                color,
-            );
-            // S7.2: bump only on actual write. Insert always writes.
-            // PF.12 — single-voxel extent (`dirty_pad` covers the
-            // adjacent columns whose exposed faces the edit rewrites).
-            let (lo, hi) = dirty_pad(in_chunk.as_ivec3(), in_chunk.as_ivec3());
-            self.bump_chunk_version_bbox(chunk_idx, lo, hi);
-        } else if let Some(vxl) = self.chunk_mut(chunk_idx) {
-            #[allow(clippy::cast_possible_wrap)]
-            set_cube(
-                vxl,
-                in_chunk.x as i32,
-                in_chunk.y as i32,
-                in_chunk.z as i32,
-                None,
-            );
-            // S7.2: carve only writes when the chunk pre-existed
-            // (we're inside the `if let Some` branch).
-            let (lo, hi) = dirty_pad(in_chunk.as_ivec3(), in_chunk.as_ivec3());
-            self.bump_chunk_version_bbox(chunk_idx, lo, hi);
-        }
+        let vxl = if op == SpanOp::Insert {
+            self.ensure_chunk(idx)
+        } else if let Some(vxl) = self.chunk_mut(idx) {
+            vxl
+        } else {
+            return;
+        };
+        edit(vxl);
+        // PF.12 — one voxel wider: an edit rewrites the exposed-face
+        // records of the adjacent columns too.
+        self.bump_chunk_version_bbox(idx, (lo - 1).max(IVec3::ZERO), (hi + 1).min(CHUNK_SIZE - 1));
     }
 
     /// Carve an unordered set of grid-local cells. Duplicate cells are harmless.
@@ -105,7 +108,6 @@ impl Grid {
         cells: &[IVec3],
         mut paint: impl FnMut(IVec3) -> VoxColor,
     ) {
-        use roxlap_formats::edit::{Vspan, set_spans_with_colfunc};
         let mut chunks = BTreeMap::<_, Vec<_>>::new();
         for &p in cells {
             let (chunk, local) = voxel_split(p);
@@ -114,9 +116,6 @@ impl Grid {
         for (key, mut list) in chunks {
             let idx = IVec3::from_array(key);
             let origin = idx * CHUNK_SIZE;
-            let Some(vxl) = self.chunk_mut(idx) else {
-                continue;
-            };
             list.sort_unstable_by_key(|p| (p.y, p.x, p.z));
             list.dedup();
             let mut lo = CHUNK_SIZE;
@@ -134,16 +133,15 @@ impl Grid {
                     z1: last.z as u8,
                 });
             }
-            set_spans_with_colfunc(vxl, &spans, SpanOp::Carve, |x, y, z| {
-                paint(origin + IVec3::new(x, y, z))
+            self.edit_chunk(idx, SpanOp::Carve, lo, hi, |vxl| {
+                set_spans_with_colfunc(vxl, &spans, SpanOp::Carve, |x, y, z| {
+                    paint(origin + IVec3::new(x, y, z))
+                });
+                let levels = vxl.mip_count();
+                if levels > 1 {
+                    vxl.remip_bbox(lo.x, lo.y, hi.x, hi.y, levels);
+                }
             });
-            let levels = vxl.mip_count();
-            if levels > 1 {
-                vxl.remip_bbox(lo.x, lo.y, hi.x, hi.y, levels);
-            }
-            self.billboards = None;
-            let (lo, hi) = dirty_pad(lo, hi);
-            self.bump_chunk_version_bbox(idx, lo, hi);
         }
     }
 
@@ -170,50 +168,37 @@ impl Grid {
     /// to carry and [`set_rect`](Self::set_rect) already says it in one
     /// call.
     pub fn set_columns(&mut self, cols: &[ColumnSpan]) {
-        if cols.is_empty() {
-            return;
-        }
-        // S6.2: edit invalidates billboard cache (see set_voxel doc).
-        self.billboards = None;
-        let cs = CHUNK_SIZE;
-
         // Chunk-local spans, grouped by the chunk they land in.
-        let mut by_chunk: BTreeMap<(i32, i32, i32), Vec<ColumnSpan>> = BTreeMap::new();
+        let mut by_chunk: BTreeMap<[i32; 3], Vec<ColumnSpan>> = BTreeMap::new();
         for c in cols {
             let (z0, z1) = (c.z0.min(c.z1), c.z0.max(c.z1));
-            let (lo_c, _) = voxel_split(IVec3::new(c.x, c.y, z0));
-            let (hi_c, _) = voxel_split(IVec3::new(c.x, c.y, z1));
-            for cz in lo_c.z..=hi_c.z {
-                let idx = IVec3::new(lo_c.x, lo_c.y, cz);
-                let origin = idx * cs;
-                let end = origin + cs - IVec3::ONE;
-                by_chunk
-                    .entry((idx.x, idx.y, idx.z))
-                    .or_default()
-                    .push(ColumnSpan {
-                        x: c.x - origin.x,
-                        y: c.y - origin.y,
-                        z0: z0.max(origin.z) - origin.z,
-                        z1: z1.min(end.z) - origin.z,
-                        color: c.color,
-                    });
-            }
+            for_each_chunk(
+                IVec3::new(c.x, c.y, z0),
+                IVec3::new(c.x, c.y, z1),
+                |idx, lo, hi| {
+                    by_chunk
+                        .entry(idx.to_array())
+                        .or_default()
+                        .push(ColumnSpan {
+                            x: lo.x,
+                            y: lo.y,
+                            z0: lo.z,
+                            z1: hi.z,
+                            color: c.color,
+                        });
+                },
+            );
         }
 
-        for ((cx, cy, cz), mut list) in by_chunk {
-            let idx = IVec3::new(cx, cy, cz);
+        for (idx, mut list) in by_chunk {
             // The context walks its rows forward and never back.
             list.sort_by_key(|c| (c.y, c.x));
-            let (mut lo, mut hi) = (
-                IVec3::new(list[0].x, list[0].y, list[0].z0),
-                IVec3::new(list[0].x, list[0].y, list[0].z1),
-            );
+            let (mut lo, mut hi) = (IVec3::MAX, IVec3::MIN);
             for c in &list {
                 lo = lo.min(IVec3::new(c.x, c.y, c.z0));
                 hi = hi.max(IVec3::new(c.x, c.y, c.z1));
             }
-            {
-                let vxl = self.ensure_chunk(idx);
+            self.edit_chunk(IVec3::from_array(idx), SpanOp::Insert, lo, hi, |vxl| {
                 let mut ctx = ScumCtx::new(vxl);
                 // Set once for the whole batch: rebuilding it per column
                 // would be an allocation each. Where spans of one column
@@ -234,9 +219,7 @@ impl Grid {
                     ctx.with_column(c.x, c.y, |spans| insslab(spans, c.z0, c.z1 + 1));
                 }
                 ctx.finish();
-            }
-            let (lo, hi) = dirty_pad(lo, hi);
-            self.bump_chunk_version_bbox(idx, lo, hi);
+            });
         }
     }
 
@@ -257,26 +240,11 @@ impl Grid {
     /// is a call per column, and the context each of those opens is then
     /// the whole cost.
     pub fn set_rect(&mut self, lo: IVec3, hi: IVec3, color: Option<VoxColor>) {
-        // S6.2: edit invalidates billboard cache (see set_voxel doc).
-        self.billboards = None;
-        let lo_n = lo.min(hi);
-        let hi_n = lo.max(hi);
-        let (lo_c, _) = voxel_split(lo_n);
-        let (hi_c, _) = voxel_split(hi_n);
-        let cs = CHUNK_SIZE;
-
-        for cz in lo_c.z..=hi_c.z {
-            for cy in lo_c.y..=hi_c.y {
-                for cx in lo_c.x..=hi_c.x {
-                    let chunk_idx = IVec3::new(cx, cy, cz);
-                    let chunk_origin = chunk_idx * cs;
-                    let chunk_end = chunk_origin + cs - IVec3::ONE;
-                    let local_lo = lo_n.max(chunk_origin) - chunk_origin;
-                    let local_hi = hi_n.min(chunk_end) - chunk_origin;
-                    apply_set_rect(self, chunk_idx, local_lo, local_hi, color);
-                }
-            }
-        }
+        for_each_chunk(lo.min(hi), lo.max(hi), |idx, lo, hi| {
+            self.edit_chunk(idx, op_for(color), lo, hi, |vxl| {
+                set_rect(vxl, lo.into(), hi.into(), color);
+            });
+        });
     }
 
     /// Set or carve a sphere of voxels at grid-local centre
@@ -294,26 +262,13 @@ impl Grid {
     /// pre-pass that filters chunks against `radius²` could avoid
     /// this; out of scope for v1.
     pub fn set_sphere(&mut self, centre: IVec3, radius: u32, color: Option<VoxColor>) {
-        // S6.2: edit invalidates billboard cache (see set_voxel doc).
-        self.billboards = None;
-        #[allow(clippy::cast_possible_wrap)]
-        let r_i = radius as i32;
-        let lo = centre - IVec3::splat(r_i);
-        let hi = centre + IVec3::splat(r_i);
-        let (lo_c, _) = voxel_split(lo);
-        let (hi_c, _) = voxel_split(hi);
-        let cs = CHUNK_SIZE;
-
-        for cz in lo_c.z..=hi_c.z {
-            for cy in lo_c.y..=hi_c.y {
-                for cx in lo_c.x..=hi_c.x {
-                    let chunk_idx = IVec3::new(cx, cy, cz);
-                    let chunk_origin = chunk_idx * cs;
-                    let local_centre = centre - chunk_origin;
-                    apply_set_sphere(self, chunk_idx, local_centre, radius, color);
-                }
-            }
-        }
+        let (lo, hi) = sphere_bounds(centre, radius);
+        for_each_chunk(lo, hi, |idx, lo, hi| {
+            let centre = centre - idx * CHUNK_SIZE;
+            self.edit_chunk(idx, op_for(color), lo, hi, |vxl| {
+                set_sphere(vxl, centre.into(), radius, color);
+            });
+        });
     }
 
     /// Carve or insert a sphere with a per-voxel colour callback —
@@ -345,42 +300,16 @@ impl Grid {
     ) where
         F: FnMut(i32, i32, i32) -> VoxColor,
     {
-        // S6.2: edit invalidates billboard cache (see set_voxel doc).
-        self.billboards = None;
-        #[allow(clippy::cast_possible_wrap)]
-        let r_i = radius as i32;
-        let lo = centre - IVec3::splat(r_i);
-        let hi = centre + IVec3::splat(r_i);
-        let (lo_c, _) = voxel_split(lo);
-        let (hi_c, _) = voxel_split(hi);
-        let cs = CHUNK_SIZE;
-        let inserting = op == SpanOp::Insert;
-
-        for cz in lo_c.z..=hi_c.z {
-            for cy in lo_c.y..=hi_c.y {
-                for cx in lo_c.x..=hi_c.x {
-                    let chunk_idx = IVec3::new(cx, cy, cz);
-                    let chunk_origin = chunk_idx * cs;
-                    let local_centre = centre - chunk_origin;
-                    let (ox, oy, oz) = (chunk_origin.x, chunk_origin.y, chunk_origin.z);
-                    // Translate chunk-local coords back to grid-local
-                    // so the user's closure sees a continuous frame.
-                    let mut shim = |lx: i32, ly: i32, lz: i32| colfunc(lx + ox, ly + oy, lz + oz);
-                    let mut wrote = false;
-                    if inserting {
-                        let vxl = self.ensure_chunk(chunk_idx);
-                        set_sphere_with_colfunc(vxl, local_centre.into(), radius, op, &mut shim);
-                        wrote = true;
-                    } else if let Some(vxl) = self.chunk_mut(chunk_idx) {
-                        set_sphere_with_colfunc(vxl, local_centre.into(), radius, op, &mut shim);
-                        wrote = true;
-                    }
-                    if wrote {
-                        self.bump_chunk_version(chunk_idx);
-                    }
-                }
-            }
-        }
+        let (lo, hi) = sphere_bounds(centre, radius);
+        for_each_chunk(lo, hi, |idx, lo, hi| {
+            let origin = idx * CHUNK_SIZE;
+            let centre = centre - origin;
+            self.edit_chunk(idx, op, lo, hi, |vxl| {
+                set_sphere_with_colfunc(vxl, centre.into(), radius, op, |x, y, z| {
+                    colfunc(origin.x + x, origin.y + y, origin.z + z)
+                });
+            });
+        });
     }
 
     /// Carve or insert an axis-aligned box `[lo, hi]` (inclusive) with
@@ -394,105 +323,49 @@ impl Grid {
     where
         F: FnMut(i32, i32, i32) -> VoxColor,
     {
-        // S6.2: edit invalidates billboard cache (see set_voxel doc).
-        self.billboards = None;
-        let lo_n = lo.min(hi);
-        let hi_n = lo.max(hi);
-        let (lo_c, _) = voxel_split(lo_n);
-        let (hi_c, _) = voxel_split(hi_n);
-        let cs = CHUNK_SIZE;
-        let inserting = op == SpanOp::Insert;
+        for_each_chunk(lo.min(hi), lo.max(hi), |idx, lo, hi| {
+            let origin = idx * CHUNK_SIZE;
+            self.edit_chunk(idx, op, lo, hi, |vxl| {
+                set_rect_with_colfunc(vxl, lo.into(), hi.into(), op, |x, y, z| {
+                    colfunc(origin.x + x, origin.y + y, origin.z + z)
+                });
+            });
+        });
+    }
+}
 
-        for cz in lo_c.z..=hi_c.z {
-            for cy in lo_c.y..=hi_c.y {
-                for cx in lo_c.x..=hi_c.x {
-                    let chunk_idx = IVec3::new(cx, cy, cz);
-                    let chunk_origin = chunk_idx * cs;
-                    let chunk_end = chunk_origin + cs - IVec3::ONE;
-                    let local_lo = lo_n.max(chunk_origin) - chunk_origin;
-                    let local_hi = hi_n.min(chunk_end) - chunk_origin;
-                    let (ox, oy, oz) = (chunk_origin.x, chunk_origin.y, chunk_origin.z);
-                    let mut shim = |lx: i32, ly: i32, lz: i32| colfunc(lx + ox, ly + oy, lz + oz);
-                    let mut wrote = false;
-                    if inserting {
-                        let vxl = self.ensure_chunk(chunk_idx);
-                        set_rect_with_colfunc(vxl, local_lo.into(), local_hi.into(), op, &mut shim);
-                        wrote = true;
-                    } else if let Some(vxl) = self.chunk_mut(chunk_idx) {
-                        set_rect_with_colfunc(vxl, local_lo.into(), local_hi.into(), op, &mut shim);
-                        wrote = true;
-                    }
-                    if wrote {
-                        self.bump_chunk_version(chunk_idx);
-                    }
-                }
+/// A colour inserts, no colour carves.
+fn op_for(color: Option<VoxColor>) -> SpanOp {
+    if color.is_some() {
+        SpanOp::Insert
+    } else {
+        SpanOp::Carve
+    }
+}
+
+/// The inclusive box around a sphere.
+#[allow(clippy::cast_possible_wrap)]
+fn sphere_bounds(centre: IVec3, radius: u32) -> (IVec3, IVec3) {
+    (centre - radius as i32, centre + radius as i32)
+}
+
+/// Split the inclusive grid-local box `lo..=hi` over the chunks it touches:
+/// `f` gets each chunk's index and its part of the box, chunk-local.
+fn for_each_chunk(lo: IVec3, hi: IVec3, mut f: impl FnMut(IVec3, IVec3, IVec3)) {
+    let (first, last) = (voxel_split(lo).0, voxel_split(hi).0);
+    for z in first.z..=last.z {
+        for y in first.y..=last.y {
+            for x in first.x..=last.x {
+                let idx = IVec3::new(x, y, z);
+                let origin = idx * CHUNK_SIZE;
+                f(
+                    idx,
+                    (lo - origin).max(IVec3::ZERO),
+                    (hi - origin).min(CHUNK_SIZE - 1),
+                );
             }
         }
     }
-}
-
-fn apply_set_rect(
-    grid: &mut Grid,
-    chunk_idx: IVec3,
-    local_lo: IVec3,
-    local_hi: IVec3,
-    color: Option<VoxColor>,
-) {
-    let mut wrote = false;
-    if color.is_some() {
-        let vxl = grid.ensure_chunk(chunk_idx);
-        set_rect(vxl, local_lo.into(), local_hi.into(), color);
-        wrote = true;
-    } else if let Some(vxl) = grid.chunk_mut(chunk_idx) {
-        set_rect(vxl, local_lo.into(), local_hi.into(), None);
-        wrote = true;
-    }
-    if wrote {
-        // S7.2: only writes bump. Carve on a missing chunk is a
-        // pure no-op (no entry to advance). PF.12 — chunk-local extent.
-        let (lo, hi) = dirty_pad(local_lo, local_hi);
-        grid.bump_chunk_version_bbox(chunk_idx, lo, hi);
-    }
-}
-
-fn apply_set_sphere(
-    grid: &mut Grid,
-    chunk_idx: IVec3,
-    local_centre: IVec3,
-    radius: u32,
-    color: Option<VoxColor>,
-) {
-    let mut wrote = false;
-    if color.is_some() {
-        let vxl = grid.ensure_chunk(chunk_idx);
-        set_sphere(vxl, local_centre.into(), radius, color);
-        wrote = true;
-    } else if let Some(vxl) = grid.chunk_mut(chunk_idx) {
-        set_sphere(vxl, local_centre.into(), radius, None);
-        wrote = true;
-    }
-    if wrote {
-        // S7.2: see apply_set_rect rationale. PF.12 — the sphere's
-        // chunk-local AABB.
-        #[allow(clippy::cast_possible_wrap)]
-        let r = radius as i32;
-        let (lo, hi) = dirty_pad(
-            local_centre - IVec3::splat(r),
-            local_centre + IVec3::splat(r),
-        );
-        grid.bump_chunk_version_bbox(chunk_idx, lo, hi);
-    }
-}
-
-/// PF.12 — pad an edit's geometric extent by one voxel (an edit rewrites
-/// the exposed-face records of ADJACENT columns/voxels too) and clamp it
-/// to the chunk footprint.
-fn dirty_pad(lo: IVec3, hi: IVec3) -> (IVec3, IVec3) {
-    let cs = CHUNK_SIZE;
-    (
-        (lo - IVec3::ONE).max(IVec3::ZERO),
-        (hi + IVec3::ONE).min(cs - IVec3::ONE),
-    )
 }
 
 /// Convenience: forward a [`GridLocalPos`]-style decomposition

@@ -364,7 +364,7 @@ impl Grid {
         if lightmode == 0 {
             return;
         }
-        let (cs_xy, cs_z) = (CHUNK_SIZE.x, CHUNK_SIZE.z);
+        let cs_xy = CHUNK_SIZE.x;
         let chunk_idxs: Vec<IVec3> = self.chunk_indices().copied().collect();
         // PF.11 — wave-parallel cache phase: each chunk's estnorm cache
         // reads the grid immutably and is independent of the others, so a
@@ -387,27 +387,7 @@ impl Grid {
                 })
                 .collect();
             for (chunk_idx, cache) in caches {
-                // EV.3 — lightmode 2 pulls the grid's baked point
-                // lights, rebased chunk-local + sphere-culled; the
-                // other modes ignore lights, so skip the translation.
-                let lights = self.chunk_bake_lights(chunk_idx, lightmode);
-                self.promote_chunk(chunk_idx);
-                let target = self.chunks.get_mut(&chunk_idx).expect("populated chunk");
-                roxlap_core::apply_lighting_with_cache(
-                    &mut target.data,
-                    &target.column_offset,
-                    CHUNK_SIZE_XY,
-                    0,
-                    0,
-                    0,
-                    cs_xy,
-                    cs_xy,
-                    cs_z,
-                    &cache,
-                    lightmode,
-                    &lights,
-                    ao,
-                );
+                self.relight_chunk(chunk_idx, IVec3::ZERO, CHUNK_SIZE, &cache, lightmode, ao);
                 // PF.12 — a full bake rewrites every brightness byte;
                 // bump the version (whole-chunk extent) so version-keyed
                 // consumers (the GPU dirty-chunk poller, the FW opacity /
@@ -451,12 +431,11 @@ impl Grid {
         if lightmode == 0 {
             return;
         }
-        let (cs_xy, cs_z) = (CHUNK_SIZE.x, CHUNK_SIZE.z);
         let pad = roxlap_core::ESTNORMRAD;
         // Padded half-open apply region in grid-local voxel coords.
         let a_lo = lo - IVec3::splat(pad);
         let a_hi = hi + IVec3::splat(pad + 1);
-        if a_lo.x >= a_hi.x || a_lo.y >= a_hi.y || a_lo.z >= a_hi.z {
+        if a_lo.cmpge(a_hi).any() {
             return;
         }
         // Chunk range the padded region touches (inclusive).
@@ -471,46 +450,47 @@ impl Grid {
                     }
                     // Clip the padded region to this chunk, chunk-local.
                     let base = chunk_idx * CHUNK_SIZE;
-                    let lx0 = (a_lo.x - base.x).max(0);
-                    let ly0 = (a_lo.y - base.y).max(0);
-                    let lz0 = (a_lo.z - base.z).max(0);
-                    let lx1 = (a_hi.x - base.x).min(cs_xy);
-                    let ly1 = (a_hi.y - base.y).min(cs_xy);
-                    let lz1 = (a_hi.z - base.z).min(cs_z);
-                    if lx0 >= lx1 || ly0 >= ly1 || lz0 >= lz1 {
-                        continue;
-                    }
-                    let cache = self.build_chunk_estnorm_cache(chunk_idx, lx0, ly0, lx1, ly1);
-                    // EV.3 — carve relights keep their glow pools: the
-                    // grid's baked lights flow into the bbox re-bake too.
-                    let lights = self.chunk_bake_lights(chunk_idx, lightmode);
-                    self.promote_chunk(chunk_idx);
-                    let target = self.chunks.get_mut(&chunk_idx).expect("populated chunk");
-                    roxlap_core::apply_lighting_with_cache(
-                        &mut target.data,
-                        &target.column_offset,
-                        CHUNK_SIZE_XY,
-                        lx0,
-                        ly0,
-                        lz0,
-                        lx1,
-                        ly1,
-                        lz1,
-                        &cache,
-                        lightmode,
-                        &lights,
-                        ao,
-                    );
+                    let lo = (a_lo - base).max(IVec3::ZERO);
+                    let hi = (a_hi - base).min(CHUNK_SIZE);
+                    let cache = self.build_chunk_estnorm_cache(chunk_idx, lo.x, lo.y, hi.x, hi.y);
+                    self.relight_chunk(chunk_idx, lo, hi, &cache, lightmode, ao);
                     // PF.12 — brightness bytes changed within the clipped
                     // region only.
-                    self.bump_chunk_version_bbox(
-                        chunk_idx,
-                        IVec3::new(lx0, ly0, lz0),
-                        IVec3::new(lx1 - 1, ly1 - 1, lz1 - 1),
-                    );
+                    self.bump_chunk_version_bbox(chunk_idx, lo, hi - 1);
                 }
             }
         }
+    }
+
+    /// Rewrite the brightness of a populated chunk's voxels in the
+    /// chunk-local box `[lo, hi)`. The caller bumps the version.
+    fn relight_chunk(
+        &mut self,
+        idx: IVec3,
+        lo: IVec3,
+        hi: IVec3,
+        cache: &roxlap_core::EstNormCache,
+        lightmode: u32,
+        ao: roxlap_core::AoParams,
+    ) {
+        let lights = self.chunk_bake_lights(idx, lightmode);
+        self.promote_chunk(idx);
+        let vxl = self.chunks.get_mut(&idx).expect("populated chunk");
+        roxlap_core::apply_lighting_with_cache(
+            &mut vxl.data,
+            &vxl.column_offset,
+            CHUNK_SIZE_XY,
+            lo.x,
+            lo.y,
+            lo.z,
+            hi.x,
+            hi.y,
+            hi.z,
+            cache,
+            lightmode,
+            &lights,
+            ao,
+        );
     }
 
     /// EV.3 — the grid's [`BakeLight`]s that reach `chunk_idx`, rebased

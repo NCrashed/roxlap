@@ -48,6 +48,15 @@ pub struct Island {
 }
 
 impl Island {
+    /// An island of these voxels; there is at least one.
+    fn from_voxels(voxels: Vec<(IVec3, VoxColor)>) -> Self {
+        let mut bbox = (IVec3::MAX, IVec3::MIN);
+        for &(v, _) in &voxels {
+            bbox = (bbox.0.min(v), bbox.1.max(v));
+        }
+        Self { voxels, bbox }
+    }
+
     /// DT.1 — carve this island's voxels out of `grid`, then re-bake
     /// the touched region so lighting on the newly exposed faces is
     /// correct: one [`Grid::set_rect`] carve per contiguous column
@@ -307,32 +316,16 @@ impl Island {
         };
         // Group by fragment id, preserving first-seen order (stable,
         // deterministic), dropping empty cells/plates.
-        let mut order: Vec<usize> = Vec::new();
-        let mut groups: HashMap<usize, Vec<(IVec3, VoxColor)>> = HashMap::new();
-        for (i, &(v, c)) in self.voxels.iter().enumerate() {
-            let g = assign[i];
-            groups.entry(g).or_insert_with(|| {
-                order.push(g);
-                Vec::new()
-            });
-            groups.get_mut(&g).expect("just inserted").push((v, c));
+        let mut slots: HashMap<usize, usize> = HashMap::new();
+        let mut groups: Vec<Vec<(IVec3, VoxColor)>> = Vec::new();
+        for (&voxel, id) in self.voxels.iter().zip(assign) {
+            let slot = *slots.entry(id).or_insert(groups.len());
+            if slot == groups.len() {
+                groups.push(Vec::new());
+            }
+            groups[slot].push(voxel);
         }
-        order
-            .into_iter()
-            .map(|g| {
-                let voxels = groups.remove(&g).expect("grouped above");
-                let mut lo = IVec3::MAX;
-                let mut hi = IVec3::MIN;
-                for &(v, _) in &voxels {
-                    lo = lo.min(v);
-                    hi = hi.max(v);
-                }
-                Island {
-                    voxels,
-                    bbox: (lo, hi),
-                }
-            })
-            .collect()
+        groups.into_iter().map(Self::from_voxels).collect()
     }
 }
 
@@ -457,10 +450,9 @@ impl<'a> Flood<'a> {
     /// The arena range of grid-local column `(x, y)`, decoding it on
     /// first touch: each present chunk in the chz stack contributes
     /// its runs offset by `chz * CHUNK_SIZE_Z`; runs meeting exactly
-    /// at a chunk border merge; **every** chunk's final run is a
-    /// bedrock anchor — its local z=255 voxel is format-pinned
-    /// (uncarvable), so even on chz stacks a component containing it
-    /// cannot fall. (Gating the anchor on "no chunk below" was wrong:
+    /// at a chunk border merge; a run that reaches the bottom of **any**
+    /// chunk is a bedrock anchor, so even on chz stacks a component
+    /// containing it cannot fall. (Gating the anchor on "no chunk below" was wrong:
     /// it let the placeholder-bedrock sheet of an upper chunk flood
     /// into components as 128×128 phantom voxels.) Split field
     /// borrows keep the whole decode allocation-free (arena append).
@@ -495,22 +487,15 @@ impl<'a> Flood<'a> {
             };
             let Some(vxl) = vxl else { continue };
             let base = chz * CHUNK_SIZE_Z as i32;
-            chunk_column_runs(vxl, lx, ly, |top, bot, is_final| {
-                let (top_g, bot_g) = (base + top, base + bot);
-                let anchored = is_final;
-                if runs.len() > start
-                    && let Some(last) = runs.last_mut()
-                    && last.bot == top_g
-                {
-                    last.bot = bot_g;
-                    last.anchored |= anchored;
-                    return;
+            chunk_column_runs(vxl, lx, ly, |top, bot, anchored| {
+                let (top, bot) = (base + top, base + bot);
+                match runs[start..].last_mut() {
+                    Some(last) if last.bot == top => {
+                        last.bot = bot;
+                        last.anchored |= anchored;
+                    }
+                    _ => runs.push(Run { top, bot, anchored }),
                 }
-                runs.push(Run {
-                    top: top_g,
-                    bot: bot_g,
-                    anchored,
-                });
             });
         }
         visited.resize(runs.len(), 0);
@@ -621,8 +606,6 @@ fn flood_component(
 /// colours) and fold the inclusive bbox.
 fn build_island(grid: &Grid, comp: &[(i32, i32, Run)]) -> Island {
     let mut voxels = Vec::new();
-    let mut lo = IVec3::MAX;
-    let mut hi = IVec3::MIN;
     for &(x, y, r) in comp {
         let mut last = VoxColor(0x8080_8080);
         for z in r.top..r.bot {
@@ -630,14 +613,9 @@ fn build_island(grid: &Grid, comp: &[(i32, i32, Run)]) -> Island {
             let c = grid.voxel_color(v).unwrap_or(last);
             last = c;
             voxels.push((v, c));
-            lo = lo.min(v);
-            hi = hi.max(v);
         }
     }
-    Island {
-        voxels,
-        bbox: (lo, hi),
-    }
+    Island::from_voxels(voxels)
 }
 
 #[cfg(test)]
