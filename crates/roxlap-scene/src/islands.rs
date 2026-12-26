@@ -237,7 +237,6 @@ impl Island {
     /// Voronoi cell straddling a concave gap) — it falls as one piece
     /// (accepted v1 simplification).
     #[must_use]
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub fn split(&self, pattern: FracturePattern, seed: u64) -> Vec<Island> {
         let assign: Vec<usize> = match pattern {
             FracturePattern::Whole => return vec![self.clone()],

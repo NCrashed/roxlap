@@ -246,7 +246,6 @@ impl BakeLight {
     /// This light rebased into `chunk_idx`'s chunk-local frame as the
     /// bake-internal [`roxlap_core::LightSrc`], or `None` when its
     /// influence sphere misses the chunk's voxel box entirely.
-    #[allow(clippy::cast_possible_wrap, clippy::cast_precision_loss)]
     fn chunk_local(&self, chunk_idx: IVec3) -> Option<roxlap_core::LightSrc> {
         let base = (chunk_idx * CHUNK_SIZE).as_vec3();
         let local = self.pos - base;
@@ -413,7 +412,6 @@ impl Grid {
     /// (the cave demo measured ~0.04 ms vs 4–7 ms). Mip regeneration is
     /// NOT performed — near-field renders read mip 0; callers streaming
     /// distant edited chunks should remip as they already do for edits.
-    #[allow(clippy::cast_possible_wrap)]
     pub fn bake_bbox(&mut self, lo: IVec3, hi: IVec3, mode: BakeMode) {
         self.bake_bbox_u32(lo, hi, mode.lightmode(), mode.ao());
     }
@@ -426,7 +424,6 @@ impl Grid {
         self.bake_bbox_u32(lo, hi, lightmode, roxlap_core::AoParams::default());
     }
 
-    #[allow(clippy::cast_possible_wrap)]
     fn bake_bbox_u32(&mut self, lo: IVec3, hi: IVec3, lightmode: u32, ao: roxlap_core::AoParams) {
         if lightmode == 0 {
             return;

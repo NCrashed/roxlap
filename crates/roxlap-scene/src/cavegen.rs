@@ -151,7 +151,7 @@ pub struct CrystalParams {
 /// floating just off the surface (so the glow pool spreads over the
 /// wall). Replaces (clears) any previous build's lights — pair with a
 /// [`crate::BakeMode::PointLights`] bake.
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+#[allow(clippy::cast_possible_truncation)]
 pub fn plant_crystals(grid: &mut crate::Grid, seed: u64, params: &CrystalParams) {
     grid.bake_lights.clear();
     let side = CHUNK_SIZE_XY as i32;
@@ -215,7 +215,6 @@ pub fn plant_crystals(grid: &mut crate::Grid, seed: u64, params: &CrystalParams)
     let mut attempts = 0;
     while planted < params.count && attempts < 800 {
         attempts += 1;
-        #[allow(clippy::cast_possible_wrap)]
         let cand = IVec3::new(
             (8 + next() % (side as u64 - 16)) as i32,
             (8 + next() % (side as u64 - 16)) as i32,

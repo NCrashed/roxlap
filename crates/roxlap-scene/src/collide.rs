@@ -138,7 +138,6 @@ pub fn grid_box_overlaps_solid(grid: &Grid, min: DVec3, max: DVec3, solidity: So
 
     // Every voxel cell the local box touches. `floor` of both ends:
     // a face exactly on a cell boundary includes the far cell.
-    #[allow(clippy::cast_possible_truncation)]
     let (lo, hi) = (lmin.floor().as_ivec3(), lmax.floor().as_ivec3());
 
     // A person's box can cover tens of thousands of cells in a miniature

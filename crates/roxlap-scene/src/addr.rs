@@ -143,11 +143,6 @@ pub fn world_to_grid_local(world_pos: DVec3, transform: &GridTransform) -> GridL
     // which is acceptable behaviour for a degenerate input — the
     // caller never sees a wrap. f32 fractional cast is lossy by
     // design; sub-mm precision at 1-unit voxel scale.
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_precision_loss,
-        clippy::cast_sign_loss
-    )]
     let voxel = voxel_d.as_ivec3();
     let fract = (local_d - voxel_d).as_vec3();
     let (chunk, in_chunk) = voxel_split(voxel);
