@@ -1,7 +1,7 @@
 //! Indexed static terrain. The index is followed by all render backdrops,
 //! then independent zlib-compressed VXL chunks. Reading a backdrop never
 //! walks a fine column. Mutable access promotes a page into the ordinary grid.
-use crate::{CHUNK_SIZE_XY, Grid};
+use crate::{CHUNK_SIZE_XY, Grid, addr::chunk_index_in_range};
 use glam::IVec3;
 use miniz_oxide::{deflate::compress_to_vec_zlib, inflate::decompress_to_vec_zlib_with_limit};
 use roxlap_formats::vxl::{self, Vxl};
@@ -231,6 +231,7 @@ impl Grid {
         for (xyz, words, p, f) in entries {
             let at = IVec3::from_array(xyz)
                 .checked_add(shift)
+                .filter(|&at| chunk_index_in_range(at))
                 .ok_or_else(|| invalid("terrain position"))?;
             if self.has_chunk(at) || pages.contains_key(&at) {
                 return Err(invalid(format!("overlapping terrain at {at}")));
@@ -365,6 +366,35 @@ mod tests {
         assert_eq!(page.backdrop().unwrap(), [7]);
         grid.retain_archive(|_| false);
         assert!(!grid.archived_chunk(IVec3::ZERO).unwrap().failed());
+        drop(grid);
+        fs::remove_file(path).unwrap();
+    }
+
+    /// Terrain on disk holds up live voxels, and the fog twin makes room
+    /// for it without reading it.
+    #[test]
+    fn islands_and_fog_see_archived_terrain() {
+        let path = std::env::temp_dir().join(format!("roxlap-support-{}.rxp", std::process::id()));
+        let stone = Some(VoxColor(0x8012_3456));
+        let mut source = Grid::new(GridTransform::identity());
+        source.set_rect(IVec3::new(128, 5, 100), IVec3::new(130, 7, 255), stone);
+        source.compact_chunks();
+        write_archive(&path, &source, |_| vec![1]).unwrap();
+        let mut grid = Grid::new(GridTransform::identity());
+        for far in [IVec3::X << 24, IVec3::Z * i32::MAX] {
+            assert!(grid.mount_archive(&path, far).is_err(), "shift {far}");
+        }
+        grid.mount_archive(&path, IVec3::ZERO).unwrap();
+        let (lo, hi) = (IVec3::new(120, 5, 100), IVec3::new(127, 7, 102));
+        grid.set_rect(lo, hi, stone);
+        grid.retain_archive(|_| false);
+        assert_eq!(
+            crate::fow::grid_chunk_bbox(&grid),
+            Some(([0; 3], [2, 1, 1]))
+        );
+        assert!(crate::fow::chunk_sig(&grid, IVec3::X).1);
+        assert_eq!(grid.archive_resident(), 0);
+        assert!(crate::detect_islands(&grid, lo, lo, 4096).is_empty());
         drop(grid);
         fs::remove_file(path).unwrap();
     }

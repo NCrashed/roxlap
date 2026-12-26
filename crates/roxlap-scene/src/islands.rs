@@ -431,7 +431,7 @@ struct Flood<'a> {
 impl<'a> Flood<'a> {
     fn new(grid: &'a Grid) -> Self {
         let mut stacks: ColMap<Vec<i32>> = ColMap::default();
-        for k in grid.chunks.keys() {
+        for k in grid.chunk_indices() {
             stacks.entry((k.x, k.y)).or_default().push(k.z);
         }
         for v in stacks.values_mut() {

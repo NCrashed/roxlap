@@ -87,6 +87,13 @@ pub fn voxel_split(voxel: IVec3) -> (IVec3, UVec3) {
     (chunk, in_chunk)
 }
 
+/// Whether every voxel of the chunk has `i32` coordinates, as anything a
+/// live scene can edit does.
+pub(crate) fn chunk_index_in_range(chunk: IVec3) -> bool {
+    let (min, max) = (voxel_split(IVec3::MIN).0, voxel_split(IVec3::MAX).0);
+    chunk.cmpge(min).all() && chunk.cmple(max).all()
+}
+
 /// Inverse of [`voxel_split`]: combine a chunk index and a
 /// voxel-in-chunk offset back into a grid-local voxel coordinate.
 ///

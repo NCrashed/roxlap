@@ -1331,16 +1331,16 @@ impl FogOfWar {
 /// copy-freshness key. Either changing means the twin's copy is stale.
 type ChunkSig = (u64, bool);
 
-fn chunk_sig(grid: &Grid, idx: IVec3) -> ChunkSig {
-    (grid.chunk_version(idx), grid.chunk(idx).is_some())
+pub(crate) fn chunk_sig(grid: &Grid, idx: IVec3) -> ChunkSig {
+    (grid.chunk_version(idx), grid.has_chunk(idx))
 }
 
 /// Full chunk bounding box `(origin_chunk, chunks_dims)` of a grid, for
 /// the twin's GPU residency hint — sized to the WHOLE real grid so the
 /// twin's pool never aliases as exploration adds chunks. `None` for an
 /// empty grid.
-fn grid_chunk_bbox(grid: &Grid) -> Option<([i32; 3], [u32; 3])> {
-    let (lo, hi) = index_bounds(grid.chunks.keys().copied())?;
+pub(crate) fn grid_chunk_bbox(grid: &Grid) -> Option<([i32; 3], [u32; 3])> {
+    let (lo, hi) = index_bounds(grid.chunk_indices().copied())?;
     Some((lo.to_array(), (hi - lo + 1).as_uvec3().to_array()))
 }
 

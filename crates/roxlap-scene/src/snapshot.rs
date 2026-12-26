@@ -406,7 +406,7 @@ impl Scene {
         for (id, gsnap) in &snap.grids {
             let mut grid = Grid::new(gsnap.validated_transform(*id));
             for (addr, bytes) in &gsnap.chunks {
-                if !chunk_index_in_range(*addr) {
+                if !crate::addr::chunk_index_in_range(*addr) {
                     return Err(FromSnapshotError::ChunkIndex {
                         grid: *id,
                         chunk: *addr,
@@ -463,14 +463,6 @@ impl Scene {
         }
         Ok(scene)
     }
-}
-
-/// Whether every voxel of the chunk has `i32` coordinates, as anything a
-/// live scene can edit does.
-fn chunk_index_in_range(chunk: IVec3) -> bool {
-    let (min, _) = crate::voxel_split(IVec3::MIN);
-    let (max, _) = crate::voxel_split(IVec3::MAX);
-    chunk.cmpge(min).all() && chunk.cmple(max).all()
 }
 
 impl GridSnapshot {

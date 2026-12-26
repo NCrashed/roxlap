@@ -59,6 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Grid::set_columns` keeps the colour of each span when a column has several.
 - `Island::to_kv6` no longer takes time proportional to the bounding box,
   which could stall for seconds on a long thin island.
+- `detect_islands` counts mounted archive terrain as support, and the fog
+  twin sizes its GPU pool to include it. `Grid::mount_archive` rejects
+  positions outside `i32` voxel space.
 
 ## [0.33.0] — 2026-12-10
 
