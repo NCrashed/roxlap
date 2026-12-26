@@ -159,3 +159,30 @@ impl Camera {
         Self::from_yaw_pitch(eye, yaw, pitch)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Off-axis directions, and straight down, where yaw is undefined.
+    #[test]
+    fn look_at_and_orbit_aim_at_the_target_with_a_right_handed_basis() {
+        let target = [10.0, -20.0, 30.0];
+        let aims = |cam: Camera, dist: f64| {
+            let [right, down, forward] = [cam.right, cam.down, cam.forward].map(DVec3::from);
+            assert!((right.cross(down) - forward).length() < 1e-12, "{cam:?}");
+            assert!((right.length() - 1.0).abs() < 1e-12 && right.dot(down).abs() < 1e-12);
+            assert!(right.z.abs() < 1e-12, "no roll");
+            let hit = DVec3::from(cam.pos) + forward * dist;
+            assert!((hit - DVec3::from(target)).length() < 1e-9, "{cam:?}");
+        };
+        for offset in [[3.0, 4.0, 5.0], [-7.0, 2.0, -9.0], [0.0, 0.0, 6.0]] {
+            let eye = DVec3::from(target) - DVec3::from(offset);
+            let dist = DVec3::from(offset).length();
+            aims(Camera::look_at(eye.to_array(), target), dist);
+        }
+        for (yaw, pitch) in [(0.7, 0.3), (-2.5, -1.2)] {
+            aims(Camera::orbit(yaw, pitch, 50.0, target), 50.0);
+        }
+    }
+}

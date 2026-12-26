@@ -730,7 +730,7 @@ impl EstNormCache {
 /// The bbox is padded by `ESTNORMRAD` on each side internally
 /// to give estnorm enough neighbourhood; that's done here too.
 /// `lights` should match the engine's full `vx5.lightsrc[]` —
-/// the function does its own per-tile range filtering.
+/// the function skips the ones out of a column's range.
 ///
 /// Mutates `world_data` in place. Caller is responsible for any
 /// `column_offsets` / `vsid` invariants.
@@ -762,10 +762,6 @@ pub fn update_lighting(
     }
 
     // Build the cache once for the whole padded bake region.
-    // The bake is tiled into 64×64 chunks with a per-tile
-    // `lightlst` filter; for our (one-shot bake) use case the
-    // full-region filter computed inside the per-voxel loop is
-    // simpler and not measurably slower at oracle bake sizes.
     let cache = EstNormCache::build(world_data, column_offsets, vsid, x0p, y0p, x1p, y1p);
 
     // AO (lightmode 3) via this engine entry uses default params.
@@ -997,8 +993,7 @@ impl<'a> WorldDataMutView<'a> {
 }
 
 /// Walk one column's slab chain and shade every visible voxel
-/// inside `[z_lo, z_hi)`. Mirror of the inner loop in
-/// the per-voxel bake loop.
+/// inside `[z_lo, z_hi)`. `lights` pairs each light with its `1 / r³`.
 #[allow(clippy::cast_lossless)]
 fn shade_column(
     column: &mut [u8],
@@ -1158,6 +1153,39 @@ fn clamp_to_byte(f: f32) -> u8 {
 mod tests {
     use super::*;
 
+    /// Column with solid voxels `z1..=z2` stored, solid below them.
+    fn column(z1: u8, z2: u8) -> Vec<u8> {
+        let mut c = vec![0, z1, z2, 0];
+        for _ in z1..=z2 {
+            c.extend([0x10, 0x20, 0x30, 0xab]);
+        }
+        c
+    }
+
+    /// `vsid` x `vsid` columns as one block of data and their offsets.
+    fn world(vsid: u32, column_at: impl Fn(u32, u32) -> Vec<u8>) -> (Vec<u8>, Vec<u32>) {
+        let (mut data, mut offsets) = (vec![], vec![0]);
+        for i in 0..vsid * vsid {
+            data.extend(column_at(i % vsid, i / vsid));
+            offsets.push(data.len() as u32);
+        }
+        (data, offsets)
+    }
+
+    /// Bake `size` x `size` columns with a floor at z = 20..=24 and return the
+    /// brightness of each column's top voxel, by x then y.
+    fn bake_floor(size: u32, lightmode: u32, lights: &[LightSrc]) -> Vec<Vec<u8>> {
+        let (mut data, offsets) = world(size, |_, _| column(20, 24));
+        let n = size as i32;
+        update_lighting(
+            &mut data, &offsets, size, 0, 0, 0, n, n, 30, lightmode, lights,
+        );
+        let top = |x, y| data[offsets[(y * size + x) as usize] as usize + 7];
+        (0..size)
+            .map(|x| (0..size).map(|y| top(x, y)).collect())
+            .collect()
+    }
+
     /// Lights skipped for a column must not have changed any voxel in it.
     #[test]
     fn skipped_lights_do_not_change_brightness() {
@@ -1294,26 +1322,15 @@ mod tests {
     #[test]
     fn ao_only_darkens_concave_not_convex() {
         let vsid: u32 = 10;
-        let column = |z1: u8, z2: u8| -> Vec<u8> {
-            let mut c = vec![0u8, z1, z2, 0];
-            for _ in z1..=z2 {
-                c.extend([0x20, 0x20, 0x20, 0x80]);
-            }
-            c
-        };
-        let floor = column(20, 20); // air z<20, solid z>=20 (bedrock below)
-        let block = column(15, 15); // raised: air z<15, solid z>=15
-        let mut data = Vec::new();
-        let mut offsets = vec![0u32; (vsid * vsid + 1) as usize];
-        for i in 0..(vsid * vsid) {
-            offsets[i as usize] = data.len() as u32;
-            let x = i % vsid;
-            let y = i / vsid;
-            // 3×3 raised block at x∈[3,5], y∈[3,5].
+        // A flat floor with a 3x3 raised block.
+        let (data, offsets) = world(vsid, |x, y| {
             let raised = (3..=5).contains(&x) && (3..=5).contains(&y);
-            data.extend_from_slice(if raised { &block } else { &floor });
-        }
-        offsets[(vsid * vsid) as usize] = data.len() as u32;
+            if raised {
+                column(15, 15)
+            } else {
+                column(20, 20)
+            }
+        });
         let cache = EstNormCache::build(&data, &offsets, vsid, 0, 0, vsid as i32, vsid as i32);
 
         let ao = |x, y, z| cache.ambient_occlusion(x, y, z, AO_RAD);
@@ -1355,21 +1372,14 @@ mod tests {
     /// (`build_with_reader_z`) must occlude **more**.
     #[test]
     fn ao_z_seam_reads_stacked_neighbour() {
-        let mk = |z1: u8, z2: u8| -> Vec<u8> {
-            let mut c = vec![0u8, z1, z2, 0];
-            for _ in z1..=z2 {
-                c.extend([0x20, 0x20, 0x20, 0x80]);
-            }
-            c
-        };
         // Target layer (chz_delta 0): (1,1) solid from the top boundary
         // down; (2,1) a pit (air at z=0, solid z≥1) so (1,1)'s +x face is
         // exposed. The chunk above (chz_delta -1) has a solid voxel at its
         // bottom (z-local 255) over (2,1) — i.e. at our z = -1, in front of
         // that +x face. Everything else is implicit air (reader → None).
-        let floor = mk(0, 0);
-        let pit = mk(1, 255);
-        let above = mk(255, 255);
+        let floor = column(0, 0);
+        let pit = column(1, 255);
+        let above = column(255, 255);
         let reader = |x: i32, y: i32, dz: i32| -> Option<&[u8]> {
             match (x, y, dz) {
                 (1, 1, 0) => Some(&floor),
@@ -1394,68 +1404,14 @@ mod tests {
         );
     }
 
-    /// AO.0 — a floor voxel beside a wall is more occluded (darker) than an
-    /// open floor voxel; an open voxel reads ≈0 occlusion.
-    #[test]
-    fn ambient_occlusion_darkens_next_to_a_wall() {
-        let vsid: u32 = 8;
-        // Per-column slab: `[nextptr=0, z1, z2, 0]` + (z2-z1+1) BGRA records.
-        let column = |z1: u8, z2: u8| -> Vec<u8> {
-            let mut c = vec![0u8, z1, z2, 0];
-            for _ in z1..=z2 {
-                c.extend([0x20, 0x20, 0x20, 0x80]);
-            }
-            c
-        };
-        let floor = column(20, 20); // single floor voxel at z=20
-        let wall = column(10, 20); // wall rising from z=10..20 (above the floor)
-        let mut data = Vec::new();
-        let mut offsets = vec![0u32; (vsid * vsid + 1) as usize];
-        for i in 0..(vsid * vsid) {
-            offsets[i as usize] = data.len() as u32;
-            // Tall wall at column (5, 3); floor everywhere else.
-            let col = if i == 3 * vsid + 5 { &wall } else { &floor };
-            data.extend_from_slice(col);
-        }
-        offsets[(vsid * vsid) as usize] = data.len() as u32;
-
-        let cache = EstNormCache::build(&data, &offsets, vsid, 0, 0, vsid as i32, vsid as i32);
-        // (4,3) sits next to the wall at (5,3); (2,3) is in the open.
-        let near = cache.ambient_occlusion(4, 3, 20, AO_RAD);
-        let open = cache.ambient_occlusion(2, 3, 20, AO_RAD);
-        assert!(
-            open < 0.05,
-            "open floor voxel should be ~unoccluded: {open}"
-        );
-        assert!(
-            near > open + 0.1,
-            "voxel beside the wall must be more occluded: near={near} open={open}",
-        );
-    }
-
     /// AO.0 — `lightmode == 3` bakes occlusion into the alpha byte: the
     /// floor voxel beside the wall ends up darker than an open one, which
     /// stays at the neutral 128 (full ambient).
     #[test]
     fn lightmode3_bakes_ambient_occlusion() {
         let vsid: u32 = 8;
-        let column = |z1: u8, z2: u8| -> Vec<u8> {
-            let mut c = vec![0u8, z1, z2, 0];
-            for _ in z1..=z2 {
-                c.extend([0x20, 0x20, 0x20, 0xab]); // alpha 0xab to see the rewrite
-            }
-            c
-        };
-        let floor = column(20, 20);
-        let wall = column(10, 20);
-        let mut data = Vec::new();
-        let mut offsets = vec![0u32; (vsid * vsid + 1) as usize];
-        for i in 0..(vsid * vsid) {
-            offsets[i as usize] = data.len() as u32;
-            let col = if i == 3 * vsid + 5 { &wall } else { &floor };
-            data.extend_from_slice(col);
-        }
-        offsets[(vsid * vsid) as usize] = data.len() as u32;
+        let wall = |x, y| (x, y) == (5, 3);
+        let (mut data, offsets) = world(vsid, |x, y| column(if wall(x, y) { 10 } else { 20 }, 20));
 
         update_lighting(&mut data, &offsets, vsid, 0, 0, 0, 8, 8, 30, 3, &[]);
 
@@ -1463,7 +1419,6 @@ mod tests {
         let alpha = |x: u32, y: u32| data[offsets[(y * vsid + x) as usize] as usize + 7];
         let near = alpha(4, 3);
         let open = alpha(2, 3);
-        assert_ne!(open, 0xab, "open voxel alpha rewritten by the AO bake");
         assert_eq!(open, 128, "open floor voxel keeps full ambient (128)");
         assert!(
             near < open,
@@ -1486,158 +1441,47 @@ mod tests {
         assert_eq!(xbsceil(32), 0xffff_ffff);
     }
 
-    /// Single-slab column [next=0, sz0=10, sz1=14, then 5 voxel
-    /// records]. Voxels exist at z = 10..15 (sz0..=sz1). After
-    /// expandbit256, bits 10..15 should be set, all others
-    /// (0..10 and 15..256) should reflect: air above (0..10) and
-    /// solid below (15..256): z past the last slab's bottom reads
-    /// slab as solid.
+    /// Air above the slab, solid from its top down.
     #[test]
-    fn single_slab_z10_to_14_sets_correct_bits() {
-        // Column layout: [next=0, sz0=10, sz1=14, top_color, then 5x
-        // voxel records of 4 bytes each]. We don't use the voxel
-        // record contents; expandbit256 only reads v[0]..v[3].
-        let mut col = vec![0u8, 10, 14, 0]; // header
-        col.extend(vec![0u8; 5 * 4]); // 5 voxel records (z=10..14)
-
-        let mut bits = [0u32; 8];
-        expandbit256(&col, &mut bits);
-
-        // Word 0 covers bits 0..32. Air for z=0..10, solid 10..15,
-        // solid for z=15..32 (since this is the only slab → below
-        // is fully solid).
-        // bits 10..15 from the slab body: 0x7c00 (bits 10,11,12,13,14)
-        // bits 15..32 from "solid below last slab": 0xffff_8000
-        // Combined: 0xffff_fc00.
-        assert_eq!(
-            bits[0], 0xffff_fc00,
-            "word 0 want 0xffff_fc00 got 0x{:08x}",
-            bits[0]
-        );
-        // Words 1..7 should all be 0xffff_ffff (fully solid).
-        for (i, w) in bits.iter().enumerate().skip(1) {
-            assert_eq!(*w, 0xffff_ffff, "word {i} want -1 got 0x{:08x}", *w);
+    fn single_slab_is_solid_from_its_top_down() {
+        for (z1, z2, first_word) in [(10, 14, 0xffff_fc00), (0, 0, 0xffff_ffff)] {
+            let mut bits = [0u32; 8];
+            expandbit256(&column(z1, z2), &mut bits);
+            assert_eq!(bits[0], first_word, "slab {z1}..={z2}");
+            assert_eq!(bits[1..], [0xffff_ffff; 7]);
         }
     }
 
-    /// Build a 4×4 synthetic world with a flat floor at z=20..=24,
-    /// run lightmode-1 update_lighting over the centre 2×2, and
-    /// verify (a) brightness bytes were rewritten, (b) the result
-    /// is in `[0, 255]` for every shaded voxel, (c) the brightness
-    /// is uniform within each (x, y) column at the same z (since
-    /// lightmode-1 depends only on the surface normal).
+    /// Normals point into the solid, so flat ground gets `64 + 103.5` by the
+    /// directional formula. Only columns near the box are written.
     #[test]
-    fn lightmode1_bakes_brightness_into_visible_voxels() {
-        // 4×4 world, single slab at z=20..=24, sentinel column ends.
-        let vsid: u32 = 4;
-        let mut col = vec![0u8, 20, 24, 0]; // header: nextptr=0, z1=20, z2=24
-        for _ in 20..=24 {
-            // 5 voxel records, alpha pre-set to 0xab so we can verify
-            // they got rewritten.
-            col.extend([0x10, 0x20, 0x30, 0xab]);
-        }
-        let col_len = col.len() as u32;
-        let mut data = Vec::new();
-        let mut offsets = vec![0u32; (vsid * vsid + 1) as usize];
-        for i in 0..(vsid * vsid) {
-            offsets[i as usize] = data.len() as u32;
-            data.extend_from_slice(&col);
-        }
-        offsets[(vsid * vsid) as usize] = data.len() as u32;
-        assert_eq!(col_len as usize * (vsid * vsid) as usize, data.len());
-
-        update_lighting(
-            &mut data,
-            &offsets,
-            vsid,
-            1,
-            1,
-            0,
-            3,
-            3,
-            30, // bbox 1..=2 in xy, z 0..30
-            1,  // lightmode 1
-            &[],
-        );
-
-        // Pull every voxel record's alpha byte from the centre
-        // (1, 1) column. Should all be in [0, 255] and ≠ 0xab.
-        let off1 = offsets[(1 * vsid + 1) as usize] as usize;
-        let alphas: Vec<u8> = (0..5).map(|i| data[off1 + 4 + i * 4 + 3]).collect();
-        for (i, &a) in alphas.iter().enumerate() {
-            assert_ne!(a, 0xab, "alpha[{i}] not rewritten");
-        }
-        // The shading should be mostly bright — flat-floor voxels
-        // have ~vertical normals so `(tp.y*0.5 + tp.z)*64 + 103.5`
-        // ≈ 1.0*64 + 103.5 = 167.5.
-        for (i, &a) in alphas.iter().enumerate() {
-            assert!(
-                a > 100,
-                "alpha[{i}]={a} should be on the bright side for top-of-floor voxels"
-            );
-        }
+    fn lightmode1_bakes_the_directional_light() {
+        let (mut data, offsets) = world(8, |_, _| column(20, 24));
+        update_lighting(&mut data, &offsets, 8, 4, 4, 0, 4, 4, 30, 1, &[]);
+        let top = |x: usize, y: usize| data[offsets[y * 8 + x] as usize + 7];
+        assert_eq!(top(4, 4), 167);
+        assert_eq!(top(0, 0), 0xab, "outside the box");
     }
 
-    /// lightmode-2 with one nearby light should darken voxels on
-    /// the away side relative to the toward side. Use a 5×5 world
-    /// with a flat floor and place a light such that it's on the
-    /// +x side of the centre column — the +x face voxel's neighbour
-    /// columns should end up brighter than the -x.
+    /// A lamp above the floor lights what is near it and leaves columns
+    /// beyond its radius exactly as they are without it.
     #[test]
-    fn lightmode2_with_light_produces_per_column_variation() {
-        let vsid: u32 = 5;
-        let mut col = vec![0u8, 20, 24, 0];
-        for _ in 20..=24 {
-            col.extend([0x10, 0x20, 0x30, 0]);
-        }
-        let mut data = Vec::new();
-        let mut offsets = vec![0u32; (vsid * vsid + 1) as usize];
-        for i in 0..(vsid * vsid) {
-            offsets[i as usize] = data.len() as u32;
-            data.extend_from_slice(&col);
-        }
-        offsets[(vsid * vsid) as usize] = data.len() as u32;
-
-        let lights = [LightSrc {
-            // World coords: light right next to (4, 2, 20).
-            pos: [4.0, 2.0, 20.0],
-            r2: 50.0 * 50.0,
-            sc: 64.0,
-        }];
-        update_lighting(&mut data, &offsets, vsid, 0, 0, 0, 5, 5, 30, 2, &lights);
-
-        // Sample the alpha at the top-floor voxel of each column
-        // along y=2. Closer-to-light columns should be brighter.
-        let alpha_at = |x: u32, z_idx: usize| {
-            let off = offsets[(2 * vsid + x) as usize] as usize;
-            data[off + 4 + z_idx * 4 + 3]
+    fn lightmode2_lights_the_floor_around_a_lamp() {
+        let lamp = LightSrc {
+            pos: [5.0, 5.0, 16.0],
+            r2: 36.0,
+            sc: 2000.0,
         };
-        let close = alpha_at(4, 0); // closest column to light
-        let far = alpha_at(0, 0); // farthest
-        assert!(
-            close >= far,
-            "column nearer the light should be ≥ as bright as the far one (close={close} far={far})"
-        );
-    }
-
-    /// Empty column ([0, 0, 0, ...]) — no slabs. After
-    /// expandbit256, all 256 bits = 0 (full air).
-    #[test]
-    fn empty_column_all_air() {
-        let col = vec![0u8, 0, 0, 0]; // single-slab header at z=0..0, no body
-        let mut bits = [0u32; 8];
-        expandbit256(&col, &mut bits);
-        // bit 0 from "air→solid transition at z=0", but only bit 0
-        // is set within the slab range [0, 0+1). Then "solid below"
-        // fills bits 1..256.
-        // Actually for sz0=sz1=0: voxel record is z=0..0 inclusive
-        // (0 voxels). The bit pattern is 1 set bit at z=0 then
-        // solid below.
-        // word 0: bit 0 set, bits 1..32 set ⇒ 0xffff_ffff.
-        assert_eq!(
-            bits[0], 0xffff_ffff,
-            "empty column word 0 want all-1 got 0x{:08x}",
-            bits[0]
-        );
+        let dark = bake_floor(12, 2, &[]);
+        let lit = bake_floor(12, 2, &[lamp]);
+        assert!(lit[5][5] > lit[7][5] && lit[7][5] > lit[9][5]);
+        // Ground at the edge of the world is not flat.
+        for x in 2..10 {
+            for y in 2..10 {
+                let (dx, dy) = (x as i32 - 5, y as i32 - 5);
+                let in_reach = dx * dx + dy * dy + 16 < 36;
+                assert_eq!(lit[x][y] > dark[x][y], in_reach, "({x}, {y})");
+            }
+        }
     }
 }

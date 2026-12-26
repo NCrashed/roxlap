@@ -214,3 +214,128 @@ impl BoxSkip {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LO: [i32; 3] = [-8, 0, 16];
+    const HI: [i32; 3] = [24, 32, 48];
+
+    fn enter(origin: [f32; 3], dir: [f32; 3], t: f32) -> GridWalk {
+        GridWalk::enter_box(LO, HI, origin, dir, 1.0, (t, f32::INFINITY))
+    }
+
+    /// Rays from outside, aimed at points spread over the inside of the box,
+    /// with the parameter where they enter it.
+    fn rays() -> impl Iterator<Item = ([f32; 3], [f32; 3], f32)> {
+        let (lo, hi) = (IVec3::from(LO).as_vec3(), IVec3::from(HI).as_vec3());
+        (1..=500u32).map(move |i| {
+            let spread = |k: u32| ((i * k + 1) as f32 * 0.618_034).fract();
+            let target = lo + (hi - lo) * Vec3::new(spread(1), spread(7), spread(13));
+            let away = Vec3::new(spread(3), spread(5), spread(11)) - 0.5;
+            let origin = target + away.normalize() * 100.0;
+            let dir = target - origin;
+            let (a, b) = ((lo - origin) / dir, (hi - origin) / dir);
+            (origin.into(), dir.into(), a.min(b).max_element())
+        })
+    }
+
+    #[test]
+    fn enters_through_the_face_the_ray_hits() {
+        // The dir length changes how `t` rounds, not the voxel.
+        for length in [1.0, 1e4] {
+            for a in 0..3 {
+                for (sign, plane, cell) in [(1.0, LO[a], LO[a]), (-1.0, HI[a], HI[a] - 1)] {
+                    let mut origin = [4.5, 20.5, 30.5];
+                    origin[a] = plane as f32 - sign * 10.3;
+                    let mut dir = [0.0; 3];
+                    dir[a] = sign * length;
+                    let walk = enter(origin, dir, 10.3 / length);
+                    let mut want = [4, 20, 30];
+                    want[a] = cell;
+                    assert_eq!(walk.cell, want, "axis {a}, direction {sign}");
+                    let mut normal = [0.0; 3];
+                    normal[a] = -sign;
+                    assert_eq!(walk.normal(), normal);
+                }
+            }
+        }
+    }
+
+    /// From very far away the entry point is off by whole cells, but the ray
+    /// still starts in the outermost one.
+    #[test]
+    fn distant_rays_start_at_the_edge_of_the_box() {
+        for i in 1..100 {
+            let distance = 1e6 * i as f32;
+            let speed = 1.0 + 0.01 * i as f32;
+            let walk = enter(
+                [-distance, 20.5, 30.5],
+                [speed, 0.0, 0.0],
+                (distance - 8.0) / speed,
+            );
+            assert_eq!(walk.cell, [LO[0], 20, 30], "from {distance}");
+        }
+    }
+
+    #[test]
+    fn a_ray_starting_inside_has_no_entry_face() {
+        let mut walk = enter([4.5, 20.5, 30.5], [0.0, 1.0, 0.0], 0.0);
+        assert_eq!((walk.cell, walk.normal()), ([4, 20, 30], [0.0; 3]));
+        walk.advance();
+        assert_eq!((walk.cell, walk.t), ([4, 21, 30], 0.5));
+        assert_eq!(walk.normal(), [0.0, -1.0, 0.0]);
+    }
+
+    /// Each cell must hold the ray between the parameters it is entered and
+    /// left at, until the ray leaves the box.
+    #[test]
+    fn walk_follows_the_ray() {
+        for (origin, dir, t) in rays() {
+            let mut walk = enter(origin, dir, t);
+            assert!(walk.inside(LO, HI));
+            while walk.inside(LO, HI) {
+                let middle = walk.t.midpoint(walk.t_leave());
+                let p = Vec3::from(origin) + Vec3::from(dir) * middle;
+                let cell = IVec3::from(walk.cell).as_vec3();
+                let outside = (cell - p).max(p - cell - 1.0).max_element();
+                assert!(outside < 1e-3, "{p} is not in {cell}");
+                walk.advance();
+            }
+        }
+        let mut walk = enter([4.5, 20.5, 6.0], [0.0, 0.0, 1.0], 10.0);
+        walk.t_exit = 9.0;
+        assert!(!walk.inside(LO, HI), "past the end of the ray");
+    }
+
+    /// Jumping over a box ends in the cell that plain steps lead to.
+    #[test]
+    fn box_skip_matches_single_steps() {
+        for shift in [1, 3, 4] {
+            for (origin, dir, t) in rays() {
+                let skip = BoxSkip::new(origin, dir, 1.0);
+                let mut jumped = enter(origin, dir, t);
+                let mut stepped = jumped;
+                while jumped.inside(LO, HI) {
+                    let block = |w: &GridWalk| w.cell.map(|c| c >> shift);
+                    let start = block(&stepped);
+                    while block(&stepped) == start {
+                        stepped.advance();
+                    }
+                    assert!(skip.leave(&mut jumped, shift));
+                    assert_eq!(jumped.cell, stepped.cell, "shift {shift}");
+                    assert_eq!(jumped.last_axis, stepped.last_axis);
+                    assert!((jumped.t - stepped.t).abs() < 1e-5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn box_skip_stops_when_the_ray_goes_nowhere() {
+        let (origin, dir) = ([4.5, 20.5, 30.5], [0.0; 3]);
+        let mut walk = enter(origin, dir, 0.0);
+        assert!(!BoxSkip::new(origin, dir, 1.0).leave(&mut walk, 3));
+    }
+}

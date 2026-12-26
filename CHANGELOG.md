@@ -27,10 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a unit axis. This also fixes `to_euler` at a pitch of ±90°.
 - Opaque CPU sprites are cast 8 pixels at a time on x86-64 CPUs with AVX2,
   detected at run time. Light bakes read voxel neighbourhoods as bitmasks.
-  Both are faster, with the same output.
 - Dynamically lit CPU sprites light each visible voxel face once instead of
   once per pixel, and light bakes skip lights that can't reach a column.
-- CPU terrain renders about 1.4x faster, with the same output.
+- CPU terrain renders about 1.4x faster.
 
 ### Fixed
 
@@ -39,8 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CPU lighting: faces on the edge of a sprite's or grid's box now use their
   real normal (a sprite's front face could be black), and a sprite's scale no
   longer changes its brightness.
-- CPU shadows: point-light shadow rays end at the light instead of 1.5 voxels
-  behind it, and coarse terrain mips no longer shadow themselves.
+- CPU shadows: point-light shadow rays end at the light instead of past
+  it, and coarse terrain mips no longer shadow themselves.
 - CPU sprites: rays no longer skip the outer voxels of small-scaled sprites,
   and volumetric sprites stop thickening behind the terrain they touch.
 

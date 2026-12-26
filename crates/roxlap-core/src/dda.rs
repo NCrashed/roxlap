@@ -622,9 +622,8 @@ impl ShadowTester for WorldShadow<'_> {
 /// CPU.1 — dynamic-lighting shade for a terrain voxel (the CPU mirror of the
 /// GPU `shade_lit`): raw albedo × (ambient/AO + sun + point lights), evaluated
 /// **flat per voxel** (at the voxel centre, so a whole face reads one tone —
-/// the retro look). `bands > 0` quantizes (cel) and gradient-maps the sun key
-/// from `shadow_tint` (cool) to the sun colour (warm). **No shadows.** Returns
-/// a packed `0x80RRGGBB` colour (same convention as [`shade`]).
+/// the retro look). `tester` decides what is in shadow; `None` leaves
+/// everything lit. See [`shade_dynamic`] for the light model.
 fn shade_lit_cpu(
     color: u32,
     bright_sub: u32,
@@ -1402,8 +1401,8 @@ fn fow_verdict_at(styler: &dyn FowStyler, cell: [i32; 3], mip: u32) -> FowVerdic
 /// lets the ray slip diagonally **past an occupied coarse cell it only
 /// touches at a shared edge/corner** — a leak that showed as bright
 /// sky seams across thin diagonal walls (the cave-demo report). Here a
-/// *single* cell-granularity DDA carries the exact `(cellc, t_max)`
-/// state for the whole ray; it only ever **fast-forwards across an
+/// *single* cell-granularity [`GridWalk`] carries the exact cell and `t_max`
+/// for the whole ray; it only ever **fast-forwards across an
 /// empty super-brick / brick**, where skipping cannot miss anything.
 /// The exit axis lands on the integer box-boundary cell (no float
 /// re-floor on the critical axis), so the entry cell of the next —
@@ -1465,8 +1464,7 @@ fn cell_walk_skip(
         && env.lights.shadow_strength > 0.0
         && (env.lights.sun_casts_shadow || env.lights.points.iter().any(|p| p.casts_shadow));
 
-    // TV: while no translucent voxel is hit (`layers.touched` stays false)
-    // every return is unchanged — the opaque world renders bit-identically.
+    // TV: stays untouched on rays that meet no translucent voxel.
     let mut layers = Layers::new();
 
     // Each iteration either advances ≥1 cell (dense) or ≥1 box (skip),
@@ -1925,6 +1923,16 @@ mod tests {
     use super::*;
     use roxlap_formats::VoxColor;
 
+    /// Camera at `pos` looking straight down (+z).
+    fn cam_down(pos: [f64; 3]) -> Camera {
+        Camera {
+            pos,
+            right: [1.0, 0.0, 0.0],
+            down: [0.0, 1.0, 0.0],
+            forward: [0.0, 0.0, 1.0],
+        }
+    }
+
     // CPU.1 — luminance of a packed colour's low-24-bit RGB.
     fn lum(p: u32) -> u32 {
         (p & 0xff) + ((p >> 8) & 0xff) + ((p >> 16) & 0xff)
@@ -2165,27 +2173,39 @@ mod tests {
         assert!(miss < 1e-3, "ray ends {miss} away from the light");
     }
 
-    /// Shadow rays start just off the lit face at every mip, never inside
-    /// the voxel they belong to.
+    /// Open, flat ground has nothing to cast a shadow on it, at any mip.
     #[test]
-    fn shadow_ray_starts_outside_its_voxel_at_every_mip() {
-        let rig = CpuLights {
-            enabled: true,
-            sun: true,
-            sun_dir: [0.0, 0.0, -1.0],
-            sun_casts_shadow: true,
-            shadow_strength: 1.0,
-            shadow_bias: 1.5,
-            shadow_max_dist: 50.0,
-            ..CpuLights::default()
-        };
-        for size in [1.0, 2.0, 4.0, 8.0] {
-            let mut ray = RecordRay(None);
-            let floor = 0x80_80_80_80;
-            shade_lit_cpu(floor, 0, 2, [0, 0, 1], [0; 3], size, &rig, Some(&mut ray));
-            let (origin, ..) = ray.0.unwrap();
-            // The voxel spans z = 0..size; up is -z.
-            assert!((origin.z + 1.0).abs() < 1e-4, "voxel size {size}: {origin}");
+    fn flat_ground_never_shadows_itself() {
+        let ground = |_, _, z| (z >= 96).then_some(VoxColor(0x80_80_80_80));
+        let mut vxl = roxlap_formats::vxl::Vxl::from_dense(64, ground);
+        vxl.generate_mips(4);
+        assert_eq!(vxl.mip_count(), 4);
+        let grid = GridView::from_single_vxl(&vxl);
+        for mip in 0..4 {
+            for degrees in [10.0f32, 30.0, 60.0] {
+                let (s, c) = degrees.to_radians().sin_cos();
+                let render = |sun_casts_shadow| {
+                    let env = DdaEnv {
+                        lights: CpuLights {
+                            enabled: true,
+                            sun: true,
+                            sun_dir: [c, 0.0, -s],
+                            sun_color: [1.0; 3],
+                            sun_intensity: 1.0,
+                            sun_casts_shadow,
+                            shadow_strength: 1.0,
+                            shadow_bias: 1.5,
+                            shadow_max_dist: 200.0,
+                            ..CpuLights::default()
+                        },
+                        ..DdaEnv::default()
+                    };
+                    render_mip(grid, &cam_down([32.0, 32.0, 40.0]), 32, 32, &env, mip).0
+                };
+                let lit = render(false);
+                assert!(lum(lit[16 * 32 + 16]) > 0);
+                assert!(render(true) == lit, "mip {mip}, sun at {degrees} degrees");
+            }
         }
     }
 
@@ -2246,12 +2266,7 @@ mod tests {
         });
         let grid = GridView::from_single_vxl(&vxl);
         // Straight-down camera over the floor (voxlap z-down: forward = +z).
-        let cam = Camera {
-            pos: [32.0, 32.0, 6.0],
-            right: [1.0, 0.0, 0.0],
-            down: [0.0, 1.0, 0.0],
-            forward: [0.0, 0.0, 1.0],
-        };
+        let cam = cam_down([32.0, 32.0, 6.0]);
         // Sun grazing from +x and above ⇒ the wall shadows the floor at x<32.
         let inv = 1.0f32 / 2.0f32.sqrt();
         let base = CpuLights {
@@ -2321,12 +2336,7 @@ mod tests {
             roxlap_formats::vxl::Vxl::from_dense(64, |_, _, z| (z >= 60).then_some(FLOOR));
         let g_roofed = GridView::from_single_vxl(&roofed);
         let g_roofless = GridView::from_single_vxl(&roofless);
-        let cam = Camera {
-            pos: [32.0, 32.0, 6.0],
-            right: [1.0, 0.0, 0.0],
-            down: [0.0, 1.0, 0.0],
-            forward: [0.0, 0.0, 1.0],
-        };
+        let cam = cam_down([32.0, 32.0, 6.0]);
         let inv = 1.0f32 / 2.0f32.sqrt();
         let lights = CpuLights {
             enabled: true,
@@ -2387,22 +2397,7 @@ mod tests {
     /// Render `grid` from `camera` into a `w × h` framebuffer and
     /// return the per-pixel hit mask (`true` where a ray hit a voxel).
     fn render_mask(grid: GridView<'_>, camera: &Camera, w: u32, h: u32) -> Vec<bool> {
-        let n = (w as usize) * (h as usize);
-        let mut fb = vec![0u32; n]; // sky sentinel = 0
-        let mut zb = vec![f32::INFINITY; n];
-        let settings = OpticastSettings::for_oracle_framebuffer(w, h);
-        {
-            let mut sink = RasterSink::new(&mut fb, &mut zb);
-            render_dda(
-                camera,
-                &settings,
-                grid,
-                w as usize,
-                &DdaEnv::default(),
-                0,
-                &mut sink,
-            );
-        }
+        let (fb, _) = render_brickmap(grid, camera, w, h);
         fb.iter().map(|&c| c != 0).collect()
     }
 
@@ -2528,12 +2523,7 @@ mod tests {
         let grid = GridView::from_single_vxl(&vxl);
 
         // Eye above the floor (z is down), looking down (+z).
-        let cam = Camera {
-            pos: [16.0, 16.0, 10.0],
-            right: [1.0, 0.0, 0.0],
-            down: [0.0, 1.0, 0.0],
-            forward: [0.0, 0.0, 1.0],
-        };
+        let cam = cam_down([16.0, 16.0, 10.0]);
         let settings = OpticastSettings::for_oracle_framebuffer(48, 48);
         let mut rec = Recorder::default();
         render_dda(&cam, &settings, grid, 48, &DdaEnv::default(), 0, &mut rec);
@@ -2640,45 +2630,64 @@ mod tests {
         h: u32,
         env: &DdaEnv<'_>,
     ) -> (Vec<u32>, Vec<f32>) {
+        render_mip(grid, camera, w, h, env, 0)
+    }
+
+    /// As [`render_brickmap_env`] at render mip `mip`.
+    fn render_mip(
+        grid: GridView<'_>,
+        camera: &Camera,
+        w: u32,
+        h: u32,
+        env: &DdaEnv<'_>,
+        mip: u32,
+    ) -> (Vec<u32>, Vec<f32>) {
         let n = (w as usize) * (h as usize);
         let mut fb = vec![0u32; n];
         let mut zb = vec![f32::INFINITY; n];
         let settings = OpticastSettings::for_oracle_framebuffer(w, h);
-        {
-            let mut sink = RasterSink::new(&mut fb, &mut zb);
-            render_dda(camera, &settings, grid, w as usize, env, 0, &mut sink);
-        }
+        let mut sink = RasterSink::new(&mut fb, &mut zb);
+        render_dda(camera, &settings, grid, w as usize, env, mip, &mut sink);
         (fb, zb)
     }
 
-    /// Regression for the cave-demo "bright sky seams" report: the
-    /// empty-space-skip walk must not leak past an occupied box the ray
-    /// only grazes at a shared edge/corner. A 1-voxel-thick diagonal
-    /// wall (`x+y==64`, voxels edge-connected) with air on both sides is
-    /// the canonical case. The production skip walk must hit exactly the
-    /// same pixels as the dense per-cell reference — zero divergence.
+    /// Skipping empty boxes must find the same voxels as visiting every cell.
+    /// The thin diagonal wall is a regression case: a walk that jumped boxes
+    /// carelessly slipped past its edges, which showed as bright sky seams.
     #[test]
-    fn no_sky_leak_through_diagonal_wall() {
-        let vxl = roxlap_formats::vxl::Vxl::from_dense(64, |x, y, z| {
-            ((x + y == 64) && (2..62).contains(&z)).then_some(VoxColor(0x80_40_80_60))
+    fn skipping_matches_dense_reference() {
+        let wall = roxlap_formats::vxl::Vxl::from_dense(64, |x, y, z| {
+            ((x + y == 64) && (2..62).contains(&z)).then_some(VoxColor(0x80_40_80_60 + x))
         });
-        let grid = GridView::from_single_vxl(&vxl);
-        let (w, h) = (160u32, 160u32);
-        let c = [10.0, 10.0, 32.0];
-        let poses = [
-            Camera::from_yaw_pitch(c, 0.785, 0.0),
-            Camera::from_yaw_pitch(c, 0.6, 0.1),
-            Camera::from_yaw_pitch(c, 0.95, -0.1),
-            Camera::from_yaw_pitch(c, 0.785, 0.3),
-            Camera::from_yaw_pitch(c, 0.5, 0.0),
+        // Rolling heightmap + a floating block (air above and below).
+        let hills = roxlap_formats::vxl::Vxl::from_dense(64, |x, y, z| {
+            let surf = 30 + ((x / 5 + y / 7) % 11);
+            let ground = z >= surf;
+            let block = (20..=24).contains(&z) && (10..20).contains(&x) && (40..50).contains(&y);
+            (ground || block).then_some(VoxColor(0x80_30_50_70 + (x ^ y) % 0x40))
+        });
+        let inside = [10.0, 10.0, 32.0];
+        // Off the voxel corners: a ray through one may pick either neighbour.
+        let scenes = [
+            (&wall, Camera::from_yaw_pitch(inside, 0.785, 0.0)),
+            (&wall, Camera::from_yaw_pitch(inside, 0.6, 0.1)),
+            (&wall, Camera::from_yaw_pitch(inside, 0.95, -0.1)),
+            (&wall, Camera::from_yaw_pitch(inside, 0.785, 0.3)),
+            (&wall, Camera::from_yaw_pitch(inside, 0.5, 0.0)),
+            (&hills, Camera::orbit(0.6, 0.5, 90.0, [32.1, 32.2, 40.3])),
+            (&hills, Camera::orbit(2.1, 0.2, 70.0, [32.1, 32.2, 35.3])),
+            (&hills, Camera::orbit(-1.0, 0.9, 120.0, [32.1, 32.2, 45.3])),
         ];
-        for (i, cam) in poses.iter().enumerate() {
-            let (fb_b, _) = render_brickmap(grid, cam, w, h);
-            let (fb_r, _) = render_reference(grid, cam, w, h);
-            let leak = (0..(w * h) as usize)
-                .filter(|&k| (fb_b[k] != 0) != (fb_r[k] != 0))
-                .count();
-            assert_eq!(leak, 0, "pose {i}: {leak} px diverge from dense reference");
+        for (i, (vxl, cam)) in scenes.iter().enumerate() {
+            let grid = GridView::from_single_vxl(vxl);
+            let (fb, zb) = render_brickmap(grid, cam, 160, 160);
+            let (fb_dense, zb_dense) = render_reference(grid, cam, 160, 160);
+            assert!(fb.iter().filter(|&&c| c != 0).count() > 800, "scene {i}");
+            let differ = fb.iter().zip(&fb_dense).filter(|(a, b)| a != b).count();
+            assert_eq!(differ, 0, "scene {i}: pixels with another voxel");
+            for (a, b) in zb.iter().zip(&zb_dense) {
+                assert!(a == b || (a - b).abs() < 1e-2, "scene {i}: depth {a}, {b}");
+            }
         }
     }
 
@@ -2700,12 +2709,7 @@ mod tests {
         });
         let grid = GridView::from_single_vxl(&vxl);
         // Camera above the grid looking straight down (+z), centred.
-        let cam = Camera {
-            pos: [8.0, 8.0, 0.0],
-            right: [1.0, 0.0, 0.0],
-            down: [0.0, 1.0, 0.0],
-            forward: [0.0, 0.0, 1.0],
-        };
+        let cam = cam_down([8.0, 8.0, 0.0]);
         let (w, h) = (32u32, 32u32);
         let centre = (h / 2 * w + w / 2) as usize;
 
@@ -2751,12 +2755,7 @@ mod tests {
                 |_, _, z| if z >= 4 { Some(crystal) } else { None },
             );
         let grid = GridView::from_single_vxl(&vxl);
-        let cam = Camera {
-            pos: [8.0, 8.0, 0.0],
-            right: [1.0, 0.0, 0.0],
-            down: [0.0, 1.0, 0.0],
-            forward: [0.0, 0.0, 1.0],
-        };
+        let cam = cam_down([8.0, 8.0, 0.0]);
         let (w, h) = (32u32, 32u32);
         let centre = (h / 2 * w + w / 2) as usize;
 
@@ -2840,12 +2839,7 @@ mod tests {
                 }
             });
             let grid = GridView::from_single_vxl(&vxl);
-            let cam = Camera {
-                pos: [8.0, 8.0, 0.0],
-                right: [1.0, 0.0, 0.0],
-                down: [0.0, 1.0, 0.0],
-                forward: [0.0, 0.0, 1.0],
-            };
+            let cam = cam_down([8.0, 8.0, 0.0]);
             let (w, h) = (32u32, 32u32);
             let mut table = MaterialTable::new();
             table.set(1, Material::volumetric(80));
@@ -2881,17 +2875,9 @@ mod tests {
             forward: [0.0, 1.0, 0.0],
         };
         let env = DdaEnv {
-            sky: None,
             fog_color: 0x00_00_00_00, // black fog → distance darkens
             fog_max_dist: 64.0,
-            side_shades: [0; 6],
-            materials: None,
-            terrain_materials: &[],
-            lights: CpuLights::default(),
-            world_shadow: None,
-            z_clip: None,
-            cutout: None,
-            fow: None,
+            ..DdaEnv::default()
         };
         let (w, h) = (64u32, 64u32);
         let (fog, _) = render_brickmap_env(grid, &cam, w, h, &env);
@@ -2903,7 +2889,6 @@ mod tests {
             },
         );
         assert!(depth > 20.0, "need a deep pixel to test fog (got {depth})");
-        let lum = |c: u32| (c & 0xff) + ((c >> 8) & 0xff) + ((c >> 16) & 0xff);
         assert!(
             lum(fog[idx]) < lum(nofog[idx]),
             "fogged pixel {:08x} not darker than {:08x}",
@@ -2921,16 +2906,7 @@ mod tests {
         let grid = GridView::from_single_vxl(&vxl);
         let env = DdaEnv {
             sky: Some(&sky),
-            fog_color: 0,
-            fog_max_dist: 0.0,
-            side_shades: [0; 6],
-            materials: None,
-            terrain_materials: &[],
-            lights: CpuLights::default(),
-            world_shadow: None,
-            z_clip: None,
-            cutout: None,
-            fow: None,
+            ..DdaEnv::default()
         };
         let cam = Camera::from_yaw_pitch([16.0, 16.0, 128.0], 0.3, -0.4);
         let (w, h) = (48u32, 48u32);
@@ -3003,89 +2979,20 @@ mod tests {
             (z >= 8).then_some(VoxColor(0x80_FF_FF_FF))
         });
         let grid = GridView::from_single_vxl(&vxl);
-        let cam = Camera {
-            pos: [8.0, 8.0, 2.0],
-            right: [1.0, 0.0, 0.0],
-            down: [0.0, 1.0, 0.0],
-            forward: [0.0, 0.0, 1.0],
-        };
+        let cam = cam_down([8.0, 8.0, 2.0]);
         let centre = 16 * 32 + 16;
         let (plain, _) = render_brickmap(grid, &cam, 32, 32);
         let env = DdaEnv {
-            sky: None,
-            fog_color: 0,
-            fog_max_dist: 0.0,
             side_shades: [0, 0, 0, 0, 0x40, 0],
-            materials: None,
-            terrain_materials: &[],
-            lights: CpuLights::default(),
-            world_shadow: None,
-            z_clip: None,
-            cutout: None,
-            fow: None,
+            ..DdaEnv::default()
         };
         let (shaded, _) = render_brickmap_env(grid, &cam, 32, 32, &env);
-        let lum = |c: u32| (c & 0xff) + ((c >> 8) & 0xff) + ((c >> 16) & 0xff);
         assert!(
             lum(shaded[centre]) < lum(plain[centre]),
             "side-shaded face {:08x} not darker than {:08x}",
             shaded[centre],
             plain[centre]
         );
-    }
-
-    /// The two-level brick-skip cast closely approximates the dense
-    /// per-voxel reference. The outer brick DDA re-seeds the inner cell
-    /// walk at each occupied brick, so a few silhouette-boundary pixels
-    /// jitter by one voxel (different hit cell → different colour/depth)
-    /// — visually invisible, and the gain is ~`BRICK`× fewer air steps.
-    /// Assert the divergence is tiny: coverage (hit/sky mask) is nearly
-    /// identical and only a small fraction of pixels differ. (The
-    /// thread-invariance guarantee is the separate, exact
-    /// `parallel_matches_sequential`.)
-    #[test]
-    fn brickmap_approximates_dense_reference() {
-        // Rolling heightmap + a floating block (air above and below).
-        let vxl = roxlap_formats::vxl::Vxl::from_dense(64, |x, y, z| {
-            let surf = 30 + ((x / 5 + y / 7) % 11);
-            let ground = z >= surf;
-            let block = (20..=24).contains(&z) && (10..20).contains(&x) && (40..50).contains(&y);
-            (ground || block).then_some(VoxColor(0x80_30_50_70 + (x ^ y) % 0x40))
-        });
-        let grid = GridView::from_single_vxl(&vxl);
-
-        let (w, h) = (80u32, 80u32);
-        let poses = [
-            Camera::orbit(0.6, 0.5, 90.0, [32.0, 32.0, 40.0]),
-            Camera::orbit(2.1, 0.2, 70.0, [32.0, 32.0, 35.0]),
-            Camera::orbit(-1.0, 0.9, 120.0, [32.0, 32.0, 45.0]),
-        ];
-        let n = (w * h) as usize;
-        for (i, cam) in poses.iter().enumerate() {
-            let (fb_b, zb_b) = render_brickmap(grid, cam, w, h);
-            let (fb_r, _zb_r) = render_reference(grid, cam, w, h);
-            // Coverage (hit vs sky) must match almost exactly.
-            let cov_b = fb_b.iter().filter(|&&c| c != 0).count();
-            let cov_r = fb_r.iter().filter(|&&c| c != 0).count();
-            assert!(cov_b > 200, "pose {i} rendered ~empty (cov {cov_b})");
-            let cov_diff = cov_b.abs_diff(cov_r);
-            assert!(
-                cov_diff * 100 <= n, // < 1 % of pixels flip hit↔sky
-                "pose {i} coverage diverged: brick {cov_b} vs dense {cov_r}"
-            );
-            // Colour diffs (boundary-voxel jitter) must be a small slice.
-            let diffs = fb_b.iter().zip(&fb_r).filter(|(a, b)| a != b).count();
-            assert!(
-                diffs * 100 <= n * 3, // < 3 % of pixels differ
-                "pose {i} too many pixel diffs vs dense: {diffs}/{n}"
-            );
-            // Depth must be sane (finite where hit), not wildly off.
-            for k in 0..n {
-                if fb_b[k] != 0 {
-                    assert!(zb_b[k].is_finite(), "pose {i} px {k} non-finite depth");
-                }
-            }
-        }
     }
 
     /// DDA.5: a voxel's baked brightness byte darkens its colour. A
@@ -3098,12 +3005,7 @@ mod tests {
             (z >= 8).then_some(VoxColor(0x40_FF_FF_FF))
         });
         let grid = GridView::from_single_vxl(&dim);
-        let cam = Camera {
-            pos: [8.0, 8.0, 2.0],
-            right: [1.0, 0.0, 0.0],
-            down: [0.0, 1.0, 0.0],
-            forward: [0.0, 0.0, 1.0],
-        };
+        let cam = cam_down([8.0, 8.0, 2.0]);
         let (fb, _) = render_brickmap(grid, &cam, 32, 32);
         let centre = 16 * 32 + 16;
         // 0xFF * 64 >> 7 = 127 per channel; alpha normalised to 0x80.
@@ -3147,12 +3049,7 @@ mod tests {
         let grid = GridView::from_chunk_grid(&cg, 32);
 
         // Camera in the upper chunk (world z=100), looking straight down.
-        let cam = Camera {
-            pos: [16.0, 16.0, 100.0],
-            right: [1.0, 0.0, 0.0],
-            down: [0.0, 1.0, 0.0],
-            forward: [0.0, 0.0, 1.0],
-        };
+        let cam = cam_down([16.0, 16.0, 100.0]);
         let (w, h) = (48u32, 48u32);
         let (fb, zb) = render_brickmap(grid, &cam, w, h);
         let centre = 24 * 48 + 24;
@@ -3201,12 +3098,7 @@ mod tests {
             _ => None,
         });
         let grid = GridView::from_single_vxl(&vxl);
-        let cam = Camera {
-            pos: [16.0, 16.0, 10.0],
-            right: [1.0, 0.0, 0.0],
-            down: [0.0, 1.0, 0.0],
-            forward: [0.0, 0.0, 1.0],
-        };
+        let cam = cam_down([16.0, 16.0, 10.0]);
         let (w, h) = (32u32, 32u32);
         let centre = (h / 2 * w + w / 2) as usize;
         // (clip, expected floor colour, expected floor z)
@@ -3244,12 +3136,7 @@ mod tests {
         let vxl =
             roxlap_formats::vxl::Vxl::from_dense(32, |_, _, z| (z >= 100).then_some(col_at(z)));
         let grid = GridView::from_single_vxl(&vxl);
-        let cam = Camera {
-            pos: [16.0, 16.0, 10.0],
-            right: [1.0, 0.0, 0.0],
-            down: [0.0, 1.0, 0.0],
-            forward: [0.0, 0.0, 1.0],
-        };
+        let cam = cam_down([16.0, 16.0, 10.0]);
         let (w, h) = (32u32, 32u32);
         let centre = (h / 2 * w + w / 2) as usize;
         // Unclipped: the real top face at z=100, its own colour.
@@ -3297,12 +3184,7 @@ mod tests {
             chunks_z: 2,
         };
         let grid = GridView::from_chunk_grid(&cg, 32);
-        let cam = Camera {
-            pos: [16.0, 16.0, 10.0],
-            right: [1.0, 0.0, 0.0],
-            down: [0.0, 1.0, 0.0],
-            forward: [0.0, 0.0, 1.0],
-        };
+        let cam = cam_down([16.0, 16.0, 10.0]);
         let (w, h) = (32u32, 32u32);
         let centre = (h / 2 * w + w / 2) as usize;
         // Unclipped: the chz=0 deck at abs z=40.
@@ -3340,26 +3222,14 @@ mod tests {
         vxl.generate_mips(2);
         assert!(vxl.mip_count() >= 2, "need mip 1 built");
         let grid = GridView::from_single_vxl(&vxl);
-        let cam = Camera {
-            pos: [32.0, 32.0, 10.0],
-            right: [1.0, 0.0, 0.0],
-            down: [0.0, 1.0, 0.0],
-            forward: [0.0, 0.0, 1.0],
-        };
+        let cam = cam_down([32.0, 32.0, 10.0]);
         let (w, h) = (32u32, 32u32);
-        let n = (w as usize) * (h as usize);
         let centre = (h / 2 * w + w / 2) as usize;
-        let mut fb = vec![0u32; n];
-        let mut zb = vec![f32::INFINITY; n];
-        let settings = OpticastSettings::for_oracle_framebuffer(w, h);
         let env = DdaEnv {
             z_clip: Some(101),
             ..DdaEnv::default()
         };
-        {
-            let mut sink = RasterSink::new(&mut fb, &mut zb);
-            render_dda(&cam, &settings, grid, w as usize, &env, 1, &mut sink);
-        }
+        let (fb, zb) = render_mip(grid, &cam, w, h, &env, 1);
         assert_ne!(fb[centre], 0, "mip-1 clipped surface must still hit");
         assert!(
             zb[centre] > 91.0,
@@ -3369,10 +3239,10 @@ mod tests {
         );
     }
 
-    /// CA.1 standing gate — `z_clip = None` and a no-op clip (nothing
-    /// above the plane) are byte-identical to the unclipped render.
+    /// CA.1 standing gate — a clip with nothing above the plane is
+    /// byte-identical to the unclipped render.
     #[test]
-    fn cutaway_clip_disabled_is_byte_identical() {
+    fn cutaway_clip_above_everything_changes_nothing() {
         let vxl = roxlap_formats::vxl::Vxl::from_dense(64, |x, y, z| {
             let surf = 28 + ((x / 4 + y / 6) % 13);
             (z >= surf).then_some(VoxColor(0x80_40_60_80 + (x ^ y) % 0x30))
@@ -3381,9 +3251,6 @@ mod tests {
         let cam = Camera::orbit(0.8, 0.55, 100.0, [32.0, 32.0, 40.0]);
         let (w, h) = (96u32, 96u32);
         let (fb_base, zb_base) = render_brickmap(grid, &cam, w, h);
-        let (fb_none, zb_none) = render_clip(grid, &cam, w, h, None);
-        assert_eq!(fb_base, fb_none, "z_clip=None must not change a pixel");
-        assert_eq!(zb_base, zb_none);
         // `z < 0` hides nothing on a chz≥0 grid — still byte-identical
         // (pins the strict `<` comparison).
         let (fb_zero, zb_zero) = render_clip(grid, &cam, w, h, Some(0));
@@ -3670,18 +3537,9 @@ mod tests {
         vxl.generate_mips(2);
         assert!(vxl.mip_count() >= 2, "need mip 1 built");
         let grid = GridView::from_single_vxl(&vxl);
-        let cam = Camera {
-            pos: [32.0, 32.0, 10.0],
-            right: [1.0, 0.0, 0.0],
-            down: [0.0, 1.0, 0.0],
-            forward: [0.0, 0.0, 1.0],
-        };
+        let cam = cam_down([32.0, 32.0, 10.0]);
         let (w, h) = (32u32, 32u32);
-        let n = (w as usize) * (h as usize);
         let centre = (h / 2 * w + w / 2) as usize;
-        let mut fb = vec![0u32; n];
-        let mut zb = vec![f32::INFINITY; n];
-        let settings = OpticastSettings::for_oracle_framebuffer(w, h);
         let env = DdaEnv {
             cutout: Some(CpuCutout {
                 focus_local: [32.0, 32.0, 120.0],
@@ -3692,10 +3550,7 @@ mod tests {
             }),
             ..DdaEnv::default()
         };
-        {
-            let mut sink = RasterSink::new(&mut fb, &mut zb);
-            render_dda(&cam, &settings, grid, w as usize, &env, 1, &mut sink);
-        }
+        let (fb, zb) = render_mip(grid, &cam, w, h, &env, 1);
         assert_ne!(fb[centre], 0, "mip-1 cut surface must still hit");
         assert!(
             (zb[centre] - 90.0).abs() < 1.5,
@@ -3705,11 +3560,10 @@ mod tests {
         );
     }
 
-    /// OC.1 standing gate — `cutout = None`, a zero-radius window and
-    /// a zero-reveal cutout are all byte-identical to the plain render
-    /// (decision 8: disabled ⇒ byte-identical; pins both "off" folds).
+    /// OC.1 standing gate — a zero-radius window and a zero-reveal cutout
+    /// are byte-identical to the plain render (pins both "off" folds).
     #[test]
-    fn cutout_disabled_is_byte_identical() {
+    fn cutout_that_hides_nothing_changes_nothing() {
         let vxl = roxlap_formats::vxl::Vxl::from_dense(64, |x, y, z| {
             let surf = 28 + ((x / 4 + y / 6) % 13);
             (z >= surf).then_some(VoxColor(0x80_40_60_80 + (x ^ y) % 0x30))
@@ -3718,9 +3572,6 @@ mod tests {
         let cam = Camera::orbit(0.8, 0.55, 100.0, [32.0, 32.0, 40.0]);
         let (w, h) = (96u32, 96u32);
         let (fb_base, zb_base) = render_brickmap(grid, &cam, w, h);
-        let (fb_none, zb_none) = render_cutout(grid, &cam, w, h, None);
-        assert_eq!(fb_base, fb_none, "cutout=None must not change a pixel");
-        assert_eq!(zb_base, zb_none);
         // Zero-width cone: no cell centre is ever inside it.
         let no_cone = CpuCutout {
             focus_local: [32.0, 32.0, 40.0],
@@ -3767,12 +3618,7 @@ mod tests {
             roxlap_formats::vxl::Vxl::from_dense(64, |_, _, z| (z >= 60).then_some(FLOOR));
         let g_roofed = GridView::from_single_vxl(&roofed);
         let g_roofless = GridView::from_single_vxl(&roofless);
-        let cam = Camera {
-            pos: [32.0, 32.0, 6.0],
-            right: [1.0, 0.0, 0.0],
-            down: [0.0, 1.0, 0.0],
-            forward: [0.0, 0.0, 1.0],
-        };
+        let cam = cam_down([32.0, 32.0, 6.0]);
         let inv = 1.0f32 / 2.0f32.sqrt();
         let lights = CpuLights {
             enabled: true,
@@ -3850,12 +3696,7 @@ mod tests {
         let grid = GridView::from_chunk_grid(&cg, 32);
 
         // High above the seam (x=32), looking straight down.
-        let cam = Camera {
-            pos: [32.0, 16.0, 4.0],
-            right: [1.0, 0.0, 0.0],
-            down: [0.0, 1.0, 0.0],
-            forward: [0.0, 0.0, 1.0],
-        };
+        let cam = cam_down([32.0, 16.0, 4.0]);
         let (w, h) = (64u32, 64u32);
         let mask = render_mask(grid, &cam, w, h);
         // Both the left chunk (screen left) and right chunk (screen
@@ -3869,28 +3710,6 @@ mod tests {
             left > 5 && right > 5,
             "seam not continuous: left={left} right={right}"
         );
-    }
-
-    /// Render `grid` from `camera` at render `mip` and return the hit
-    /// mask.
-    fn render_mask_mip(grid: GridView<'_>, camera: &Camera, w: u32, h: u32, mip: u32) -> Vec<bool> {
-        let n = (w as usize) * (h as usize);
-        let mut fb = vec![0u32; n];
-        let mut zb = vec![f32::INFINITY; n];
-        let settings = OpticastSettings::for_oracle_framebuffer(w, h);
-        {
-            let mut sink = RasterSink::new(&mut fb, &mut zb);
-            render_dda(
-                camera,
-                &settings,
-                grid,
-                w as usize,
-                &DdaEnv::default(),
-                mip,
-                &mut sink,
-            );
-        }
-        fb.iter().map(|&c| c != 0).collect()
     }
 
     /// DDA.6: rendering a mip-built grid at a coarse mip stays complete
@@ -3910,11 +3729,11 @@ mod tests {
         let (w, h) = (96u32, 96u32);
         let cam = Camera::orbit(0.7, 0.6, 110.0, [32.0, 32.0, 36.0]);
 
-        let m0 = render_mask_mip(grid, &cam, w, h, 0);
-        let m2 = render_mask_mip(grid, &cam, w, h, 2);
-
-        let c0 = m0.iter().filter(|&&b| b).count();
-        let c2 = m2.iter().filter(|&&b| b).count();
+        let coverage = |mip| {
+            let (fb, _) = render_mip(grid, &cam, w, h, &DdaEnv::default(), mip);
+            fb.iter().filter(|&&c| c != 0).count()
+        };
+        let (c0, c2) = (coverage(0), coverage(2));
         assert!(c0 > 200 && c2 > 200, "both mips visible (c0={c0} c2={c2})");
         // Coverage within ~30 % — a coarse-mip silhouette closely tracks
         // the fine one (LOD coarsens detail, it doesn't lose the shape).
@@ -3939,8 +3758,6 @@ mod tests {
         use std::time::Instant;
         // Multi-chunk grid like the demo: NC×NC chunks of 128, hills.
         const NC: i32 = 6;
-        let cs = crate::grid_view::CHUNK_SIZE_Z; // 256, but vsid is 128
-        let _ = cs;
         let mut vxls: Vec<roxlap_formats::vxl::Vxl> = Vec::new();
         for cy in 0..NC {
             for cx in 0..NC {
@@ -4038,17 +3855,10 @@ mod tests {
         let (w, h) = (96u32, 96u32);
         let cam = Camera::orbit(0.8, 0.55, 100.0, [32.0, 32.0, 40.0]);
         let env = DdaEnv {
-            sky: None,
             fog_color: 0x00_20_30_40,
             fog_max_dist: 120.0,
             side_shades: [0, 0, 0, 0, 0x30, 0x10],
-            materials: None,
-            terrain_materials: &[],
-            lights: CpuLights::default(),
-            world_shadow: None,
-            z_clip: None,
-            cutout: None,
-            fow: None,
+            ..DdaEnv::default()
         };
 
         let (seq_fb, seq_zb) = render_brickmap_env(grid, &cam, w, h, &env);
@@ -4108,12 +3918,7 @@ mod tests {
     fn camera_inside_solid_hits_everywhere() {
         let vxl = roxlap_formats::vxl::Vxl::from_dense(16, |_, _, _| Some(VoxColor(0x80_55_55_55)));
         let grid = GridView::from_single_vxl(&vxl);
-        let cam = Camera {
-            pos: [8.0, 8.0, 128.0],
-            right: [1.0, 0.0, 0.0],
-            down: [0.0, 1.0, 0.0],
-            forward: [0.0, 0.0, 1.0],
-        };
+        let cam = cam_down([8.0, 8.0, 128.0]);
         let (w, h) = (32u32, 32u32);
         let mask = render_mask(grid, &cam, w, h);
         assert!(
@@ -4184,12 +3989,7 @@ mod tests {
         let vxl = roxlap_formats::vxl::Vxl::from_dense(32, |_, _, z| {
             (z >= 20).then_some(VoxColor(0x80_40_80_C0))
         });
-        let cam = Camera {
-            pos: [16.0, 16.0, 5.0],
-            right: [1.0, 0.0, 0.0],
-            down: [0.0, 1.0, 0.0],
-            forward: [0.0, 0.0, 1.0],
-        };
+        let cam = cam_down([16.0, 16.0, 5.0]);
         (vxl, cam, 48, 48)
     }
 
@@ -4319,12 +4119,7 @@ mod tests {
             }
         });
         let grid = GridView::from_single_vxl(&vxl);
-        let cam = Camera {
-            pos: [16.0, 16.0, 4.0],
-            right: [1.0, 0.0, 0.0],
-            down: [0.0, 1.0, 0.0],
-            forward: [0.0, 0.0, 1.0],
-        };
+        let cam = cam_down([16.0, 16.0, 4.0]);
         // Sun slanted along +x so the wall shadows floor at x > wall_x.
         let lights = CpuLights {
             enabled: true,
@@ -4356,7 +4151,6 @@ mod tests {
         };
         let (fb_b, _) = render_brickmap_env(grid, &cam, w, h, &env_b);
 
-        let lum = |c: u32| ((c >> 16) & 0xff) + ((c >> 8) & 0xff) + (c & 0xff);
         let total: u64 = (0..(w * h) as usize)
             .map(|k| u64::from(lum(fb_b[k])).saturating_sub(u64::from(lum(fb_a[k]))))
             .sum();
@@ -4377,12 +4171,7 @@ mod tests {
         const GLOW: VoxColor = VoxColor(0x80_20_FF_80);
         let vxl = roxlap_formats::vxl::Vxl::from_dense(32, |_, _, z| (z >= 20).then_some(GLOW));
         let grid = GridView::from_single_vxl(&vxl);
-        let cam = Camera {
-            pos: [16.0, 16.0, 5.0],
-            right: [1.0, 0.0, 0.0],
-            down: [0.0, 1.0, 0.0],
-            forward: [0.0, 0.0, 1.0],
-        };
+        let cam = cam_down([16.0, 16.0, 5.0]);
         let mut table = MaterialTable::new();
         table.set(1, roxlap_formats::material::Material::glow(255));
         let terrain = [(GLOW.rgb_part(), 1u8)];
@@ -4426,7 +4215,6 @@ mod tests {
             ..DdaEnv::default()
         };
         let (fb_baked, _) = render_brickmap_env(grid, &cam, w, h, &env_baked);
-        let lum = |c: u32| ((c >> 16) & 0xff) + ((c >> 8) & 0xff) + (c & 0xff);
         let centre = (24 * 48 + 24) as usize;
         assert!(
             lum(fb_mem[centre]) > lum(fb_baked[centre]),
@@ -4436,13 +4224,12 @@ mod tests {
         );
     }
 
-    /// `fow = None` is byte-identical to the pre-FW render.
+    /// A fully visible cell looks exactly as without fog of war.
     #[test]
-    fn fow_disabled_byte_identical() {
+    fn fow_live_changes_nothing() {
         let (vxl, cam, w, h) = floor_scene();
         let grid = GridView::from_single_vxl(&vxl);
         let (base, _) = render_brickmap(grid, &cam, w, h);
-        // A LIVE styler (dim=1, desat=0, dynamic) also reproduces base.
         let styler = FixedStyler(FowVerdict::LIVE);
         let env = DdaEnv {
             fow: Some(&styler),

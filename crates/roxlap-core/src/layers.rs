@@ -85,3 +85,70 @@ impl Layers {
         f32_to_rgb(self.rgb + self.trans * rgb_to_f32(background))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RED: u32 = 0x80_FF_00_00;
+    const BLUE: u32 = 0x80_00_00_FF;
+
+    #[test]
+    fn colours_survive_the_round_trip() {
+        for v in 0..=255u32 {
+            let c = 0x8000_0000 | (v << 16) | ((255 - v) << 8) | (v / 2);
+            assert_eq!(f32_to_rgb(rgb_to_f32(c)), c);
+            assert_eq!(f32_to_rgb(rgb_to_f32(c & 0x00FF_FFFF)), c);
+        }
+        let out_of_range = Vec3::new(-1.0, 2.0, 0.0);
+        assert_eq!(f32_to_rgb(out_of_range), 0x80_00_FF_00);
+    }
+
+    #[test]
+    fn layers_blend_front_to_back() {
+        let glass = Material::alpha_blend(255);
+        let mut layers = Layers::new();
+        assert_eq!(layers.over(BLUE), BLUE);
+        assert!(!layers.touched);
+        assert!(!layers.add(glass, 1, 0.5, RED));
+        assert!(layers.touched);
+        assert_eq!(layers.over(BLUE), 0x80_80_00_80);
+        // The second layer only gets the half the first one lets through.
+        assert!(!layers.add(glass, 1, 0.5, 0x80_00_FF_00));
+        assert_eq!(layers.over(BLUE), 0x80_80_40_40);
+        assert!(layers.add(glass, 1, 1.0, RED), "nothing behind shows");
+    }
+
+    #[test]
+    fn additive_layers_hide_nothing() {
+        let mut layers = Layers::new();
+        assert!(!layers.add(Material::additive(255), 1, 1.0, RED));
+        assert_eq!(layers.over(BLUE), 0x80_FF_00_FF);
+    }
+
+    #[test]
+    fn a_run_of_one_material_is_one_layer() {
+        let glass = Material::alpha_blend(128);
+        let mut layers = Layers::new();
+        let opacity = |l: &Layers, id| l.opacity(glass, id, 0.5, || unreachable!());
+        assert_eq!(opacity(&layers, 1), Some(0.5));
+        layers.add(glass, 1, 0.5, RED);
+        layers.in_solid = true;
+        assert_eq!(opacity(&layers, 1), None, "same run");
+        assert_eq!(opacity(&layers, 2), Some(0.5), "another material");
+        layers.in_solid = false;
+        assert_eq!(opacity(&layers, 1), Some(0.5), "after a gap");
+    }
+
+    /// Two half voxels of smoke hide as much as a whole one.
+    #[test]
+    fn volumetric_opacity_adds_up_by_length() {
+        let layers = Layers::new();
+        let smoke = Material::volumetric(128);
+        let opacity = |length| layers.opacity(smoke, 1, 0.6, || length).unwrap();
+        assert_eq!(opacity(0.0), 0.0);
+        assert!((opacity(1.0) - 0.6).abs() < 1e-6);
+        let two_halves = 1.0 - (1.0 - opacity(0.5)).powi(2);
+        assert!((two_halves - 0.6).abs() < 1e-6);
+    }
+}

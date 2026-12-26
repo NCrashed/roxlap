@@ -61,7 +61,7 @@ impl<'a> Packets<'a> {
         })
     }
 
-    /// Cast pixels `px..px + 8` of row `py`. `None` if none can hit.
+    /// Cast pixels `px..px + 8` of row `py`. `None` if they all miss.
     pub(super) fn cast8(&self, px: u32, py: u32) -> Option<Hits> {
         // SAFETY: `new` checked for AVX2.
         unsafe { cast8(self, px, py) }
@@ -102,7 +102,7 @@ fn cast8(packets: &Packets, px: u32, py: u32) -> Option<Hits> {
     (!none(hit)).then(|| rays.hits(hit))
 }
 
-/// Ray directions in sprite space: `pixel_ray`, then `minv * dir`.
+/// Ray directions in sprite space: same as `minv * pixel_ray`.
 #[target_feature(enable = "avx2")]
 fn local_dirs(
     cam: &CameraState,
@@ -135,7 +135,7 @@ fn local_dirs(
     local
 }
 
-/// `intersect_aabb` against the sprite's box: `(t_enter, t_exit, touches)`.
+/// Same as `intersect_aabb` with the sprite's box: `(t_enter, t_exit, touches)`.
 #[target_feature(enable = "avx2")]
 fn clip_to_box(origin: [f32; 3], dir: [__m256; 3], dims: [i32; 3]) -> (__m256, __m256, __m256) {
     let mut t_enter = _mm256_setzero_ps();
@@ -180,7 +180,7 @@ struct Rays {
 }
 
 impl Rays {
-    /// `GridWalk::enter_box`.
+    /// Same as `GridWalk::enter_box`.
     #[target_feature(enable = "avx2")]
     fn start(
         dense: &SpriteDense,
@@ -256,7 +256,7 @@ impl Rays {
         rays
     }
 
-    /// `GridWalk::inside`.
+    /// Same as `GridWalk::inside`.
     #[target_feature(enable = "avx2")]
     fn inside(&self, dims: [i32; 3]) -> __m256 {
         let past_exit = _mm256_cmp_ps::<_CMP_GT_OQ>(self.t, self.t_exit);
@@ -360,7 +360,7 @@ impl Hits {
     }
 }
 
-/// `min_axis` as one mask per axis; exactly one is set for each ray.
+/// Same as `min_axis`, as one mask per axis; exactly one is set for each ray.
 #[target_feature(enable = "avx2")]
 fn nearest_axis(t: [__m256; 3]) -> [__m256; 3] {
     let x_le_y = _mm256_cmp_ps::<_CMP_LE_OQ>(t[0], t[1]);
