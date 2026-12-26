@@ -5,6 +5,8 @@
 //! The convention matches the voxlap C engine so a `.vxl` file's
 //! camera vectors load directly.
 
+use glam::DVec3;
+
 /// Camera state. All vectors are in voxel-world units (1 unit = 1
 /// voxel); the basis is right-handed with `down` aligned to +z (i.e.
 /// z grows downward into the map, matching voxlap's coordinate
@@ -127,11 +129,7 @@ impl Camera {
     #[must_use]
     pub fn orbit(yaw: f64, pitch: f64, dist: f64, center: [f64; 3]) -> Self {
         let mut cam = Self::from_yaw_pitch([0.0; 3], yaw, pitch);
-        cam.pos = [
-            center[0] - cam.forward[0] * dist,
-            center[1] - cam.forward[1] * dist,
-            center[2] - cam.forward[2] * dist,
-        ];
+        cam.pos = (DVec3::from(center) - DVec3::from(cam.forward) * dist).to_array();
         cam
     }
 
@@ -155,12 +153,9 @@ impl Camera {
     /// ```
     #[must_use]
     pub fn look_at(eye: [f64; 3], target: [f64; 3]) -> Self {
-        let fx = target[0] - eye[0];
-        let fy = target[1] - eye[1];
-        let fz = target[2] - eye[2];
-        let yaw = fy.atan2(fx);
-        let horiz = (fx * fx + fy * fy).sqrt();
-        let pitch = fz.atan2(horiz);
+        let d = DVec3::from(target) - DVec3::from(eye);
+        let yaw = d.y.atan2(d.x);
+        let pitch = d.z.atan2(d.truncate().length());
         Self::from_yaw_pitch(eye, yaw, pitch)
     }
 }

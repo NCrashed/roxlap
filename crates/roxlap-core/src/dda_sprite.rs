@@ -19,6 +19,7 @@
 //! the packed colour) via `crate::dda::shade` — the clean-room
 //! brightness model, not voxlap's `dir`-LUT reflection shading.
 
+use glam::{DVec3, IVec3, Mat3, Vec3};
 use roxlap_formats::Rgb;
 use roxlap_formats::kv6::Kv6;
 use roxlap_formats::material::{BlendMode, MaterialTable, material_for_color};
@@ -253,41 +254,37 @@ impl SpriteDense {
     }
 }
 
-/// Inverse of the column-matrix `[s | h | f]` (the sprite basis), or
-/// `None` if degenerate. Maps a world delta into local voxel space.
-fn invert_basis(s: [f32; 3], h: [f32; 3], f: [f32; 3]) -> Option<[[f32; 3]; 3]> {
-    let det = s[0] * (h[1] * f[2] - f[1] * h[2]) - h[0] * (s[1] * f[2] - f[1] * s[2])
-        + f[0] * (s[1] * h[2] - h[1] * s[2]);
+/// Inverse of the sprite basis (columns `s | h | f`), or `None` if
+/// degenerate. Maps a world delta into local voxel space.
+///
+/// Not [`Mat3::inverse`]: that has no degeneracy threshold and rounds
+/// differently.
+fn invert_basis(basis: Mat3) -> Option<Mat3> {
+    let (s, h, f) = (basis.x_axis, basis.y_axis, basis.z_axis);
+    let adjugate = Mat3::from_cols(h.cross(f), f.cross(s), s.cross(h)).transpose();
+    let det = basis.row(0).dot(adjugate.x_axis);
     if det.abs() < 1e-12 {
         return None;
     }
-    let inv = 1.0 / det;
-    Some([
-        [
-            (h[1] * f[2] - f[1] * h[2]) * inv,
-            -(h[0] * f[2] - f[0] * h[2]) * inv,
-            (h[0] * f[1] - f[0] * h[1]) * inv,
-        ],
-        [
-            -(s[1] * f[2] - f[1] * s[2]) * inv,
-            (s[0] * f[2] - f[0] * s[2]) * inv,
-            -(s[0] * f[1] - f[0] * s[1]) * inv,
-        ],
-        [
-            (s[1] * h[2] - h[1] * s[2]) * inv,
-            -(s[0] * h[2] - h[0] * s[2]) * inv,
-            (s[0] * h[1] - h[0] * s[1]) * inv,
-        ],
-    ])
+    Some(adjugate * (1.0 / det))
 }
 
+/// Cell holding the point at ray parameter `t`, clamped into the grid.
 #[inline]
-fn mat_apply(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+#[allow(clippy::cast_possible_truncation)]
+fn entry_cell(dims: [i32; 3], origin: [f32; 3], dir: [f32; 3], t: f32) -> [i32; 3] {
+    let p = Vec3::from(origin) + Vec3::from(dir) * t;
     [
-        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
-        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
-        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+        (p.x.floor() as i32).clamp(0, dims[0] - 1),
+        (p.y.floor() as i32).clamp(0, dims[1] - 1),
+        (p.z.floor() as i32).clamp(0, dims[2] - 1),
     ]
+}
+
+/// World-space centre of a voxel, for flat-per-voxel lighting.
+#[inline]
+fn voxel_center_world(basis: Mat3, pos: Vec3, pivot: Vec3, cell: [i32; 3]) -> Vec3 {
+    pos + basis * (IVec3::from(cell).as_vec3() + 0.5 - pivot)
 }
 
 /// Cast one ray (already in the sprite's local voxel space) into the
@@ -305,23 +302,9 @@ fn cast_local(
     dir: [f32; 3],
 ) -> Option<(u32, f32, [f32; 3], [i32; 3])> {
     #[allow(clippy::cast_precision_loss)]
-    let hi = [
-        dense.dims[0] as f32,
-        dense.dims[1] as f32,
-        dense.dims[2] as f32,
-    ];
+    let hi = dense.dims.map(|d| d as f32);
     let (t0, t1) = intersect_aabb(origin, dir, [0.0; 3], hi)?;
-    let start = t0 + 1e-4;
-    let p = [
-        origin[0] + dir[0] * start,
-        origin[1] + dir[1] * start,
-        origin[2] + dir[2] * start,
-    ];
-    let mut cell = [
-        (p[0].floor() as i32).clamp(0, dense.dims[0] - 1),
-        (p[1].floor() as i32).clamp(0, dense.dims[1] - 1),
-        (p[2].floor() as i32).clamp(0, dense.dims[2] - 1),
-    ];
+    let mut cell = entry_cell(dense.dims, origin, dir, t0 + 1e-4);
     let (step, mut t_max, t_delta) = dda_setup(origin, dir, cell, 1.0);
     let mut t_curr = t0;
     // Face crossed to reach the current cell (model-local normal). The entry
@@ -359,9 +342,9 @@ fn cast_local(
 /// per occluder rebuild.
 struct SpriteOccEntry {
     dense: Arc<SpriteDense>,
-    pos: [f32; 3],
-    pivot: [f32; 3],
-    minv: [[f32; 3]; 3],
+    pos: Vec3,
+    pivot: Vec3,
+    minv: Mat3,
 }
 
 /// XS.2 — a [`WorldOccluder`] over sprite volumes, so **sprites cast** hard
@@ -408,14 +391,13 @@ impl SpriteOccluder {
         // Same clip render scale as the draw entry (see
         // `draw_sprite_dense_shaded`) — shadows must match the pixels.
         let sc = dense.voxel_world_size;
-        let (s, h, f) = (bb_scale3(s, sc), bb_scale3(h, sc), bb_scale3(f, sc));
-        let Some(minv) = invert_basis(s, h, f) else {
+        let Some(minv) = invert_basis(Mat3::from_cols_array_2d(&[s, h, f]) * sc) else {
             return;
         };
-        let pivot = dense.pivot;
+        let pivot = dense.pivot.into();
         self.entries.push(SpriteOccEntry {
             dense,
-            pos,
+            pos: pos.into(),
             pivot,
             minv,
         });
@@ -433,31 +415,16 @@ impl WorldOccluder for SpriteOccluder {
 /// March one sprite entry's dense occupancy along a world-space ray; `true` if
 /// a solid voxel blocks it within `max_t` world units.
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-/// Scale a basis column by the clip render scale.
-fn bb_scale3(v: [f32; 3], k: f32) -> [f32; 3] {
-    [v[0] * k, v[1] * k, v[2] * k]
-}
-
 fn sprite_entry_occluded(e: &SpriteOccEntry, ow: [f64; 3], dw: [f32; 3], max_t: f32) -> bool {
     // World → sprite-local voxel space (same transform as the draw). SC.2 —
     // the origin subtraction runs in f64 (both are large world coords, so this
     // avoids catastrophic cancellation) then narrows to f32 for the local
     // basis apply; the sprite frame's coords are small.
-    #[allow(clippy::cast_possible_truncation)]
-    let rel = [
-        (ow[0] - f64::from(e.pos[0])) as f32,
-        (ow[1] - f64::from(e.pos[1])) as f32,
-        (ow[2] - f64::from(e.pos[2])) as f32,
-    ];
-    let ol = mat_apply(&e.minv, rel);
-    let origin = [ol[0] + e.pivot[0], ol[1] + e.pivot[1], ol[2] + e.pivot[2]];
-    let dir = mat_apply(&e.minv, dw);
+    let rel = (DVec3::from(ow) - e.pos.as_dvec3()).as_vec3();
+    let origin = (e.minv * rel + e.pivot).to_array();
+    let dir = (e.minv * Vec3::from(dw)).to_array();
 
-    let hi = [
-        e.dense.dims[0] as f32,
-        e.dense.dims[1] as f32,
-        e.dense.dims[2] as f32,
-    ];
+    let hi = e.dense.dims.map(|d| d as f32);
     let Some((t0, t1)) = intersect_aabb(origin, dir, [0.0; 3], hi) else {
         return false;
     };
@@ -466,17 +433,7 @@ fn sprite_entry_occluded(e: &SpriteOccEntry, ow: [f64; 3], dw: [f32; 3], max_t: 
     if t_enter > t_exit {
         return false;
     }
-    let start = t_enter + 1e-4;
-    let p = [
-        origin[0] + dir[0] * start,
-        origin[1] + dir[1] * start,
-        origin[2] + dir[2] * start,
-    ];
-    let mut cell = [
-        (p[0].floor() as i32).clamp(0, e.dense.dims[0] - 1),
-        (p[1].floor() as i32).clamp(0, e.dense.dims[1] - 1),
-        (p[2].floor() as i32).clamp(0, e.dense.dims[2] - 1),
-    ];
+    let mut cell = entry_cell(e.dense.dims, origin, dir, t_enter + 1e-4);
     let (step, mut t_max, t_delta) = dda_setup(origin, dir, cell, 1.0);
     let mut t_curr = t_enter;
     let max_steps = (e.dense.dims[0] + e.dense.dims[1] + e.dense.dims[2]) as usize + 8;
@@ -536,7 +493,7 @@ pub struct SpriteShade<'a> {
 struct LayerAccum {
     /// Premultiplied accumulated colour, channels in `0..=~1` (additive may
     /// exceed 1; clamped at pack time).
-    rgb: [f32; 3],
+    rgb: Vec3,
     /// Remaining transmittance (starts 1.0, decays through `AlphaBlend`).
     trans: f32,
     /// The opaque/background hit that terminated the march, if any: its
@@ -565,21 +522,21 @@ fn tint_packed(color: u32, tint: u32) -> u32 {
 /// Unpack a packed `0x..RRGGBB` colour to linear-ish `0..1` float channels
 /// (RGB only; the high byte is ignored here — sprite voxels are flat-lit).
 #[inline]
-fn rgb_to_f32(c: u32) -> [f32; 3] {
-    [
-        ((c >> 16) & 0xff) as f32 / 255.0,
-        ((c >> 8) & 0xff) as f32 / 255.0,
-        (c & 0xff) as f32 / 255.0,
-    ]
+fn rgb_to_f32(c: u32) -> Vec3 {
+    Vec3::new(
+        ((c >> 16) & 0xff) as f32,
+        ((c >> 8) & 0xff) as f32,
+        (c & 0xff) as f32,
+    ) / 255.0
 }
 
 /// Repack `0..1` float channels (clamped) into `0x80RRGGBB` — the
 /// full-brightness packing the flat-lit sprite path writes.
 #[inline]
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn f32_to_rgb(c: [f32; 3]) -> u32 {
+fn f32_to_rgb(c: Vec3) -> u32 {
     let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-    0x8000_0000 | (q(c[0]) << 16) | (q(c[1]) << 8) | q(c[2])
+    0x8000_0000 | (q(c.x) << 16) | (q(c.y) << 8) | q(c.z)
 }
 
 /// roxlap world up — voxlap z-down, so up is `-z`. Used by
@@ -647,7 +604,7 @@ fn shade_dynamic_mode(
             shade_dynamic(albedo, 1.0, n_world, center, &amb, None)
         }
         // Emissive: the voxel colour at full intensity, ignoring the rig.
-        SpriteLightMode::FullBright => f32_to_rgb(albedo),
+        SpriteLightMode::FullBright => f32_to_rgb(albedo.into()),
     }
 }
 
@@ -665,39 +622,23 @@ fn cast_local_layers(
     fwd_dot: f32,
     max_t: f32,
     shade_ctx: SpriteShade,
-    // Instance basis (s,h,f) + world position — only used to light each layer
+    // Instance basis (columns s,h,f) + world position — only used to light each layer
     // (rotate the model-local face normal + voxel centre to world). Ignored
     // when the rig is disabled (then every layer is the baked `shade`).
-    s: [f32; 3],
-    h: [f32; 3],
-    f: [f32; 3],
-    pos: [f32; 3],
+    basis: Mat3,
+    pos: Vec3,
     light_mode: SpriteLightMode,
 ) -> Option<LayerAccum> {
     #[allow(clippy::cast_precision_loss)]
-    let hi = [
-        dense.dims[0] as f32,
-        dense.dims[1] as f32,
-        dense.dims[2] as f32,
-    ];
+    let hi = dense.dims.map(|d| d as f32);
     let (t0, t1) = intersect_aabb(origin, dir, [0.0; 3], hi)?;
-    let start = t0 + 1e-4;
-    let p = [
-        origin[0] + dir[0] * start,
-        origin[1] + dir[1] * start,
-        origin[2] + dir[2] * start,
-    ];
-    let mut cell = [
-        (p[0].floor() as i32).clamp(0, dense.dims[0] - 1),
-        (p[1].floor() as i32).clamp(0, dense.dims[1] - 1),
-        (p[2].floor() as i32).clamp(0, dense.dims[2] - 1),
-    ];
+    let mut cell = entry_cell(dense.dims, origin, dir, t0 + 1e-4);
     let (step, mut t_max, t_delta) = dda_setup(origin, dir, cell, 1.0);
     let mut t_curr = t0;
     let max_steps = (dense.dims[0] + dense.dims[1] + dense.dims[2]) as usize + 8;
 
     let mut acc = LayerAccum {
-        rgb: [0.0; 3],
+        rgb: Vec3::ZERO,
         trans: 1.0,
         opaque: None,
     };
@@ -716,7 +657,7 @@ fn cast_local_layers(
     let mut prev_mat = 0u8;
     // Local ray length per ray-parameter unit — converts a cell's `t` span to
     // its path length in voxel units for the `Volumetric` Beer–Lambert weight.
-    let dir_len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    let dir_len = Vec3::from(dir).length();
     // Model-local face normal of the cell currently being shaded (the face the
     // ray crossed to enter it); zero for the AABB-entry voxel, matching
     // `cast_local`. Updated after each step.
@@ -743,26 +684,9 @@ fn cast_local_layers(
         if !lights.enabled {
             return tint_packed(shade(dense.col[idx], 0), tint);
         }
-        let to_world = |v: [f32; 3]| {
-            [
-                v[0] * s[0] + v[1] * h[0] + v[2] * f[0],
-                v[0] * s[1] + v[1] * h[1] + v[2] * f[1],
-                v[0] * s[2] + v[1] * h[2] + v[2] * f[2],
-            ]
-        };
-        let n_world = to_world(n_local);
-        let rel = [
-            cell[0] as f32 + 0.5 - dense.pivot[0],
-            cell[1] as f32 + 0.5 - dense.pivot[1],
-            cell[2] as f32 + 0.5 - dense.pivot[2],
-        ];
-        let wc = to_world(rel);
-        let center = [pos[0] + wc[0], pos[1] + wc[1], pos[2] + wc[2]];
-        let albedo = [
-            ((dense.col[idx] >> 16) & 0xff) as f32 / 255.0,
-            ((dense.col[idx] >> 8) & 0xff) as f32 / 255.0,
-            (dense.col[idx] & 0xff) as f32 / 255.0,
-        ];
+        let n_world = (basis * Vec3::from(n_local)).to_array();
+        let center = voxel_center_world(basis, pos, dense.pivot.into(), cell).to_array();
+        let albedo = rgb_to_f32(dense.col[idx]).to_array();
         let t = tester.as_mut().map(|t| t as &mut dyn ShadowTester);
         tint_packed(
             shade_dynamic_mode(light_mode, albedo, n_world, center, &lights, t),
@@ -813,9 +737,7 @@ fn cast_local_layers(
                 let seg_len = (t_exit - t_curr).max(0.0) * dir_len;
                 let eff_a = 1.0 - (1.0 - a).powf(seg_len);
                 let lit = rgb_to_f32(shade_layer(idx, cell, normal, m.emissive));
-                acc.rgb[0] += acc.trans * eff_a * lit[0];
-                acc.rgb[1] += acc.trans * eff_a * lit[1];
-                acc.rgb[2] += acc.trans * eff_a * lit[2];
+                acc.rgb += acc.trans * eff_a * lit;
                 acc.trans *= 1.0 - eff_a;
                 touched = true;
                 prev_mat = mat_id;
@@ -826,9 +748,7 @@ fn cast_local_layers(
                 // AlphaBlend / Additive: one alpha layer per solid-run entry or
                 // material change (thickness-independent — shells, glass).
                 let lit = rgb_to_f32(shade_layer(idx, cell, normal, m.emissive));
-                acc.rgb[0] += acc.trans * a * lit[0];
-                acc.rgb[1] += acc.trans * a * lit[1];
-                acc.rgb[2] += acc.trans * a * lit[2];
+                acc.rgb += acc.trans * a * lit;
                 if m.mode == BlendMode::AlphaBlend {
                     acc.trans *= 1.0 - a; // Additive glow does not occlude.
                 }
@@ -1022,17 +942,19 @@ pub fn draw_sprite_dense_shaded(
     // reproduces the GPU shader's per-voxel `* voxel_world_size`
     // without touching any transform below. Exact no-op at 1.0.
     let sc = dense.voxel_world_size;
-    let (s, h, f) = (bb_scale3(s, sc), bb_scale3(h, sc), bb_scale3(f, sc));
-    let Some(minv) = invert_basis(s, h, f) else {
+    let basis = Mat3::from_cols_array_2d(&[s, h, f]) * sc;
+    let Some(minv) = invert_basis(basis) else {
         return 0;
     };
-    let pivot = dense.pivot;
+    let pos = Vec3::from(pos);
+    let pivot = Vec3::from(dense.pivot);
+    let cam_forward = Vec3::from(cam.forward);
     let no_z = flags & SPRITE_FLAG_NO_Z != 0;
     // BB.2b — per-instance billboard lighting mode (flags bits 6/7).
     let light_mode = SpriteLightMode::from_flags(flags);
 
     // Screen bounding box from the 8 corners of the local voxel box.
-    let Some(rect) = project_screen_rect(dense, pos, s, h, f, cam, settings, width, height) else {
+    let Some(rect) = project_screen_rect(dense, pos, basis, cam, settings, width, height) else {
         return 0;
     };
 
@@ -1055,12 +977,10 @@ pub fn draw_sprite_dense_shaded(
         for px in rect.0..rect.2 {
             let (origin, dir) = pixel_ray(cam, settings, px, py);
             // World ray → sprite-local voxel space.
-            let rel = [origin[0] - pos[0], origin[1] - pos[1], origin[2] - pos[2]];
-            let ol = mat_apply(&minv, rel);
-            let origin_local = [ol[0] + pivot[0], ol[1] + pivot[1], ol[2] + pivot[2]];
-            let dir_local = mat_apply(&minv, dir);
-            let fwd_dot =
-                dir[0] * cam.forward[0] + dir[1] * cam.forward[1] + dir[2] * cam.forward[2];
+            let dir = Vec3::from(dir);
+            let origin_local = (minv * (Vec3::from(origin) - pos) + pivot).to_array();
+            let dir_local = (minv * dir).to_array();
+            let fwd_dot = dir.dot(cam_forward);
             let idx = row + px as usize;
 
             if let Some(shade_ctx) = layers {
@@ -1084,9 +1004,7 @@ pub fn draw_sprite_dense_shaded(
                     fwd_dot,
                     max_t,
                     shade_ctx,
-                    s,
-                    h,
-                    f,
+                    basis,
                     pos,
                     light_mode,
                 ) else {
@@ -1099,11 +1017,7 @@ pub fn draw_sprite_dense_shaded(
                             // Opaque model surface behind the translucent
                             // layers: composite over it, write surface depth.
                             let bg = rgb_to_f32(bg_color);
-                            let out = f32_to_rgb([
-                                acc.rgb[0] + acc.trans * bg[0],
-                                acc.rgb[1] + acc.trans * bg[1],
-                                acc.rgb[2] + acc.trans * bg[2],
-                            ]);
+                            let out = f32_to_rgb(acc.rgb + acc.trans * bg);
                             let depth = t * fwd_dot;
                             if no_z {
                                 target.write_color(idx, out);
@@ -1119,11 +1033,7 @@ pub fn draw_sprite_dense_shaded(
                             // (terrain/sky). Translucent layers do not occlude,
                             // so the z-buffer is left untouched.
                             let bg = rgb_to_f32(target.read_color(idx));
-                            let out = f32_to_rgb([
-                                acc.rgb[0] + acc.trans * bg[0],
-                                acc.rgb[1] + acc.trans * bg[1],
-                                acc.rgb[2] + acc.trans * bg[2],
-                            ]);
+                            let out = f32_to_rgb(acc.rgb + acc.trans * bg);
                             target.write_color(idx, out);
                             true
                         }
@@ -1160,26 +1070,9 @@ pub fn draw_sprite_dense_shaded(
                 let lit = if emissive > 0 {
                     emissive_shade(color, emissive)
                 } else if dl.enabled {
-                    let to_world = |v: [f32; 3]| {
-                        [
-                            v[0] * s[0] + v[1] * h[0] + v[2] * f[0],
-                            v[0] * s[1] + v[1] * h[1] + v[2] * f[1],
-                            v[0] * s[2] + v[1] * h[2] + v[2] * f[2],
-                        ]
-                    };
-                    let n_world = to_world(n_local);
-                    let rel = [
-                        cell[0] as f32 + 0.5 - pivot[0],
-                        cell[1] as f32 + 0.5 - pivot[1],
-                        cell[2] as f32 + 0.5 - pivot[2],
-                    ];
-                    let wc = to_world(rel);
-                    let center = [pos[0] + wc[0], pos[1] + wc[1], pos[2] + wc[2]];
-                    let albedo = [
-                        ((color >> 16) & 0xff) as f32 / 255.0,
-                        ((color >> 8) & 0xff) as f32 / 255.0,
-                        (color & 0xff) as f32 / 255.0,
-                    ];
+                    let n_world = (basis * Vec3::from(n_local)).to_array();
+                    let center = voxel_center_world(basis, pos, pivot, cell).to_array();
+                    let albedo = rgb_to_f32(color).to_array();
                     // XS.2 — sprite receives shadows: a world-space query
                     // against the scene occluder (sprite shading is already in
                     // world space, so an identity transform). `None` ⇒ unshadowed.
@@ -1234,10 +1127,8 @@ pub fn draw_sprite_dense_shaded(
 )]
 fn project_screen_rect(
     dense: &SpriteDense,
-    pos: [f32; 3],
-    s: [f32; 3],
-    h: [f32; 3],
-    f: [f32; 3],
+    pos: Vec3,
+    basis: Mat3,
     cam: &CameraState,
     settings: &OpticastSettings,
     width: u32,
@@ -1248,34 +1139,26 @@ fn project_screen_rect(
     }
     let [x_min, y_min, z_min] = dense.occupied.min.map(|v| v as f32);
     let [x_max, y_max, z_max] = dense.occupied.max.map(|v| v as f32);
-    let (xp, yp, zp) = (dense.pivot[0], dense.pivot[1], dense.pivot[2]);
+    let pivot = Vec3::from(dense.pivot);
+    let (s, h, f) = (basis.x_axis, basis.y_axis, basis.z_axis);
+    let cam_pos = Vec3::from(cam.pos);
+    let [right, down, forward] = [cam.right, cam.down, cam.forward].map(Vec3::from);
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     let mut all_front = true;
     for &cx in &[x_min, x_max] {
         for &cy in &[y_min, y_max] {
             for &cz in &[z_min, z_max] {
                 // Local → world via the sprite basis about the pivot.
-                let lx = cx - xp;
-                let ly = cy - yp;
-                let lz = cz - zp;
-                let world = [
-                    pos[0] + lx * s[0] + ly * h[0] + lz * f[0],
-                    pos[1] + lx * s[1] + ly * h[1] + lz * f[1],
-                    pos[2] + lx * s[2] + ly * h[2] + lz * f[2],
-                ];
-                let rel = [
-                    world[0] - cam.pos[0],
-                    world[1] - cam.pos[1],
-                    world[2] - cam.pos[2],
-                ];
-                let cz_cam =
-                    rel[0] * cam.forward[0] + rel[1] * cam.forward[1] + rel[2] * cam.forward[2];
+                let l = Vec3::new(cx, cy, cz) - pivot;
+                let world = pos + l.x * s + l.y * h + l.z * f;
+                let rel = world - cam_pos;
+                let cz_cam = rel.dot(forward);
                 if cz_cam < NEAR_Z {
                     all_front = false;
                     continue;
                 }
-                let cx_cam = rel[0] * cam.right[0] + rel[1] * cam.right[1] + rel[2] * cam.right[2];
-                let cy_cam = rel[0] * cam.down[0] + rel[1] * cam.down[1] + rel[2] * cam.down[2];
+                let cx_cam = rel.dot(right);
+                let cy_cam = rel.dot(down);
                 let sx = settings.hx + cx_cam / cz_cam * settings.hz;
                 let sy = settings.hy + cy_cam / cz_cam * settings.hz;
                 x0 = x0.min(sx);
@@ -1797,13 +1680,11 @@ mod tests {
             [16.; 3],
         );
         let cam = camera_math::derive(&cam_looking_y(), 64, 64, 32., 32., 32.);
-        let rect = |dense, pos| {
+        let rect = |dense, pos: [f32; 3]| {
             project_screen_rect(
                 dense,
-                pos,
-                [1., 0., 0.],
-                [0., 1., 0.],
-                [0., 0., 1.],
+                pos.into(),
+                Mat3::IDENTITY,
                 &cam,
                 &settings(64, 64),
                 64,

@@ -39,6 +39,7 @@
     clippy::if_not_else
 )]
 
+use glam::{IVec3, Vec3};
 use rayon::prelude::*;
 
 use crate::engine::LightSrc;
@@ -436,29 +437,25 @@ impl EstNormCache {
         let cx = (x - self.origin_x) as i32;
         let cy = (y - self.origin_y) as i32;
 
-        let mut nx = 0i32;
-        let mut ny = 0i32;
-        let mut nz = 0i32;
+        let mut n = IVec3::ZERO;
         for dy in -ESTNORMRAD..=ESTNORMRAD {
             let yi = (cy + dy) as usize;
             for dx in -ESTNORMRAD..=ESTNORMRAD {
                 let xi = (cx + dx) as usize;
                 for dz in -ESTNORMRAD..=ESTNORMRAD {
                     if self.solid(xi, yi, z + dz) {
-                        nx += dx;
-                        ny += dy;
-                        nz += dz;
+                        n += IVec3::new(dx, dy, dz);
                     }
                 }
             }
         }
 
-        let len_sq = nx * nx + ny * ny + nz * nz;
+        let len_sq = n.length_squared();
         if len_sq == 0 {
             return [0.0, 0.0, 0.0];
         }
         let inv = 1.0 / (len_sq as f32).sqrt();
-        [nx as f32 * inv, ny as f32 * inv, nz as f32 * inv]
+        (n.as_vec3() * inv).to_array()
     }
 
     /// AO.2 — ambient occlusion at solid voxel `(x, y, z)`. Returns `0.0`
@@ -987,21 +984,18 @@ fn compute_brightness(
         // Point-light path. Base brightness
         // 47.5..63.5 + per-light front-face contribution.
         let mut f = (tp[1] * 0.5 + tp[2]) * 16.0 + 47.5;
-        let xf = x as f32;
-        let yf = y as f32;
-        let zf = z as f32;
+        let normal = Vec3::from(tp);
+        let voxel = IVec3::new(x, y, z).as_vec3();
         for (i, light) in lights.iter().enumerate() {
-            let fx = light.pos[0] - xf;
-            let fy = light.pos[1] - yf;
-            let fz = light.pos[2] - zf;
+            let to_light = Vec3::from(light.pos) - voxel;
             // tp · light_delta: positive ⇒ surface faces away from
             // light (back-lit, no contribution); negative ⇒ surface
             // faces light (front-lit, lambertian contribution).
-            let h = tp[0] * fx + tp[1] * fy + tp[2] * fz;
+            let h = normal.dot(to_light);
             if h >= 0.0 {
                 continue;
             }
-            let g_sq = fx * fx + fy * fy + fz * fz;
+            let g_sq = to_light.length_squared();
             if g_sq >= light.r2 {
                 continue;
             }

@@ -18,6 +18,8 @@
 //! field of view with square pixels. The same expression evaluated at
 //! the four screen corners yields [`CameraState::corn`].
 
+use glam::{DVec3, Vec3};
+
 use crate::Camera;
 
 /// Per-frame `f32` camera state derived from a [`Camera`] + the screen
@@ -54,20 +56,12 @@ pub struct CameraState {
 )]
 #[must_use]
 pub fn derive(camera: &Camera, xres: u32, yres: u32, hx: f32, hy: f32, hz: f32) -> CameraState {
-    let pos = camera.pos.map(|v| v as f32);
-    let right = camera.right.map(|v| v as f32);
-    let down = camera.down.map(|v| v as f32);
-    let forward = camera.forward.map(|v| v as f32);
+    let [pos, right, down, forward] =
+        [camera.pos, camera.right, camera.down, camera.forward].map(|v| DVec3::from(v).as_vec3());
 
     // Ray direction for screen pixel (sx, sy), relative to the
     // projection centre: sx·right + sy·down + hz·forward.
-    let ray = |sx: f32, sy: f32| {
-        [
-            sx * right[0] + sy * down[0] + hz * forward[0],
-            sx * right[1] + sy * down[1] + hz * forward[1],
-            sx * right[2] + sy * down[2] + hz * forward[2],
-        ]
-    };
+    let ray = |sx: f32, sy: f32| -> Vec3 { sx * right + sy * down + hz * forward };
 
     let (w, h) = (xres as f32, yres as f32);
     // Corners in screen-pixel coords offset by the projection centre:
@@ -77,13 +71,14 @@ pub fn derive(camera: &Camera, xres: u32, yres: u32, hx: f32, hy: f32, hz: f32) 
         ray(w - hx, -hy),
         ray(w - hx, h - hy),
         ray(-hx, h - hy),
-    ];
+    ]
+    .map(<[f32; 3]>::from);
 
     CameraState {
-        pos,
-        right,
-        down,
-        forward,
+        pos: pos.to_array(),
+        right: right.to_array(),
+        down: down.to_array(),
+        forward: forward.to_array(),
         corn,
     }
 }
