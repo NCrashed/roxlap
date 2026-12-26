@@ -112,6 +112,12 @@ missing_docs = "warn"
 # toolchain needs to resolve them.
 redundant_explicit_links = "allow"
 
+# Unoptimised voxel code makes a plain `cargo test` several times slower.
+# Debug assertions and overflow checks stay on.
+[profile.test]
+opt-level = 1
+debug = "line-tables-only"
+
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 # Module-name redundancy is fine for small crates that may grow.

@@ -14,6 +14,12 @@ publish = false
 name = "roxlap-scene-demo"
 path = "src/main.rs"
 
+# Examples aren't tested by default; this puts Foundry's tests in
+# `cargo test --workspace`.
+[[example]]
+name = "foundry"
+test = true
+
 [dependencies]
 # QE.2b - roxlap-render reports diagnostics (GPU-init fallback, light
 # budget demotion) through the `log` facade; env_logger surfaces them
