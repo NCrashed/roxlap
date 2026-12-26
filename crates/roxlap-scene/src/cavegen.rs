@@ -10,8 +10,7 @@
 //! 1. **Per-chunk seed derivation** (FNV-1a hash of base_seed +
 //!    chunk_idx.xy) — each chunk gets its own Worley cell layout.
 //! 2. **Single-z-slab cave** — caves live in `chz = 0` (world z in
-//!    `[0, 256)`). Other `chz` layers return an empty bedrock-only
-//!    [`Vxl`] (= implicit air).
+//!    `[0, 256)`). Other `chz` layers return an all-air [`Vxl`].
 //!
 //! ## Known limitation: chunk-boundary seams
 //!
@@ -109,9 +108,7 @@ where
 {
     fn generate(&self, chunk_idx: IVec3) -> Vxl {
         if chunk_idx.z != 0 {
-            // Cave lives in the chz = 0 z-slab; other layers are
-            // implicit air (just the bedrock placeholder, which
-            // the renderer treats as air via `treat_z_max_as_air`).
+            // The cave lives in the chz = 0 z-slab; other layers are air.
             return empty_chunk_vxl();
         }
         let params = CaveParams {
@@ -173,12 +170,12 @@ pub fn plant_crystals(grid: &mut crate::Grid, seed: u64, params: &CrystalParams)
     };
     // The six axis directions a crystal can grow along (into the wall).
     const DIRS: [IVec3; 6] = [
-        IVec3::new(1, 0, 0),
-        IVec3::new(-1, 0, 0),
-        IVec3::new(0, 1, 0),
-        IVec3::new(0, -1, 0),
-        IVec3::new(0, 0, 1),
-        IVec3::new(0, 0, -1),
+        IVec3::X,
+        IVec3::NEG_X,
+        IVec3::Y,
+        IVec3::NEG_Y,
+        IVec3::Z,
+        IVec3::NEG_Z,
     ];
 
     let plant_at = |grid: &mut crate::Grid, air: IVec3, dir: IVec3| {
@@ -210,7 +207,7 @@ pub fn plant_crystals(grid: &mut crate::Grid, seed: u64, params: &CrystalParams)
     };
     let mut planted = 0;
     if let Some(spawn) = params.guaranteed
-        && plant_at(grid, spawn, IVec3::new(0, 0, 1))
+        && plant_at(grid, spawn, IVec3::Z)
     {
         planted += 1;
     }

@@ -295,19 +295,10 @@ impl BillboardCache {
     /// measure-zero set under f64.
     #[must_use]
     pub fn pick_nearest(&self, query: DVec3) -> Option<&BillboardSnapshot> {
-        if self.snapshots.is_empty() {
-            return None;
-        }
-        let mut best_idx = 0usize;
-        let mut best_dot = self.snapshots[0].view_dir.dot(query);
-        for (i, snap) in self.snapshots.iter().enumerate().skip(1) {
-            let d = snap.view_dir.dot(query);
-            if d > best_dot {
-                best_dot = d;
-                best_idx = i;
-            }
-        }
-        Some(&self.snapshots[best_idx])
+        let dot = |snap: &BillboardSnapshot| snap.view_dir.dot(query);
+        self.snapshots
+            .iter()
+            .reduce(|best, snap| if dot(snap) > dot(best) { snap } else { best })
     }
 }
 
@@ -324,19 +315,15 @@ impl BillboardCache {
 /// typically 1 ULP).
 #[must_use]
 pub fn canonical_viewpoints() -> Vec<DVec3> {
-    let mut out = Vec::with_capacity(26);
-
     // 6 face directions — axis-aligned, exact unit length.
-    for &axis in &[
+    let mut out = vec![
         DVec3::X,
         DVec3::NEG_X,
         DVec3::Y,
         DVec3::NEG_Y,
         DVec3::Z,
         DVec3::NEG_Z,
-    ] {
-        out.push(axis);
-    }
+    ];
 
     // 12 edge directions — (±1, ±1, 0), (±1, 0, ±1), (0, ±1, ±1)
     // normalised to unit length (1/√2 in each non-zero component).
