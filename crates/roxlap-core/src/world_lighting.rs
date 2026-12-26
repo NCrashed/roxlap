@@ -39,7 +39,7 @@
     clippy::if_not_else
 )]
 
-use glam::{IVec3, Vec3};
+use glam::{IVec2, IVec3, Vec3};
 use rayon::prelude::*;
 
 use crate::engine::LightSrc;
@@ -768,90 +768,22 @@ pub fn update_lighting(
     // simpler and not measurably slower at oracle bake sizes.
     let cache = EstNormCache::build(world_data, column_offsets, vsid, x0p, y0p, x1p, y1p);
 
-    // Per-light precomputed `lightsub[i] = 1 / (sqrt(r2) * r2)` —
-    // the radius-cutoff bias that makes the light contribution go
-    // to exactly zero at distance == sqrt(r2).
-    let lightsub: Vec<f32> = lights.iter().map(|l| 1.0 / (l.r2.sqrt() * l.r2)).collect();
-
-    // R12.4.1: parallelise the per-row bake via rayon. Each `(x, y)`
-    // pair maps to a unique column slice in `world_data`
-    // (`column_offsets[col_idx]..[col_idx + 1]` ranges are pairwise
-    // disjoint — the voxalloc allocator's invariant). Rows split
-    // cleanly across worker threads; per-row x-loops stay serial to
-    // amortise rayon's per-task overhead. Speedup follows
-    // `RAYON_NUM_THREADS` (set `=1` to disable).
-    //
-    // Lighting bakes are typically rare (one-shot at scene load) but
-    // dynamic-lighting / per-edit relighting use cases call
-    // `update_lighting` per frame — at which point the parallel
-    // path matters for interactive responsiveness.
-    // Per-column byte extents `(start, end)`. After voxalloc-driven
-    // edits (e.g. cave-gen's heavy `set_spans` carve, or runtime
-    // bullet-impact carves), columns are scattered in the slab
-    // pool, so `column_offsets[i+1]` is NOT column `i`'s end byte
-    // — walk each column's slab chain via `slng()` to
-    // recover length. We pre-compute extents here serially before
-    // moving `world_data` into the parallel mutable view; the
-    // slng walk is O(slab_count) per column, typically 1-3 slabs.
-    //
-    // **Region-bounded**: only the bake rectangle `[x0p..x1p) ×
-    // [y0p..y1p)` needs extents — the per-row body indexes only
-    // those columns. Sizing the table to `vsid²` is wasteful when
-    // a small chunk-sized region is baked against a large-vsid
-    // world (e.g. S4.1 scene-graph per-chunk bake against a
-    // vsid=4096 combined view — would have been 16M slng walks per
-    // chunk × 1024 chunks = 17B slng walks). The bake-region table
-    // collapses that to `bake_region` walks per call.
-    #[allow(clippy::cast_sign_loss)]
-    let region_w = (x1p - x0p) as usize;
-    #[allow(clippy::cast_sign_loss)]
-    let region_h = (y1p - y0p) as usize;
-    let mut column_extents: Vec<(usize, usize)> = Vec::with_capacity(region_w * region_h);
-    for yi in 0..region_h {
-        #[allow(clippy::cast_possible_wrap)]
-        let y = y0p + yi as i32;
-        for xi in 0..region_w {
-            #[allow(clippy::cast_possible_wrap)]
-            let x = x0p + xi as i32;
-            #[allow(clippy::cast_sign_loss)]
-            let col_idx = (y as u32) * vsid + (x as u32);
-            let start = column_offsets[col_idx as usize] as usize;
-            let end = start + roxlap_formats::vxl::slng(&world_data[start..]);
-            column_extents.push((start, end));
-        }
-    }
-
-    let world_view = WorldDataMutView::new(world_data);
-    let row_body = |y: i32| {
-        #[allow(clippy::cast_sign_loss)]
-        let yi = (y - y0p) as usize;
-        for x in x0p..x1p {
-            #[allow(clippy::cast_sign_loss)]
-            let xi = (x - x0p) as usize;
-            let (off_start, off_end) = column_extents[yi * region_w + xi];
-            // SAFETY: each (x, y) maps to a unique col_idx; column
-            // byte ranges `[off_start, off_end)` are pairwise
-            // disjoint across distinct `col_idx` (voxalloc's
-            // free-list invariant), so no two threads write to
-            // the same byte.
-            let column = unsafe { world_view.column_slice(off_start, off_end) };
-            // AO (lightmode 3) via this engine entry uses default params.
-            shade_column(
-                column,
-                x,
-                y,
-                z0p,
-                z1p,
-                lightmode,
-                lights,
-                &lightsub,
-                &cache,
-                AoParams::default(),
-            );
-        }
-    };
-
-    (y0p..y1p).into_par_iter().for_each(row_body);
+    // AO (lightmode 3) via this engine entry uses default params.
+    apply_lighting_with_cache(
+        world_data,
+        column_offsets,
+        vsid,
+        x0p,
+        y0p,
+        z0p,
+        x1p,
+        y1p,
+        z1p,
+        &cache,
+        lightmode,
+        lights,
+        AoParams::default(),
+    );
 }
 
 /// S4B.4.b: per-chunk variant of [`update_lighting`].
@@ -969,8 +901,17 @@ pub fn apply_lighting_with_cache(
         return;
     }
 
-    let lightsub: Vec<f32> = lights.iter().map(|l| 1.0 / (l.r2.sqrt() * l.r2)).collect();
+    // Each light with `1 / r³`, the bias that makes its contribution reach
+    // exactly zero at its radius.
+    let lights: Vec<(&LightSrc, f32)> = lights
+        .iter()
+        .map(|l| (l, 1.0 / (l.r2.sqrt() * l.r2)))
+        .collect();
 
+    // Byte extents of the region's columns. Edited columns are scattered in
+    // the slab pool, so `column_offsets[i + 1]` is not where column `i`
+    // ends: walk its slab chain. Done up front, before `target_data` moves
+    // into the parallel view.
     let region_w = (x1 - x0) as usize;
     let region_h = (y1 - y0) as usize;
     let mut column_extents: Vec<(usize, usize)> = Vec::with_capacity(region_w * region_h);
@@ -988,15 +929,18 @@ pub fn apply_lighting_with_cache(
     let world_view = WorldDataMutView::new(target_data);
     let row_body = |y: i32| {
         let yi = (y - y0) as usize;
+        let mut nearby = Vec::new();
         for x in x0..x1 {
             let xi = (x - x0) as usize;
             let (off_start, off_end) = column_extents[yi * region_w + xi];
             // SAFETY: per-column byte ranges are pairwise disjoint
             // across distinct `(x, y)` (voxalloc invariant).
             let column = unsafe { world_view.column_slice(off_start, off_end) };
-            shade_column(
-                column, x, y, z0, z1, lightmode, lights, &lightsub, cache, ao,
-            );
+            if lightmode >= 2 {
+                nearby.clear();
+                nearby.extend(lights.iter().filter(|(l, _)| reaches_column(l, x, y)));
+            }
+            shade_column(column, x, y, z0, z1, lightmode, &nearby, cache, ao);
         }
     };
 
@@ -1063,8 +1007,7 @@ fn shade_column(
     z_lo: i32,
     z_hi: i32,
     lightmode: u32,
-    lights: &[LightSrc],
-    lightsub: &[f32],
+    lights: &[(&LightSrc, f32)],
     cache: &EstNormCache,
     ao: AoParams,
 ) {
@@ -1124,7 +1067,7 @@ fn shade_column(
                 ao_byte(cache, x, y, z, ao)
             } else {
                 let normal = cache.estnorm(x, y, z);
-                compute_brightness(x, y, z, normal, lightmode, lights, lightsub)
+                compute_brightness(x, y, z, normal, lightmode, lights)
             };
             let byte_off = voxel_byte_offset_signed + ((z as isize) << 2);
             if byte_off >= 0 && (byte_off as usize) < column.len() {
@@ -1144,6 +1087,15 @@ fn ao_byte(cache: &EstNormCache, x: i32, y: i32, z: i32, params: AoParams) -> u8
     clamp_to_byte(128.0 * factor)
 }
 
+/// Whether a light can touch any voxel of column `(x, y)`: its horizontal
+/// distance alone must be within the radius.
+fn reaches_column(light: &LightSrc, x: i32, y: i32) -> bool {
+    let to_light = Vec3::from(light.pos).truncate() - IVec2::new(x, y).as_vec2();
+    let too_far = to_light.length_squared() >= light.r2;
+    // A NaN height makes the brightness NaN, so it can't be skipped.
+    !too_far || light.pos[2].is_nan()
+}
+
 /// Per-voxel brightness math. Computes the `[0, 255]`
 /// alpha byte for one voxel from its surface normal `tp` + the
 /// light list.
@@ -1153,8 +1105,7 @@ fn compute_brightness(
     z: i32,
     tp: [f32; 3],
     lightmode: u32,
-    lights: &[LightSrc],
-    lightsub: &[f32],
+    lights: &[(&LightSrc, f32)],
 ) -> u8 {
     if lightmode < 2 {
         // Directional path: single fixed sun direction
@@ -1168,7 +1119,7 @@ fn compute_brightness(
         let mut f = (tp[1] * 0.5 + tp[2]) * 16.0 + 47.5;
         let normal = Vec3::from(tp);
         let voxel = IVec3::new(x, y, z).as_vec3();
-        for (i, light) in lights.iter().enumerate() {
+        for &(light, bias) in lights {
             let to_light = Vec3::from(light.pos) - voxel;
             // tp · light_delta: positive ⇒ surface faces away from
             // light (back-lit, no contribution); negative ⇒ surface
@@ -1184,7 +1135,7 @@ fn compute_brightness(
             // Cube-law falloff with a hard cutoff at the light radius:
             //   g = 1/d³ - 1/r³   (d = distance, r = radius)
             // so the contribution fades to exactly zero at `r`.
-            let g = 1.0 / (g_sq * g_sq.sqrt()) - lightsub[i];
+            let g = 1.0 / (g_sq * g_sq.sqrt()) - bias;
             f -= g * h * light.sc;
         }
         clamp_to_byte(f)
@@ -1206,6 +1157,38 @@ fn clamp_to_byte(f: f32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lights skipped for a column must not have changed any voxel in it.
+    #[test]
+    fn skipped_lights_do_not_change_brightness() {
+        let normal = [0.6, 0.0, -0.8];
+        let (mut skipped, mut kept) = (0, 0);
+        for height in [10.0, f32::NAN] {
+            for r2 in [0.0, 9.0, 25.0, f32::NAN] {
+                let light = LightSrc {
+                    pos: [8.0, 8.0, height],
+                    r2,
+                    sc: 300.0,
+                };
+                let lights = [(&light, 1.0 / (r2.sqrt() * r2))];
+                for (x, y) in (0..17).flat_map(|x| (0..17).map(move |y| (x, y))) {
+                    if reaches_column(&light, x, y) {
+                        kept += 1;
+                        continue;
+                    }
+                    skipped += 1;
+                    for z in 0..20 {
+                        assert_eq!(
+                            compute_brightness(x, y, z, normal, 2, &lights),
+                            compute_brightness(x, y, z, normal, 2, &[]),
+                            "({x}, {y}, {z}), r2 = {r2}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(skipped > 0 && kept > 0);
+    }
 
     /// The bitmask lookups must match a plain voxel-by-voxel scan exactly,
     /// including at the top and bottom of a chunk and across a z-seam.

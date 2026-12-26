@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Opaque CPU sprites are cast 8 pixels at a time on x86-64 CPUs with AVX2,
   detected at run time. Light bakes read voxel neighbourhoods as bitmasks.
   Both are faster, with the same output.
+- Dynamically lit CPU sprites light each visible voxel face once instead of
+  once per pixel, and light bakes skip lights that can't reach a column.
 
 ### Fixed
 

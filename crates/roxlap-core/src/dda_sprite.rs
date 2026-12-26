@@ -276,6 +276,11 @@ impl SpriteDense {
         ((c[0] * self.dims[1] + c[1]) * self.dims[2] + c[2]) as usize
     }
 
+    /// Upper bound on the cells one ray can visit.
+    fn max_steps(&self) -> usize {
+        self.dims.iter().sum::<i32>() as usize + 8
+    }
+
     #[inline]
     fn at(&self, c: [i32; 3]) -> Option<u32> {
         let idx = self.idx_of(c);
@@ -298,16 +303,100 @@ fn invert_basis(basis: Mat3) -> Option<Mat3> {
     Some(adjugate * (1.0 / det))
 }
 
-/// Cell holding the point at ray parameter `t`, clamped into the grid.
-#[inline]
-#[allow(clippy::cast_possible_truncation)]
-fn entry_cell(dims: [i32; 3], origin: [f32; 3], dir: [f32; 3], t: f32) -> [i32; 3] {
-    let p = Vec3::from(origin) + Vec3::from(dir) * t;
-    [
-        (p.x.floor() as i32).clamp(0, dims[0] - 1),
-        (p.y.floor() as i32).clamp(0, dims[1] - 1),
-        (p.z.floor() as i32).clamp(0, dims[2] - 1),
-    ]
+/// One ray walking the voxel grid cell by cell.
+struct Walk {
+    cell: [i32; 3],
+    step: [i32; 3],
+    /// Ray parameter where the current cell was entered.
+    t: f32,
+    /// Ray parameter of the next boundary per axis, and between boundaries.
+    t_max: [f32; 3],
+    t_delta: [f32; 3],
+    /// Model-local normal of the face crossed into the current cell; zero in
+    /// the entry cell, where none was crossed.
+    normal: [f32; 3],
+}
+
+impl Walk {
+    /// Start in the cell the ray is in just after parameter `t`.
+    #[inline]
+    fn start(dims: [i32; 3], origin: [f32; 3], dir: [f32; 3], t: f32) -> Self {
+        let p = Vec3::from(origin) + Vec3::from(dir) * (t + 1e-4);
+        let last = IVec3::from(dims) - 1;
+        let cell = p.floor().as_ivec3().clamp(IVec3::ZERO, last).to_array();
+        let (step, t_max, t_delta) = dda_setup(origin, dir, cell, 1.0);
+        Self {
+            cell,
+            step,
+            t,
+            t_max,
+            t_delta,
+            normal: [0.0; 3],
+        }
+    }
+
+    /// Still in the grid and not past `t_exit`?
+    #[inline]
+    fn inside(&self, dims: [i32; 3], t_exit: f32) -> bool {
+        let within = |a: usize| self.cell[a] >= 0 && self.cell[a] < dims[a];
+        let past_exit = self.t > t_exit;
+        within(0) && within(1) && within(2) && !past_exit
+    }
+
+    /// Ray parameter where the ray leaves the current cell.
+    #[inline]
+    fn t_leave(&self) -> f32 {
+        self.t_max[min_axis(self.t_max)]
+    }
+
+    #[inline]
+    fn advance(&mut self) {
+        let a = min_axis(self.t_max);
+        self.t = self.t_max[a];
+        self.cell[a] += self.step[a];
+        self.t_max[a] += self.t_delta[a];
+        self.normal = [0.0; 3];
+        self.normal[a] = -(self.step[a] as f32);
+    }
+}
+
+/// Lit colours of recently drawn voxel faces.
+///
+/// Lighting is flat per voxel face, so the pixels a face covers share one
+/// colour and one set of shadow rays.
+struct FaceCache {
+    /// `(voxel index, normal, colour)`; empty when caching is off.
+    slots: Vec<(usize, [f32; 3], u32)>,
+}
+
+impl FaceCache {
+    /// Slot count is `1 << BITS`.
+    const BITS: u32 = 8;
+
+    /// `enabled: false` lights every pixel, for sprites whose voxels are too
+    /// small on screen to repeat.
+    fn new(enabled: bool) -> Self {
+        let len = if enabled { 1 << Self::BITS } else { 0 };
+        Self {
+            slots: vec![(usize::MAX, [0.0; 3], 0); len],
+        }
+    }
+
+    /// Colour of the face of voxel `idx` with normal `n`; runs `light` unless
+    /// it is cached.
+    #[inline]
+    fn get(&mut self, idx: usize, n: [f32; 3], light: impl FnOnce() -> u32) -> u32 {
+        if self.slots.is_empty() {
+            return light();
+        }
+        // Multiplicative hash: spreads neighbouring voxels over the slots.
+        let hash = (idx as u32).wrapping_mul(0x9E37_79B1);
+        let slot = &mut self.slots[(hash >> (32 - Self::BITS)) as usize];
+        if slot.0 != idx || slot.1 != n {
+            *slot = (idx, n, light());
+        }
+        slot.2
+    }
 }
 
 /// World-space centre of a voxel, for flat-per-voxel lighting.
@@ -332,33 +421,15 @@ fn cast_local(dense: &SpriteDense, origin: [f32; 3], dir: [f32; 3]) -> Option<Hi
     #[allow(clippy::cast_precision_loss)]
     let hi = dense.dims.map(|d| d as f32);
     let (t0, t1) = intersect_aabb(origin, dir, [0.0; 3], hi)?;
-    let mut cell = entry_cell(dense.dims, origin, dir, t0 + 1e-4);
-    let (step, mut t_max, t_delta) = dda_setup(origin, dir, cell, 1.0);
-    let mut t_curr = t0;
-    // Face crossed to reach the current cell (model-local normal). The entry
-    // voxel (solid at t0, no step yet) has none → zero normal.
-    let mut normal = [0.0f32; 3];
-    let max_steps = (dense.dims[0] + dense.dims[1] + dense.dims[2]) as usize + 8;
-    for _ in 0..max_steps {
-        if cell[0] < 0
-            || cell[0] >= dense.dims[0]
-            || cell[1] < 0
-            || cell[1] >= dense.dims[1]
-            || cell[2] < 0
-            || cell[2] >= dense.dims[2]
-            || t_curr > t1
-        {
+    let mut walk = Walk::start(dense.dims, origin, dir, t0);
+    for _ in 0..dense.max_steps() {
+        if !walk.inside(dense.dims, t1) {
             return None;
         }
-        if let Some(color) = dense.at(cell) {
-            return Some((color, t_curr, normal, cell));
+        if let Some(color) = dense.at(walk.cell) {
+            return Some((color, walk.t, walk.normal, walk.cell));
         }
-        let axis = min_axis(t_max);
-        t_curr = t_max[axis];
-        cell[axis] += step[axis];
-        t_max[axis] += t_delta[axis];
-        normal = [0.0; 3];
-        normal[axis] = -(step[axis] as f32);
+        walk.advance();
     }
     None
 }
@@ -461,28 +532,15 @@ fn sprite_entry_occluded(e: &SpriteOccEntry, ow: [f64; 3], dw: [f32; 3], max_t: 
     if t_enter > t_exit {
         return false;
     }
-    let mut cell = entry_cell(e.dense.dims, origin, dir, t_enter + 1e-4);
-    let (step, mut t_max, t_delta) = dda_setup(origin, dir, cell, 1.0);
-    let mut t_curr = t_enter;
-    let max_steps = (e.dense.dims[0] + e.dense.dims[1] + e.dense.dims[2]) as usize + 8;
-    for _ in 0..max_steps {
-        if cell[0] < 0
-            || cell[0] >= e.dense.dims[0]
-            || cell[1] < 0
-            || cell[1] >= e.dense.dims[1]
-            || cell[2] < 0
-            || cell[2] >= e.dense.dims[2]
-            || t_curr > t_exit
-        {
+    let mut walk = Walk::start(e.dense.dims, origin, dir, t_enter);
+    for _ in 0..e.dense.max_steps() {
+        if !walk.inside(e.dense.dims, t_exit) {
             return false;
         }
-        if e.dense.occ[e.dense.idx_of(cell)] {
+        if e.dense.occ[e.dense.idx_of(walk.cell)] {
             return true;
         }
-        let a = min_axis(t_max);
-        t_curr = t_max[a];
-        cell[a] += step[a];
-        t_max[a] += t_delta[a];
+        walk.advance();
     }
     false
 }
@@ -656,14 +714,12 @@ fn cast_local_layers(
     basis: Mat3,
     pos: Vec3,
     light_mode: SpriteLightMode,
+    faces: &mut FaceCache,
 ) -> Option<LayerAccum> {
     #[allow(clippy::cast_precision_loss)]
     let hi = dense.dims.map(|d| d as f32);
     let (t0, t1) = intersect_aabb(origin, dir, [0.0; 3], hi)?;
-    let mut cell = entry_cell(dense.dims, origin, dir, t0 + 1e-4);
-    let (step, mut t_max, t_delta) = dda_setup(origin, dir, cell, 1.0);
-    let mut t_curr = t0;
-    let max_steps = (dense.dims[0] + dense.dims[1] + dense.dims[2]) as usize + 8;
+    let mut walk = Walk::start(dense.dims, origin, dir, t0);
 
     let mut acc = LayerAccum {
         rgb: Vec3::ZERO,
@@ -686,10 +742,6 @@ fn cast_local_layers(
     // Local ray length per ray-parameter unit — converts a cell's `t` span to
     // its path length in voxel units for the `Volumetric` Beer–Lambert weight.
     let dir_len = Vec3::from(dir).length();
-    // Model-local face normal of the cell currently being shaded (the face the
-    // ray crossed to enter it); zero for the AABB-entry voxel, matching
-    // `cast_local`. Updated after each step.
-    let mut normal = [0.0f32; 3];
 
     // XS.0/XS.2 — per-layer dynamic lighting (mirror of the opaque path):
     // rotate the model-local face normal + voxel centre to world via the
@@ -701,7 +753,7 @@ fn cast_local_layers(
     let mut tester = shade_ctx.shadow.map(|occ| WorldShadow {
         ctx: WorldShadowCtx::identity(occ),
     });
-    let mut shade_layer = |idx: usize, cell: [i32; 3], n_local: [f32; 3], emissive: u8| -> u32 {
+    let mut shade_layer = |idx: usize, walk: &Walk, emissive: u8| -> u32 {
         // EV — an emissive layer outranks both the baked and the dynamic
         // shade (albedo × emissive factor only; the per-instance tint still
         // applies), mirroring the terrain hit order. `emissive == 0` keeps
@@ -712,38 +764,28 @@ fn cast_local_layers(
         if !lights.enabled {
             return tint_packed(shade(dense.col[idx], 0), tint);
         }
-        let n_world = (basis * Vec3::from(n_local)).to_array();
-        let center = voxel_center_world(basis, pos, dense.pivot.into(), cell).to_array();
-        let albedo = rgb_to_f32(dense.col[idx]).to_array();
-        let t = tester.as_mut().map(|t| t as &mut dyn ShadowTester);
-        tint_packed(
-            shade_dynamic_mode(light_mode, albedo, n_world, center, &lights, t),
-            tint,
-        )
+        let n_local = walk.normal;
+        let lit = faces.get(idx, n_local, || {
+            let n_world = (basis * Vec3::from(n_local)).to_array();
+            let center = voxel_center_world(basis, pos, dense.pivot.into(), walk.cell).to_array();
+            let albedo = rgb_to_f32(dense.col[idx]).to_array();
+            let t = tester.as_mut().map(|t| t as &mut dyn ShadowTester);
+            shade_dynamic_mode(light_mode, albedo, n_world, center, &lights, t)
+        });
+        tint_packed(lit, tint)
     };
 
-    for _ in 0..max_steps {
-        if cell[0] < 0
-            || cell[0] >= dense.dims[0]
-            || cell[1] < 0
-            || cell[1] >= dense.dims[1]
-            || cell[2] < 0
-            || cell[2] >= dense.dims[2]
-            || t_curr > t1
-        {
+    for _ in 0..dense.max_steps() {
+        if !walk.inside(dense.dims, t1) {
             break;
         }
         // Stop at the terrain depth: everything past it is occluded, and the
         // already-drawn framebuffer pixel becomes the background.
-        let depth = t_curr * fwd_dot;
+        let depth = walk.t * fwd_dot;
         if depth >= max_t {
             break;
         }
-        // Exit `t` of the current cell — the next boundary crossing. Its span
-        // from `t_curr` is the ray's path through this cell (Volumetric).
-        let exit_axis = min_axis(t_max);
-        let t_exit = t_max[exit_axis];
-        let idx = dense.idx_of(cell);
+        let idx = dense.idx_of(walk.cell);
         let solid_here = dense.occ[idx];
         if solid_here && depth >= NEAR_Z {
             let mat_id = if dense.mat.is_empty() {
@@ -753,7 +795,7 @@ fn cast_local_layers(
             };
             let m = shade_ctx.materials.get(mat_id);
             if m.is_opaque() {
-                acc.opaque = Some((shade_layer(idx, cell, normal, m.emissive), t_curr));
+                acc.opaque = Some((shade_layer(idx, &walk, m.emissive), walk.t));
                 touched = true;
                 break;
             }
@@ -762,9 +804,9 @@ fn cast_local_layers(
                 // Per-cell Beer–Lambert: opacity weighted by traversed length
                 // (in voxel units), so a thin sliver contributes ≈0 and a
                 // filled volume thickens smoothly with depth. Always occludes.
-                let seg_len = (t_exit - t_curr).max(0.0) * dir_len;
+                let seg_len = (walk.t_leave() - walk.t).max(0.0) * dir_len;
                 let eff_a = 1.0 - (1.0 - a).powf(seg_len);
-                let lit = rgb_to_f32(shade_layer(idx, cell, normal, m.emissive));
+                let lit = rgb_to_f32(shade_layer(idx, &walk, m.emissive));
                 acc.rgb += acc.trans * eff_a * lit;
                 acc.trans *= 1.0 - eff_a;
                 touched = true;
@@ -775,7 +817,7 @@ fn cast_local_layers(
             } else if !prev_solid || mat_id != prev_mat {
                 // AlphaBlend / Additive: one alpha layer per solid-run entry or
                 // material change (thickness-independent — shells, glass).
-                let lit = rgb_to_f32(shade_layer(idx, cell, normal, m.emissive));
+                let lit = rgb_to_f32(shade_layer(idx, &walk, m.emissive));
                 acc.rgb += acc.trans * a * lit;
                 if m.mode == BlendMode::AlphaBlend {
                     acc.trans *= 1.0 - a; // Additive glow does not occlude.
@@ -788,11 +830,7 @@ fn cast_local_layers(
             }
         }
         prev_solid = solid_here;
-        t_curr = t_exit;
-        cell[exit_axis] += step[exit_axis];
-        t_max[exit_axis] += t_delta[exit_axis];
-        normal = [0.0; 3];
-        normal[exit_axis] = -(step[exit_axis] as f32);
+        walk.advance();
     }
 
     touched.then_some(acc)
@@ -1008,7 +1046,7 @@ pub fn draw_sprite_dense_shaded(
     // PF.8 — one row of the sprite's screen rect; rows are disjoint, every
     // pixel reads/writes only its own index, so rows parallelise safely
     // (the terrain DDA's `RasterTarget` band contract).
-    let draw_row = |py: u32| -> u32 {
+    let draw_row = |faces: &mut FaceCache, py: u32| -> u32 {
         let mut written = 0u32;
         let row = py as usize * pitch_pixels;
         let mut hits = [None; 8];
@@ -1043,6 +1081,7 @@ pub fn draw_sprite_dense_shaded(
                     basis,
                     pos,
                     light_mode,
+                    faces,
                 ) else {
                     continue;
                 };
@@ -1114,17 +1153,19 @@ pub fn draw_sprite_dense_shaded(
                 let lit = if emissive > 0 {
                     emissive_shade(color, emissive)
                 } else if dl.enabled {
-                    let n_world = (basis * Vec3::from(n_local)).to_array();
-                    let center = voxel_center_world(basis, pos, pivot, cell).to_array();
-                    let albedo = rgb_to_f32(color).to_array();
-                    // XS.2 — sprite receives shadows: a world-space query
-                    // against the scene occluder (sprite shading is already in
-                    // world space, so an identity transform). `None` ⇒ unshadowed.
-                    let mut ws = shade_ctx.and_then(|s| s.shadow).map(|occ| WorldShadow {
-                        ctx: WorldShadowCtx::identity(occ),
-                    });
-                    let tester = ws.as_mut().map(|t| t as &mut dyn ShadowTester);
-                    shade_dynamic_mode(light_mode, albedo, n_world, center, &dl, tester)
+                    faces.get(dense.idx_of(cell), n_local, || {
+                        let n_world = (basis * Vec3::from(n_local)).to_array();
+                        let center = voxel_center_world(basis, pos, pivot, cell).to_array();
+                        let albedo = rgb_to_f32(color).to_array();
+                        // XS.2 — sprite receives shadows: a world-space query
+                        // against the scene occluder (sprite shading is already in
+                        // world space, so an identity transform). `None` ⇒ unshadowed.
+                        let mut ws = shade_ctx.and_then(|s| s.shadow).map(|occ| WorldShadow {
+                            ctx: WorldShadowCtx::identity(occ),
+                        });
+                        let tester = ws.as_mut().map(|t| t as &mut dyn ShadowTester);
+                        shade_dynamic_mode(light_mode, albedo, n_world, center, &dl, tester)
+                    })
                 } else {
                     shade(color, 0)
                 };
@@ -1153,11 +1194,21 @@ pub fn draw_sprite_dense_shaded(
     let rows = rect.3.saturating_sub(rect.1) as usize;
     let cols = rect.2.saturating_sub(rect.0) as usize;
     const SPRITE_PAR_MIN_PIXELS: usize = 64 * 64;
+    // Lit colours only repeat when a voxel covers a few pixels: compare the
+    // screen rect with the sprite's largest side.
+    let [dx, dy, dz] = dense.dims.map(|d| d as usize);
+    let largest_side = (dx * dy).max(dy * dz).max(dx * dz);
+    let lit = shade_ctx.is_some_and(|s| s.lights.enabled);
+    let new_cache = || FaceCache::new(lit && rows * cols >= 4 * largest_side);
     if rows >= 2 && rows * cols >= SPRITE_PAR_MIN_PIXELS {
         use rayon::prelude::*;
-        (rect.1..rect.3).into_par_iter().map(draw_row).sum()
+        (rect.1..rect.3)
+            .into_par_iter()
+            .map_init(new_cache, draw_row)
+            .sum()
     } else {
-        (rect.1..rect.3).map(draw_row).sum()
+        let mut faces = new_cache();
+        (rect.1..rect.3).map(|py| draw_row(&mut faces, py)).sum()
     }
 }
 
@@ -1401,6 +1452,29 @@ impl ClipFlipbook {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Voxels and faces that share a slot must not get each other's colour.
+    #[test]
+    fn face_cache_returns_the_right_face() {
+        let normals = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]];
+        for enabled in [false, true] {
+            let mut faces = FaceCache::new(enabled);
+            for round in 0..2 {
+                for idx in 0..2000 {
+                    for (i, n) in normals.into_iter().enumerate() {
+                        let want = (idx * 3 + i) as u32;
+                        assert_eq!(faces.get(idx, n, || want), want, "round {round}");
+                        let mut relit = false;
+                        faces.get(idx, n, || {
+                            relit = true;
+                            want
+                        });
+                        assert_eq!(relit, !enabled, "a repeated face is lit once");
+                    }
+                }
+            }
+        }
+    }
     use crate::Camera;
     use crate::camera_math;
     use roxlap_formats::VoxColor;
