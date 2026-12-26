@@ -20,9 +20,9 @@
 //!   XY chunk tile and invalidated by [`Grid::chunk_version`]s, so
 //!   edits are picked up without rescanning quiet chunks.
 //! - The optional [`LightGate`] keeps *dark* cells from becoming
-//!   Visible: geometric LOS is scaled by the baked brightness of the
-//!   first solid surface under the eye (plus an emissive colour-key
-//!   list — an emissive strip lights its cell regardless of bake).
+//!   Visible: a cell in sight is seen only if the baked brightness of
+//!   the first solid surface under the eye passes the gate (or an
+//!   emissive colour key lights the cell regardless of bake).
 //!   Dynamic lights do NOT open vision in v1 (entry-doc decision 5).
 //!
 //! This module is **presentation-only** state (entry-doc decision 10):
@@ -32,14 +32,19 @@
 //! consume it in FW.2/FW.3; the known-twin sync (FW.1) walks
 //! [`FogOfWar::for_each_live_cell`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::ops::RangeInclusive;
 
 use glam::{DVec3, IVec2, IVec3, UVec3, Vec2};
 use roxlap_formats::color::Rgb;
 use roxlap_formats::vxl::Vxl;
 
-use crate::{CHUNK_SIZE_XY, DirtyExtent, Grid, GridId, GridTransform, LodThresholds, Scene};
+use crate::addr::{voxel_global, voxel_split, world_to_grid_local};
+use crate::chunks::index_bounds;
+use crate::{
+    CHUNK_SIZE_XY, CHUNK_SIZE_Z, DirtyExtent, Grid, GridId, GridTransform, LodThresholds, Scene,
+};
 
 /// Maximum cell intensity (6 bits of the mask byte).
 pub const INTENSITY_MAX: u8 = 63;
@@ -113,8 +118,8 @@ impl DeckBand {
 /// (crates, rubble) at eye level rather than being walled in by them.
 const EYE_HALF: i32 = 2;
 
-/// Decision 5 — light gates vision: a cell only reaches full Visible
-/// intensity when its surface is lit. Samples the **baked** brightness
+/// Decision 5 — light gates vision: a cell is Visible only when
+/// [`Self::lit_factor`] of its surface is above zero. Samples the **baked** brightness
 /// byte (colour high byte) of the first solid voxel scanning down from
 /// `eye_top` to the deck floor; emissive colour keys count as fully
 /// lit anywhere in that scan. Dynamic point lights are not sampled in
@@ -161,16 +166,15 @@ impl LightGate {
 pub struct VisionConfig {
     /// Half-angle of the facing cone, radians.
     pub cone_half_angle: f32,
-    /// Angular taper band *inside* the half-angle over which intensity
-    /// falls to zero (smooth cone rim), radians.
+    /// Angular taper band inside the half-angle, radians. Has no effect:
+    /// a seen cell is always recorded at full intensity.
     pub cone_taper: f32,
     /// Facing-cone reach, cells.
     pub range: f32,
     /// 360° close-range vision, cells (an observer is never blind in
     /// their own back at arm's length).
     pub peripheral_range: f32,
-    /// Radial taper band inside `range` / `peripheral_range` /
-    /// heard-blob radii, cells.
+    /// Radial taper band inside heard-blob radii, cells.
     pub edge_taper: f32,
     /// The decks, index-aligned with [`FowObserver::deck`] and every
     /// per-deck query. Must stay the same length across
@@ -216,7 +220,8 @@ pub struct VisionConfig {
     pub unseen_occludes: bool,
     /// Decision 5 — `None` = geometric visibility only.
     pub light_gate: Option<LightGate>,
-    /// Intensity rise rate toward a live (Visible/Heard) target.
+    /// Intensity rise rate toward a Heard target. Visible cells snap to
+    /// full.
     pub fade_in: f32,
     /// Intensity fall rate when leaving sight, down to
     /// `memory_intensity`.
@@ -341,35 +346,52 @@ struct MaskTile {
 impl MaskTile {
     fn new() -> Self {
         Self {
-            bytes: vec![0u8; TILE_CELLS].into_boxed_slice().try_into().unwrap(),
+            bytes: Box::new([0; TILE_CELLS]),
         }
     }
 }
 
-/// Lazily-computed per-cell opacity + light sample for one XY chunk
-/// tile, keyed by the chunk-version mix so edits invalidate it.
+/// What the grid says about one mask cell.
+#[derive(Clone, Copy)]
+struct Sample {
+    /// Something solid at eye level: sight stops here.
+    blocked: bool,
+    /// Passes the light gate.
+    lit: bool,
+}
+
+/// Lazily-computed [`Sample`]s for one XY tile, a bit per cell, keyed by
+/// the chunk-version mix so edits invalidate it.
 struct OpacityTile {
     key: u64,
     computed: Box<[u64; TILE_WORDS]>,
     blocked: Box<[u64; TILE_WORDS]>,
-    /// Quantised lit factor `0..=255` (255 = fully lit); only
-    /// meaningful where `computed` is set.
-    lit: Box<[u8; TILE_CELLS]>,
+    lit: Box<[u64; TILE_WORDS]>,
 }
 
 impl OpacityTile {
     fn new(key: u64) -> Self {
+        let bits = || Box::new([0; TILE_WORDS]);
         Self {
             key,
-            computed: vec![0u64; TILE_WORDS]
-                .into_boxed_slice()
-                .try_into()
-                .unwrap(),
-            blocked: vec![0u64; TILE_WORDS]
-                .into_boxed_slice()
-                .try_into()
-                .unwrap(),
-            lit: vec![0u8; TILE_CELLS].into_boxed_slice().try_into().unwrap(),
+            computed: bits(),
+            blocked: bits(),
+            lit: bits(),
+        }
+    }
+
+    fn sample(&mut self, idx: usize, compute: impl FnOnce() -> Sample) -> Sample {
+        let (w, shift) = (idx / 64, idx % 64);
+        if self.computed[w] >> shift & 1 == 0 {
+            let s = compute();
+            self.computed[w] |= 1 << shift;
+            self.blocked[w] |= u64::from(s.blocked) << shift;
+            self.lit[w] |= u64::from(s.lit) << shift;
+            return s;
+        }
+        Sample {
+            blocked: self.blocked[w] >> shift & 1 != 0,
+            lit: self.lit[w] >> shift & 1 != 0,
         }
     }
 }
@@ -377,7 +399,7 @@ impl OpacityTile {
 /// FW.2 review perf #1 — the render styler calls `FogOfWar::state` once
 /// per SOLID hit (hundreds of thousands per frame at Boarding scale, and
 /// once per internal cell of a Hide volume the marcher walks through).
-/// The default `HashMap` SipHash on the `(i32, i32)` tile key dominates
+/// The default `HashMap` SipHash on the tile key dominates
 /// that path; this Fx-style integer hasher (the same
 /// `rotate_left(5) ^ v * K` multiply rustc uses) cuts each lookup to a
 /// few instructions. Deterministic, zero-dependency, and `Sync` (the
@@ -402,6 +424,10 @@ impl Hasher for FxHasher {
         self.write_u64(u64::from(i as u32));
     }
     #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+    #[inline]
     fn write_u64(&mut self, n: u64) {
         const K: u64 = 0x517c_c1b7_2722_0a95;
         self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(K);
@@ -409,13 +435,17 @@ impl Hasher for FxHasher {
 }
 
 type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+type FastSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
+
+/// A deck index and a mask cell on it.
+type DeckCell = (usize, IVec2);
 
 /// Per-deck layers: sparse mask + opacity tiles keyed by chunk XY
 /// index. Fx-hashed (perf #1).
 #[derive(Default)]
 struct DeckLayer {
-    mask: FastMap<(i32, i32), MaskTile>,
-    opacity: FastMap<(i32, i32), OpacityTile>,
+    mask: FastMap<IVec2, MaskTile>,
+    opacity: FastMap<IVec2, OpacityTile>,
 }
 
 /// The validated [`VisionConfig::cell_span`] as a shift.
@@ -437,17 +467,16 @@ fn span_shift_of(config: &VisionConfig) -> u32 {
 /// -- a wall drawn along a cell edge would block the block it is not in
 /// and pass the one it is.
 #[inline]
-fn sample_column(cell: IVec2, span_shift: u32) -> IVec2 {
+fn centre_column(cell: IVec2, span_shift: u32) -> IVec2 {
     let half = (1 << span_shift) >> 1;
     (cell << span_shift) + IVec2::splat(half)
 }
 
-fn split_cell(cell: IVec2) -> ((i32, i32), usize) {
-    let tx = cell.x.div_euclid(TILE);
-    let ty = cell.y.div_euclid(TILE);
-    let ix = cell.x.rem_euclid(TILE);
-    let iy = cell.y.rem_euclid(TILE);
-    ((tx, ty), (iy * TILE + ix) as usize)
+/// A mask cell's tile and its index in that tile.
+fn split_cell(cell: IVec2) -> (IVec2, usize) {
+    let size = IVec2::splat(TILE);
+    let at = cell.rem_euclid(size);
+    (cell.div_euclid(size), (at.y * TILE + at.x) as usize)
 }
 
 impl DeckLayer {
@@ -492,88 +521,86 @@ fn mix_chunk_sig(h: &mut u64, grid: &Grid, idx: IVec3) {
     fnv(h, u64::from(grid.chunk(idx).is_some()));
 }
 
-fn band_chz_range(band: DeckBand, eye_lo: i32, eye_hi: i32) -> (i32, i32) {
-    let cs_z = crate::CHUNK_SIZE_Z as i32;
-    (
-        band.z_top.min(eye_lo).div_euclid(cs_z),
-        band.z_bottom.max(eye_hi).div_euclid(cs_z),
-    )
+/// The chunk layers a z range passes through.
+fn chunk_layers(z: &RangeInclusive<i32>) -> RangeInclusive<i32> {
+    let size = CHUNK_SIZE_Z as i32;
+    z.start().div_euclid(size)..=z.end().div_euclid(size)
 }
 
-/// Chunk-z range for a deck's RENDER extent `[z_top, z_bottom]` alone
-/// (no eye band) — used by the twin sync to copy the geometry a seen
-/// cell needs, independent of where the observer's eye happens to be.
-fn deck_chz_range(band: DeckBand) -> (i32, i32) {
-    let cs_z = crate::CHUNK_SIZE_Z as i32;
-    (band.z_top.div_euclid(cs_z), band.z_bottom.div_euclid(cs_z))
+/// The z extent one observer's scan reads.
+#[derive(Clone, Copy)]
+struct SightBand {
+    deck: DeckBand,
+    /// Eye-level opacity band `[eye_lo, eye_hi]`: the observer's
+    /// `eye_z ± EYE_HALF`, not the deck.
+    eye_lo: i32,
+    eye_hi: i32,
 }
 
-/// FNV-1a mix of the chunk signatures (plus the config generation and the
-/// observer's eye band, so light-gate retunes AND eye-height changes
-/// re-sample) backing one XY tile of a deck band.
+impl SightBand {
+    fn new(deck: DeckBand, eye_z: i32) -> Self {
+        Self {
+            deck,
+            eye_lo: eye_z - EYE_HALF,
+            eye_hi: eye_z + EYE_HALF,
+        }
+    }
+
+    /// The deck and the eye band together.
+    fn z_range(&self) -> RangeInclusive<i32> {
+        self.deck.z_top.min(self.eye_lo)..=self.deck.z_bottom.max(self.eye_hi)
+    }
+
+    /// Mix of the signatures of every chunk in the XY index box `lo..=hi`
+    /// that this band passes through.
+    fn chunks_key(&self, grid: &Grid, config_gen: u64, lo: IVec2, hi: IVec2) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        fnv(&mut h, config_gen);
+        for z in chunk_layers(&self.z_range()) {
+            for y in lo.y..=hi.y {
+                for x in lo.x..=hi.x {
+                    mix_chunk_sig(&mut h, grid, IVec3::new(x, y, z));
+                }
+            }
+        }
+        h
+    }
+}
+
+/// Key of one XY opacity tile: every chunk it samples, the config
+/// generation and the eye band, so edits, light-gate retunes and
+/// eye-height changes all re-sample.
+///
 /// A tile is `TILE` MASK cells across, which is `TILE << span_shift`
 /// columns -- one chunk column at span 1, and a square of them above
 /// that, all of which have to be in the key or an edit in the tile's
 /// far corner would not invalidate its samples.
-fn tile_key(
-    grid: &Grid,
-    band: DeckBand,
-    eye_lo: i32,
-    eye_hi: i32,
-    config_gen: u64,
-    span_shift: u32,
-    tx: i32,
-    ty: i32,
-) -> u64 {
-    let (chz_lo, chz_hi) = band_chz_range(band, eye_lo, eye_hi);
-    let cs_xy = CHUNK_SIZE_XY as i32;
-    // Chunks per tile axis: at least one, and the mask cell divides the
-    // chunk, so this is exact.
-    let per = ((TILE << span_shift) / cs_xy).max(1);
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    fnv(&mut h, config_gen);
-    fnv(&mut h, eye_lo as u64);
-    fnv(&mut h, eye_hi as u64);
-    for chz in chz_lo..=chz_hi {
-        for cy in 0..per {
-            for cx in 0..per {
-                mix_chunk_sig(&mut h, grid, IVec3::new(tx * per + cx, ty * per + cy, chz));
-            }
-        }
-    }
+fn tile_key(grid: &Grid, band: SightBand, config_gen: u64, span_shift: u32, tile: IVec2) -> u64 {
+    // `TILE` is the chunk width, so a tile is `1 << span_shift` chunks wide.
+    let lo = tile << span_shift;
+    let hi = lo + IVec2::splat((1 << span_shift) - 1);
+    let mut h = band.chunks_key(grid, config_gen, lo, hi);
+    fnv(&mut h, band.eye_lo as u64);
+    fnv(&mut h, band.eye_hi as u64);
     h
 }
 
-/// FNV-1a mix of every chunk signature the LOS scan could touch from
-/// `origin` at `radius` (cells) on `band`. Keys the LOS recompute on
-/// edits *within view* only — far-side debris / streaming elsewhere on
-/// the ship no longer forces a full radius-96 shadowcast every frame
-/// (the old key hung on the grid-wide `mutation_counter`).
+/// Key of every chunk a scan from column `origin` can touch within
+/// `radius` columns. Keys the LOS recompute on edits *within view* only —
+/// far-side debris / streaming elsewhere on the ship no longer forces a
+/// full radius-96 shadowcast every frame (the old key hung on the
+/// grid-wide `mutation_counter`).
 fn local_edit_key(
     grid: &Grid,
-    band: DeckBand,
-    eye_lo: i32,
-    eye_hi: i32,
+    band: SightBand,
     config_gen: u64,
     origin: IVec2,
     radius: i32,
 ) -> u64 {
-    let cs_xy = CHUNK_SIZE_XY as i32;
-    let cx_lo = (origin.x - radius).div_euclid(cs_xy);
-    let cx_hi = (origin.x + radius).div_euclid(cs_xy);
-    let cy_lo = (origin.y - radius).div_euclid(cs_xy);
-    let cy_hi = (origin.y + radius).div_euclid(cs_xy);
-    let (chz_lo, chz_hi) = band_chz_range(band, eye_lo, eye_hi);
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    fnv(&mut h, config_gen);
-    for chz in chz_lo..=chz_hi {
-        for cy in cy_lo..=cy_hi {
-            for cx in cx_lo..=cx_hi {
-                mix_chunk_sig(&mut h, grid, IVec3::new(cx, cy, chz));
-            }
-        }
-    }
-    h
+    let chunk = IVec2::splat(CHUNK_SIZE_XY as i32);
+    let lo = (origin - radius).div_euclid(chunk);
+    let hi = (origin + radius).div_euclid(chunk);
+    band.chunks_key(grid, config_gen, lo, hi)
 }
 
 /// One live heard reveal. Its covered cells + intensities are computed
@@ -613,8 +640,8 @@ pub struct FogOfWar {
     /// checked once rather than divided by everywhere.
     span_shift: u32,
     layers: Vec<DeckLayer>,
-    /// Currently-visible cells of `visible_deck` → target intensity.
-    visible: HashMap<(i32, i32), f32>,
+    /// Currently-visible cells of `visible_deck`, all at full intensity.
+    visible: FastSet<IVec2>,
     visible_deck: usize,
     /// One entry per observer whose LOS the current `visible` set was
     /// built from — the "nothing moved, skip the shadowcast" cache.
@@ -631,11 +658,11 @@ pub struct FogOfWar {
     /// blob expiry sets it inline. Steady state skips the rebuild.
     heard_dirty: bool,
     /// Cells currently stamped Heard → target intensity.
-    heard_cells: HashMap<(usize, i32, i32), f32>,
+    heard_cells: FastMap<DeckCell, f32>,
     /// Cells mid-fade/decay → current fractional intensity (the float
     /// is the truth while transitioning; the mask byte is its
-    /// rounding).
-    transitions: HashMap<(usize, i32, i32), f32>,
+    /// rounding). Never holds a Visible cell.
+    transitions: FastMap<DeckCell, f32>,
     mask_version: u64,
     /// FW.4 — bumps ONLY when the set of Visible cells changes (a cell
     /// enters or leaves the facing cone / peripheral). Sprite visibility
@@ -657,14 +684,14 @@ impl FogOfWar {
             config_gen: 0,
             span_shift,
             layers,
-            visible: HashMap::new(),
+            visible: FastSet::default(),
             visible_deck: 0,
             los_key: Vec::new(),
             los_valid: false,
             heard: Vec::new(),
             heard_dirty: false,
-            heard_cells: HashMap::new(),
-            transitions: HashMap::new(),
+            heard_cells: FastMap::default(),
+            transitions: FastMap::default(),
             mask_version: 0,
             sprite_epoch: 0,
         }
@@ -728,6 +755,11 @@ impl FogOfWar {
     #[inline]
     fn column_of(&self, cell: IVec2) -> IVec2 {
         cell << self.span_shift
+    }
+
+    /// Whether the last scan saw this mask cell.
+    fn sees(&self, (deck, cell): DeckCell) -> bool {
+        deck == self.visible_deck && self.visible.contains(&cell)
     }
 
     /// Bumped whenever any mask byte or the config changes — FW.3 gates
@@ -821,8 +853,8 @@ impl FogOfWar {
         footprint: (IVec2, IVec2),
         world: DVec3,
     ) -> Option<(usize, IVec2)> {
-        let glp = crate::addr::world_to_grid_local(world, transform);
-        let v = crate::addr::voxel_global(glp.chunk, glp.voxel);
+        let glp = world_to_grid_local(world, transform);
+        let v = voxel_global(glp.chunk, glp.voxel);
         let (lo, hi) = footprint;
         if v.x < lo.x || v.x >= hi.x || v.y < lo.y || v.y >= hi.y {
             return None; // outside the grid footprint — open space
@@ -884,17 +916,15 @@ impl FogOfWar {
     /// walking them into chunk indices needs to know nothing about
     /// [`VisionConfig::cell_span`] (a mask cell never straddles a chunk).
     pub fn for_each_live_cell(&self, mut f: impl FnMut(usize, IVec2, CellState)) {
-        for &(x, y) in self.visible.keys() {
-            let at = self.column_of(IVec2::new(x, y));
-            f(self.visible_deck, at, CellState::Visible);
+        for &cell in &self.visible {
+            f(self.visible_deck, self.column_of(cell), CellState::Visible);
         }
-        for &(deck, x, y) in self.heard_cells.keys() {
+        for &key in self.heard_cells.keys() {
             // A cell the active deck also sees is reported once, as
             // Visible (it wins) — skip the Heard duplicate.
-            if deck == self.visible_deck && self.visible.contains_key(&(x, y)) {
-                continue;
+            if !self.sees(key) {
+                f(key.0, self.column_of(key.1), CellState::Heard);
             }
-            f(deck, self.column_of(IVec2::new(x, y)), CellState::Heard);
         }
     }
 
@@ -908,16 +938,14 @@ impl FogOfWar {
     /// copy it got while Visible). Walks the mask tiles, so O(explored).
     pub fn for_each_known_cell(&self, mut f: impl FnMut(usize, IVec2, CellState)) {
         for (deck, layer) in self.layers.iter().enumerate() {
-            for (&(tx, ty), tile) in &layer.mask {
+            for (&at, tile) in &layer.mask {
                 for (idx, &b) in tile.bytes.iter().enumerate() {
                     let state = CellState::from_bits(b >> 6);
                     if state == CellState::Unseen {
                         continue;
                     }
-                    let ix = idx as i32 % TILE;
-                    let iy = idx as i32 / TILE;
-                    let at = self.column_of(IVec2::new(tx * TILE + ix, ty * TILE + iy));
-                    f(deck, at, state);
+                    let in_tile = IVec2::new(idx as i32 % TILE, idx as i32 / TILE);
+                    f(deck, self.column_of(at * TILE + in_tile), state);
                 }
             }
         }
@@ -926,11 +954,10 @@ impl FogOfWar {
     /// Raw mask tiles of one deck (tile key = chunk XY index; 128×128
     /// row-major bytes) — the FW.3 GPU upload path.
     pub fn deck_tiles(&self, deck: usize) -> impl Iterator<Item = (IVec2, &[u8])> {
-        self.layers.get(deck).into_iter().flat_map(|l| {
-            l.mask
-                .iter()
-                .map(|(&(tx, ty), t)| (IVec2::new(tx, ty), &t.bytes[..]))
-        })
+        self.layers
+            .get(deck)
+            .into_iter()
+            .flat_map(|l| l.mask.iter().map(|(&at, t)| (at, &t.bytes[..])))
     }
 
     /// FW.3 — flatten the whole mask into a dense deck-major, row-major
@@ -955,29 +982,24 @@ impl FogOfWar {
         let span = self.cell_span();
         let (width, height) = (width.div_ceil(span), height.div_ceil(span));
         let (w, h) = (width as usize, height as usize);
-        let deck_count = self.config.decks.len();
-        let mut cells = vec![0u8; deck_count * w * h];
-        let tile = TILE;
+        let size = IVec2::new(width as i32, height as i32);
+        let mut cells = vec![0u8; self.layers.len() * w * h];
         for (deck, layer) in self.layers.iter().enumerate() {
             let base = deck * w * h;
-            for (&(tx, ty), t) in &layer.mask {
-                // Tile's grid-local cell origin, relative to the buffer.
-                let tile_x0 = tx * tile - origin_cell.x;
-                let tile_y0 = ty * tile - origin_cell.y;
-                for iy in 0..tile {
-                    let by = tile_y0 + iy;
-                    if by < 0 || by >= height as i32 {
-                        continue;
-                    }
-                    for ix in 0..tile {
-                        let bx = tile_x0 + ix;
-                        if bx < 0 || bx >= width as i32 {
-                            continue;
-                        }
-                        let src = (iy * tile + ix) as usize;
-                        let dst = base + (by as usize) * w + bx as usize;
-                        cells[dst] = t.bytes[src];
-                    }
+            for (&at, tile) in &layer.mask {
+                // The tile's corner in the buffer, and the part of the
+                // tile that lands inside it.
+                let corner = at * TILE - origin_cell;
+                let lo = (-corner).max(IVec2::ZERO);
+                let hi = (size - corner).min(IVec2::splat(TILE));
+                if lo.cmpge(hi).any() {
+                    continue;
+                }
+                let len = (hi.x - lo.x) as usize;
+                for y in lo.y..hi.y {
+                    let src = (y * TILE + lo.x) as usize;
+                    let dst = base + (corner.y + y) as usize * w + (corner.x + lo.x) as usize;
+                    cells[dst..dst + len].copy_from_slice(&tile.bytes[src..src + len]);
                 }
             }
         }
@@ -1034,13 +1056,8 @@ impl FogOfWar {
 
         // Deck switch: demote the whole visible set of the old deck.
         if deck != self.visible_deck && !self.visible.is_empty() {
-            let old = std::mem::take(&mut self.visible);
-            let previous = self.visible_deck;
-            for (cell, _) in old {
-                changed |= self.demote_to_memory(previous, IVec2::new(cell.0, cell.1));
-            }
+            changed |= self.demote_all_visible();
             self.los_valid = false;
-            self.sprite_epoch = self.sprite_epoch.wrapping_add(1); // visible set emptied
         }
         self.visible_deck = deck;
 
@@ -1055,14 +1072,7 @@ impl FogOfWar {
         if live.is_empty() {
             // Nobody looking (or every observer off a configured deck):
             // nothing is visible.
-            if !self.visible.is_empty() {
-                let old = std::mem::take(&mut self.visible);
-                for (cell, _) in old {
-                    changed |= self
-                        .demote_to_memory(deck.min(self.layers.len()), IVec2::new(cell.0, cell.1));
-                }
-                self.sprite_epoch = self.sprite_epoch.wrapping_add(1); // visible set emptied
-            }
+            changed |= self.demote_all_visible();
             self.los_key.clear();
             self.los_valid = true;
         } else {
@@ -1083,9 +1093,7 @@ impl FogOfWar {
                     eye_z: o.eye_z,
                     edit_key: local_edit_key(
                         grid,
-                        band,
-                        o.eye_z - EYE_HALF,
-                        o.eye_z + EYE_HALF,
+                        SightBand::new(band, o.eye_z),
                         self.config_gen,
                         o.cell,
                         radius,
@@ -1108,45 +1116,57 @@ impl FogOfWar {
         }
     }
 
+    /// Nobody sees anything any more: the whole visible set becomes
+    /// Memory. Returns whether any mask byte changed.
+    fn demote_all_visible(&mut self) -> bool {
+        if self.visible.is_empty() {
+            return false;
+        }
+        self.sprite_epoch = self.sprite_epoch.wrapping_add(1);
+        let mut changed = false;
+        for cell in std::mem::take(&mut self.visible) {
+            changed |= self.demote_to_memory((self.visible_deck, cell));
+        }
+        changed
+    }
+
     /// Rebuild the visible set via shadowcast; diff against the old
     /// one, stamping states and queueing fades. Returns whether any
     /// mask byte changed.
     fn recompute_los(&mut self, grid: &Grid, observers: &[&FowObserver]) -> bool {
         let deck = self.visible_deck;
         let band = self.config.decks[deck];
-        // One scan per observer, all writing into the same map: a cell
-        // two of them can see is visible once, at the brighter of the two
-        // intensities, which is what `LosScan` already does for overlap
-        // within a single cone.
-        let mut new_visible: HashMap<(i32, i32), f32> = HashMap::new();
-        let span_shift = self.span_shift;
+        // One scan per observer, all writing into the same set.
+        let mut new_visible = FastSet::default();
         // The scan works in mask cells throughout, so the declared
         // reaches -- which are columns, like every other coordinate on
         // this module's surface -- come in divided by the span.
-        let span = f32::from(u16::try_from(1u32 << span_shift).unwrap_or(1));
-        let reach = Reach {
-            range: self.config.range / span,
-            peripheral: self.config.peripheral_range / span,
-            taper: (self.config.edge_taper / span).max(1.0),
-        };
+        let span = self.cell_span() as f32;
+        let (range, peripheral) = (
+            self.config.range / span,
+            self.config.peripheral_range / span,
+        );
+        let cone_half_angle = self.config.cone_half_angle;
         for observer in observers {
-            let layer = &mut self.layers[deck];
-            let mut scan = LosScan {
-                grid,
-                cfg: &self.config,
-                reach,
-                span_shift,
-                band,
-                eye_lo: observer.eye_z - EYE_HALF,
-                eye_hi: observer.eye_z + EYE_HALF,
-                config_gen: self.config_gen,
-                layer,
-                origin: IVec2::new(observer.cell.x >> span_shift, observer.cell.y >> span_shift),
+            LosScan {
+                samples: CellSampler {
+                    grid,
+                    gate: self.config.light_gate.as_ref(),
+                    band: SightBand::new(band, observer.eye_z),
+                    config_gen: self.config_gen,
+                    span_shift: self.span_shift,
+                    opacity: &mut self.layers[deck].opacity,
+                    key_memo: None,
+                },
+                range,
+                peripheral,
+                cone_half_angle,
+                radius: range.max(peripheral).ceil() as i32,
+                origin: observer.cell >> self.span_shift,
                 facing: normalize_facing(observer.facing),
                 out: &mut new_visible,
-                key_memo: None,
-            };
-            scan.run();
+            }
+            .run();
         }
 
         let mut changed = false;
@@ -1157,9 +1177,9 @@ impl FogOfWar {
         let mut membership_changed = false;
         // Demotions: previously visible, no longer.
         let old = std::mem::take(&mut self.visible);
-        for &cell in old.keys() {
-            if !new_visible.contains_key(&cell) {
-                changed |= self.demote_to_memory(deck, IVec2::new(cell.0, cell.1));
+        for &cell in &old {
+            if !new_visible.contains(&cell) {
+                changed |= self.demote_to_memory((deck, cell));
                 membership_changed = true;
             }
         }
@@ -1171,13 +1191,10 @@ impl FogOfWar {
         // live anyway (Visible is unstyled); dropping it makes the memory
         // uniform regardless of sweep speed. Any pending decay is
         // cancelled — the cell is fully lit again.
-        for &(x, y) in new_visible.keys() {
-            if !old.contains_key(&(x, y)) {
-                membership_changed = true;
-            }
-            let cell = IVec2::new(x, y);
+        for &cell in &new_visible {
+            membership_changed |= !old.contains(&cell);
             changed |= self.layers[deck].write(cell, pack(CellState::Visible, INTENSITY_MAX));
-            self.transitions.remove(&(deck, x, y));
+            self.transitions.remove(&(deck, cell));
         }
         self.visible = new_visible;
         if membership_changed {
@@ -1188,7 +1205,7 @@ impl FogOfWar {
 
     /// Flip a cell to Memory (keeping its intensity) and queue its
     /// decay. No-op on Unseen cells.
-    fn demote_to_memory(&mut self, deck: usize, cell: IVec2) -> bool {
+    fn demote_to_memory(&mut self, (deck, cell): DeckCell) -> bool {
         let Some(layer) = self.layers.get_mut(deck) else {
             return false;
         };
@@ -1199,7 +1216,7 @@ impl FogOfWar {
         let intensity = b & INTENSITY_MAX;
         let changed = layer.write(cell, pack(CellState::Memory, intensity));
         self.transitions
-            .entry((deck, cell.x, cell.y))
+            .entry((deck, cell))
             .or_insert_with(|| f32::from(intensity));
         changed
     }
@@ -1223,10 +1240,10 @@ impl FogOfWar {
         // applied at stamp time below, so union stays blob-only.
         if self.heard_dirty || expired {
             self.heard_dirty = false;
-            let mut now: HashMap<(usize, i32, i32), f32> = HashMap::new();
+            let mut now: FastMap<DeckCell, f32> = FastMap::default();
             for blob in &self.heard {
                 for &(cell, target) in &blob.cells {
-                    let e = now.entry((blob.deck, cell.x, cell.y)).or_insert(0.0);
+                    let e = now.entry((blob.deck, cell)).or_insert(0.0);
                     *e = e.max(target);
                 }
             }
@@ -1236,13 +1253,9 @@ impl FogOfWar {
             // dead ahead rendering as memory until the observer moved.
             let old = std::mem::take(&mut self.heard_cells);
             for &key in old.keys() {
-                if now.contains_key(&key) {
-                    continue;
+                if !now.contains_key(&key) && !self.sees(key) {
+                    changed |= self.demote_to_memory(key);
                 }
-                if key.0 == self.visible_deck && self.visible.contains_key(&(key.1, key.2)) {
-                    continue;
-                }
-                changed |= self.demote_to_memory(key.0, IVec2::new(key.1, key.2));
             }
             self.heard_cells = now;
         }
@@ -1250,17 +1263,17 @@ impl FogOfWar {
         // Stamp the Heard byte for union cells (skipping any the active
         // deck currently sees) and queue their fades. Runs every tick so
         // a cell that just left the visible cone reverts Visible→Heard.
-        for (&(deck, x, y), &target) in &self.heard_cells {
-            if deck == self.visible_deck && self.visible.contains_key(&(x, y)) {
+        for (&key, &target) in &self.heard_cells {
+            if self.sees(key) {
                 continue;
             }
-            let cell = IVec2::new(x, y);
+            let (deck, cell) = key;
             let cur = self.layers[deck].byte(cell);
             let intensity = cur & INTENSITY_MAX;
             changed |= self.layers[deck].write(cell, pack(CellState::Heard, intensity));
             if (f32::from(intensity) - target).abs() > SETTLE_EPS {
                 self.transitions
-                    .entry((deck, x, y))
+                    .entry(key)
                     .or_insert_with(|| f32::from(intensity));
             }
         }
@@ -1269,21 +1282,12 @@ impl FogOfWar {
 
     /// Step every transitioning cell toward its current target.
     fn tick_transitions(&mut self, dt: f32) -> bool {
-        if self.transitions.is_empty() {
-            return false;
-        }
         let cfg = &self.config;
         let mut changed = false;
-        let mut settled: Vec<(usize, i32, i32)> = Vec::new();
-        let visible_deck = self.visible_deck;
-        for (&key, cur) in &mut self.transitions {
-            let (deck, x, y) = key;
-            let cell = IVec2::new(x, y);
+        self.transitions.retain(|key, cur| {
+            let &(deck, cell) = key;
             // Target + rate from current membership.
-            let (target, rate) = if deck == visible_deck && self.visible.contains_key(&(x, y)) {
-                let t = self.visible[&(x, y)];
-                (t, if *cur < t { cfg.fade_in } else { cfg.fade_out })
-            } else if let Some(&t) = self.heard_cells.get(&key) {
+            let (target, rate) = if let Some(&t) = self.heard_cells.get(key) {
                 (t, if *cur < t { cfg.fade_in } else { cfg.fade_out })
             } else {
                 // Memory: fast fall to memory_intensity, then slow
@@ -1312,54 +1316,32 @@ impl FogOfWar {
             let state = CellState::from_bits(b >> 6);
             let rounded = (cur.round().clamp(0.0, f32::from(INTENSITY_MAX))) as u8;
             changed |= layer.write(cell, pack(state, rounded));
-            if (*cur - target).abs() <= SETTLE_EPS {
-                // Memory cells settle for good only once fully decayed
-                // (or decay is off); live cells settle at their target.
-                let memory_pending = state == CellState::Memory
-                    && cfg.memory_decay > 0.0
-                    && *cur > f32::from(cfg.memory_floor) + SETTLE_EPS;
-                if !memory_pending {
-                    settled.push(key);
-                }
-            }
-        }
-        for key in settled {
-            self.transitions.remove(&key);
-        }
+            // Memory cells settle for good only once fully decayed (or
+            // decay is off); Heard cells settle at their target.
+            let memory_pending = state == CellState::Memory
+                && cfg.memory_decay > 0.0
+                && *cur > f32::from(cfg.memory_floor) + SETTLE_EPS;
+            memory_pending || (*cur - target).abs() > SETTLE_EPS
+        });
         changed
     }
 }
 
 /// (edit version, materialised?) of a real chunk — the twin's
 /// copy-freshness key. Either changing means the twin's copy is stale.
-fn chunk_sig_pair(grid: &Grid, idx: IVec3) -> (u64, bool) {
+type ChunkSig = (u64, bool);
+
+fn chunk_sig(grid: &Grid, idx: IVec3) -> ChunkSig {
     (grid.chunk_version(idx), grid.chunk(idx).is_some())
 }
-
-/// One pending twin copy: (chunk idx, cloned real chunk or `None` if
-/// absent, real `(version, present)` signature, first-seen flag).
-type TwinCopy = (IVec3, Option<Vxl>, (u64, bool), bool);
 
 /// Full chunk bounding box `(origin_chunk, chunks_dims)` of a grid, for
 /// the twin's GPU residency hint — sized to the WHOLE real grid so the
 /// twin's pool never aliases as exploration adds chunks. `None` for an
 /// empty grid.
 fn grid_chunk_bbox(grid: &Grid) -> Option<([i32; 3], [u32; 3])> {
-    let mut it = grid.chunks.keys();
-    let first = it.next()?;
-    let (mut lo, mut hi) = (*first, *first);
-    for k in it {
-        lo = lo.min(*k);
-        hi = hi.max(*k);
-    }
-    Some((
-        [lo.x, lo.y, lo.z],
-        [
-            (hi.x - lo.x + 1) as u32,
-            (hi.y - lo.y + 1) as u32,
-            (hi.z - lo.z + 1) as u32,
-        ],
-    ))
+    let (lo, hi) = index_bounds(grid.chunks.keys().copied())?;
+    Some((lo.to_array(), (hi - lo + 1).as_uvec3().to_array()))
 }
 
 /// FW.1 render-config the twin mirrors from the real grid each sync, so
@@ -1425,7 +1407,7 @@ pub struct FowTwin {
     twin: GridId,
     /// Per real-chunk `(version, present)` last copied into the twin.
     /// A live chunk re-copies only when this differs.
-    copied: HashMap<IVec3, (u64, bool)>,
+    copied: HashMap<IVec3, ChunkSig>,
     /// Quiet-frame gate: `(mask_version, real mutation_counter)` of the
     /// last [`Self::sync`] that ran. Unchanged ⇒ nothing to copy, skip
     /// the whole live-cell rescan. Gates the COPY only — the render-config
@@ -1543,97 +1525,89 @@ impl FowTwin {
         let first_scan = self.last_synced.is_none();
         self.last_synced = Some(key);
 
-        // Phase 1 — read the real grid: the residency hint and the copies
-        // due (with a first-seen flag: first copy bumps the whole chunk, a
-        // re-sync bumps only the edited bbox). The render config was
-        // already mirrored above, unconditionally.
-        let (hint, copies) = {
-            let real = scene.grid(self.real).expect("checked above");
-            let hint = grid_chunk_bbox(real);
-            // Every chunk under a live cell, deduped, with its real sig.
-            let mut want: HashMap<IVec3, (u64, bool)> = HashMap::new();
-            let decks = &fow.config().decks;
-            let mut collect = |deck: usize, cell: IVec2| {
-                let Some(band) = decks.get(deck) else {
-                    return;
-                };
-                let (chz_lo, chz_hi) = deck_chz_range(*band);
-                let chx = cell.x.div_euclid(TILE);
-                let chy = cell.y.div_euclid(TILE);
-                for chz in chz_lo..=chz_hi {
-                    let idx = IVec3::new(chx, chy, chz);
-                    want.entry(idx).or_insert_with(|| chunk_sig_pair(real, idx));
-                }
-            };
-            if first_scan {
-                fow.for_each_known_cell(|deck, cell, _| collect(deck, cell));
-            } else {
-                fow.for_each_live_cell(|deck, cell, _| collect(deck, cell));
-            }
-            let mut copies: Vec<TwinCopy> = Vec::new();
-            for (idx, sig) in want {
-                if self.copied.get(&idx) != Some(&sig) {
-                    let first_seen = !self.copied.contains_key(&idx);
-                    copies.push((idx, real.chunk(idx).cloned(), sig, first_seen));
-                }
-            }
-            (hint, copies)
-        };
+        let real = scene.grid_mut(self.real).expect("checked above");
+        let hint = grid_chunk_bbox(real);
+        let copies = self.take_stale_chunks(real, &known_chunks(fow, first_scan));
 
-        // Phase 1b — drain each copied chunk's accumulated dirty extent
-        // from the REAL grid. The real grid never renders, so nothing
-        // else consumes its `chunk_dirty` — draining here both feeds the
-        // twin's incremental GPU re-upload (edited bbox, not whole
-        // chunk) and stops that orphaned map from leaking.
-        let extents: Vec<Option<DirtyExtent>> = {
-            let real = scene.grid_mut(self.real).expect("checked above");
-            copies
-                .iter()
-                .map(|(idx, _, _, _)| real.take_chunk_dirty(*idx))
-                .collect()
-        };
-
-        // Phase 2 — write the twin (disjoint borrow).
         let twin = scene.grid_mut(self.twin).expect("checked above");
         twin.gpu_residency_hint = hint;
-        let mut any_change = false;
-        for ((idx, chunk, sig, first_seen), extent) in copies.into_iter().zip(extents) {
-            match chunk {
-                Some(vxl) => {
-                    twin.chunks.insert(idx, vxl);
-                    // First copy = whole chunk is new to the twin (Full);
-                    // a re-sync only touched the real edit's bbox.
-                    match (first_seen, extent) {
-                        (false, Some(DirtyExtent::Bbox(lo, hi))) => {
-                            twin.bump_chunk_version_bbox(idx, lo, hi);
-                        }
-                        _ => twin.bump_chunk_version(idx),
-                    }
-                    self.copied.insert(idx, sig);
-                    any_change = true;
-                }
-                None => {
-                    // Absent in the real grid (evicted, or open space):
-                    // KEEP the twin's last-seen copy as MEMORY — never
-                    // remove it (that would drop geometry the observer is
-                    // looking at) and never bump a phantom version for a
-                    // chunk that exists nowhere. Record the sig only if
-                    // we actually hold a memory copy, so a genuinely-
-                    // empty cell doesn't re-clone every frame.
-                    if twin.chunks.contains_key(&idx) {
-                        self.copied.insert(idx, sig);
-                    }
-                }
-            }
-        }
-        if any_change {
-            // Invalidate the Far-tier impostor cache like every other
-            // chunk-set path (S7.4) — else the twin renders a frozen
-            // first-look impostor at distance.
-            twin.billboards = None;
-        }
+        self.write_copies(twin, copies);
         true
     }
+
+    /// Copy every chunk of `wanted` that changed since its last copy. The
+    /// real grid never renders, so nothing else consumes its dirty
+    /// extents: taking them here lets the twin re-upload only the edited
+    /// box, and stops the map from growing for ever.
+    fn take_stale_chunks(&self, real: &mut Grid, wanted: &FastSet<IVec3>) -> Vec<TwinCopy> {
+        let mut copies = Vec::new();
+        for &idx in wanted {
+            let sig = chunk_sig(real, idx);
+            let copied = self.copied.get(&idx);
+            if copied == Some(&sig) {
+                continue;
+            }
+            let extent = real.take_chunk_dirty(idx);
+            copies.push(TwinCopy {
+                idx,
+                chunk: real.chunk(idx).cloned(),
+                sig,
+                // The first copy is new to the twin as a whole.
+                edited: extent.filter(|_| copied.is_some()),
+            });
+        }
+        copies
+    }
+
+    fn write_copies(&mut self, twin: &mut Grid, copies: Vec<TwinCopy>) {
+        for copy in copies {
+            let idx = copy.idx;
+            if let Some(vxl) = copy.chunk {
+                twin.chunks.insert(idx, vxl);
+                match copy.edited {
+                    Some(DirtyExtent::Bbox(lo, hi)) => twin.bump_chunk_version_bbox(idx, lo, hi),
+                    _ => twin.bump_chunk_version(idx),
+                }
+                // Drop the Far-tier impostors like every other chunk-set
+                // path (S7.4) — else the twin renders a frozen first-look
+                // impostor at distance.
+                twin.billboards = None;
+            } else if !twin.chunks.contains_key(&idx) {
+                // Open space in both grids: nothing to record.
+                continue;
+            }
+            // A chunk the real grid no longer has (evicted) KEEPS the
+            // twin's last-seen copy as MEMORY: removing it would drop
+            // geometry the observer is looking at.
+            self.copied.insert(idx, copy.sig);
+        }
+    }
+}
+
+/// One chunk on its way from the real grid to the twin.
+struct TwinCopy {
+    idx: IVec3,
+    /// `None` if the real grid has no such chunk.
+    chunk: Option<Vxl>,
+    sig: ChunkSig,
+    /// What changed since the previous copy; `None` = the whole chunk.
+    edited: Option<DirtyExtent>,
+}
+
+/// Indices of the chunks under every live cell, or under every known one.
+fn known_chunks(fow: &FogOfWar, remembered_too: bool) -> FastSet<IVec3> {
+    let mut chunks = FastSet::default();
+    let collect = |deck: usize, cell: IVec2, _| {
+        let band = fow.config().decks[deck];
+        let xy = cell.div_euclid(IVec2::splat(CHUNK_SIZE_XY as i32));
+        chunks.extend(chunk_layers(&(band.z_top..=band.z_bottom)).map(|z| xy.extend(z)));
+    };
+    if remembered_too {
+        fow.for_each_known_cell(collect);
+    } else {
+        fow.for_each_live_cell(collect);
+    }
+    chunks
 }
 
 /// FW.2 — the render-time fog-of-war classifier: wraps a [`FogOfWar`]
@@ -1755,179 +1729,118 @@ fn quantize_facing(f: Vec2) -> i32 {
     }
 }
 
-/// One LOS recompute: recursive shadowcasting (the classic RogueBasin
-/// 8-octant algorithm) over the deck's opacity, classifying every
-/// LOS-clear cell against the cone/peripheral shape and the light
-/// gate.
-/// What one scan reaches, in MASK cells — [`VisionConfig`]'s own
-/// reaches are columns, and dividing them once per scan keeps the span
-/// out of the per-cell arithmetic.
-#[derive(Clone, Copy)]
-struct Reach {
-    range: f32,
-    peripheral: f32,
-    taper: f32,
-}
-
-struct LosScan<'a> {
+/// The deck's opacity and light, cached per tile in its [`DeckLayer`].
+struct CellSampler<'a> {
     grid: &'a Grid,
-    cfg: &'a VisionConfig,
-    /// The reaches this scan measures against, in mask cells.
-    reach: Reach,
+    gate: Option<&'a LightGate>,
+    band: SightBand,
+    config_gen: u64,
     /// `log2` of the mask's cell span: what turns a mask cell into the
     /// column the grid is actually sampled at.
     span_shift: u32,
-    band: DeckBand,
-    /// Eye-level opacity band `[eye_lo, eye_hi]`, grid-local — derived
-    /// from the observer's `eye_z ± EYE_HALF`, not the deck.
-    eye_lo: i32,
-    eye_hi: i32,
-    config_gen: u64,
-    layer: &'a mut DeckLayer,
-    origin: IVec2,
-    facing: Option<Vec2>,
-    out: &'a mut HashMap<(i32, i32), f32>,
-    /// Last (tile coords, tile_key) — shadowcasting has strong tile
-    /// locality, so this reuses the FNV mix across the run of cells in
-    /// the same tile instead of rehashing every chz version per cell.
-    key_memo: Option<((i32, i32), u64)>,
+    opacity: &'a mut FastMap<IVec2, OpacityTile>,
+    /// Last (tile, tile_key) — shadowcasting has strong tile locality, so
+    /// this reuses the FNV mix across the run of cells in the same tile
+    /// instead of rehashing every chz version per cell.
+    key_memo: Option<(IVec2, u64)>,
 }
 
-/// Octant transforms (xx, xy, yx, yy).
-const OCTANTS: [[i32; 4]; 8] = [
-    [1, 0, 0, 1],
-    [0, 1, 1, 0],
-    [0, -1, 1, 0],
-    [-1, 0, 0, 1],
-    [-1, 0, 0, -1],
-    [0, -1, -1, 0],
-    [0, 1, -1, 0],
-    [1, 0, 0, -1],
-];
-
-impl LosScan<'_> {
-    fn radius(&self) -> i32 {
-        self.reach.range.max(self.reach.peripheral).ceil() as i32
-    }
-
-    fn run(&mut self) {
-        // The observer's own cell is always visible (gate-exempt: you
-        // know where you stand even in the dark).
-        self.out
-            .insert((self.origin.x, self.origin.y), f32::from(INTENSITY_MAX));
-        for m in OCTANTS {
-            self.cast(1, 1.0, 0.0, m);
-        }
-    }
-
-    /// Is LOS blocked at `cell`? Lazily computes + caches the cell's
-    /// opacity/light sample.
-    fn blocked_at(&mut self, cell: IVec2) -> bool {
-        self.sample(cell).0
-    }
-
-    /// (blocked, lit factor 0..=1) for `cell`, from the version-keyed
-    /// tile cache.
-    fn sample(&mut self, cell: IVec2) -> (bool, f32) {
-        let ((tx, ty), idx) = split_cell(cell);
+impl CellSampler<'_> {
+    fn sample(&mut self, cell: IVec2) -> Sample {
+        let (at, idx) = split_cell(cell);
         let key = match self.key_memo {
-            Some((t, k)) if t == (tx, ty) => k,
+            Some((t, k)) if t == at => k,
             _ => {
-                let k = tile_key(
-                    self.grid,
-                    self.band,
-                    self.eye_lo,
-                    self.eye_hi,
-                    self.config_gen,
-                    self.span_shift,
-                    tx,
-                    ty,
-                );
-                self.key_memo = Some(((tx, ty), k));
+                let k = tile_key(self.grid, self.band, self.config_gen, self.span_shift, at);
+                self.key_memo = Some((at, k));
                 k
             }
         };
         let tile = self
-            .layer
             .opacity
-            .entry((tx, ty))
+            .entry(at)
             .or_insert_with(|| OpacityTile::new(key));
         if tile.key != key {
             *tile = OpacityTile::new(key);
         }
-        let (w, bit) = (idx / 64, 1u64 << (idx % 64));
-        if tile.computed[w] & bit == 0 {
-            let (blocked, lit) = sample_cell(
+        tile.sample(idx, || {
+            sample_column(
                 self.grid,
                 self.band,
-                self.eye_lo,
-                self.eye_hi,
-                self.cfg.light_gate.as_ref(),
-                sample_column(cell, self.span_shift),
-            );
-            tile.computed[w] |= bit;
-            if blocked {
-                tile.blocked[w] |= bit;
-            }
-            tile.lit[idx] = (lit * 255.0).round() as u8;
+                self.gate,
+                centre_column(cell, self.span_shift),
+            )
+        })
+    }
+}
+
+/// One LOS recompute: recursive shadowcasting (the classic RogueBasin
+/// 8-octant algorithm) over the deck's opacity, collecting every
+/// LOS-clear cell inside the cone or the peripheral radius that passes
+/// the light gate.
+///
+/// Distances are in MASK cells — [`VisionConfig`]'s own reaches are
+/// columns, and dividing them once per scan keeps the span out of the
+/// per-cell arithmetic.
+struct LosScan<'a> {
+    samples: CellSampler<'a>,
+    range: f32,
+    peripheral: f32,
+    cone_half_angle: f32,
+    /// The longer of the two reaches, rounded up.
+    radius: i32,
+    origin: IVec2,
+    facing: Option<Vec2>,
+    out: &'a mut FastSet<IVec2>,
+}
+
+/// Octant transforms: the rows of a matrix from scan to grid offsets.
+const OCTANTS: [[IVec2; 2]; 8] = [
+    [IVec2::X, IVec2::Y],
+    [IVec2::Y, IVec2::X],
+    [IVec2::NEG_Y, IVec2::X],
+    [IVec2::NEG_X, IVec2::Y],
+    [IVec2::NEG_X, IVec2::NEG_Y],
+    [IVec2::NEG_Y, IVec2::NEG_X],
+    [IVec2::Y, IVec2::NEG_X],
+    [IVec2::X, IVec2::NEG_Y],
+];
+
+impl LosScan<'_> {
+    fn run(&mut self) {
+        // The observer's own cell is always visible (gate-exempt: you
+        // know where you stand even in the dark).
+        self.out.insert(self.origin);
+        for octant in OCTANTS {
+            self.cast(1, 1.0, 0.0, octant);
         }
-        (tile.blocked[w] & bit != 0, f32::from(tile.lit[idx]) / 255.0)
     }
 
-    /// Classify an LOS-clear (or wall-face) cell at offset
-    /// `(dx, dy)` from the origin and record its target intensity.
-    fn visit(&mut self, cell: IVec2, dx: i32, dy: i32) {
-        let d = IVec2::new(dx, dy).as_dvec2().length() as f32;
-        let taper = self.reach.taper;
-        let mut vis = 0.0f32;
-        if d <= self.reach.peripheral {
-            vis = ((self.reach.peripheral - d) / taper).clamp(0.0, 1.0);
+    /// Is a cell at `offset` from the origin (never zero) inside the
+    /// facing cone or the peripheral radius?
+    fn in_view(&self, offset: IVec2) -> bool {
+        let d = offset.as_dvec2().length() as f32;
+        if d < self.peripheral {
+            return true;
         }
-        if let Some(f) = self.facing
-            && d <= self.reach.range
-            && d > 0.0
-        {
-            let dir = Vec2::new(dx as f32, dy as f32) / d;
-            let ang = dir.dot(f).clamp(-1.0, 1.0).acos();
-            if ang <= self.cfg.cone_half_angle {
-                let ang_t = ((self.cfg.cone_half_angle - ang) / self.cfg.cone_taper.max(1e-3))
-                    .clamp(0.0, 1.0);
-                let rad_t = ((self.reach.range - d) / taper).clamp(0.0, 1.0);
-                vis = vis.max(ang_t.min(rad_t));
-            }
+        let Some(facing) = self.facing else {
+            return false;
+        };
+        d < self.range && {
+            let cos = (offset.as_vec2() / d).dot(facing);
+            cos.clamp(-1.0, 1.0).acos() < self.cone_half_angle
         }
-        if vis <= 0.0 {
-            return;
-        }
-        let lit = self.sample(cell).1;
-        vis *= lit;
-        if vis <= 0.0 {
-            return;
-        }
-        // Visual-pass round 7 (#3): `vis` (the cone/peripheral/light
-        // taper) decides only WHETHER the cell is seen; a seen cell
-        // records FULL intensity, not a taper-scaled one. Visible cells
-        // are drawn unstyled, so the scaling was invisible live and only
-        // shaped the MEMORY a cell became — a cone-edge / fast-swept cell
-        // demoted at low intensity and left a faint gradient "развод"
-        // where the cone edge had passed. Full intensity → spatially
-        // uniform memory; only the temporal decay remains.
-        let target = f32::from(INTENSITY_MAX);
-        let e = self.out.entry((cell.x, cell.y)).or_insert(0.0);
-        *e = e.max(target);
     }
 
     /// One octant of recursive shadowcasting.
-    fn cast(&mut self, row: i32, mut start: f64, end: f64, m: [i32; 4]) {
+    fn cast(&mut self, row: i32, mut start: f64, end: f64, octant: [IVec2; 2]) {
         if start < end {
             return;
         }
-        let radius = self.radius();
-        let r2 = i64::from(radius) * i64::from(radius);
+        let r2 = i64::from(self.radius) * i64::from(self.radius);
         let mut new_start = start;
         let mut blocked = false;
-        let mut j = row;
-        while j <= radius && !blocked {
+        for j in row..=self.radius {
             let dy = -j;
             for dx in -j..=0 {
                 let l_slope = (f64::from(dx) - 0.5) / (f64::from(dy) + 0.5);
@@ -1939,111 +1852,85 @@ impl LosScan<'_> {
                     break;
                 }
                 let d = IVec2::new(dx, dy);
-                let sx = d.dot(IVec2::new(m[0], m[1]));
-                let sy = d.dot(IVec2::new(m[2], m[3]));
-                let cell = self.origin + IVec2::new(sx, sy);
-                if d.as_i64vec2().length_squared() <= r2 {
-                    self.visit(cell, sx, sy);
+                let offset = IVec2::new(d.dot(octant[0]), d.dot(octant[1]));
+                let cell = self.origin + offset;
+                let here = self.samples.sample(cell);
+                // A seen cell counts in full: scaling it toward the cone's
+                // rim only left gradient streaks in the memory it became.
+                if here.lit && d.as_i64vec2().length_squared() <= r2 && self.in_view(offset) {
+                    self.out.insert(cell);
                 }
-                let blk = self.blocked_at(cell);
                 if blocked {
-                    if blk {
+                    if here.blocked {
                         new_start = r_slope;
                     } else {
                         blocked = false;
                         start = new_start;
                     }
-                } else if blk && j < radius {
+                } else if here.blocked && j < self.radius {
                     blocked = true;
-                    self.cast(j + 1, start, l_slope, m);
+                    self.cast(j + 1, start, l_slope, octant);
                     new_start = r_slope;
                 }
             }
-            j += 1;
+            if blocked {
+                break;
+            }
         }
     }
 }
 
-/// Column scan for one cell, returning `(blocked, lit 0..=1)`:
+/// Scan one grid column:
 /// - **blocked** — any solid voxel in the eye band `[eye_lo, eye_hi]`
 ///   (LOS occlusion; the band rides the observer's eye, not the deck);
 ///   a ceiling / floor voxel outside the band never blocks.
-/// - **lit** — with a gate, the gate factor of the **floor** surface:
+/// - **lit** — with a gate, whether it passes the **floor** surface:
 ///   the first solid at or below `eye_lo` scanning down to the deck
 ///   floor (a ceiling plate above the eye is NOT the surface — reading
 ///   its dark underside kept fully-lit rooms permanently unseen). An
-///   emissive colour key ANYWHERE in the scanned span forces `1.0`
+///   emissive colour key ANYWHERE in the scanned span counts as lit
 ///   (ceiling lamps light their cell) without marking it blocked. No
-///   gate ⇒ always `1.0`; no floor found under a gate ⇒ `0.0`.
+///   gate ⇒ always lit; no floor found under a gate ⇒ dark.
 ///
 /// Borrows the chunk once per z-layer (`chz`) rather than a per-voxel
 /// grid probe — a first-fill of a 128² tile was ~340k `voxel_split` +
 /// HashMap lookups.
-fn sample_cell(
-    grid: &Grid,
-    band: DeckBand,
-    eye_lo: i32,
-    eye_hi: i32,
-    gate: Option<&LightGate>,
-    cell: IVec2,
-) -> (bool, f32) {
-    let cs_xy = CHUNK_SIZE_XY as i32;
-    let cs_z = crate::CHUNK_SIZE_Z as i32;
-    let chx = cell.x.div_euclid(cs_xy);
-    let chy = cell.y.div_euclid(cs_xy);
-    let ix = cell.x.rem_euclid(cs_xy) as u32;
-    let iy = cell.y.rem_euclid(cs_xy) as u32;
-
-    let z_lo = band.z_top.min(eye_lo);
-    let z_hi = band.z_bottom.max(eye_hi);
-
+fn sample_column(grid: &Grid, band: SightBand, gate: Option<&LightGate>, column: IVec2) -> Sample {
     let mut blocked = false;
     let mut surface: Option<u8> = None;
-    let mut lit_override = false;
+    let mut emissive = false;
 
-    let mut cur_chz = i32::MIN;
-    let mut chunk: Option<&Vxl> = None;
-    for z in z_lo..=z_hi {
-        let chz = z.div_euclid(cs_z);
-        if chz != cur_chz {
-            cur_chz = chz;
-            chunk = grid.chunk(IVec3::new(chx, chy, chz));
-        }
-        let Some(vxl) = chunk else {
+    let zs = band.z_range();
+    for chunk_z in chunk_layers(&zs) {
+        let (idx, at) = voxel_split(column.extend(chunk_z * CHUNK_SIZE_Z as i32));
+        let Some(vxl) = grid.chunk(idx) else {
             continue;
         };
-        let iz = z.rem_euclid(cs_z) as u32;
-        if !Grid::chunk_voxel_solid(vxl, UVec3::new(ix, iy, iz)) {
-            continue;
-        }
-        if (eye_lo..=eye_hi).contains(&z) {
-            blocked = true;
-        }
-        if let Some(g) = gate {
-            let color = vxl.voxel_color(ix, iy, iz);
-            if let Some(c) = color
-                && g.emissive_colors.contains(&c.rgb_part())
-            {
-                lit_override = true;
+        let top = voxel_global(idx, UVec3::ZERO).z;
+        for z in top.max(*zs.start())..=(top + CHUNK_SIZE_Z as i32 - 1).min(*zs.end()) {
+            let iz = (z - top) as u32;
+            if !Grid::chunk_voxel_solid(vxl, at.with_z(iz)) {
+                continue;
             }
-            // Floor surface = first solid at or below eye level; skip
-            // the ceiling region above the eye.
-            if surface.is_none() && z >= eye_lo {
-                surface = Some(color.map_or(0x80, |c| (c.0 >> 24) as u8));
+            blocked |= (band.eye_lo..=band.eye_hi).contains(&z);
+            if let Some(g) = gate {
+                let color = vxl.voxel_color(at.x, at.y, iz);
+                emissive |= color.is_some_and(|c| g.emissive_colors.contains(&c.rgb_part()));
+                // Floor surface = first solid at or below eye level; skip
+                // the ceiling region above the eye.
+                if surface.is_none() && z >= band.eye_lo {
+                    surface = Some(color.map_or(0x80, |c| (c.0 >> 24) as u8));
+                }
+            } else if blocked {
+                // No gate: once the eye band is occluded there is nothing
+                // more to learn from this column.
+                return Sample { blocked, lit: true };
             }
-        } else if blocked {
-            // No gate: once the eye band is occluded there is nothing
-            // more to learn from this column.
-            return (true, 1.0);
         }
     }
 
-    let lit = match gate {
-        None => 1.0,
-        Some(_) if lit_override => 1.0,
-        Some(g) => surface.map_or(0.0, |b| g.lit_factor(b)),
-    };
-    (blocked, lit)
+    let lit = gate.is_none_or(|g| emissive || surface.is_some_and(|b| g.lit_factor(b) > 0.0));
+    Sample { blocked, lit }
 }
 
 #[cfg(test)]
@@ -2676,14 +2563,13 @@ mod tests {
     #[test]
     fn tile_key_changes_on_materialisation_at_version_zero() {
         let mut g = Grid::new(GridTransform::identity());
-        let b = band();
-        let (eye_lo, eye_hi) = (EYE_Z - EYE_HALF, EYE_Z + EYE_HALF);
-        let k_absent = tile_key(&g, b, eye_lo, eye_hi, 0, 0, 0, 0);
+        let b = SightBand::new(band(), EYE_Z);
+        let k_absent = tile_key(&g, b, 0, 0, IVec2::ZERO);
         // Materialise chunk (0,0,0) as empty air — mirrors a stream-in:
         // version stays 0, only presence changes.
         let _ = g.ensure_chunk(IVec3::new(0, 0, 0));
         assert_eq!(g.chunk_version(IVec3::new(0, 0, 0)), 0);
-        let k_present = tile_key(&g, b, eye_lo, eye_hi, 0, 0, 0, 0);
+        let k_present = tile_key(&g, b, 0, 0, IVec2::ZERO);
         assert_ne!(
             k_absent, k_present,
             "presence must change the tile key at version 0"
