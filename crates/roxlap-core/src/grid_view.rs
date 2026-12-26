@@ -602,6 +602,11 @@ impl<'a> GridView<'a> {
     ///   only for multi-chunk grids.
     #[must_use]
     pub fn chunk_at_xyz(&self, chunk_idx: [i32; 3]) -> Option<GridView<'a>> {
+        self.chunk_ref(chunk_idx).copied()
+    }
+
+    /// [`Self::chunk_at_xyz`] without the copy.
+    pub(crate) fn chunk_ref(&self, chunk_idx: [i32; 3]) -> Option<&GridView<'a>> {
         if let Some(cg) = self.chunk_grid {
             let dx = chunk_idx[0] - cg.origin_chunk_xy[0];
             let dy = chunk_idx[1] - cg.origin_chunk_xy[1];
@@ -616,9 +621,9 @@ impl<'a> GridView<'a> {
             }
             let i = (dz as usize * cg.chunks_y as usize + dy as usize) * cg.chunks_x as usize
                 + dx as usize;
-            cg.chunks.get(i).copied().flatten()
+            cg.chunks.get(i)?.as_ref()
         } else if chunk_idx[0] == 0 && chunk_idx[1] == 0 {
-            Some(*self)
+            Some(self)
         } else {
             None
         }

@@ -128,9 +128,12 @@ impl Camera {
     /// ```
     #[must_use]
     pub fn orbit(yaw: f64, pitch: f64, dist: f64, center: [f64; 3]) -> Self {
-        let mut cam = Self::from_yaw_pitch([0.0; 3], yaw, pitch);
-        cam.pos = (DVec3::from(center) - DVec3::from(cam.forward) * dist).to_array();
-        cam
+        let basis = Self::from_yaw_pitch([0.0; 3], yaw, pitch);
+        let pos = DVec3::from(center) - DVec3::from(basis.forward) * dist;
+        Self {
+            pos: pos.to_array(),
+            ..basis
+        }
     }
 
     /// Look from `eye` toward `target`, with no roll (the `right` axis

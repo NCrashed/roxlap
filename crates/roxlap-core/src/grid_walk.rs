@@ -111,9 +111,10 @@ impl GridWalk {
             cell[a] = if dir[a] > 0.0 { lo[a] } else { hi[a] - 1 };
         }
 
-        let mut walk = Self::from_cell(cell, origin, dir, cell_size, (t, t_exit));
-        walk.last_axis = entry_axis;
-        walk
+        Self {
+            last_axis: entry_axis,
+            ..Self::from_cell(cell, origin, dir, cell_size, (t, t_exit))
+        }
     }
 
     /// Still in the box of cells `lo..hi` and not past `t_exit`?

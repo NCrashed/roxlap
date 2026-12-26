@@ -188,9 +188,7 @@ impl SpriteDense {
     /// same all-opaque (uniform) result as `from_kv6`.
     #[must_use]
     pub fn from_kv6_with_materials(kv6: &Kv6, material_map: &[(Rgb, u8)]) -> Self {
-        let mut dense = Self::from_kv6(kv6);
-        dense.classify(material_map);
-        dense
+        Self::from_kv6(kv6).with_materials(material_map)
     }
 
     /// Decode a voxel-clip [`VoxelFrame`] (dense-column layout) into the
@@ -253,26 +251,26 @@ impl SpriteDense {
         pivot: [f32; 3],
         material_map: &[(Rgb, u8)],
     ) -> Self {
-        let mut dense = Self::from_voxel_frame(frame, dims, pivot);
-        dense.classify(material_map);
-        dense
+        Self::from_voxel_frame(frame, dims, pivot).with_materials(material_map)
     }
 
     /// Give each solid voxel the material `material_map` has for its colour.
     /// An empty map leaves the sprite without per-voxel materials.
-    fn classify(&mut self, material_map: &[(Rgb, u8)]) {
-        if !material_map.is_empty() {
-            let voxels = self.occ.iter().zip(&self.col);
-            self.mat = voxels
-                .map(|(&solid, &color)| {
-                    if solid {
-                        material_for_color(material_map, color)
-                    } else {
-                        0
-                    }
-                })
-                .collect();
+    fn with_materials(self, material_map: &[(Rgb, u8)]) -> Self {
+        if material_map.is_empty() {
+            return self;
         }
+        let voxels = self.occ.iter().zip(&self.col);
+        let mat = voxels
+            .map(|(&solid, &color)| {
+                if solid {
+                    material_for_color(material_map, color)
+                } else {
+                    0
+                }
+            })
+            .collect();
+        Self { mat, ..self }
     }
 
     #[inline]
@@ -573,7 +571,7 @@ fn shade_dynamic_mode(
     center: Vec3,
     shadow_offset: f32,
     lights: &CpuLights<'_>,
-    tester: Option<&mut dyn ShadowTester>,
+    tester: Option<&dyn ShadowTester>,
 ) -> u32 {
     let lit =
         |n, lights, tester| shade_dynamic(albedo, 1.0, n, center, shadow_offset, lights, tester);
@@ -581,10 +579,12 @@ fn shade_dynamic_mode(
         SpriteLightMode::FaceNormal => lit(n_world, lights, tester),
         SpriteLightMode::WorldUp => lit(SPRITE_WORLD_UP, lights, tester),
         SpriteLightMode::AmbientOnly => {
-            let mut amb = *lights;
-            amb.sun = false;
-            amb.points = &[];
-            amb.bands = 0; // smooth ambient (no cel ramp toward shadow_tint)
+            let amb = CpuLights {
+                sun: false,
+                points: &[],
+                bands: 0, // smooth ambient (no cel ramp toward shadow_tint)
+                ..*lights
+            };
             lit(n_world, &amb, None)
         }
         // Emissive: the voxel colour at full intensity, ignoring the rig.
@@ -638,10 +638,10 @@ impl VoxelShader<'_> {
     /// world space, so the shadow query (XS.2) needs no transform.
     fn light(&self, color: u32, n_local: Vec3, cell: [i32; 3], lights: &CpuLights) -> u32 {
         let center = voxel_center_world(self.basis, self.pos, self.dense.pivot.into(), cell);
-        let mut shadow = self.ctx.and_then(|c| c.shadow).map(|occ| WorldShadow {
+        let shadow = self.ctx.and_then(|c| c.shadow).map(|occ| WorldShadow {
             ctx: WorldShadowCtx::identity(occ),
         });
-        let tester = shadow.as_mut().map(|t| t as &mut dyn ShadowTester);
+        let tester = shadow.as_ref().map(|t| t as &dyn ShadowTester);
         // The basis may be scaled: normals go through the inverse transpose,
         // and the shadow offset, given in voxels, grows with the voxel.
         let normal = (self.minv.transpose() * n_local).normalize_or_zero();

@@ -102,8 +102,6 @@ pub(crate) fn expandbit256(column: &[u8], bits: &mut [u32; 8]) {
 
     // First iteration: jump straight to the v[1] transition (no
     // preceding slab whose v[3] we'd need to flush).
-    let mut next_len: i32;
-    let mut delta: i32;
     let mut go_to_v3 = false;
 
     'outer: loop {
@@ -112,7 +110,7 @@ pub(crate) fn expandbit256(column: &[u8], bits: &mut [u32; 8]) {
             if src_idx + 3 >= column.len() {
                 break;
             }
-            delta = i32::from(column[src_idx + 3]) - bitpos;
+            let mut delta = i32::from(column[src_idx + 3]) - bitpos;
             while delta >= 0 {
                 if dst_idx >= bits.len() {
                     break 'outer;
@@ -131,7 +129,7 @@ pub(crate) fn expandbit256(column: &[u8], bits: &mut [u32; 8]) {
         if src_idx + 1 >= column.len() {
             break;
         }
-        delta = i32::from(column[src_idx + 1]) - bitpos;
+        let mut delta = i32::from(column[src_idx + 1]) - bitpos;
         while delta >= 0 {
             if dst_idx >= bits.len() {
                 break 'outer;
@@ -144,7 +142,7 @@ pub(crate) fn expandbit256(column: &[u8], bits: &mut [u32; 8]) {
         }
         word |= xbsflor((delta + 32) as usize);
 
-        next_len = i32::from(column[src_idx]);
+        let next_len = i32::from(column[src_idx]);
         if next_len == 0 {
             break;
         }

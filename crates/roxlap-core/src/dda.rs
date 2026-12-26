@@ -17,8 +17,7 @@
 //! samples mip-`mip` data — the ray stays in mip-0 units so depth and
 //! fog are exact. `BrickMaps` (one occupancy map per populated chunk,
 //! at the render mip) are built once per frame and shared immutably; a
-//! `Sampler` resolves each cell to its chunk
-//! ([`GridView::chunk_at_xyz`]) and brick-gates the
+//! `Cursor` resolves each cell to its chunk and brick-gates the
 //! [`GridView::surface_color_mip`] slab walk, caching the current chunk
 //! so air costs an O(1) bit test. [`render_dda_parallel`] splits the
 //! frame into disjoint rayon bands — bit-identical to sequential since
@@ -490,7 +489,7 @@ fn face_normal_cpu(axis: usize, step: [i32; 3]) -> Vec3 {
 /// [`WorldShadow`] (cross-grid + sprites, XS.1/XS.2); sprites that don't
 /// cast/receive shadows pass `None`.
 pub(crate) trait ShadowTester {
-    fn occluded(&mut self, origin: Vec3, dir: Vec3, max_t: f32) -> bool;
+    fn occluded(&self, origin: Vec3, dir: Vec3, max_t: f32) -> bool;
 }
 
 /// XS.1 — a **world-space** occlusion oracle over the whole scene (all grids,
@@ -585,7 +584,7 @@ pub(crate) struct WorldShadow<'a> {
 }
 
 impl ShadowTester for WorldShadow<'_> {
-    fn occluded(&mut self, origin: Vec3, dir: Vec3, max_t: f32) -> bool {
+    fn occluded(&self, origin: Vec3, dir: Vec3, max_t: f32) -> bool {
         // SC.2 — the shade works in the caster grid's VOXEL frame. Lift to
         // world: a voxel offset becomes `vws` world units, so the local
         // position scales by vws before rotate+translate, and the ray
@@ -619,7 +618,7 @@ fn shade_lit_cpu(
     cellc: [i32; 3],
     cell_size: f32,
     l: &CpuLights<'_>,
-    shadow: Option<&mut dyn ShadowTester>,
+    shadow: Option<&dyn ShadowTester>,
 ) -> u32 {
     let a_b = ((color >> 24) & 0xff).saturating_sub(bright_sub);
     let ao = a_b as f32 / 128.0;
@@ -646,7 +645,7 @@ pub(crate) fn shade_dynamic(
     sample: Vec3,
     shadow_offset: f32,
     l: &CpuLights<'_>,
-    mut shadow: Option<&mut dyn ShadowTester>,
+    shadow: Option<&dyn ShadowTester>,
 ) -> u32 {
     let styled = l.bands > 0;
     // CPU.2 — shadow ray origin: bias off the surface along the normal to
@@ -660,9 +659,7 @@ pub(crate) fn shade_dynamic(
         let sun_dir = Vec3::from(l.sun_dir);
         let ndl = n.dot(sun_dir).max(0.0);
         if ndl > 0.0 && l.sun_casts_shadow {
-            let occ = shadow
-                .as_deref_mut()
-                .is_some_and(|s| s.occluded(shadow_origin, sun_dir, l.shadow_max_dist));
+            let occ = shadow.is_some_and(|s| s.occluded(shadow_origin, sun_dir, l.shadow_max_dist));
             if occ { ndl * in_shadow } else { ndl }
         } else {
             ndl
@@ -673,7 +670,7 @@ pub(crate) fn shade_dynamic(
 
     // Base term: ambient + sun. Smooth = additive; stylized = gradient map.
     let sun_color = Vec3::from(l.sun_color);
-    let mut lit = if styled {
+    let lit = if styled {
         let cool = Vec3::from(l.shadow_tint);
         let warm = sun_color * l.sun_intensity;
         albedo * ((cool + (warm - cool) * cel_band(sun_key, l.bands)) * ao)
@@ -681,28 +678,30 @@ pub(crate) fn shade_dynamic(
         albedo * Vec3::from(l.ambient) * ao + albedo * sun_color * l.sun_intensity * sun_key
     };
 
-    if let Some((field, basis)) = l.caustics {
+    let lit = if let Some((field, basis)) = l.caustics {
         let world = basis.transform_point3(sample);
         let normal = basis.transform_vector3(n).normalize_or_zero();
-        lit += field.light(world, normal.z, albedo);
-    }
+        lit + field.light(world, normal.z, albedo)
+    } else {
+        lit
+    };
 
-    accumulate_points(&mut lit, albedo, n, sample, l, shadow_origin, shadow);
-    f32_to_rgb(lit)
+    f32_to_rgb(add_points(lit, albedo, n, sample, l, shadow_origin, shadow))
 }
 
-// Keep the shadow origin shared with the sun. The caustic projection
-// and the ambient term need no shadow ray or point-light traversal.
+// `lit` plus the light of every point light. The shadow origin is shared with
+// the sun. The caustic projection and the ambient term need no shadow ray or
+// point-light traversal.
 #[inline]
-fn accumulate_points(
-    lit: &mut Vec3,
+fn add_points(
+    mut lit: Vec3,
     albedo: Vec3,
     n: Vec3,
     sample: Vec3,
     l: &CpuLights<'_>,
     shadow_origin: Vec3,
-    mut shadow: Option<&mut dyn ShadowTester>,
-) {
+    shadow: Option<&dyn ShadowTester>,
+) -> Vec3 {
     let in_shadow = 1.0 - l.shadow_strength;
     // Point lights (flat per voxel). CPU.2 — a flagged caster's shadow ray
     // marches to the light; an occluded sample keeps `in_shadow` of it.
@@ -723,22 +722,19 @@ fn accumulate_points(
                 // it has to end at the light, not in the ceiling behind it.
                 let to_light = (Vec3::from(p.pos) - shadow_origin) / dist;
                 let sh = if p.casts_shadow
-                    && shadow
-                        .as_deref_mut()
-                        .is_some_and(|s| s.occluded(shadow_origin, to_light, dist))
+                    && shadow.is_some_and(|s| s.occluded(shadow_origin, to_light, dist))
                 {
                     in_shadow
                 } else {
                     1.0
                 };
-                let mut f = ndl * point_falloff(dist, p.radius) * cone * sh;
-                if l.bands > 0 {
-                    f = cel_band(f, l.bands);
-                }
-                *lit += albedo * Vec3::from(p.color) * p.intensity * f;
+                let f = ndl * point_falloff(dist, p.radius) * cone * sh;
+                let f = if l.bands > 0 { cel_band(f, l.bands) } else { f };
+                lit += albedo * Vec3::from(p.color) * p.intensity * f;
             }
         }
     }
+    lit
 }
 
 /// Blend `color` toward `env.fog_color` by perpendicular `depth`
@@ -902,13 +898,11 @@ pub(crate) fn intersect_aabb(
             }
         } else {
             let inv = 1.0 / dir[a];
-            let mut ta = (lo[a] - o[a]) * inv;
-            let mut tb = (hi[a] - o[a]) * inv;
-            if ta > tb {
-                std::mem::swap(&mut ta, &mut tb);
-            }
-            t0 = t0.max(ta);
-            t1 = t1.min(tb);
+            let ta = (lo[a] - o[a]) * inv;
+            let tb = (hi[a] - o[a]) * inv;
+            let (near, far) = if ta > tb { (tb, ta) } else { (ta, tb) };
+            t0 = t0.max(near);
+            t1 = t1.min(far);
             if t0 > t1 {
                 return None;
             }
@@ -1117,32 +1111,21 @@ pub fn effective_mip(grid: &GridView<'_>, requested: u32) -> u32 {
     if requested == 0 {
         return 0;
     }
-    let mut m = requested;
     if let Some(cg) = grid.chunk_grid {
-        for c in cg.chunks.iter().flatten() {
-            m = m.min(c.mip_count().saturating_sub(1));
-        }
+        let chunks = cg.chunks.iter().flatten();
+        chunks.fold(requested, |m, c| m.min(c.mip_count().saturating_sub(1)))
     } else {
-        m = m.min(grid.mip_count().saturating_sub(1));
+        requested.min(grid.mip_count().saturating_sub(1))
     }
-    m
 }
 
 /// Cross-chunk voxel sampler (Substage DDA.4 / DDA.7).
 ///
-/// Resolves a grid-local voxel coordinate to the chunk that owns it
-/// (via [`GridView::chunk_at_xyz`]) and answers the DDA's per-voxel hit
-/// query — brick-gated [`GridView::surface_color`]. It borrows the
-/// shared immutable [`BrickMaps`] and caches the **current chunk**
-/// (`cur_*`: view + brick-map reference): a ray usually stays in one
-/// chunk for many voxels, so the per-voxel cost is a single index
-/// compare + an O(1) brick bit test — no hashing, no mutation. Holding
-/// only shared borrows, a `Sampler` is cheap to spin up per render band.
-///
-/// Single-chunk grids are the degenerate case: every voxel maps to
-/// chunk `[0, 0, 0]` (= the view itself).
+/// What the DDA needs to look up a voxel of one grid: the grid, the brick maps
+/// and how a coordinate splits into chunk and cell. Read-only, so one is shared
+/// by the whole frame; the lookups themselves go through a [`Cursor`].
 struct Sampler<'a> {
-    grid: GridView<'a>,
+    grid: &'a GridView<'a>,
     bricks: &'a BrickCache,
     /// Effective render mip (DDA.6). Traversal cells are mip-`mip`
     /// cells; sampling reads mip-`mip` data.
@@ -1156,7 +1139,7 @@ struct Sampler<'a> {
     shift: IVec3,
     mask: IVec3,
     /// Whether whole super-bricks / bricks fit in a chunk at this mip, so
-    /// [`Self::empty_box`] may skip them.
+    /// [`Cursor::empty_box`] may skip them.
     has_super: bool,
     has_brick: bool,
     /// CA.1 — cutaway clip plane in **mip-cells**, `ceil(z_clip / 2^mip)`
@@ -1169,14 +1152,10 @@ struct Sampler<'a> {
     /// ever below it, so the gate is branch-cheap with no `Option` unwrap
     /// per cell.
     z_clip_mip: i32,
-    cur_ch: [i32; 3],
-    cur_view: Option<GridView<'a>>,
-    cur_brick: Option<&'a BrickMap>,
-    has_cur: bool,
 }
 
 impl<'a> Sampler<'a> {
-    fn new(grid: GridView<'a>, bricks: &'a BrickCache, mip: u32, z_clip: Option<i32>) -> Self {
+    fn new(grid: &'a GridView<'a>, bricks: &'a BrickCache, mip: u32, z_clip: Option<i32>) -> Self {
         let cs_xy = (grid.chunk_size_xy >> mip).max(1);
         let cs_z = (crate::grid_view::CHUNK_SIZE_Z >> mip).max(1);
         debug_assert!(
@@ -1200,22 +1179,7 @@ impl<'a> Sampler<'a> {
             // marcher uses the SAME formula — CA.3's parity gate depends
             // on the two staying identical. mip 0 ⇒ `+0 >> 0` = exact.
             z_clip_mip: z_clip.map_or(i32::MIN, |z| (z + ((1i32 << mip) - 1)) >> mip),
-            cur_ch: [0; 3],
-            cur_view: None,
-            cur_brick: None,
-            has_cur: false,
         }
-    }
-
-    /// Refresh the current-chunk cache (view + brick map) for `ch`.
-    fn select_chunk(&mut self, ch: [i32; 3]) {
-        if self.has_cur && self.cur_ch == ch {
-            return;
-        }
-        self.cur_view = self.grid.chunk_at_xyz(ch);
-        self.cur_brick = self.bricks.get(ch, self.mip);
-        self.cur_ch = ch;
-        self.has_cur = true;
     }
 
     /// Split a grid-local **mip-`mip` cell** index into `(chunk index,
@@ -1226,6 +1190,56 @@ impl<'a> Sampler<'a> {
     fn locate(&self, c: [i32; 3]) -> ([i32; 3], IVec3) {
         let c = IVec3::from(c);
         ((c >> self.shift).to_array(), c & self.mask)
+    }
+
+    /// Look up a chunk. Rare next to the queries inside one, so kept out of
+    /// their way.
+    #[cold]
+    fn chunk(&self, index: [i32; 3]) -> Chunk<'a> {
+        Chunk {
+            index,
+            view: self.grid.chunk_ref(index),
+            bricks: self.bricks.get(index, self.mip),
+        }
+    }
+}
+
+/// A chunk's voxels and brick map.
+#[derive(Clone, Copy)]
+struct Chunk<'a> {
+    index: [i32; 3],
+    /// `None` for a chunk without data.
+    view: Option<&'a GridView<'a>>,
+    bricks: Option<&'a BrickMap>,
+}
+
+/// Answers the DDA's per-voxel queries for a [`Sampler`], remembering the chunk
+/// it looked at last: a ray usually stays in one chunk for many voxels, so most
+/// queries cost an index compare and a brick bit test instead of a lookup.
+///
+/// Small enough to copy: a shadow ray starts from the primary ray's chunk
+/// without moving the primary ray's cursor.
+#[derive(Clone, Copy)]
+struct Cursor<'a> {
+    sampler: &'a Sampler<'a>,
+    chunk: Option<Chunk<'a>>,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(sampler: &'a Sampler<'a>) -> Self {
+        Self {
+            sampler,
+            chunk: None,
+        }
+    }
+
+    /// The chunk at `index`, looked up only if it isn't the current one.
+    #[inline]
+    fn chunk(&mut self, index: [i32; 3]) -> &Chunk<'a> {
+        if self.chunk.is_none_or(|chunk| chunk.index != index) {
+            self.chunk = Some(self.sampler.chunk(index));
+        }
+        self.chunk.as_ref().expect("just set")
     }
 
     /// Hit colour for grid-local mip-cell `c`, or `None` for air /
@@ -1243,20 +1257,21 @@ impl<'a> Sampler<'a> {
         // in-chunk `loc[2]` alone would pass on 1-chunk fixtures and
         // break on multi-deck ships. Shadow marches share this gate
         // via [`SamplerShadow`], so hidden decks stop casting too.
-        if c[2] < self.z_clip_mip {
+        if c[2] < self.sampler.z_clip_mip {
             return None;
         }
-        let (ch, loc) = self.locate(c);
-        self.select_chunk(ch);
-        let occupied = self
-            .cur_brick
+        let (index, loc) = self.sampler.locate(c);
+        let chunk = self.chunk(index);
+        let occupied = chunk
+            .bricks
             .is_some_and(|bm| bm.occupied((loc >> 3u32).to_array()));
         if !occupied {
             return None;
         }
         let [x, y, z] = loc.to_array().map(|v| v as u32);
-        self.cur_view?
-            .surface_color_mip(x, y, z, self.mip)
+        chunk
+            .view?
+            .surface_color_mip(x, y, z, self.sampler.mip)
             .map(|c| c.0)
     }
 
@@ -1265,12 +1280,15 @@ impl<'a> Sampler<'a> {
     /// an empty box can't hide a surface.
     #[inline]
     fn empty_box(&mut self, c: [i32; 3]) -> Option<u32> {
-        let (ch, loc) = self.locate(c);
-        self.select_chunk(ch);
-        let bricks = self.cur_brick;
-        if self.has_super && !bricks.is_some_and(|b| b.occupied_super((loc >> 6u32).to_array())) {
+        let (index, loc) = self.sampler.locate(c);
+        let bricks = self.chunk(index).bricks;
+        if self.sampler.has_super
+            && !bricks.is_some_and(|b| b.occupied_super((loc >> 6u32).to_array()))
+        {
             Some(6)
-        } else if self.has_brick && !bricks.is_some_and(|b| b.occupied((loc >> 3u32).to_array())) {
+        } else if self.sampler.has_brick
+            && !bricks.is_some_and(|b| b.occupied((loc >> 3u32).to_array()))
+        {
             Some(3)
         } else {
             None
@@ -1283,14 +1301,15 @@ impl<'a> Sampler<'a> {
 /// degenerate ray). Mirrors the GPU `shadow_max_steps`.
 const SHADOW_MAX_STEPS: u32 = 1024;
 
-/// CPU.2 — [`ShadowTester`] backed by the render [`Sampler`]: a hard-shadow
+/// CPU.2 — [`ShadowTester`] backed by the render [`Cursor`]: a hard-shadow
 /// occlusion march over the grid's mip-`mip` voxels. The march reuses the
-/// same `sampler.hit()` occupancy the primary ray uses (so a shadow ray is
+/// same [`Cursor::hit`] occupancy the primary ray uses (so a shadow ray is
 /// blocked by the same surfaces the camera sees) and the same `[lo_c, hi_c)`
 /// voxel-box bounds, stepping a standard 3D-DDA until it hits a solid cell
 /// (occluded), leaves the box / exceeds `max_t` (lit), or hits the step cap.
-struct SamplerShadow<'s, 'a, 'f> {
-    sampler: &'s mut Sampler<'a>,
+struct SamplerShadow<'a, 'f> {
+    /// Where the primary ray is; each shadow ray moves its own copy.
+    cursor: Cursor<'a>,
     cell_size: f32,
     lo_c: [i32; 3],
     hi_c: [i32; 3],
@@ -1301,16 +1320,17 @@ struct SamplerShadow<'s, 'a, 'f> {
     fow: Option<&'f dyn FowStyler>,
 }
 
-impl ShadowTester for SamplerShadow<'_, '_, '_> {
-    fn occluded(&mut self, origin: Vec3, dir: Vec3, max_t: f32) -> bool {
+impl ShadowTester for SamplerShadow<'_, '_> {
+    fn occluded(&self, origin: Vec3, dir: Vec3, max_t: f32) -> bool {
         let cell = (origin / self.cell_size).floor().as_ivec3().to_array();
         let (origin, dir) = (origin.to_array(), dir.to_array());
         let mut walk = GridWalk::from_cell(cell, origin, dir, self.cell_size, (0.0, max_t));
         let skip = BoxSkip::new(origin, dir, self.cell_size);
+        let mut cursor = self.cursor;
         let mut used = 0u32;
         // Leaving the voxel box, or passing the cap / the light: unshadowed.
         while used < SHADOW_MAX_STEPS && walk.inside(self.lo_c, self.hi_c) {
-            if let Some(shift) = self.sampler.empty_box(walk.cell) {
+            if let Some(shift) = cursor.empty_box(walk.cell) {
                 let from = walk.cell;
                 if !skip.leave(&mut walk, shift) {
                     return false;
@@ -1322,7 +1342,7 @@ impl ShadowTester for SamplerShadow<'_, '_, '_> {
                 used = used.saturating_add(crossed);
                 continue;
             }
-            if self.sampler.hit(walk.cell).is_some() && !self.fow_hidden(walk.cell) {
+            if cursor.hit(walk.cell).is_some() && !self.fow_hidden(walk.cell) {
                 return true; // a surface (that the observer knows) blocks the ray
             }
             walk.advance();
@@ -1332,7 +1352,7 @@ impl ShadowTester for SamplerShadow<'_, '_, '_> {
     }
 }
 
-impl SamplerShadow<'_, '_, '_> {
+impl SamplerShadow<'_, '_> {
     /// FW.2 review #1 — is `cellc` (mip-cell index) a fog-Hidden cell?
     /// A Hidden solid casts no shadow (unseen geometry stays invisible,
     /// including its shadow silhouette). Sampled at the coarse cell's
@@ -1343,7 +1363,7 @@ impl SamplerShadow<'_, '_, '_> {
             return false;
         };
         matches!(
-            fow_verdict_at(styler, cellc, self.sampler.mip),
+            fow_verdict_at(styler, cellc, self.cursor.sampler.mip),
             FowVerdict::Hide
         )
     }
@@ -1382,7 +1402,7 @@ fn cell_walk_skip(
     origin: [f32; 3],
     dir: [f32; 3],
     fwd_dot: f32,
-    sampler: &mut Sampler<'_>,
+    cursor: &mut Cursor<'_>,
     lo_c: [i32; 3],
     hi_c: [i32; 3],
     cell_size: f32,
@@ -1396,7 +1416,9 @@ fn cell_walk_skip(
     // against the GPU kernel's pair). `i32::MIN` when no cutout: no
     // real cell index is ever below it, mirroring `z_clip_mip` — the
     // whole per-cell cone test below stays behind this one compare.
-    let cut_z_mip = env.cutout.map_or(i32::MIN, |c| c.focus_z >> sampler.mip);
+    let cut_z_mip = env
+        .cutout
+        .map_or(i32::MIN, |c| c.focus_z >> cursor.sampler.mip);
     // OC.1 — the keyhole cone axis: eye → focus, unit, grid-local.
     // Ray-invariant (`origin` is the camera for every primary ray),
     // computed once per ray for free. A focus at the eye degenerates
@@ -1456,7 +1478,7 @@ fn cell_walk_skip(
 
         // Empty-space skip: a whole empty super-brick, else an empty
         // brick. Skipping only empty boxes can never miss a surface.
-        if let Some(shift) = sampler.empty_box(walk.cell) {
+        if let Some(shift) = cursor.empty_box(walk.cell) {
             #[cfg(test)]
             prof::BRICKS.set(prof::BRICKS.get() + 1);
             if !skip.leave(&mut walk, shift) {
@@ -1474,7 +1496,7 @@ fn cell_walk_skip(
         // see [`CpuCutout`]): a HIT cell above the focus plane whose
         // centre lies inside the tapered eye→focus cone closer than
         // the character column reads as air for this PRIMARY ray only
-        // (`SamplerShadow` shares `sampler.hit`, so shadows still see
+        // (`SamplerShadow` shares `Cursor::hit`, so shadows still see
         // the wall — a view aid, not CA's "world as if removed").
         // Order matters twice: the occupancy/surface test runs FIRST,
         // so the cone math (two sqrt) prices only actual solid hits —
@@ -1482,16 +1504,14 @@ fn cell_walk_skip(
         // plane; and inside the filter the z compare leads, never-true
         // when the cutout is off (`cut_z_mip == i32::MIN`).
         // OC keyhole hide + FW.2 fog verdict, both evaluated only on a
-        // solid hit (inside the `.filter`, after the occupancy test — the
+        // solid hit (inside the `.and_then`, after the occupancy test — the
         // "price the rule on real hits only" pattern). Review perf #2 —
         // the KEYHOLE is checked first: its cheap `cut_z_mip` gate
         // short-circuits (never-true when the cutout is off), so a hit
         // the keyhole discards never pays the fog verdict's dyn-call +
         // band scan + tile lookup. The fog verdict runs only for cells
-        // the keyhole keeps, and carries into the shade branch via
-        // `fow_verdict`.
-        let mut fow_verdict = FowVerdict::LIVE;
-        let cell_hit = sampler.hit(walk.cell).filter(|_| {
+        // the keyhole keeps, and comes out next to the colour.
+        let cell_hit = cursor.hit(walk.cell).and_then(|color| {
             let keyhole_hides = walk.cell[2] < cut_z_mip
                 && env.cutout.is_some_and(|c| {
                     let center = (IVec3::from(walk.cell).as_vec3() + 0.5) * cell_size;
@@ -1521,18 +1541,14 @@ fn cell_walk_skip(
                     d2.sqrt() < (ref_dist - c.margin).max(0.0) * s
                 });
             if keyhole_hides {
-                return false;
+                return None;
             }
-            if let Some(styler) = env.fow {
-                let v = fow_verdict_at(styler, walk.cell, sampler.mip);
-                fow_verdict = v;
-                if matches!(v, FowVerdict::Hide) {
-                    return false;
-                }
-            }
-            true
+            let verdict = env.fow.map_or(FowVerdict::LIVE, |styler| {
+                fow_verdict_at(styler, walk.cell, cursor.sampler.mip)
+            });
+            (!matches!(verdict, FowVerdict::Hide)).then_some((color, verdict))
         });
-        if let Some(color) = cell_hit {
+        if let Some((color, fow_verdict)) = cell_hit {
             let bright_sub = side_shade_sub(env, walk.last_axis, walk.step);
             // PF.7 (C4) — one colour→material scan per hit: resolve the id
             // and the material together. EV.1 hoisted this above the shade
@@ -1548,7 +1564,7 @@ fn cell_walk_skip(
             };
             // CPU.1 — dynamic lighting (flat per voxel) when a rig is active;
             // else the baked-byte `shade` path (byte-identical). CPU.2 — a
-            // sun/point shadow march reuses this same `sampler` (occupancy +
+            // sun/point shadow march reuses this same `cursor` (occupancy +
             // box bounds); only built when a caster is actually flagged so
             // the no-shadow rig stays march-free. EV.1 — an emissive
             // material outranks both: full-bright albedo, no face shade,
@@ -1574,22 +1590,22 @@ fn cell_walk_skip(
                 // `None` when no caster is flagged, so the rig stays
                 // march-free. The two testers live in branch-local slots so
                 // exactly one is borrowed for the `shade_lit_cpu` call.
-                let mut world_sh;
-                let mut sampler_sh;
-                let tester: Option<&mut dyn ShadowTester> = if !casts {
+                let world_sh;
+                let sampler_sh;
+                let tester: Option<&dyn ShadowTester> = if !casts {
                     None
                 } else if let Some(ctx) = env.world_shadow {
                     world_sh = WorldShadow { ctx };
-                    Some(&mut world_sh)
+                    Some(&world_sh)
                 } else {
                     sampler_sh = SamplerShadow {
-                        sampler: &mut *sampler,
+                        cursor: *cursor,
                         cell_size,
                         lo_c,
                         hi_c,
                         fow: env.fow,
                     };
-                    Some(&mut sampler_sh)
+                    Some(&sampler_sh)
                 };
                 shade_lit_cpu(
                     color,
@@ -1671,10 +1687,11 @@ fn cast_ray(
     origin: [f32; 3],
     dir: [f32; 3],
     forward: [f32; 3],
-    sampler: &mut Sampler<'_>,
+    cursor: &mut Cursor<'_>,
     settings: &OpticastSettings,
     env: &DdaEnv<'_>,
 ) -> Option<Hit> {
+    let sampler = cursor.sampler;
     let (lo_i, hi_i) = sampler.grid.voxel_bounds();
     let (lo, hi) = (IVec3::from(lo_i), IVec3::from(hi_i));
     let (lo_f, hi_f) = (lo.as_vec3().to_array(), hi.as_vec3().to_array());
@@ -1685,7 +1702,7 @@ fn cast_ray(
     let lo_c = (lo >> sampler.mip).to_array();
     let hi_c = (hi >> sampler.mip).to_array();
     cell_walk_skip(
-        origin, dir, fwd_dot, sampler, lo_c, hi_c, cell_size, t_enter, t_exit, max_dist, env,
+        origin, dir, fwd_dot, cursor, lo_c, hi_c, cell_size, t_enter, t_exit, max_dist, env,
     )
 }
 
@@ -1722,12 +1739,13 @@ pub fn render_dda(
     // Sequential path builds a throwaway per-call cache (tests / single
     // grid). The parallel path takes a persistent cross-frame cache.
     let (cache, mip) = local_cache(&grid, mip);
-    let mut sampler = Sampler::new(grid, &cache, mip, env.z_clip);
+    let sampler = Sampler::new(&grid, &cache, mip, env.z_clip);
+    let mut cursor = Cursor::new(&sampler);
 
     for py in settings.y_start..settings.y_end {
         let row = py as usize * pitch_pixels;
         for px in settings.x_start..settings.x_end {
-            if let Some((color, dist)) = pixel_result(&cs, settings, &mut sampler, env, px, py) {
+            if let Some((color, dist)) = pixel_result(&cs, settings, &mut cursor, env, px, py) {
                 sink.put(row + px as usize, color, dist);
             }
         }
@@ -1744,13 +1762,13 @@ pub fn render_dda(
 fn pixel_result(
     cs: &CameraState,
     settings: &OpticastSettings,
-    sampler: &mut Sampler<'_>,
+    cursor: &mut Cursor<'_>,
     env: &DdaEnv<'_>,
     px: u32,
     py: u32,
 ) -> Option<(u32, f32)> {
     let (origin, dir) = pixel_ray(cs, settings, px, py);
-    if let Some(hit) = cast_ray(origin, dir, cs.forward, sampler, settings, env) {
+    if let Some(hit) = cast_ray(origin, dir, cs.forward, cursor, settings, env) {
         Some((hit.color, hit.dist))
     } else {
         env.sky.map(|sky| (sample_sky(sky, dir), f32::INFINITY))
@@ -1762,8 +1780,8 @@ fn pixel_result(
 /// DDA pixels are independent, so the framebuffer splits into disjoint
 /// horizontal bands rendered concurrently (rayon) — **bit-identical**
 /// to the sequential render regardless of thread count, unlike voxlap's
-/// per-strip discretisation. Each band spins up its own lightweight
-/// `Sampler` over the shared, immutable `cache`.
+/// per-strip discretisation. The bands share one `Sampler`; each
+/// has its own `Cursor`.
 ///
 /// `cache` must already hold current brick maps for every chunk at
 /// `mip` (populate via [`BrickCache::ensure`]); `mip` is the effective
@@ -1804,9 +1822,10 @@ pub fn render_dda_parallel(
     // equal band per thread: sky-heavy rows finish instantly while
     // horizon/terrain rows dominate, so an equal split left threads idle
     // for the tail of every frame. 4 rows amortise the per-band
-    // `Sampler` construction while staying fine-grained enough to
+    // setup while staying fine-grained enough to
     // balance. Bit-identical (pixels are independent; rows disjoint).
     const BAND: usize = 4;
+    let sampler = Sampler::new(&grid, cache, mip, env.z_clip);
     let rows = y0 as usize * pitch_pixels..y1 as usize * pitch_pixels;
     // The last row may stop at its last pixel instead of the full pitch.
     let rows = rows.start..rows.end.min(fb.len());
@@ -1815,13 +1834,13 @@ pub fn render_dda_parallel(
         .zip(zb[rows].par_chunks_mut(BAND * pitch_pixels))
         .zip((y0..y1).into_par_iter().step_by(BAND))
         .for_each(|((fb, zb), band_y)| {
-            let mut sampler = Sampler::new(grid, cache, mip, env.z_clip);
+            let mut cursor = Cursor::new(&sampler);
             let fb_rows = fb.chunks_mut(pitch_pixels);
             let zb_rows = zb.chunks_mut(pitch_pixels);
             for (py, (fb, zb)) in (band_y..y1).zip(fb_rows.zip(zb_rows)) {
                 for px in settings.x_start..settings.x_end {
                     if let Some((color, dist)) =
-                        pixel_result(&cs, settings, &mut sampler, env, px, py)
+                        pixel_result(&cs, settings, &mut cursor, env, px, py)
                     {
                         fb[px as usize] = color;
                         zb[px as usize] = dist;
@@ -1876,6 +1895,8 @@ fn cast_ray_reference(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
     use roxlap_formats::VoxColor;
 
@@ -2053,7 +2074,7 @@ mod tests {
     fn shade_dynamic_sun_shadow_darkens() {
         struct Mock(bool);
         impl ShadowTester for Mock {
-            fn occluded(&mut self, _: Vec3, _: Vec3, _: f32) -> bool {
+            fn occluded(&self, _: Vec3, _: Vec3, _: f32) -> bool {
                 self.0
             }
         }
@@ -2073,8 +2094,8 @@ mod tests {
         let albedo = Vec3::splat(0.8);
         let n = Vec3::NEG_Z; // up face, faces the sun
         let s = Vec3::splat(0.5);
-        let lit = shade_dynamic(albedo, 1.0, n, s, 1.5, &l, Some(&mut Mock(false)));
-        let shadowed = shade_dynamic(albedo, 1.0, n, s, 1.5, &l, Some(&mut Mock(true)));
+        let lit = shade_dynamic(albedo, 1.0, n, s, 1.5, &l, Some(&Mock(false)));
+        let shadowed = shade_dynamic(albedo, 1.0, n, s, 1.5, &l, Some(&Mock(true)));
         assert!(
             lum(shadowed) < lum(lit),
             "an occluded sun face must darken: shadowed={shadowed:#08x} lit={lit:#08x}",
@@ -2085,17 +2106,17 @@ mod tests {
             ..l
         };
         assert_eq!(
-            shade_dynamic(albedo, 1.0, n, s, 1.5, &l0, Some(&mut Mock(true))),
-            shade_dynamic(albedo, 1.0, n, s, 1.5, &l0, Some(&mut Mock(false))),
+            shade_dynamic(albedo, 1.0, n, s, 1.5, &l0, Some(&Mock(true))),
+            shade_dynamic(albedo, 1.0, n, s, 1.5, &l0, Some(&Mock(false))),
             "shadow_strength 0 ⇒ shadows invisible",
         );
     }
 
     /// Remembers the shadow ray it was asked about; nothing is in shadow.
-    struct RecordRay(Option<(Vec3, Vec3, f32)>);
+    struct RecordRay(Cell<Option<(Vec3, Vec3, f32)>>);
     impl ShadowTester for RecordRay {
-        fn occluded(&mut self, origin: Vec3, dir: Vec3, max_t: f32) -> bool {
-            self.0 = Some((origin, dir, max_t));
+        fn occluded(&self, origin: Vec3, dir: Vec3, max_t: f32) -> bool {
+            self.0.set(Some((origin, dir, max_t)));
             false
         }
     }
@@ -2121,10 +2142,10 @@ mod tests {
             shadow_bias: 1.5,
             ..CpuLights::default()
         };
-        let mut ray = RecordRay(None);
+        let ray = RecordRay(Cell::new(None));
         let floor = 0x80_80_80_80;
-        shade_lit_cpu(floor, 0, 2, [0, 0, 1], [0; 3], 1.0, &rig, Some(&mut ray));
-        let (origin, dir, max_t) = ray.0.expect("the light reaches the floor");
+        shade_lit_cpu(floor, 0, 2, [0, 0, 1], [0; 3], 1.0, &rig, Some(&ray));
+        let (origin, dir, max_t) = ray.0.get().expect("the light reaches the floor");
         let miss = (origin + dir * max_t).distance(light.pos.into());
         assert!(miss < 1e-3, "ray ends {miss} away from the light");
     }
