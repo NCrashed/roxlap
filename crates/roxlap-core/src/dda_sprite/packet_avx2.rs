@@ -1,4 +1,4 @@
-//! AVX2 version of [`super::cast_local`]: casts the rays of 8 neighbouring
+//! AVX2 version of [`super::first_solid`]: casts the rays of 8 neighbouring
 //! pixels at once.
 //!
 //! Every `__m256` holds one value per ray. Masks are all-ones for "yes"
@@ -11,11 +11,12 @@ use std::arch::x86_64::*;
 
 use glam::{Mat3, Vec3};
 
-use super::{Hit, SpriteDense};
+use super::SpriteDense;
 use crate::camera_math::CameraState;
+use crate::grid_walk::GridWalk;
 use crate::opticast::OpticastSettings;
 
-/// Below this a ray counts as parallel to an axis (as in `dda_setup`).
+/// Below this a ray counts as parallel to an axis (as in `GridWalk`).
 const PARALLEL: f32 = 1e-9;
 
 /// One sprite draw's rays, 8 pixels at a time.
@@ -60,15 +61,15 @@ impl<'a> Packets<'a> {
         })
     }
 
-    /// Cast pixels `px..px + 8` of row `py`.
-    pub(super) fn cast8(&self, px: u32, py: u32) -> [Option<Hit>; 8] {
+    /// Cast pixels `px..px + 8` of row `py`. `None` if none can hit.
+    pub(super) fn cast8(&self, px: u32, py: u32) -> Option<Hits> {
         // SAFETY: `new` checked for AVX2.
         unsafe { cast8(self, px, py) }
     }
 }
 
 #[target_feature(enable = "avx2")]
-fn cast8(packets: &Packets, px: u32, py: u32) -> [Option<Hit>; 8] {
+fn cast8(packets: &Packets, px: u32, py: u32) -> Option<Hits> {
     let &Packets {
         dense,
         cam,
@@ -79,14 +80,14 @@ fn cast8(packets: &Packets, px: u32, py: u32) -> [Option<Hit>; 8] {
     let dir = local_dirs(cam, settings, minv, px, py);
     let (t_enter, t_exit, mut active) = clip_to_box(origin, dir, dense.dims);
     if none(active) {
-        return [None; 8];
+        return None;
     }
 
-    let mut rays = Rays::start(dense, origin, dir, t_enter);
+    let mut rays = Rays::start(dense, origin, dir, t_enter, t_exit);
     let mut hit = _mm256_setzero_ps();
     let max_steps = dense.dims.iter().sum::<i32>() + 8;
     for _ in 0..max_steps {
-        active = _mm256_and_ps(active, rays.inside(dense.dims, t_exit));
+        active = _mm256_and_ps(active, rays.inside(dense.dims));
         if none(active) {
             break;
         }
@@ -98,7 +99,7 @@ fn cast8(packets: &Packets, px: u32, py: u32) -> [Option<Hit>; 8] {
         }
         rays.advance(active);
     }
-    rays.hits(dense, hit)
+    (!none(hit)).then(|| rays.hits(hit))
 }
 
 /// Ray directions in sprite space: `pixel_ray`, then `minv * dir`.
@@ -168,18 +169,26 @@ struct Rays {
     /// What one step along an axis adds to `cell` and `index`.
     step: [__m256i; 3],
     index_step: [__m256i; 3],
-    /// Ray parameter now, at the next boundary, and between boundaries.
+    /// Ray parameter now, at the grid's far side, at the next boundary, and
+    /// between boundaries.
     t: __m256,
+    t_exit: __m256,
     t_max: [__m256; 3],
     t_delta: [__m256; 3],
-    /// Axis of the last step, or -1 before the first.
+    /// Axis of the last step, or `NO_AXIS` before the first.
     last_axis: __m256i,
 }
 
 impl Rays {
-    /// `entry_cell` and `dda_setup`.
+    /// `GridWalk::enter_box`.
     #[target_feature(enable = "avx2")]
-    fn start(dense: &SpriteDense, origin: [f32; 3], dir: [__m256; 3], t: __m256) -> Self {
+    fn start(
+        dense: &SpriteDense,
+        origin: [f32; 3],
+        dir: [__m256; 3],
+        t: __m256,
+        t_exit: __m256,
+    ) -> Self {
         let inf = _mm256_set1_ps(f32::INFINITY);
         let zero = _mm256_setzero_si256();
         let stride = [dense.dims[1] * dense.dims[2], dense.dims[2], 1];
@@ -189,9 +198,10 @@ impl Rays {
             step: [zero; 3],
             index_step: [zero; 3],
             t,
+            t_exit,
             t_max: [inf; 3],
             t_delta: [inf; 3],
-            last_axis: _mm256_set1_epi32(-1),
+            last_axis: _mm256_set1_epi32(GridWalk::NO_AXIS as i32),
         };
         let t_inside = _mm256_add_ps(t, _mm256_set1_ps(1e-4));
         for a in 0..3 {
@@ -223,10 +233,10 @@ impl Rays {
         rays
     }
 
-    /// Rays still inside the grid and not past `t_exit`.
+    /// `GridWalk::inside`.
     #[target_feature(enable = "avx2")]
-    fn inside(&self, dims: [i32; 3], t_exit: __m256) -> __m256 {
-        let past_exit = _mm256_cmp_ps::<_CMP_GT_OQ>(self.t, t_exit);
+    fn inside(&self, dims: [i32; 3]) -> __m256 {
+        let past_exit = _mm256_cmp_ps::<_CMP_GT_OQ>(self.t, self.t_exit);
         let mut outside = _mm256_castps_si256(past_exit);
         for a in 0..3 {
             let below = _mm256_cmpgt_epi32(_mm256_setzero_si256(), self.cell[a]);
@@ -278,25 +288,52 @@ impl Rays {
         }
     }
 
-    /// Unpack the rays that hit into the scalar path's result.
+    /// Store the state per ray, for the scalar code to pick up.
     #[target_feature(enable = "avx2")]
-    fn hits(&self, dense: &SpriteDense, hit: __m256) -> [Option<Hit>; 8] {
-        let hit = _mm256_movemask_ps(hit);
-        let (cell, step) = (self.cell.map(ints), self.step.map(ints));
-        let (index, axis, t) = (ints(self.index), ints(self.last_axis), floats(self.t));
-        let mut out = [None; 8];
-        for (ray, slot) in out.iter_mut().enumerate() {
-            if (hit >> ray) & 1 == 0 {
-                continue;
-            }
-            let mut normal = [0.0; 3];
-            if let Ok(a) = usize::try_from(axis[ray]) {
-                normal[a] = -(step[a][ray] as f32);
-            }
-            let color = dense.col[index[ray] as usize];
-            *slot = Some((color, t[ray], normal, cell.map(|c| c[ray])));
+    fn hits(&self, hit: __m256) -> Hits {
+        Hits {
+            mask: _mm256_movemask_ps(hit),
+            cell: self.cell.map(ints),
+            step: self.step.map(ints),
+            t: floats(self.t),
+            t_exit: floats(self.t_exit),
+            t_max: self.t_max.map(floats),
+            t_delta: self.t_delta.map(floats),
+            last_axis: ints(self.last_axis),
         }
-        out
+    }
+}
+
+/// Where 8 rays stopped: `[per axis][per ray]`.
+pub(super) struct Hits {
+    /// Bit `i` is set if ray `i` hit a voxel.
+    mask: i32,
+    cell: [[i32; 8]; 3],
+    step: [[i32; 8]; 3],
+    t: [f32; 8],
+    t_exit: [f32; 8],
+    t_max: [[f32; 8]; 3],
+    t_delta: [[f32; 8]; 3],
+    last_axis: [i32; 8],
+}
+
+impl Hits {
+    /// What [`super::first_solid`] returns for ray `i`.
+    #[inline]
+    pub(super) fn get(&self, i: usize) -> Option<GridWalk> {
+        if (self.mask >> i) & 1 == 0 {
+            return None;
+        }
+        // `each_ref`: pick from the arrays instead of copying them first.
+        Some(GridWalk {
+            cell: self.cell.each_ref().map(|v| v[i]),
+            step: self.step.each_ref().map(|v| v[i]),
+            t: self.t[i],
+            t_exit: self.t_exit[i],
+            t_max: self.t_max.each_ref().map(|v| v[i]),
+            t_delta: self.t_delta.each_ref().map(|v| v[i]),
+            last_axis: self.last_axis[i] as usize,
+        })
     }
 }
 
@@ -335,14 +372,14 @@ fn floats(v: __m256) -> [f32; 8] {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{cast_local, invert_basis, pixel_ray};
+    use super::super::{first_solid, invert_basis, pixel_ray};
     use super::*;
     use crate::{Camera, camera_math};
     use glam::{EulerRot, Quat};
     use roxlap_formats::VoxColor;
     use roxlap_formats::kv6::Kv6;
 
-    /// Every packet ray must return exactly what [`cast_local`] returns.
+    /// Every packet ray must return exactly what [`first_solid`] returns.
     #[test]
     fn packets_match_single_rays() {
         const SIZE: u32 = 48;
@@ -383,10 +420,12 @@ mod tests {
                     };
                     for py in 0..SIZE {
                         for px in (0..SIZE).step_by(8) {
-                            for (ray, got) in packets.cast8(px, py).into_iter().enumerate() {
+                            let hits = packets.cast8(px, py);
+                            for ray in 0..8 {
+                                let got = hits.as_ref().and_then(|h| h.get(ray));
                                 let (_, dir) = pixel_ray(&cam, &settings, px + ray as u32, py);
                                 let dir = (minv * Vec3::from(dir)).to_array();
-                                let want = cast_local(dense, origin.to_array(), dir);
+                                let want = first_solid(dense, origin.to_array(), dir);
                                 assert_eq!(got, want, "pixel ({}, {py})", px + ray as u32);
                                 hit_count += u32::from(got.is_some());
                             }

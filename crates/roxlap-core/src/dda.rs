@@ -34,11 +34,14 @@
 
 use std::collections::HashMap;
 
+use glam::{DVec3, IVec3, Mat3, Vec3};
 use rayon::prelude::*;
 
 use crate::Camera;
 use crate::camera_math::{self, CameraState};
 use crate::grid_view::GridView;
+use crate::grid_walk::{BoxSkip, GridWalk};
+use crate::layers::{Layers, f32_to_rgb, rgb_to_f32};
 use crate::opticast::OpticastSettings;
 use crate::raster_target::RasterTarget;
 use crate::sky::Sky;
@@ -470,11 +473,11 @@ fn smoothstep_scalar(edge0: f32, edge1: f32, x: f32) -> f32 {
 // -0.999`, the 180° degenerate); else a soft `smoothstep` from 0 at the outer
 // half-angle to 1 at the inner (hard step when the two coincide).
 #[inline]
-fn spot_cone(ldir: [f32; 3], axis: [f32; 3], cos_inner: f32, cos_outer: f32) -> f32 {
+fn spot_cone(ldir: Vec3, axis: Vec3, cos_inner: f32, cos_outer: f32) -> f32 {
     if cos_outer <= -0.999 {
         return 1.0;
     }
-    let cd = -dot3(ldir, axis);
+    let cd = -ldir.dot(axis);
     smoothstep_scalar(cos_outer, cos_inner, cd)
 }
 
@@ -482,19 +485,14 @@ fn spot_cone(ldir: [f32; 3], axis: [f32; 3], cos_inner: f32, cos_outer: f32) -> 
 // toward the incoming ray. `axis == 3` (entry voxel, no face) falls back to up
 // (-z, voxlap z-down).
 #[inline]
-fn face_normal_cpu(axis: usize, step: [i32; 3]) -> [f32; 3] {
+fn face_normal_cpu(axis: usize, step: [i32; 3]) -> Vec3 {
     let mut n = [0.0f32; 3];
     if axis < 3 {
         n[axis] = -(step[axis] as f32);
     } else {
         n[2] = -1.0;
     }
-    n
-}
-
-#[inline]
-fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    n.into()
 }
 
 /// CPU.2 — a hard-shadow occlusion test for the dynamic-lighting shade.
@@ -505,7 +503,7 @@ fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
 /// [`WorldShadow`] (cross-grid + sprites, XS.1/XS.2); sprites that don't
 /// cast/receive shadows pass `None`.
 pub(crate) trait ShadowTester {
-    fn occluded(&mut self, origin: [f32; 3], dir: [f32; 3], max_t: f32) -> bool;
+    fn occluded(&mut self, origin: Vec3, dir: Vec3, max_t: f32) -> bool;
 }
 
 /// XS.1 — a **world-space** occlusion oracle over the whole scene (all grids,
@@ -600,8 +598,7 @@ pub(crate) struct WorldShadow<'a> {
 }
 
 impl ShadowTester for WorldShadow<'_> {
-    fn occluded(&mut self, origin: [f32; 3], dir: [f32; 3], max_t: f32) -> bool {
-        let c = &self.ctx.cols;
+    fn occluded(&mut self, origin: Vec3, dir: Vec3, max_t: f32) -> bool {
         // SC.2 — the shade works in the caster grid's VOXEL frame. Lift to
         // world: a voxel offset becomes `vws` world units, so the local
         // position scales by vws before rotate+translate, and the ray
@@ -609,23 +606,16 @@ impl ShadowTester for WorldShadow<'_> {
         // `t · vws` world units — `max_t` is a caster-voxel distance). The
         // occluder side divides back out by its own vws, so a grid shadowing
         // ITSELF is scale-invariant and vws==1.0 is byte-identical to XS.1.
-        let s = self.ctx.voxel_world_size;
-        let l = [origin[0] * s, origin[1] * s, origin[2] * s];
-        // world = grid_origin + R · (local · vws) (R columns = `cols`). The
-        // rotated-local term is small (voxel offset), so it's summed in f32;
-        // the large `origin` stays f64 so `wo` keeps full world precision.
-        let wo = [
-            self.ctx.origin[0] + f64::from(c[0][0] * l[0] + c[1][0] * l[1] + c[2][0] * l[2]),
-            self.ctx.origin[1] + f64::from(c[0][1] * l[0] + c[1][1] * l[1] + c[2][1] * l[2]),
-            self.ctx.origin[2] + f64::from(c[0][2] * l[0] + c[1][2] * l[1] + c[2][2] * l[2]),
-        ];
-        // dir rotates then scales by vws (skips the origin translation).
-        let wd = [
-            (c[0][0] * dir[0] + c[1][0] * dir[1] + c[2][0] * dir[2]) * s,
-            (c[0][1] * dir[0] + c[1][1] * dir[1] + c[2][1] * dir[2]) * s,
-            (c[0][2] * dir[0] + c[1][2] * dir[1] + c[2][2] * dir[2]) * s,
-        ];
-        self.ctx.occluder.occluded_world(wo, wd, max_t)
+        let scale = self.ctx.voxel_world_size;
+        let rotation = Mat3::from_cols_array_2d(&self.ctx.cols);
+        // The rotated-local term is small (voxel offset), so it stays f32;
+        // the large grid origin is f64 to keep full world precision.
+        let local = rotation * (origin * scale);
+        let world = DVec3::from(self.ctx.origin) + local.as_dvec3();
+        let dir = rotation * dir * scale;
+        self.ctx
+            .occluder
+            .occluded_world(world.to_array(), dir.to_array(), max_t)
     }
 }
 
@@ -647,19 +637,10 @@ fn shade_lit_cpu(
 ) -> u32 {
     let a_b = ((color >> 24) & 0xff).saturating_sub(bright_sub);
     let ao = a_b as f32 / 128.0;
-    let albedo = [
-        ((color >> 16) & 0xff) as f32 / 255.0,
-        ((color >> 8) & 0xff) as f32 / 255.0,
-        (color & 0xff) as f32 / 255.0,
-    ];
     let n = face_normal_cpu(axis, step);
     // Voxel centre (grid-local) — flat per-voxel sample point.
-    let center = [
-        (cellc[0] as f32 + 0.5) * cell_size,
-        (cellc[1] as f32 + 0.5) * cell_size,
-        (cellc[2] as f32 + 0.5) * cell_size,
-    ];
-    shade_dynamic(albedo, ao, n, center, l, shadow)
+    let center = (IVec3::from(cellc).as_vec3() + 0.5) * cell_size;
+    shade_dynamic(rgb_to_f32(color), ao, n, center, l, shadow)
 }
 
 /// CPU.1/DL.7 — the shared dynamic-lighting core (terrain + sprites): raw
@@ -668,32 +649,28 @@ fn shade_lit_cpu(
 /// gradient-maps the sun key from `shadow_tint` (cool) to the sun colour
 /// (warm). Optional water caustics are additive. Returns a packed `0x80RRGGBB` colour.
 pub(crate) fn shade_dynamic(
-    albedo: [f32; 3],
+    albedo: Vec3,
     ao: f32,
-    n: [f32; 3],
-    sample: [f32; 3],
+    n: Vec3,
+    sample: Vec3,
     l: &CpuLights<'_>,
-    shadow: Option<&mut dyn ShadowTester>,
+    mut shadow: Option<&mut dyn ShadowTester>,
 ) -> u32 {
     let styled = l.bands > 0;
     // CPU.2 — shadow ray origin: bias off the surface along the normal to
     // avoid self-shadow acne (shared by every caster). Light kept in
     // shadow = `1 - shadow_strength` (1.0 ⇒ shadows effectively off).
-    let mut shadow = shadow;
-    let shadow_origin = [
-        sample[0] + n[0] * l.shadow_bias,
-        sample[1] + n[1] * l.shadow_bias,
-        sample[2] + n[2] * l.shadow_bias,
-    ];
+    let shadow_origin = sample + n * l.shadow_bias;
     let in_shadow = 1.0 - l.shadow_strength;
 
     // Sun key (0..1): N·L × shadow factor.
     let sun_key = if l.sun {
-        let ndl = dot3(n, l.sun_dir).max(0.0);
+        let sun_dir = Vec3::from(l.sun_dir);
+        let ndl = n.dot(sun_dir).max(0.0);
         if ndl > 0.0 && l.sun_casts_shadow {
             let occ = shadow
                 .as_deref_mut()
-                .is_some_and(|s| s.occluded(shadow_origin, l.sun_dir, l.shadow_max_dist));
+                .is_some_and(|s| s.occluded(shadow_origin, sun_dir, l.shadow_max_dist));
             if occ { ndl * in_shadow } else { ndl }
         } else {
             ndl
@@ -703,66 +680,53 @@ pub(crate) fn shade_dynamic(
     };
 
     // Base term: ambient + sun. Smooth = additive; stylized = gradient map.
+    let sun_color = Vec3::from(l.sun_color);
     let mut lit = if styled {
-        let key = cel_band(sun_key, l.bands);
-        let m = |i: usize| {
-            let warm = l.sun_color[i] * l.sun_intensity;
-            (l.shadow_tint[i] + (warm - l.shadow_tint[i]) * key) * ao
-        };
-        [albedo[0] * m(0), albedo[1] * m(1), albedo[2] * m(2)]
+        let cool = Vec3::from(l.shadow_tint);
+        let warm = sun_color * l.sun_intensity;
+        albedo * ((cool + (warm - cool) * cel_band(sun_key, l.bands)) * ao)
     } else {
-        let base = |i: usize| {
-            albedo[i] * l.ambient[i] * ao + albedo[i] * l.sun_color[i] * l.sun_intensity * sun_key
-        };
-        [base(0), base(1), base(2)]
+        albedo * Vec3::from(l.ambient) * ao + albedo * sun_color * l.sun_intensity * sun_key
     };
 
     if let Some((field, basis)) = l.caustics {
-        let world = basis.transform_point3(sample.into());
-        let normal = basis.transform_vector3(n.into()).normalize_or_zero();
-        let light = field.light(world, normal.z, albedo.into());
-        lit = (glam::Vec3::from_array(lit) + light).to_array();
+        let world = basis.transform_point3(sample);
+        let normal = basis.transform_vector3(n).normalize_or_zero();
+        lit += field.light(world, normal.z, albedo);
     }
 
     accumulate_points(&mut lit, albedo, n, sample, l, shadow_origin, shadow);
     let pack = |v: f32| -> u32 { (v.clamp(0.0, 1.0) * 255.0) as u32 };
-    0x8000_0000 | (pack(lit[0]) << 16) | (pack(lit[1]) << 8) | pack(lit[2])
+    0x8000_0000 | (pack(lit.x) << 16) | (pack(lit.y) << 8) | pack(lit.z)
 }
 
 // Keep the shadow origin shared with the sun. The caustic projection
 // and the ambient term need no shadow ray or point-light traversal.
 #[inline]
 fn accumulate_points(
-    lit: &mut [f32; 3],
-    albedo: [f32; 3],
-    n: [f32; 3],
-    sample: [f32; 3],
+    lit: &mut Vec3,
+    albedo: Vec3,
+    n: Vec3,
+    sample: Vec3,
     l: &CpuLights<'_>,
-    shadow_origin: [f32; 3],
+    shadow_origin: Vec3,
     mut shadow: Option<&mut dyn ShadowTester>,
 ) {
-    use glam::Vec3;
-    let albedo = Vec3::from_array(albedo);
     let in_shadow = 1.0 - l.shadow_strength;
     // Point lights (flat per voxel). CPU.2 — a flagged caster's shadow ray
     // marches to the light; an occluded sample keeps `in_shadow` of it.
     for p in l.points {
-        let d3 = [
-            p.pos[0] - sample[0],
-            p.pos[1] - sample[1],
-            p.pos[2] - sample[2],
-        ];
+        let to_light = Vec3::from(p.pos) - sample;
         // PF.7 (C4) — squared-distance reject first: the sqrt only runs
         // for lights actually within radius (same thresholds squared).
-        let d2 = d3[0] * d3[0] + d3[1] * d3[1] + d3[2] * d3[2];
+        let d2 = to_light.length_squared();
         if d2 < p.radius * p.radius && d2 > 1e-8 {
             let dist = d2.sqrt();
-            let inv = 1.0 / dist;
-            let ldir = [d3[0] * inv, d3[1] * inv, d3[2] * inv];
-            let ndl = dot3(n, ldir).max(0.0);
+            let ldir = to_light * (1.0 / dist);
+            let ndl = n.dot(ldir).max(0.0);
             // SL — spot cone mask (1.0 for a pure point light). Computed
             // before the shadow march so an off-cone spot skips it entirely.
-            let cone = spot_cone(ldir, p.spot_dir, p.cos_inner, p.cos_outer);
+            let cone = spot_cone(ldir, p.spot_dir.into(), p.cos_inner, p.cos_outer);
             if ndl > 0.0 && cone > 0.0 {
                 // Shadow ray marches from the surface to the light (`dist`).
                 let sh = if p.casts_shadow
@@ -778,8 +742,7 @@ fn accumulate_points(
                 if l.bands > 0 {
                     f = cel_band(f, l.bands);
                 }
-                let contribution = albedo * Vec3::from_array(p.color) * p.intensity * f;
-                *lit = (Vec3::from_array(*lit) + contribution).to_array();
+                *lit += albedo * Vec3::from(p.color) * p.intensity * f;
             }
         }
     }
@@ -805,32 +768,13 @@ fn apply_fog(color: u32, depth: f32, env: &DdaEnv<'_>) -> u32 {
     0x8000_0000 | (mix(16) << 16) | (mix(8) << 8) | mix(0)
 }
 
-/// Composite premultiplied `accum` (+ remaining `trans`) over a packed
-/// background colour → packed `0x80RRGGBB`.
-#[inline]
-fn composite_over(accum: [f32; 3], trans: f32, bg: u32) -> u32 {
-    let b = rgb_to_f32(bg);
-    f32_to_rgb([
-        accum[0] + trans * b[0],
-        accum[1] + trans * b[1],
-        accum[2] + trans * b[2],
-    ])
-}
-
 /// Finalize a translucent terrain ray that exited the grid (sky). Returns
 /// `None` when nothing was accumulated (the opaque first-hit path — the
 /// caller's sky handling stands, bit-identical), else the accumulated
 /// layers composited over the sky at `dist`.
 #[inline]
-fn finalize_exit(
-    touched: bool,
-    accum: [f32; 3],
-    trans: f32,
-    env: &DdaEnv<'_>,
-    dir: [f32; 3],
-    dist: f32,
-) -> Option<Hit> {
-    if !touched {
+fn finalize_exit(layers: &Layers, env: &DdaEnv<'_>, dir: [f32; 3], dist: f32) -> Option<Hit> {
+    if !layers.touched {
         return None;
     }
     let bg = match env.sky {
@@ -838,29 +782,9 @@ fn finalize_exit(
         None => 0x8000_0000 | (env.fog_color & 0x00ff_ffff),
     };
     Some(Hit {
-        color: composite_over(accum, trans, bg),
+        color: layers.over(bg),
         dist,
     })
-}
-
-/// Unpack `0x__RRGGBB` to `0..1` float channels (RGB; the high byte is
-/// dropped — it has already been folded into the colour by `shade`/`fog`).
-#[inline]
-#[allow(clippy::cast_precision_loss)]
-fn rgb_to_f32(c: u32) -> [f32; 3] {
-    [
-        ((c >> 16) & 0xff) as f32 / 255.0,
-        ((c >> 8) & 0xff) as f32 / 255.0,
-        (c & 0xff) as f32 / 255.0,
-    ]
-}
-
-/// Repack `0..1` float channels (clamped) into `0x80RRGGBB`.
-#[inline]
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn f32_to_rgb(c: [f32; 3]) -> u32 {
-    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-    0x8000_0000 | (q(c[0]) << 16) | (q(c[1]) << 8) | q(c[2])
 }
 
 /// Sample the sky panorama in ray direction `dir` (need not be
@@ -877,24 +801,25 @@ fn f32_to_rgb(c: [f32; 3]) -> u32 {
     clippy::cast_precision_loss
 )]
 fn sample_sky(sky: &Sky, dir: [f32; 3]) -> u32 {
-    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    let dir = Vec3::from(dir);
+    let len = dir.length();
     if len < 1e-9 {
         return 0x8000_0000;
     }
-    let d = [dir[0] / len, dir[1] / len, dir[2] / len];
+    let d = dir / len;
     let xsiz_full = sky.lat.len().max(1) as i32; // original column count
     let pi = std::f32::consts::PI;
     // Elevation → x, matching the GPU `sky_color` (scene_dda.wgsl): z is
     // down, so `acos(-z)` is 0 at the zenith (looking up) and π at the nadir
     // (looking down); `/π` puts the zenith at x=0 and the nadir at x=xsiz.
-    let elev01 = (-d[2]).clamp(-1.0, 1.0).acos() / pi; // 0 (up) .. 1 (down)
+    let elev01 = (-d.z).clamp(-1.0, 1.0).acos() / pi; // 0 (up) .. 1 (down)
     let x = (elev01 * xsiz_full as f32) as i32;
     let x = x.clamp(0, xsiz_full - 1);
     // Azimuth → y (wrapped).
     let y = if sky.ysiz <= 1 {
         0
     } else {
-        let az = d[1].atan2(d[0]); // -pi..pi
+        let az = d.y.atan2(d.x); // -pi..pi
         let yf = ((az / (pi * 2.0)) + 0.5) * sky.ysiz as f32;
         (yf as i32).rem_euclid(sky.ysiz)
     };
@@ -968,12 +893,9 @@ pub fn pixel_ray(
     let sx = px as f32 - settings.hx;
     #[allow(clippy::cast_precision_loss)]
     let sy = py as f32 - settings.hy;
-    let dir = [
-        sx * cs.right[0] + sy * cs.down[0] + settings.hz * cs.forward[0],
-        sx * cs.right[1] + sy * cs.down[1] + settings.hz * cs.forward[1],
-        sx * cs.right[2] + sy * cs.down[2] + settings.hz * cs.forward[2],
-    ];
-    (cs.pos, dir)
+    let [right, down, forward] = [cs.right, cs.down, cs.forward].map(Vec3::from);
+    let dir = sx * right + sy * down + settings.hz * forward;
+    (cs.pos, dir.to_array())
 }
 
 /// Ray ↔ axis-aligned box `[lo, hi]` slab test. Returns the
@@ -1093,81 +1015,27 @@ impl BrickMap {
 
     /// Whether brick `b` is in range and holds any solid voxel.
     #[inline]
-    #[allow(clippy::cast_sign_loss)]
     fn occupied(&self, b: [i32; 3]) -> bool {
-        if b[0] < 0
-            || b[0] >= self.nb[0]
-            || b[1] < 0
-            || b[1] >= self.nb[1]
-            || b[2] < 0
-            || b[2] >= self.nb[2]
-        {
-            return false;
-        }
-        let idx = ((b[2] * self.nb[1] + b[1]) * self.nb[0] + b[0]) as usize;
-        (self.bits[idx / 64] >> (idx % 64)) & 1 != 0
+        Self::bit(&self.bits, self.nb, b)
     }
 
     /// Whether super-brick `s` is in range and holds any solid voxel.
     #[inline]
-    #[allow(clippy::cast_sign_loss)]
     fn occupied_super(&self, s: [i32; 3]) -> bool {
-        if s[0] < 0
-            || s[0] >= self.ns[0]
-            || s[1] < 0
-            || s[1] >= self.ns[1]
-            || s[2] < 0
-            || s[2] >= self.ns[2]
-        {
+        Self::bit(&self.super_bits, self.ns, s)
+    }
+
+    /// Bit of block `b` in a bitset of `n` blocks per axis; `false` outside.
+    #[inline]
+    #[allow(clippy::cast_sign_loss)]
+    fn bit(bits: &[u64], n: [i32; 3], b: [i32; 3]) -> bool {
+        // As `u32`, a negative index is out of range too.
+        let within = |a: usize| (b[a] as u32) < n[a] as u32;
+        if !(within(0) && within(1) && within(2)) {
             return false;
         }
-        let idx = ((s[2] * self.ns[1] + s[1]) * self.ns[0] + s[0]) as usize;
-        (self.super_bits[idx / 64] >> (idx % 64)) & 1 != 0
-    }
-}
-
-/// Per-axis 3D-DDA stepping state for a cell size of `cell` voxels.
-/// `t_max[a]` is the ray parameter at which the next `a`-boundary is
-/// crossed; `t_delta[a]` is the parameter increment per cell. An
-/// axis-parallel component gets `t_max = t_delta = +inf` so it's never
-/// chosen as the stepping axis.
-pub(crate) fn dda_setup(
-    origin: [f32; 3],
-    dir: [f32; 3],
-    cell: [i32; 3],
-    cell_size: f32,
-) -> ([i32; 3], [f32; 3], [f32; 3]) {
-    let mut step = [0i32; 3];
-    let mut t_max = [f32::INFINITY; 3];
-    let mut t_delta = [f32::INFINITY; 3];
-    for a in 0..3 {
-        if dir[a] > 1e-9 {
-            step[a] = 1;
-            #[allow(clippy::cast_precision_loss)]
-            let boundary = (cell[a] + 1) as f32 * cell_size;
-            t_max[a] = (boundary - origin[a]) / dir[a];
-            t_delta[a] = cell_size / dir[a];
-        } else if dir[a] < -1e-9 {
-            step[a] = -1;
-            #[allow(clippy::cast_precision_loss)]
-            let boundary = cell[a] as f32 * cell_size;
-            t_max[a] = (boundary - origin[a]) / dir[a];
-            t_delta[a] = -cell_size / dir[a];
-        }
-    }
-    (step, t_max, t_delta)
-}
-
-/// Index of the axis with the smallest `t_max` (the next boundary the
-/// ray crosses).
-#[inline]
-pub(crate) fn min_axis(t_max: [f32; 3]) -> usize {
-    if t_max[0] <= t_max[1] && t_max[0] <= t_max[2] {
-        0
-    } else if t_max[1] <= t_max[2] {
-        1
-    } else {
-        2
+        let idx = ((b[2] * n[1] + b[1]) * n[0] + b[0]) as usize;
+        (bits[idx / 64] >> (idx % 64)) & 1 != 0
     }
 }
 
@@ -1308,15 +1176,15 @@ struct Sampler<'a> {
     /// Chunk size in mip-`mip` cells is a power of two; store it as
     /// `log2` (shift) + `size - 1` (mask) so [`Self::locate`] splits a
     /// cell into `(chunk, in-chunk)` with a shift + an `&` per axis
-    /// instead of a signed `div_euclid` — the dominant per-cell cost.
-    /// Arithmetic `>>` floors toward -∞ (= `div_euclid` for a positive
-    /// power-of-two divisor) and `& mask` gives the non-negative
-    /// remainder (= `rem_euclid`) even for negative cells (two's
-    /// complement), so results are identical to the division form.
-    xy_shift: u32,
-    xy_mask: i32,
-    z_shift: u32,
-    z_mask: i32,
+    /// instead of a signed `div_euclid`. Arithmetic `>>` floors toward -∞
+    /// and `& mask` gives the non-negative remainder even for negative
+    /// cells, so results are identical to the division form.
+    shift: IVec3,
+    mask: IVec3,
+    /// Whether whole super-bricks / bricks fit in a chunk at this mip, so
+    /// [`Self::empty_box`] may skip them.
+    has_super: bool,
+    has_brick: bool,
     /// CA.1 — cutaway clip plane in **mip-cells**, `ceil(z_clip / 2^mip)`
     /// (matching the GPU formula). Cells with `c[2] < z_clip_mip` read as
     /// air. Round UP so a coarse cell that STRADDLES the plane is HIDDEN
@@ -1341,15 +1209,16 @@ impl<'a> Sampler<'a> {
             cs_xy.is_power_of_two() && cs_z.is_power_of_two(),
             "chunk dims must be powers of two for the shift/mask split"
         );
+        let size = IVec3::new(cs_xy as i32, cs_xy as i32, cs_z as i32);
         #[allow(clippy::cast_possible_wrap)]
         Self {
             grid,
             bricks,
             mip,
-            xy_shift: cs_xy.trailing_zeros(),
-            xy_mask: cs_xy as i32 - 1,
-            z_shift: cs_z.trailing_zeros(),
-            z_mask: cs_z as i32 - 1,
+            shift: size.map(|n| n.trailing_zeros() as i32),
+            mask: size - 1,
+            has_super: size.min_element() >= SUPER,
+            has_brick: size.min_element() >= BRICK,
             // CA.1 — mip-0 voxel z → mip-cells, rounded UP:
             // `ceil(z / 2^mip) = (z + (2^mip - 1)) >> mip`. The identity
             // holds for negative z too (clip planes can be negative on
@@ -1380,19 +1249,10 @@ impl<'a> Sampler<'a> {
     /// in-chunk mip-cell)` via shift + mask (see field docs). Chunk
     /// indices are mip-independent; only the per-chunk resolution
     /// shrinks with mip.
-    #[allow(clippy::cast_sign_loss)]
-    fn locate(&self, c: [i32; 3]) -> ([i32; 3], [u32; 3]) {
-        let ch = [
-            c[0] >> self.xy_shift,
-            c[1] >> self.xy_shift,
-            c[2] >> self.z_shift,
-        ];
-        let loc = [
-            (c[0] & self.xy_mask) as u32,
-            (c[1] & self.xy_mask) as u32,
-            (c[2] & self.z_mask) as u32,
-        ];
-        (ch, loc)
+    #[inline]
+    fn locate(&self, c: [i32; 3]) -> ([i32; 3], IVec3) {
+        let c = IVec3::from(c);
+        ((c >> self.shift).to_array(), c & self.mask)
     }
 
     /// Hit colour for grid-local mip-cell `c`, or `None` for air /
@@ -1416,75 +1276,33 @@ impl<'a> Sampler<'a> {
         }
         let (ch, loc) = self.locate(c);
         self.select_chunk(ch);
-        let occupied = self.cur_brick.is_some_and(|bm| {
-            bm.occupied([
-                loc[0] as i32 / BRICK,
-                loc[1] as i32 / BRICK,
-                loc[2] as i32 / BRICK,
-            ])
-        });
+        let occupied = self
+            .cur_brick
+            .is_some_and(|bm| bm.occupied((loc >> 3u32).to_array()));
         if !occupied {
             return None;
         }
+        let [x, y, z] = loc.to_array().map(|v| v as u32);
         self.cur_view?
-            .surface_color_mip(loc[0], loc[1], loc[2], self.mip)
+            .surface_color_mip(x, y, z, self.mip)
             .map(|c| c.0)
     }
 
-    /// Chunk size in mip-cells along XY / Z (always a power of two).
+    /// The biggest box around `c` known to be empty, as `log2` of its side
+    /// in cells: a super-brick, a brick, or `None`. A ray may skip it whole:
+    /// an empty box can't hide a surface.
     #[inline]
-    fn cells_per_chunk_xy(&self) -> i32 {
-        1 << self.xy_shift
-    }
-    #[inline]
-    fn cells_per_chunk_z(&self) -> i32 {
-        1 << self.z_shift
-    }
-
-    /// Whether the brick at brick-index `brick` (in `BRICK`-mip-cell
-    /// units) holds any solid voxel. Used by the outer brick-DDA to skip
-    /// empty space `BRICK` cells at a time. Assumes bricks nest within
-    /// chunks (caller gates on [`Self::cells_per_chunk_xy`]`>= BRICK`).
-    #[allow(clippy::cast_sign_loss)]
-    fn brick_occupied(&mut self, brick: [i32; 3]) -> bool {
-        // First mip-cell of the brick (BRICK = 8 → `<< 3`).
-        let c0 = [brick[0] << 3, brick[1] << 3, brick[2] << 3];
-        let ch = [
-            c0[0] >> self.xy_shift,
-            c0[1] >> self.xy_shift,
-            c0[2] >> self.z_shift,
-        ];
+    fn empty_box(&mut self, c: [i32; 3]) -> Option<u32> {
+        let (ch, loc) = self.locate(c);
         self.select_chunk(ch);
-        self.cur_brick.is_some_and(|bm| {
-            bm.occupied([
-                (c0[0] & self.xy_mask) >> 3,
-                (c0[1] & self.xy_mask) >> 3,
-                (c0[2] & self.z_mask) >> 3,
-            ])
-        })
-    }
-
-    /// Whether the super-brick at super-index `s` (in `SUPER`-mip-cell
-    /// units) holds any solid voxel. Outer-most empty-space skip (steps
-    /// `SUPER` cells). Assumes super-bricks nest in chunks (caller gates
-    /// on `cells_per_chunk >= SUPER`).
-    #[allow(clippy::cast_sign_loss)]
-    fn super_occupied(&mut self, s: [i32; 3]) -> bool {
-        // First mip-cell of the super-brick (SUPER = 64 → `<< 6`).
-        let c0 = [s[0] << 6, s[1] << 6, s[2] << 6];
-        let ch = [
-            c0[0] >> self.xy_shift,
-            c0[1] >> self.xy_shift,
-            c0[2] >> self.z_shift,
-        ];
-        self.select_chunk(ch);
-        self.cur_brick.is_some_and(|bm| {
-            bm.occupied_super([
-                (c0[0] & self.xy_mask) >> 6,
-                (c0[1] & self.xy_mask) >> 6,
-                (c0[2] & self.z_mask) >> 6,
-            ])
-        })
+        let bricks = self.cur_brick;
+        if self.has_super && !bricks.is_some_and(|b| b.occupied_super((loc >> 6u32).to_array())) {
+            Some(6)
+        } else if self.has_brick && !bricks.is_some_and(|b| b.occupied((loc >> 3u32).to_array())) {
+            Some(3)
+        } else {
+            None
+        }
     }
 }
 
@@ -1512,128 +1330,30 @@ struct SamplerShadow<'s, 'a, 'f> {
 }
 
 impl ShadowTester for SamplerShadow<'_, '_, '_> {
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-    fn occluded(&mut self, origin: [f32; 3], dir: [f32; 3], max_t: f32) -> bool {
-        let cs = self.cell_size;
-        // PF.9 (C3) — the shadow march gets the primary ray's empty-space
-        // skip: fast-forward across empty super-bricks / bricks (skipping
-        // an EMPTY box can never hide an occluder). The step budget is
-        // consumed in Manhattan cell distance — exactly what the dense
-        // walk would have spent crossing the same span — so the
-        // `SHADOW_MAX_STEPS` truncation fires at the identical point and
-        // hit/no-hit stays bit-compatible with the pre-skip march.
-        let has_super =
-            self.sampler.cells_per_chunk_xy() >= SUPER && self.sampler.cells_per_chunk_z() >= SUPER;
-        let has_brick =
-            self.sampler.cells_per_chunk_xy() >= BRICK && self.sampler.cells_per_chunk_z() >= BRICK;
-        let mut cellc = [
-            (origin[0] / cs).floor() as i32,
-            (origin[1] / cs).floor() as i32,
-            (origin[2] / cs).floor() as i32,
-        ];
-        let (step, mut t_max, t_delta) = dda_setup(origin, dir, cellc, cs);
-        let inv = [
-            if step[0] != 0 { 1.0 / dir[0] } else { 0.0 },
-            if step[1] != 0 { 1.0 / dir[1] } else { 0.0 },
-            if step[2] != 0 { 1.0 / dir[2] } else { 0.0 },
-        ];
-        let mut t_curr = 0.0f32;
+    fn occluded(&mut self, origin: Vec3, dir: Vec3, max_t: f32) -> bool {
+        let cell = (origin / self.cell_size).floor().as_ivec3().to_array();
+        let (origin, dir) = (origin.to_array(), dir.to_array());
+        let mut walk = GridWalk::from_cell(cell, origin, dir, self.cell_size, (0.0, max_t));
+        let skip = BoxSkip::new(origin, dir, self.cell_size);
         let mut used = 0u32;
-        while used < SHADOW_MAX_STEPS {
-            if cellc[0] < self.lo_c[0]
-                || cellc[0] >= self.hi_c[0]
-                || cellc[1] < self.lo_c[1]
-                || cellc[1] >= self.hi_c[1]
-                || cellc[2] < self.lo_c[2]
-                || cellc[2] >= self.hi_c[2]
-            {
-                return false; // left the voxel box → no occluder ahead
-            }
-            if t_curr > max_t {
-                return false; // past the cap / the light → unshadowed
-            }
-            // Empty-space skip (mirrors `cell_walk_skip`'s landing logic:
-            // the exit axis is pinned to the integer boundary cell so the
-            // next box's entry cell is always visited densely).
-            let skip_shift = if has_super
-                && !self
-                    .sampler
-                    .super_occupied([cellc[0] >> 6, cellc[1] >> 6, cellc[2] >> 6])
-            {
-                Some(6u32)
-            } else if has_brick
-                && !self
-                    .sampler
-                    .brick_occupied([cellc[0] >> 3, cellc[1] >> 3, cellc[2] >> 3])
-            {
-                Some(3u32)
-            } else {
-                None
-            };
-            if let Some(sh) = skip_shift {
-                let mut best_t = f32::INFINITY;
-                let mut best_axis = 3usize;
-                let mut plane = [0i32; 3];
-                for a in 0..3 {
-                    if step[a] == 0 {
-                        continue;
-                    }
-                    let idx = cellc[a] >> sh;
-                    plane[a] = if step[a] > 0 {
-                        (idx + 1) << sh
-                    } else {
-                        idx << sh
-                    };
-                    let tb = (plane[a] as f32 * cs - origin[a]) * inv[a];
-                    if tb < best_t {
-                        best_t = tb;
-                        best_axis = a;
-                    }
-                }
-                if best_axis == 3 {
+        // Leaving the voxel box, or passing the cap / the light: unshadowed.
+        while used < SHADOW_MAX_STEPS && walk.inside(self.lo_c, self.hi_c) {
+            if let Some(shift) = self.sampler.empty_box(walk.cell) {
+                let from = walk.cell;
+                if !skip.leave(&mut walk, shift) {
                     return false;
                 }
-                // Landing mirrors `cell_walk_skip`: exit axis pinned to
-                // the boundary cell, other axes advanced by exact
-                // crossing counts from t-differences (position
-                // reconstruction is ill-conditioned at large t).
-                let mut nc = cellc;
-                for a in 0..3 {
-                    if a == best_axis || step[a] == 0 || t_max[a] > best_t {
-                        continue;
-                    }
-                    #[allow(clippy::cast_possible_truncation)]
-                    let k = ((best_t - t_max[a]) / t_delta[a]) as i32 + 1;
-                    nc[a] += k * step[a];
-                    t_max[a] += k as f32 * t_delta[a];
-                }
-                nc[best_axis] = if step[best_axis] > 0 {
-                    plane[best_axis]
-                } else {
-                    plane[best_axis] - 1
-                };
-                t_max[best_axis] = best_t + t_delta[best_axis];
-                // Budget: the dense walk would have spent one step per
-                // cell (Manhattan distance). If it runs out inside the
-                // empty box the dense walk would have returned `false`
-                // there — nothing solid to find inside it.
-                let crossed =
-                    cellc[0].abs_diff(nc[0]) + cellc[1].abs_diff(nc[1]) + cellc[2].abs_diff(nc[2]);
-                if used.saturating_add(crossed) >= SHADOW_MAX_STEPS {
-                    return false;
-                }
-                used += crossed;
-                cellc = nc;
-                t_curr = best_t.max(t_curr);
+                // PF.9 (C3) — a skip costs what stepping through the box cell
+                // by cell would, so `SHADOW_MAX_STEPS` ends the ray at the
+                // same point with and without skipping.
+                let crossed: u32 = (0..3).map(|a| from[a].abs_diff(walk.cell[a])).sum();
+                used = used.saturating_add(crossed);
                 continue;
             }
-            if self.sampler.hit(cellc).is_some() && !self.fow_hidden(cellc) {
+            if self.sampler.hit(walk.cell).is_some() && !self.fow_hidden(walk.cell) {
                 return true; // a surface (that the observer knows) blocks the ray
             }
-            let axis = min_axis(t_max);
-            t_curr = t_max[axis];
-            cellc[axis] += step[axis];
-            t_max[axis] += t_delta[axis];
+            walk.advance();
             used += 1;
         }
         false
@@ -1650,17 +1370,20 @@ impl SamplerShadow<'_, '_, '_> {
         let Some(styler) = self.fow else {
             return false;
         };
-        let mip = self.sampler.mip;
-        let half = (1i32 << mip) >> 1;
         matches!(
-            styler.verdict(
-                (cellc[0] << mip) + half,
-                (cellc[1] << mip) + half,
-                (cellc[2] << mip) + half,
-            ),
+            fow_verdict_at(styler, cellc, self.sampler.mip),
             FowVerdict::Hide
         )
     }
+}
+
+/// Fog-of-war verdict for a mip-cell, looked up at the mip-0 voxel in its
+/// centre. The low corner would let a coarse cell straddling a deck ceiling
+/// classify as out of band, and pop Visible cells with an Unseen corner.
+#[inline]
+fn fow_verdict_at(styler: &dyn FowStyler, cell: [i32; 3], mip: u32) -> FowVerdict {
+    let v = (IVec3::from(cell) << mip) + ((1 << mip) >> 1);
+    styler.verdict(v.x, v.y, v.z)
 }
 
 /// Walk mip-cells along the ray within `[lo_c, hi_c)` and return the
@@ -1702,65 +1425,32 @@ fn cell_walk_skip(
     max_dist: f32,
     env: &DdaEnv<'_>,
 ) -> Option<Hit> {
-    let has_super = sampler.cells_per_chunk_xy() >= SUPER && sampler.cells_per_chunk_z() >= SUPER;
-    let has_brick = sampler.cells_per_chunk_xy() >= BRICK && sampler.cells_per_chunk_z() >= BRICK;
     // OC.1 — the cutout's focus plane in mip-cells (arithmetic `>> mip`
     // floors — CA.1's exact formula; the OC.2 parity gate pins this
     // against the GPU kernel's pair). `i32::MIN` when no cutout: no
     // real cell index is ever below it, mirroring `z_clip_mip` — the
     // whole per-cell cone test below stays behind this one compare.
     let cut_z_mip = env.cutout.map_or(i32::MIN, |c| c.focus_z >> sampler.mip);
-    // FW.2 — mip shift + half-cell offset to turn a hit's mip-cell index
-    // into the mip-0 grid-local voxel at the coarse cell's CENTRE for the
-    // fog-of-war lookup (review #2: sampling the low corner let a coarse
-    // cell straddling a deck ceiling classify as out-of-band → leak, and
-    // a Visible cell with an Unseen corner pop). Copied out so the
-    // per-hit `.filter` closure captures the values, not `sampler`.
-    let fow_mip_shift = sampler.mip;
-    let fow_mip_half = (1i32 << fow_mip_shift) >> 1;
     // OC.1 — the keyhole cone axis: eye → focus, unit, grid-local.
     // Ray-invariant (`origin` is the camera for every primary ray),
     // computed once per ray for free. A focus at the eye degenerates
     // to "cut nothing" (the facade's margin fold prevents it anyway).
-    let cut_axis = env.cutout.map_or([0.0; 3], |c| {
-        let d = [
-            c.focus_local[0] - origin[0],
-            c.focus_local[1] - origin[1],
-            c.focus_local[2] - origin[2],
-        ];
-        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let eye = Vec3::from(origin);
+    let cut_axis = env.cutout.map_or(Vec3::ZERO, |c| {
+        let to_focus = Vec3::from(c.focus_local) - eye;
+        let len = to_focus.length();
         if len > 1e-6 {
-            [d[0] / len, d[1] / len, d[2] / len]
+            to_focus / len
         } else {
-            [0.0; 3]
+            Vec3::ZERO
         }
     });
 
-    let start = t_enter + 1e-4;
-    let p = [
-        origin[0] + dir[0] * start,
-        origin[1] + dir[1] * start,
-        origin[2] + dir[2] * start,
-    ];
-    let mut cellc = [
-        ((p[0] / cell_size).floor() as i32).clamp(lo_c[0], hi_c[0] - 1),
-        ((p[1] / cell_size).floor() as i32).clamp(lo_c[1], hi_c[1] - 1),
-        ((p[2] / cell_size).floor() as i32).clamp(lo_c[2], hi_c[2] - 1),
-    ];
-    let (step, mut t_max, t_delta) = dda_setup(origin, dir, cellc, cell_size);
-    // Reciprocal direction → the per-skip box-boundary t and the t_max
-    // refresh use multiplies instead of divisions (the dominant skip
-    // cost). `0.0` where `step == 0` (that axis' t_max stays +∞).
-    let inv = [
-        if step[0] != 0 { 1.0 / dir[0] } else { 0.0 },
-        if step[1] != 0 { 1.0 / dir[1] } else { 0.0 },
-        if step[2] != 0 { 1.0 / dir[2] } else { 0.0 },
-    ];
-    let mut t_curr = t_enter;
-    let mut last_axis = 3usize;
+    let mut walk = GridWalk::enter_box(lo_c, hi_c, origin, dir, cell_size, (t_enter, t_exit));
+    let skip = BoxSkip::new(origin, dir, cell_size);
     // World ray length per ray-parameter unit; divided by `cell_size` it turns
     // a cell's `t` span into its path length in voxel units (Volumetric weight).
-    let dir_len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    let dir_len = Vec3::from(dir).length();
     // PF.7 (C4) — hoisted out of the hit block: "does anything cast a
     // shadow?" is ray-invariant, and the O(lights) `any()` scan ran per
     // hit (per translucent layer on glass/water rays).
@@ -1768,33 +1458,18 @@ fn cell_walk_skip(
         && env.lights.shadow_strength > 0.0
         && (env.lights.sun_casts_shadow || env.lights.points.iter().any(|p| p.casts_shadow));
 
-    // TV: front-to-back translucent accumulation. While no translucent voxel
-    // is hit (`touched` stays false) every return is unchanged — the opaque
-    // world renders bit-identically. `prev_*` drive per-span compositing (one
-    // alpha layer per contiguous solid run or material change).
-    let mut accum = [0.0f32; 3];
-    let mut trans = 1.0f32;
-    let mut touched = false;
-    let mut prev_solid = false;
-    let mut prev_mat = 0u8;
+    // TV: while no translucent voxel is hit (`layers.touched` stays false)
+    // every return is unchanged — the opaque world renders bit-identically.
+    let mut layers = Layers::new();
 
     // Each iteration either advances ≥1 cell (dense) or ≥1 box (skip),
     // so the total cell span bounds the loop.
     let span = (hi_c[0] - lo_c[0]) + (hi_c[1] - lo_c[1]) + (hi_c[2] - lo_c[2]);
     let max_steps = span.max(0) as usize + 16;
     for _ in 0..max_steps {
-        if cellc[0] < lo_c[0]
-            || cellc[0] >= hi_c[0]
-            || cellc[1] < lo_c[1]
-            || cellc[1] >= hi_c[1]
-            || cellc[2] < lo_c[2]
-            || cellc[2] >= hi_c[2]
-        {
-            return finalize_exit(touched, accum, trans, env, dir, max_dist);
-        }
-        let depth = t_curr * fwd_dot;
-        if depth > max_dist || t_curr > t_exit {
-            return finalize_exit(touched, accum, trans, env, dir, max_dist);
+        let depth = walk.t * fwd_dot;
+        if !walk.inside(lo_c, hi_c) || depth > max_dist {
+            return finalize_exit(&layers, env, dir, max_dist);
         }
         // Fog is fully opaque at `fog_max_dist`: nothing beyond is
         // visible, so stop the ray there and return the fog colour
@@ -1803,8 +1478,8 @@ fn cell_walk_skip(
         // it caps every ray's length at the fog distance.
         if env.fog_max_dist > 0.0 && depth >= env.fog_max_dist {
             let fog = 0x8000_0000 | (env.fog_color & 0x00ff_ffff);
-            let color = if touched {
-                composite_over(accum, trans, fog)
+            let color = if layers.touched {
+                layers.over(fog)
             } else {
                 fog
             };
@@ -1816,91 +1491,13 @@ fn cell_walk_skip(
 
         // Empty-space skip: a whole empty super-brick, else an empty
         // brick. Skipping only empty boxes can never miss a surface.
-        let skip_shift = if has_super
-            && !sampler.super_occupied([cellc[0] >> 6, cellc[1] >> 6, cellc[2] >> 6])
-        {
-            Some(6u32)
-        } else if has_brick
-            && !sampler.brick_occupied([cellc[0] >> 3, cellc[1] >> 3, cellc[2] >> 3])
-        {
-            Some(3u32)
-        } else {
-            None
-        };
-        if let Some(sh) = skip_shift {
+        if let Some(shift) = sampler.empty_box(walk.cell) {
             #[cfg(test)]
             prof::BRICKS.with(|x| x.set(x.get() + 1));
-            // Nearest box boundary along the ray (in cell units).
-            let mut best_t = f32::INFINITY;
-            let mut best_axis = 3usize;
-            let mut plane = [0i32; 3];
-            for a in 0..3 {
-                if step[a] == 0 {
-                    continue;
-                }
-                let idx = cellc[a] >> sh;
-                plane[a] = if step[a] > 0 {
-                    (idx + 1) << sh
-                } else {
-                    idx << sh
-                };
-                let tb = (plane[a] as f32 * cell_size - origin[a]) * inv[a];
-                if tb < best_t {
-                    best_t = tb;
-                    best_axis = a;
-                }
+            if !skip.leave(&mut walk, shift) {
+                return finalize_exit(&layers, env, dir, max_dist);
             }
-            if best_axis == 3 {
-                return finalize_exit(touched, accum, trans, env, dir, max_dist);
-            }
-            // Land just across the boundary. The exit axis is pinned to
-            // the integer boundary cell; the OTHER axes advance by their
-            // exact crossing COUNT, derived from t-DIFFERENCES (t_max vs
-            // best_t) — well-conditioned at any camera distance. (The
-            // old landing re-floored an absolute position `origin +
-            // dir·(best_t + 1e-4)`: at tele-camera distances (t ≈
-            // 1000+) the reconstruction's cancellation noise ≈ 2·ulp(t)
-            // exceeds the fixed nudge, landing rays one cell off
-            // sideways — dark seam lines / sky pinholes along brick
-            // boundaries on distant mip-0 geometry, the CA.5 report.)
-            let mut nc = cellc;
-            for a in 0..3 {
-                if a == best_axis || step[a] == 0 || t_max[a] > best_t {
-                    continue;
-                }
-                // Crossings of axis `a` at t ≤ best_t: t_max[a] is the
-                // next one, spaced t_delta[a] apart.
-                #[allow(clippy::cast_possible_truncation)]
-                let k = ((best_t - t_max[a]) / t_delta[a]) as i32 + 1;
-                nc[a] += k * step[a];
-                t_max[a] += k as f32 * t_delta[a];
-            }
-            nc[best_axis] = if step[best_axis] > 0 {
-                plane[best_axis]
-            } else {
-                plane[best_axis] - 1
-            };
-            t_max[best_axis] = best_t + t_delta[best_axis];
-            // The skip crossed a box boundary; if that takes the ray out
-            // of the grid box it has exited (sky) — return rather than
-            // clamping back in-bounds, which would spin at the edge.
-            if nc[0] < lo_c[0]
-                || nc[0] >= hi_c[0]
-                || nc[1] < lo_c[1]
-                || nc[1] >= hi_c[1]
-                || nc[2] < lo_c[2]
-                || nc[2] >= hi_c[2]
-            {
-                return finalize_exit(touched, accum, trans, env, dir, max_dist);
-            }
-            cellc = nc;
-            // t_max was advanced per axis above (crossing counts), so
-            // it is already consistent with the landing cell — no
-            // position-based refresh (that reconstruction is exactly
-            // the noise source this landing avoids).
-            t_curr = best_t.max(t_curr);
-            last_axis = best_axis;
-            prev_solid = false; // skipped empty space → next hit starts a run
+            layers.in_solid = false; // skipped empty space → next hit starts a run
             continue;
         }
 
@@ -1929,21 +1526,16 @@ fn cell_walk_skip(
         // the keyhole keeps, and carries into the shade branch via
         // `fow_verdict`.
         let mut fow_verdict = FowVerdict::LIVE;
-        let cell_hit = sampler.hit(cellc).filter(|_| {
-            let keyhole_hides = cellc[2] < cut_z_mip
+        let cell_hit = sampler.hit(walk.cell).filter(|_| {
+            let keyhole_hides = walk.cell[2] < cut_z_mip
                 && env.cutout.is_some_and(|c| {
-                    #[allow(clippy::cast_precision_loss)]
-                    let pc = [
-                        (cellc[0] as f32 + 0.5) * cell_size,
-                        (cellc[1] as f32 + 0.5) * cell_size,
-                        (cellc[2] as f32 + 0.5) * cell_size,
-                    ];
-                    let d = [pc[0] - origin[0], pc[1] - origin[1], pc[2] - origin[2]];
-                    let along = d[0] * cut_axis[0] + d[1] * cut_axis[1] + d[2] * cut_axis[2];
+                    let center = (IVec3::from(walk.cell).as_vec3() + 0.5) * cell_size;
+                    let d = center - eye;
+                    let along = d.dot(cut_axis);
                     if along <= 0.0 {
                         return false; // behind the eye
                     }
-                    let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                    let d2 = d.length_squared();
                     let tan_c = ((d2 - along * along).max(0.0)).sqrt() / along;
                     // Radial taper: full reveal inside the inner cone,
                     // linear to zero at the outer cone (a hard edge when
@@ -1959,24 +1551,16 @@ fn cell_walk_skip(
                     #[allow(clippy::cast_precision_loss)]
                     let plane = c.focus_z as f32;
                     let top = 2.0 * c.focus_local[2] - plane;
-                    let rz = pc[2].clamp(top.min(plane), top.max(plane));
-                    let dr = [
-                        c.focus_local[0] - origin[0],
-                        c.focus_local[1] - origin[1],
-                        rz - origin[2],
-                    ];
-                    let ref_dist = (dr[0] * dr[0] + dr[1] * dr[1] + dr[2] * dr[2]).sqrt();
+                    let rz = center.z.clamp(top.min(plane), top.max(plane));
+                    let column = Vec3::from(c.focus_local).with_z(rz);
+                    let ref_dist = (column - eye).length();
                     d2.sqrt() < (ref_dist - c.margin).max(0.0) * s
                 });
             if keyhole_hides {
                 return false;
             }
             if let Some(styler) = env.fow {
-                let v = styler.verdict(
-                    (cellc[0] << fow_mip_shift) + fow_mip_half,
-                    (cellc[1] << fow_mip_shift) + fow_mip_half,
-                    (cellc[2] << fow_mip_shift) + fow_mip_half,
-                );
+                let v = fow_verdict_at(styler, walk.cell, sampler.mip);
                 fow_verdict = v;
                 if matches!(v, FowVerdict::Hide) {
                     return false;
@@ -1985,7 +1569,7 @@ fn cell_walk_skip(
             true
         });
         if let Some(color) = cell_hit {
-            let bright_sub = side_shade_sub(env, last_axis, step);
+            let bright_sub = side_shade_sub(env, walk.last_axis, walk.step);
             // PF.7 (C4) — one colour→material scan per hit: resolve the id
             // and the material together. EV.1 hoisted this above the shade
             // so the emissive branch can bypass lighting entirely; with no
@@ -2046,9 +1630,9 @@ fn cell_walk_skip(
                 shade_lit_cpu(
                     color,
                     bright_sub,
-                    last_axis,
-                    step,
-                    cellc,
+                    walk.last_axis,
+                    walk.step,
+                    walk.cell,
                     cell_size,
                     &env.lights,
                     tester,
@@ -2070,8 +1654,8 @@ fn cell_walk_skip(
                 // Opaque surface: the background. Return the first hit verbatim
                 // when nothing translucent preceded it (bit-identical), else
                 // composite the accumulated layers over it.
-                let color = if touched {
-                    composite_over(accum, trans, lit)
+                let color = if layers.touched {
+                    layers.over(lit)
                 } else {
                     lit
                 };
@@ -2081,55 +1665,18 @@ fn cell_walk_skip(
                 });
             }
             let a = f32::from(m.alpha) / 255.0;
-            if matches!(m.mode, roxlap_formats::material::BlendMode::Volumetric) {
-                // Per-cell Beer–Lambert: opacity weighted by the ray's path
-                // length through this voxel (so a filled volume thickens
-                // smoothly with depth, a sliver contributes ≈0). Occludes.
-                let t_exit = t_max[min_axis(t_max)];
-                let seg_len = (t_exit - t_curr).max(0.0) * dir_len / cell_size;
-                let eff_a = 1.0 - (1.0 - a).powf(seg_len);
-                let c = rgb_to_f32(lit);
-                accum[0] += trans * eff_a * c[0];
-                accum[1] += trans * eff_a * c[1];
-                accum[2] += trans * eff_a * c[2];
-                trans *= 1.0 - eff_a;
-                touched = true;
-                prev_mat = mat_id;
-                if trans < 1.0 / 256.0 {
-                    return Some(Hit {
-                        color: f32_to_rgb(accum),
-                        dist: depth.max(0.0),
-                    });
-                }
-            } else if !prev_solid || mat_id != prev_mat {
-                // AlphaBlend / Additive: one alpha layer per solid-run entry or
-                // material change (per-span — avoids the voxel-grid striping
-                // through a thick glass/water slab; thickness-independent).
-                let c = rgb_to_f32(lit);
-                accum[0] += trans * a * c[0];
-                accum[1] += trans * a * c[1];
-                accum[2] += trans * a * c[2];
-                if !matches!(m.mode, roxlap_formats::material::BlendMode::Additive) {
-                    trans *= 1.0 - a; // AlphaBlend occludes; Additive does not.
-                }
-                touched = true;
-                prev_mat = mat_id;
-                if trans < 1.0 / 256.0 {
-                    return Some(Hit {
-                        color: f32_to_rgb(accum),
-                        dist: depth.max(0.0),
-                    });
-                }
+            let path_len = || (walk.t_leave() - walk.t).max(0.0) * dir_len / cell_size;
+            if let Some(opacity) = layers.opacity(m, mat_id, a, path_len)
+                && layers.add(m, mat_id, opacity, lit)
+            {
+                return Some(Hit {
+                    color: f32_to_rgb(layers.rgb),
+                    dist: depth.max(0.0),
+                });
             }
-            prev_solid = true;
-        } else {
-            prev_solid = false;
         }
-        let axis = min_axis(t_max);
-        last_axis = axis;
-        t_curr = t_max[axis];
-        cellc[axis] += step[axis];
-        t_max[axis] += t_delta[axis];
+        layers.in_solid = cell_hit.is_some();
+        walk.advance();
     }
     None
 }
@@ -2165,26 +1712,15 @@ fn cast_ray(
     env: &DdaEnv<'_>,
 ) -> Option<Hit> {
     let (lo_i, hi_i) = sampler.grid.voxel_bounds();
-    #[allow(clippy::cast_precision_loss)]
-    let lo_f = [lo_i[0] as f32, lo_i[1] as f32, lo_i[2] as f32];
-    #[allow(clippy::cast_precision_loss)]
-    let hi_f = [hi_i[0] as f32, hi_i[1] as f32, hi_i[2] as f32];
+    let (lo, hi) = (IVec3::from(lo_i), IVec3::from(hi_i));
+    let (lo_f, hi_f) = (lo.as_vec3().to_array(), hi.as_vec3().to_array());
     let (t_enter, t_exit) = intersect_aabb(origin, dir, lo_f, hi_f)?;
-    let fwd_dot = dir[0] * forward[0] + dir[1] * forward[1] + dir[2] * forward[2];
+    let fwd_dot = Vec3::from(dir).dot(forward.into());
     #[allow(clippy::cast_precision_loss)]
     let max_dist = settings.max_scan_dist.max(1) as f32;
-    let cell = 1i32 << sampler.mip;
-    let cell_size = cell as f32;
-    let lo_c = [
-        lo_i[0].div_euclid(cell),
-        lo_i[1].div_euclid(cell),
-        lo_i[2].div_euclid(cell),
-    ];
-    let hi_c = [
-        hi_i[0].div_euclid(cell),
-        hi_i[1].div_euclid(cell),
-        hi_i[2].div_euclid(cell),
-    ];
+    let cell_size = (1i32 << sampler.mip) as f32;
+    let lo_c = (lo >> sampler.mip).to_array();
+    let hi_c = (hi >> sampler.mip).to_array();
     cell_walk_skip(
         origin, dir, fwd_dot, sampler, lo_c, hi_c, cell_size, t_enter, t_exit, max_dist, env,
     )
@@ -2358,45 +1894,21 @@ fn cast_ray_reference(
     let fwd_dot = dir[0] * forward[0] + dir[1] * forward[1] + dir[2] * forward[2];
     let max_dist = settings.max_scan_dist.max(1) as f32;
 
-    let start = t_enter + 1e-4;
-    let p = [
-        origin[0] + dir[0] * start,
-        origin[1] + dir[1] * start,
-        origin[2] + dir[2] * start,
-    ];
-    let mut voxel = [
-        (p[0].floor() as i32).clamp(0, n_i[0] - 1),
-        (p[1].floor() as i32).clamp(0, n_i[1] - 1),
-        (p[2].floor() as i32).clamp(0, n_i[2] - 1),
-    ];
-    let (step, mut t_max, t_delta) = dda_setup(origin, dir, voxel, 1.0);
-    let mut t_curr = t_enter;
+    let mut walk = GridWalk::enter_box([0; 3], n_i, origin, dir, 1.0, (t_enter, t_exit));
     let max_steps = (n_i[0] + n_i[1] + n_i[2]) as usize + 8;
     for _ in 0..max_steps {
-        if voxel[0] < 0
-            || voxel[0] >= n_i[0]
-            || voxel[1] < 0
-            || voxel[1] >= n_i[1]
-            || voxel[2] < 0
-            || voxel[2] >= n_i[2]
-        {
+        let depth = walk.t * fwd_dot;
+        if !walk.inside([0; 3], n_i) || depth > max_dist {
             return None;
         }
-        let depth = t_curr * fwd_dot;
-        if depth > max_dist || t_curr > t_exit {
-            return None;
-        }
-        #[allow(clippy::cast_sign_loss)]
-        if let Some(color) = grid.surface_color(voxel[0] as u32, voxel[1] as u32, voxel[2] as u32) {
+        let [x, y, z] = walk.cell.map(|c| c as u32);
+        if let Some(color) = grid.surface_color(x, y, z) {
             return Some(Hit {
                 color: shade(color.0, 0),
                 dist: depth.max(0.0),
             });
         }
-        let axis = min_axis(t_max);
-        t_curr = t_max[axis];
-        voxel[axis] += step[axis];
-        t_max[axis] += t_delta[axis];
+        walk.advance();
     }
     None
 }
@@ -2436,7 +1948,7 @@ mod tests {
                 caustics: Some((field, basis)),
                 ..CpuLights::default()
             };
-            shade_dynamic([0.6; 3], 1.0, n.into(), p.into(), &rig, None)
+            shade_dynamic(Vec3::splat(0.6), 1.0, n, p, &rig, None)
         };
         let origin = Vec3::new(74.0, 20.0, 62.0);
         let grid = Affine3A::from_scale_rotation_translation(
@@ -2489,9 +2001,9 @@ mod tests {
     fn shade_dynamic_spot_cone_masks_off_axis() {
         // Surface at the origin, up-facing normal (-z, voxlap z-down); a light
         // 10 units "above" it (at -z). No ambient/AO ⇒ only the light shows.
-        let albedo = [0.5, 0.5, 0.5];
-        let n = [0.0, 0.0, -1.0];
-        let sample = [0.0, 0.0, 0.0];
+        let albedo = Vec3::splat(0.5);
+        let n = Vec3::NEG_Z;
+        let sample = Vec3::ZERO;
         let inner = 10.0f32.to_radians().cos();
         let outer = 15.0f32.to_radians().cos();
         let shade = |spot_dir: [f32; 3], cos_inner: f32, cos_outer: f32| {
@@ -2570,7 +2082,7 @@ mod tests {
     fn shade_dynamic_sun_shadow_darkens() {
         struct Mock(bool);
         impl ShadowTester for Mock {
-            fn occluded(&mut self, _: [f32; 3], _: [f32; 3], _: f32) -> bool {
+            fn occluded(&mut self, _: Vec3, _: Vec3, _: f32) -> bool {
                 self.0
             }
         }
@@ -2587,9 +2099,9 @@ mod tests {
             shadow_max_dist: 64.0,
             ..CpuLights::default()
         };
-        let albedo = [0.8; 3];
-        let n = [0.0, 0.0, -1.0]; // up face, faces the sun
-        let s = [0.5, 0.5, 0.5];
+        let albedo = Vec3::splat(0.8);
+        let n = Vec3::NEG_Z; // up face, faces the sun
+        let s = Vec3::splat(0.5);
         let lit = shade_dynamic(albedo, 1.0, n, s, &l, Some(&mut Mock(false)));
         let shadowed = shade_dynamic(albedo, 1.0, n, s, &l, Some(&mut Mock(true)));
         assert!(

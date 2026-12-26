@@ -22,7 +22,7 @@
 use glam::{DVec3, IVec3, Mat3, Vec3};
 use roxlap_formats::Rgb;
 use roxlap_formats::kv6::Kv6;
-use roxlap_formats::material::{BlendMode, MaterialTable, material_for_color};
+use roxlap_formats::material::{MaterialTable, material_for_color};
 use roxlap_formats::sprite::{
     SPRITE_FLAG_INVISIBLE, SPRITE_FLAG_LIGHT_AMBIENT_ONLY, SPRITE_FLAG_LIGHT_WORLD_UP,
     SPRITE_FLAG_NO_Z, Sprite,
@@ -33,9 +33,11 @@ use std::sync::Arc;
 
 use crate::camera_math::CameraState;
 use crate::dda::{
-    CpuLights, ShadowTester, WorldOccluder, WorldShadow, WorldShadowCtx, dda_setup, emissive_shade,
-    intersect_aabb, min_axis, pixel_ray, shade, shade_dynamic,
+    CpuLights, ShadowTester, WorldOccluder, WorldShadow, WorldShadowCtx, emissive_shade,
+    intersect_aabb, pixel_ray, shade, shade_dynamic,
 };
+use crate::grid_walk::GridWalk;
+use crate::layers::{Layers, f32_to_rgb, rgb_to_f32};
 use crate::opticast::OpticastSettings;
 use crate::raster_target::RasterTarget;
 
@@ -43,12 +45,13 @@ use crate::raster_target::RasterTarget;
 #[path = "dda_sprite/packet_avx2.rs"]
 mod packet;
 
-/// No packet version here; every ray goes through [`cast_local`].
+/// No packet version here; every ray goes through [`first_solid`].
 #[cfg(not(target_arch = "x86_64"))]
 mod packet {
-    use super::{CameraState, Hit, Mat3, OpticastSettings, SpriteDense, Vec3};
+    use super::{CameraState, GridWalk, Mat3, OpticastSettings, SpriteDense, Vec3};
 
     pub(super) enum Packets {}
+    pub(super) enum Hits {}
 
     impl Packets {
         pub(super) fn new(
@@ -61,7 +64,13 @@ mod packet {
             None
         }
 
-        pub(super) fn cast8(&self, _: u32, _: u32) -> [Option<Hit>; 8] {
+        pub(super) fn cast8(&self, _: u32, _: u32) -> Option<Hits> {
+            match *self {}
+        }
+    }
+
+    impl Hits {
+        pub(super) fn get(&self, _: usize) -> Option<GridWalk> {
             match *self {}
         }
     }
@@ -280,12 +289,6 @@ impl SpriteDense {
     fn max_steps(&self) -> usize {
         self.dims.iter().sum::<i32>() as usize + 8
     }
-
-    #[inline]
-    fn at(&self, c: [i32; 3]) -> Option<u32> {
-        let idx = self.idx_of(c);
-        self.occ[idx].then(|| self.col[idx])
-    }
 }
 
 /// Inverse of the sprite basis (columns `s | h | f`), or `None` if
@@ -301,63 +304,6 @@ fn invert_basis(basis: Mat3) -> Option<Mat3> {
         return None;
     }
     Some(adjugate * (1.0 / det))
-}
-
-/// One ray walking the voxel grid cell by cell.
-struct Walk {
-    cell: [i32; 3],
-    step: [i32; 3],
-    /// Ray parameter where the current cell was entered.
-    t: f32,
-    /// Ray parameter of the next boundary per axis, and between boundaries.
-    t_max: [f32; 3],
-    t_delta: [f32; 3],
-    /// Model-local normal of the face crossed into the current cell; zero in
-    /// the entry cell, where none was crossed.
-    normal: [f32; 3],
-}
-
-impl Walk {
-    /// Start in the cell the ray is in just after parameter `t`.
-    #[inline]
-    fn start(dims: [i32; 3], origin: [f32; 3], dir: [f32; 3], t: f32) -> Self {
-        let p = Vec3::from(origin) + Vec3::from(dir) * (t + 1e-4);
-        let last = IVec3::from(dims) - 1;
-        let cell = p.floor().as_ivec3().clamp(IVec3::ZERO, last).to_array();
-        let (step, t_max, t_delta) = dda_setup(origin, dir, cell, 1.0);
-        Self {
-            cell,
-            step,
-            t,
-            t_max,
-            t_delta,
-            normal: [0.0; 3],
-        }
-    }
-
-    /// Still in the grid and not past `t_exit`?
-    #[inline]
-    fn inside(&self, dims: [i32; 3], t_exit: f32) -> bool {
-        let within = |a: usize| self.cell[a] >= 0 && self.cell[a] < dims[a];
-        let past_exit = self.t > t_exit;
-        within(0) && within(1) && within(2) && !past_exit
-    }
-
-    /// Ray parameter where the ray leaves the current cell.
-    #[inline]
-    fn t_leave(&self) -> f32 {
-        self.t_max[min_axis(self.t_max)]
-    }
-
-    #[inline]
-    fn advance(&mut self) {
-        let a = min_axis(self.t_max);
-        self.t = self.t_max[a];
-        self.cell[a] += self.step[a];
-        self.t_max[a] += self.t_delta[a];
-        self.normal = [0.0; 3];
-        self.normal[a] = -(self.step[a] as f32);
-    }
 }
 
 /// Lit colours of recently drawn voxel faces.
@@ -405,29 +351,29 @@ fn voxel_center_world(basis: Mat3, pos: Vec3, pivot: Vec3, cell: [i32; 3]) -> Ve
     pos + basis * (IVec3::from(cell).as_vec3() + 0.5 - pivot)
 }
 
-/// A [`cast_local`] hit: `(color, t, normal_local, cell)`.
-type Hit = (u32, f32, [f32; 3], [i32; 3]);
-
-/// Cast one ray (already in the sprite's local voxel space) into the
-/// dense KV6 and return `(colour, t)` of the first solid voxel — `t` is
-/// the world-units ray parameter (shared with the world ray).
-#[allow(clippy::cast_possible_truncation)]
-/// First solid voxel along the local ray. Returns `(color, t, normal_local,
-/// cell)`: `normal_local` is the **model-local** face normal of the hit
-/// (points back toward the ray; zero for the entry voxel, no face crossed) —
-/// the caller rotates it to world for dynamic lighting (DL.7); `cell` is the
-/// hit voxel for the flat-per-voxel world centre.
-fn cast_local(dense: &SpriteDense, origin: [f32; 3], dir: [f32; 3]) -> Option<Hit> {
-    #[allow(clippy::cast_precision_loss)]
+/// Walk a ray (in sprite-local voxel space) to its first solid voxel. The ray
+/// parameter is the same as the world ray's.
+fn first_solid(dense: &SpriteDense, origin: [f32; 3], dir: [f32; 3]) -> Option<GridWalk> {
     let hi = dense.dims.map(|d| d as f32);
-    let (t0, t1) = intersect_aabb(origin, dir, [0.0; 3], hi)?;
-    let mut walk = Walk::start(dense.dims, origin, dir, t0);
+    let t_range = intersect_aabb(origin, dir, [0.0; 3], hi)?;
+    first_solid_within(dense, origin, dir, t_range)
+}
+
+/// [`first_solid`] for a ray already clipped to `(t_enter, t_exit)`.
+#[inline]
+fn first_solid_within(
+    dense: &SpriteDense,
+    origin: [f32; 3],
+    dir: [f32; 3],
+    t_range: (f32, f32),
+) -> Option<GridWalk> {
+    let mut walk = GridWalk::enter_box([0; 3], dense.dims, origin, dir, 1.0, t_range);
     for _ in 0..dense.max_steps() {
-        if !walk.inside(dense.dims, t1) {
+        if !walk.inside([0; 3], dense.dims) {
             return None;
         }
-        if let Some(color) = dense.at(walk.cell) {
-            return Some((color, walk.t, walk.normal, walk.cell));
+        if dense.occ[dense.idx_of(walk.cell)] {
+            return Some(walk);
         }
         walk.advance();
     }
@@ -532,17 +478,7 @@ fn sprite_entry_occluded(e: &SpriteOccEntry, ow: [f64; 3], dw: [f32; 3], max_t: 
     if t_enter > t_exit {
         return false;
     }
-    let mut walk = Walk::start(e.dense.dims, origin, dir, t_enter);
-    for _ in 0..e.dense.max_steps() {
-        if !walk.inside(e.dense.dims, t_exit) {
-            return false;
-        }
-        if e.dense.occ[e.dense.idx_of(walk.cell)] {
-            return true;
-        }
-        walk.advance();
-    }
-    false
+    first_solid_within(&e.dense, origin, dir, (t_enter, t_exit)).is_some()
 }
 
 /// Material context for a translucent sprite draw (TV stage): the global
@@ -575,20 +511,6 @@ pub struct SpriteShade<'a> {
     pub shadow: Option<&'a dyn WorldOccluder>,
 }
 
-/// Accumulated front-to-back composite for one ray through a sprite.
-struct LayerAccum {
-    /// Premultiplied accumulated colour, channels in `0..=~1` (additive may
-    /// exceed 1; clamped at pack time).
-    rgb: Vec3,
-    /// Remaining transmittance (starts 1.0, decays through `AlphaBlend`).
-    trans: f32,
-    /// The opaque/background hit that terminated the march, if any: its
-    /// already-shaded packed colour + world-ray parameter `t`. `None` if the
-    /// ray exited (or fully attenuated) without an opaque voxel — then the
-    /// background is whatever the framebuffer already holds (terrain/sky).
-    opaque: Option<(u32, f32)>,
-}
-
 /// Per-instance RGB tint: multiply `color`'s RGB by `tint`'s (both packed,
 /// `tint`'s channels normalised by 255), preserving `color`'s high byte. White
 /// tint (`0x00FF_FFFF`) returns `color` unchanged. Mirrors the GPU `apply_tint`.
@@ -605,29 +527,9 @@ fn tint_packed(color: u32, tint: u32) -> u32 {
     (color & 0xff00_0000) | (mul(16) << 16) | (mul(8) << 8) | mul(0)
 }
 
-/// Unpack a packed `0x..RRGGBB` colour to linear-ish `0..1` float channels
-/// (RGB only; the high byte is ignored here — sprite voxels are flat-lit).
-#[inline]
-fn rgb_to_f32(c: u32) -> Vec3 {
-    Vec3::new(
-        ((c >> 16) & 0xff) as f32,
-        ((c >> 8) & 0xff) as f32,
-        (c & 0xff) as f32,
-    ) / 255.0
-}
-
-/// Repack `0..1` float channels (clamped) into `0x80RRGGBB` — the
-/// full-brightness packing the flat-lit sprite path writes.
-#[inline]
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn f32_to_rgb(c: Vec3) -> u32 {
-    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-    0x8000_0000 | (q(c.x) << 16) | (q(c.y) << 8) | q(c.z)
-}
-
 /// roxlap world up — voxlap z-down, so up is `-z`. Used by
 /// [`SpriteLightMode::WorldUp`] as a fixed shading normal.
-const SPRITE_WORLD_UP: [f32; 3] = [0.0, 0.0, -1.0];
+const SPRITE_WORLD_UP: Vec3 = Vec3::NEG_Z;
 
 /// Per-instance billboard lighting mode (BB.2b), decoded from the sprite
 /// `flags` (bits 6/7). Controls the surface normal / direct-light handling at
@@ -671,9 +573,9 @@ impl SpriteLightMode {
 /// ambient term. Shared by both sprite shade sites (opaque + translucent).
 fn shade_dynamic_mode(
     mode: SpriteLightMode,
-    albedo: [f32; 3],
-    n_world: [f32; 3],
-    center: [f32; 3],
+    albedo: Vec3,
+    n_world: Vec3,
+    center: Vec3,
     lights: &CpuLights<'_>,
     tester: Option<&mut dyn ShadowTester>,
 ) -> u32 {
@@ -690,150 +592,120 @@ fn shade_dynamic_mode(
             shade_dynamic(albedo, 1.0, n_world, center, &amb, None)
         }
         // Emissive: the voxel colour at full intensity, ignoring the rig.
-        SpriteLightMode::FullBright => f32_to_rgb(albedo.into()),
+        SpriteLightMode::FullBright => f32_to_rgb(albedo),
     }
 }
 
-/// Cast one ray (in sprite-local voxel space) accumulating translucent
-/// voxels front-to-back until an opaque voxel, transmittance exhaustion, or
-/// the `max_t` cutoff (the terrain depth, so the march stops at geometry it
-/// can't see past). `fwd_dot = dir·camera-forward` converts the ray
-/// parameter to perpendicular depth. Returns `None` if the ray contributes
-/// nothing (missed the box, or every voxel was clipped / behind terrain).
-#[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
-fn cast_local_layers(
-    dense: &SpriteDense,
-    origin: [f32; 3],
-    dir: [f32; 3],
-    fwd_dot: f32,
-    max_t: f32,
-    shade_ctx: SpriteShade,
-    // Instance basis (columns s,h,f) + world position — only used to light each layer
-    // (rotate the model-local face normal + voxel centre to world). Ignored
-    // when the rig is disabled (then every layer is the baked `shade`).
+/// Turns the voxels of one sprite draw into final colours.
+struct VoxelShader<'a> {
+    dense: &'a SpriteDense,
+    /// Instance pose: model→world basis and pivot position.
     basis: Mat3,
     pos: Vec3,
     light_mode: SpriteLightMode,
-    faces: &mut FaceCache,
-) -> Option<LayerAccum> {
-    #[allow(clippy::cast_precision_loss)]
-    let hi = dense.dims.map(|d| d as f32);
-    let (t0, t1) = intersect_aabb(origin, dir, [0.0; 3], hi)?;
-    let mut walk = Walk::start(dense.dims, origin, dir, t0);
+    ctx: Option<&'a SpriteShade<'a>>,
+}
 
-    let mut acc = LayerAccum {
-        rgb: Vec3::ZERO,
-        trans: 1.0,
-        opaque: None,
-    };
-    let mut touched = false;
-    // Per-span compositing: a translucent voxel contributes one alpha layer
-    // only when the ray *enters* a contiguous solid run (the previous cell
-    // was air). Without this, a ray clipping the shared boundary between two
-    // adjacent surface voxels passes through both and double-composites a thin
-    // strip — the model reads as "diced" by a voxel grid. Treating each solid
-    // run as one surface makes a wall contribute exactly one alpha regardless
-    // of how many of its voxels the ray grazes. A run is also re-entered on a
-    // material change (TV.3: two adjacent translucent materials each count),
-    // and an opaque voxel stops the ray on every cell (the opaque core of a
-    // mixed model).
-    let mut prev_solid = false;
-    let mut prev_mat = 0u8;
-    // Local ray length per ray-parameter unit — converts a cell's `t` span to
-    // its path length in voxel units for the `Volumetric` Beer–Lambert weight.
-    let dir_len = Vec3::from(dir).length();
+impl VoxelShader<'_> {
+    /// Material id of voxel `idx`: its own, or the whole sprite's.
+    #[inline]
+    fn material_id(&self, ctx: &SpriteShade, idx: usize) -> u8 {
+        let own = &self.dense.mat;
+        if own.is_empty() {
+            ctx.material
+        } else {
+            own[idx]
+        }
+    }
 
-    // XS.0/XS.2 — per-layer dynamic lighting (mirror of the opaque path):
-    // rotate the model-local face normal + voxel centre to world via the
-    // instance basis and call `shade_dynamic` (flat per voxel). Disabled rig ⇒
-    // baked `shade` (byte-identical). XS.2 — when a scene occluder is present
-    // the layer also receives hard shadows (world-space query, identity ctx).
-    let lights = shade_ctx.lights;
-    let tint = shade_ctx.tint;
-    let mut tester = shade_ctx.shadow.map(|occ| WorldShadow {
-        ctx: WorldShadowCtx::identity(occ),
-    });
-    let mut shade_layer = |idx: usize, walk: &Walk, emissive: u8| -> u32 {
-        // EV — an emissive layer outranks both the baked and the dynamic
-        // shade (albedo × emissive factor only; the per-instance tint still
-        // applies), mirroring the terrain hit order. `emissive == 0` keeps
-        // the pre-EV branches byte-identical.
-        if emissive > 0 {
-            return tint_packed(emissive_shade(dense.col[idx], emissive), tint);
-        }
-        if !lights.enabled {
-            return tint_packed(shade(dense.col[idx], 0), tint);
-        }
-        let n_local = walk.normal;
-        let lit = faces.get(idx, n_local, || {
-            let n_world = (basis * Vec3::from(n_local)).to_array();
-            let center = voxel_center_world(basis, pos, dense.pivot.into(), walk.cell).to_array();
-            let albedo = rgb_to_f32(dense.col[idx]).to_array();
-            let t = tester.as_mut().map(|t| t as &mut dyn ShadowTester);
-            shade_dynamic_mode(light_mode, albedo, n_world, center, &lights, t)
+    /// Colour of voxel `idx`, where `walk` stands. In order: emissive (EV,
+    /// ignores all lighting), dynamic lights (DL.7), else the baked `shade`;
+    /// then the instance tint.
+    #[inline]
+    fn color(&self, faces: &mut FaceCache, walk: &GridWalk, idx: usize, emissive: u8) -> u32 {
+        let color = self.dense.col[idx];
+        let lights = self.ctx.map(|c| &c.lights).filter(|l| l.enabled);
+        let lit = if emissive > 0 {
+            emissive_shade(color, emissive)
+        } else if let Some(lights) = lights {
+            let n = walk.normal();
+            faces.get(idx, n, || self.light(color, n.into(), walk.cell, lights))
+        } else {
+            shade(color, 0)
+        };
+        tint_packed(lit, self.ctx.map_or(0x00FF_FFFF, |c| c.tint))
+    }
+
+    /// Dynamic light on one voxel face, flat over the face. Shading is in
+    /// world space, so the shadow query (XS.2) needs no transform.
+    fn light(&self, color: u32, n_local: Vec3, cell: [i32; 3], lights: &CpuLights) -> u32 {
+        let center = voxel_center_world(self.basis, self.pos, self.dense.pivot.into(), cell);
+        let mut shadow = self.ctx.and_then(|c| c.shadow).map(|occ| WorldShadow {
+            ctx: WorldShadowCtx::identity(occ),
         });
-        tint_packed(lit, tint)
-    };
+        let tester = shadow.as_mut().map(|t| t as &mut dyn ShadowTester);
+        let normal = self.basis * n_local;
+        shade_dynamic_mode(
+            self.light_mode,
+            rgb_to_f32(color),
+            normal,
+            center,
+            lights,
+            tester,
+        )
+    }
+}
 
+/// Follow a ray from its first solid voxel, adding up translucent voxels
+/// front to back until an opaque voxel, full opacity, or `max_depth` (the
+/// terrain depth: everything past it is hidden).
+///
+/// Returns the layers and, if the ray ended on an opaque voxel, its colour
+/// and ray parameter. Without one the background is what the framebuffer
+/// already holds. `None` if nothing was added.
+///
+/// `fwd_dot = dir · camera forward` converts the ray parameter to
+/// perpendicular depth; `dir_len` converts it to voxel units.
+#[allow(clippy::type_complexity)]
+fn cast_layers(
+    shader: &VoxelShader,
+    ctx: &SpriteShade,
+    faces: &mut FaceCache,
+    mut walk: GridWalk,
+    dir_len: f32,
+    fwd_dot: f32,
+    max_depth: f32,
+) -> Option<(Layers, Option<(u32, f32)>)> {
+    let dense = shader.dense;
+    let alpha_mul = f32::from(ctx.alpha_mul) / 255.0;
+    let mut layers = Layers::new();
     for _ in 0..dense.max_steps() {
-        if !walk.inside(dense.dims, t1) {
-            break;
-        }
-        // Stop at the terrain depth: everything past it is occluded, and the
-        // already-drawn framebuffer pixel becomes the background.
         let depth = walk.t * fwd_dot;
-        if depth >= max_t {
+        if !walk.inside([0; 3], dense.dims) || depth >= max_depth {
             break;
         }
         let idx = dense.idx_of(walk.cell);
-        let solid_here = dense.occ[idx];
-        if solid_here && depth >= NEAR_Z {
-            let mat_id = if dense.mat.is_empty() {
-                shade_ctx.material
-            } else {
-                dense.mat[idx]
-            };
-            let m = shade_ctx.materials.get(mat_id);
+        let solid = dense.occ[idx];
+        if solid && depth >= NEAR_Z {
+            let mat_id = shader.material_id(ctx, idx);
+            let m = ctx.materials.get(mat_id);
             if m.is_opaque() {
-                acc.opaque = Some((shade_layer(idx, &walk, m.emissive), walk.t));
-                touched = true;
-                break;
+                let color = shader.color(faces, &walk, idx, m.emissive);
+                return Some((layers, Some((color, walk.t))));
             }
-            let a = f32::from(m.alpha) / 255.0 * (f32::from(shade_ctx.alpha_mul) / 255.0);
-            if m.mode == BlendMode::Volumetric {
-                // Per-cell Beer–Lambert: opacity weighted by traversed length
-                // (in voxel units), so a thin sliver contributes ≈0 and a
-                // filled volume thickens smoothly with depth. Always occludes.
-                let seg_len = (walk.t_leave() - walk.t).max(0.0) * dir_len;
-                let eff_a = 1.0 - (1.0 - a).powf(seg_len);
-                let lit = rgb_to_f32(shade_layer(idx, &walk, m.emissive));
-                acc.rgb += acc.trans * eff_a * lit;
-                acc.trans *= 1.0 - eff_a;
-                touched = true;
-                prev_mat = mat_id;
-                if acc.trans < 1.0 / 256.0 {
-                    break;
-                }
-            } else if !prev_solid || mat_id != prev_mat {
-                // AlphaBlend / Additive: one alpha layer per solid-run entry or
-                // material change (thickness-independent — shells, glass).
-                let lit = rgb_to_f32(shade_layer(idx, &walk, m.emissive));
-                acc.rgb += acc.trans * a * lit;
-                if m.mode == BlendMode::AlphaBlend {
-                    acc.trans *= 1.0 - a; // Additive glow does not occlude.
-                }
-                touched = true;
-                prev_mat = mat_id;
-                if acc.trans < 1.0 / 256.0 {
+            let alpha = f32::from(m.alpha) / 255.0 * alpha_mul;
+            let path_len = || (walk.t_leave() - walk.t).max(0.0) * dir_len;
+            if let Some(opacity) = layers.opacity(m, mat_id, alpha, path_len) {
+                let lit = shader.color(faces, &walk, idx, m.emissive);
+                if layers.add(m, mat_id, opacity, lit) {
                     break;
                 }
             }
         }
-        prev_solid = solid_here;
+        layers.in_solid = solid;
         walk.advance();
     }
-
-    touched.then_some(acc)
+    layers.touched.then_some((layers, None))
 }
 
 /// Draw one KV6 [`Sprite`] into `(fb, zb)` by per-pixel ray casting,
@@ -1015,9 +887,14 @@ pub fn draw_sprite_dense_shaded(
     let pos = Vec3::from(pos);
     let pivot = Vec3::from(dense.pivot);
     let cam_forward = Vec3::from(cam.forward);
+    let shader = VoxelShader {
+        dense,
+        basis,
+        pos,
+        light_mode: SpriteLightMode::from_flags(flags),
+        ctx: shade_ctx.as_ref(),
+    };
     let no_z = flags & SPRITE_FLAG_NO_Z != 0;
-    // BB.2b — per-instance billboard lighting mode (flags bits 6/7).
-    let light_mode = SpriteLightMode::from_flags(flags);
 
     // Screen bounding box from the 8 corners of the local voxel box.
     let Some(rect) = project_screen_rect(dense, pos, basis, cam, settings, width, height) else {
@@ -1034,11 +911,7 @@ pub fn draw_sprite_dense_shaded(
 
     // The camera position is the origin of every ray.
     let origin_local = minv * (Vec3::from(cam.pos) - pos) + pivot;
-    let packets = if layers.is_none() {
-        Packets::new(dense, cam, settings, minv, origin_local)
-    } else {
-        None
-    };
+    let packets = Packets::new(dense, cam, settings, minv, origin_local);
     let origin_local = origin_local.to_array();
 
     debug_assert_eq!(fb.len(), zb.len());
@@ -1049,50 +922,53 @@ pub fn draw_sprite_dense_shaded(
     let draw_row = |faces: &mut FaceCache, py: u32| -> u32 {
         let mut written = 0u32;
         let row = py as usize * pitch_pixels;
-        let mut hits = [None; 8];
+        let mut hits = None;
         for px in rect.0..rect.2 {
             let world_dir = || Vec3::from(pixel_ray(cam, settings, px, py).1);
             // World ray → sprite-local voxel space.
-            let local_dir = || (minv * world_dir()).to_array();
+            let local_dir = || minv * world_dir();
             let idx = row + px as usize;
 
-            if let Some(shade_ctx) = layers {
+            let first = if let Some(packets) = &packets {
+                let ray = (px - rect.0) as usize % 8;
+                if ray == 0 {
+                    hits = packets.cast8(px, py);
+                }
+                hits.as_ref().and_then(|h| h.get(ray))
+            } else {
+                first_solid(dense, origin_local, local_dir().to_array())
+            };
+            let Some(walk) = first else {
+                continue;
+            };
+
+            if let Some(ctx) = &layers {
                 // ---- translucent: accumulate front-to-back ----
                 let fwd_dot = world_dir().dot(cam_forward);
                 if fwd_dot <= 1e-6 {
                     continue;
                 }
-                // Terrain/opaque depth cutoff (perpendicular distance, the
-                // same units `cast_local_layers` compares `t_curr·fwd_dot`
-                // against — NOT a ray parameter, since the CPU `dir` is
-                // unnormalised). SAFETY: idx in rect ⊂ (width,height).
-                let max_t = if no_z {
+                // Terrain/opaque depth cutoff (perpendicular distance, NOT a
+                // ray parameter, since the CPU `dir` is unnormalised).
+                // SAFETY: idx in rect ⊂ (width,height).
+                let max_depth = if no_z {
                     f32::INFINITY
                 } else {
                     unsafe { target.read_depth(idx) }
                 };
-                let Some(acc) = cast_local_layers(
-                    dense,
-                    origin_local,
-                    local_dir(),
-                    fwd_dot,
-                    max_t,
-                    shade_ctx,
-                    basis,
-                    pos,
-                    light_mode,
-                    faces,
-                ) else {
+                let dir_len = local_dir().length();
+                let Some((acc, opaque)) =
+                    cast_layers(&shader, ctx, faces, walk, dir_len, fwd_dot, max_depth)
+                else {
                     continue;
                 };
                 // SAFETY: idx in bounds; single-threaded writer.
                 let wrote = unsafe {
-                    match acc.opaque {
+                    match opaque {
                         Some((bg_color, t)) => {
                             // Opaque model surface behind the translucent
                             // layers: composite over it, write surface depth.
-                            let bg = rgb_to_f32(bg_color);
-                            let out = f32_to_rgb(acc.rgb + acc.trans * bg);
+                            let out = acc.over(bg_color);
                             let depth = t * fwd_dot;
                             if no_z {
                                 target.write_color(idx, out);
@@ -1107,8 +983,7 @@ pub fn draw_sprite_dense_shaded(
                             // model voxel: composite over the framebuffer
                             // (terrain/sky). Translucent layers do not occlude,
                             // so the z-buffer is left untouched.
-                            let bg = rgb_to_f32(target.read_color(idx));
-                            let out = f32_to_rgb(acc.rgb + acc.trans * bg);
+                            let out = acc.over(target.read_color(idx));
                             target.write_color(idx, out);
                             true
                         }
@@ -1117,60 +992,16 @@ pub fn draw_sprite_dense_shaded(
                 written += u32::from(wrote);
             } else {
                 // ---- opaque: first-hit path ----
-                let hit = if let Some(packets) = &packets {
-                    let ray = (px - rect.0) as usize % 8;
-                    if ray == 0 {
-                        hits = packets.cast8(px, py);
-                    }
-                    hits[ray]
-                } else {
-                    cast_local(dense, origin_local, local_dir())
-                };
-                let Some((color, t, n_local, cell)) = hit else {
-                    continue;
-                };
-                let depth = t * world_dir().dot(cam_forward);
+                let depth = walk.t * world_dir().dot(cam_forward);
                 if depth < NEAR_Z {
                     continue;
                 }
-                // DL.7 — dynamic lighting when a rig is active (sun + point
-                // lights + cel + ramp, flat per voxel); else the baked `shade`
-                // (byte-identical). The model-local face normal + voxel centre
-                // are rotated into world space via the instance basis (s,h,f).
-                let dl = shade_ctx.map_or(CpuLights::default(), |s| s.lights);
-                // EV — sprite emissive: the hit voxel's material (per-voxel
-                // id, or the whole-sprite uniform id) outranks both the lit
-                // and baked paths, mirroring the terrain hit order. No
-                // shade_ctx / emissive 0 ⇒ the pre-EV branches, byte-identical.
-                let emissive = shade_ctx.map_or(0, |sc| {
-                    let mat_id = if dense.mat.is_empty() {
-                        sc.material
-                    } else {
-                        dense.mat[dense.idx_of(cell)]
-                    };
-                    sc.materials.get(mat_id).emissive
+                let voxel = dense.idx_of(walk.cell);
+                let emissive = shader.ctx.map_or(0, |ctx| {
+                    let mat_id = shader.material_id(ctx, voxel);
+                    ctx.materials.get(mat_id).emissive
                 });
-                let lit = if emissive > 0 {
-                    emissive_shade(color, emissive)
-                } else if dl.enabled {
-                    faces.get(dense.idx_of(cell), n_local, || {
-                        let n_world = (basis * Vec3::from(n_local)).to_array();
-                        let center = voxel_center_world(basis, pos, pivot, cell).to_array();
-                        let albedo = rgb_to_f32(color).to_array();
-                        // XS.2 — sprite receives shadows: a world-space query
-                        // against the scene occluder (sprite shading is already in
-                        // world space, so an identity transform). `None` ⇒ unshadowed.
-                        let mut ws = shade_ctx.and_then(|s| s.shadow).map(|occ| WorldShadow {
-                            ctx: WorldShadowCtx::identity(occ),
-                        });
-                        let tester = ws.as_mut().map(|t| t as &mut dyn ShadowTester);
-                        shade_dynamic_mode(light_mode, albedo, n_world, center, &dl, tester)
-                    })
-                } else {
-                    shade(color, 0)
-                };
-                // Per-instance RGB tint (white ⇒ no-op).
-                let lit = tint_packed(lit, shade_ctx.map_or(0x00FF_FFFF, |s| s.tint));
+                let lit = shader.color(faces, &walk, voxel, emissive);
                 // SAFETY: idx in-bounds for the rect within (width, height);
                 // single-threaded writer.
                 let wrote = unsafe {
@@ -1501,11 +1332,11 @@ mod tests {
             shadow_bias: 0.0,
             shadow_max_dist: 0.0,
         };
-        let a = [1.0, 1.0, 1.0];
-        let c = [0.0, 0.0, 0.0];
+        let a = Vec3::from([1.0, 1.0, 1.0]);
+        let c = Vec3::from([0.0, 0.0, 0.0]);
         let g = |packed: u32| (packed >> 8) & 0xff; // green channel
-        let up_n = [0.0, 0.0, -1.0];
-        let side_n = [1.0, 0.0, 0.0];
+        let up_n = Vec3::from([0.0, 0.0, -1.0]);
+        let side_n = Vec3::from([1.0, 0.0, 0.0]);
         let face_up = g(shade_dynamic_mode(
             SpriteLightMode::FaceNormal,
             a,
@@ -1561,21 +1392,22 @@ mod tests {
         assert!(full > amb, "full-bright glow is brighter than ambient-only");
     }
 
-    /// DL.7 — `cast_local` reports the hit's model-local face normal (used to
+    /// DL.7 — `first_solid` reports the hit's model-local face normal (used to
     /// light sprites/clips). A ray crossing air then a solid block via the
     /// z face gets a back-facing (-z) normal; the entry voxel (immediately
     /// solid) gets a zero normal.
     #[test]
-    fn cast_local_reports_face_normal() {
+    fn first_solid_reports_face_normal() {
         // Solid only at z >= 4 (air below), full in x/y.
         let kv6 = Kv6::from_fn(8, 8, 8, |_, _, z| {
             (z >= 4).then_some(VoxColor(0x80_C0_40_20))
         });
         let dense = SpriteDense::from_kv6(&kv6);
         // Ray from below, travelling +z: air (z<4) then the block's top face.
-        let (_c, _t, n, cell) =
-            cast_local(&dense, [4.0, 4.0, -5.0], [0.0, 0.0, 1.0]).expect("ray hits the block");
-        assert_eq!(cell[2], 4, "first solid voxel is the z=4 surface");
+        let walk =
+            first_solid(&dense, [4.0, 4.0, -5.0], [0.0, 0.0, 1.0]).expect("ray hits the block");
+        let n = walk.normal();
+        assert_eq!(walk.cell[2], 4, "first solid voxel is the z=4 surface");
         assert!(
             n[2] < -0.5 && n[0].abs() < 1e-6 && n[1].abs() < 1e-6,
             "z-crossing face normal points back toward the ray (-z): {n:?}",
@@ -2704,7 +2536,7 @@ mod tests {
     /// XS.0 — translucent sprite layers are now **lit** (dynamic-lighting rig),
     /// not flat-baked: with the rig enabled at a dim ambient (sun off), the
     /// accumulated layer colour is darker than the disabled (baked, full-
-    /// brightness) path. Pins that `cast_local_layers` runs `shade_dynamic`.
+    /// brightness) path. Pins that `cast_layers` runs `shade_dynamic`.
     #[test]
     fn translucent_sprite_layers_are_lit() {
         fn center_red(lights: CpuLights) -> u32 {

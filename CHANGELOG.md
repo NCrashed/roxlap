@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Both are faster, with the same output.
 - Dynamically lit CPU sprites light each visible voxel face once instead of
   once per pixel, and light bakes skip lights that can't reach a column.
+- CPU terrain renders about 1.4x faster, with the same output.
 
 ### Fixed
 
