@@ -585,6 +585,9 @@ impl Scene {
             // `None` via the shadow-shape chain → unclipped).
             grid.z_clip = gsnap.z_clip;
             scene.grids.insert(*id, grid);
+            // Keep new ids clear of the restored ones even if the saved
+            // counter is wrong.
+            scene.next_grid_id = scene.next_grid_id.max(id.0.saturating_add(1));
         }
         Ok(scene)
     }
@@ -1032,6 +1035,20 @@ mod tests {
         let mut restored_mut = restored;
         let new_id = restored_mut.add_grid(GridTransform::identity());
         assert_eq!(new_id.raw(), 3);
+    }
+
+    /// A damaged `next_grid_id` must not make a new grid replace a saved one.
+    #[test]
+    fn new_grid_never_replaces_a_restored_one() {
+        let (scene, _) = build_two_grid_scene();
+        let mut snap = scene.to_snapshot();
+        snap.next_grid_id = 0;
+        let mut restored = Scene::from_snapshot(&snap).expect("restore");
+        let count = restored.grid_count();
+        for _ in 0..3 {
+            restored.add_grid(GridTransform::identity());
+        }
+        assert_eq!(restored.grid_count(), count + 3);
     }
 
     #[test]

@@ -48,6 +48,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   restyled fog reaches the GPU even when no cell changes.
 - With a `VisionConfig::cell_span` above 1, the vision cone no longer reaches
   one mask cell past `range`.
+- `Scene::pump_streaming` no longer loses edits when a chunk is edited,
+  evicted and streamed back in while its first generation is still running.
+- A grid added after loading a snapshot with a wrong `next_grid_id` no longer
+  replaces a restored grid.
 
 ## [0.33.0] — 2026-12-10
 

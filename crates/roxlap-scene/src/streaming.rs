@@ -257,6 +257,8 @@ mod native {
     pub(crate) struct ChunkResult {
         pub grid_id: GridId,
         pub chunk_idx: IVec3,
+        /// Unique per dispatch; see `Grid::gen_tickets`.
+        pub ticket: u64,
         /// `Grid::chunk_version(chunk_idx)` at dispatch time. The
         /// main thread compares against the live counter on
         /// install; mismatch ⇒ an edit happened mid-generation,
@@ -284,6 +286,7 @@ mod native {
         pub pool: Option<rayon::ThreadPool>,
         pub tx: crossbeam_channel::Sender<ChunkResult>,
         pub rx: crossbeam_channel::Receiver<ChunkResult>,
+        pub next_ticket: u64,
     }
 
     impl Default for StreamingState {
@@ -299,6 +302,7 @@ mod native {
                 pool: None,
                 tx,
                 rx,
+                next_ticket: 0,
             }
         }
     }
@@ -1228,6 +1232,48 @@ pub(crate) mod tests {
             !g.chunks.contains_key(&IVec3::ZERO),
             "evicted chunk must not be re-installed by the stale result"
         );
+    }
+
+    /// Edit a chunk whose first generation is still running, walk away and
+    /// come back: the old task's result must not replace the stored edit.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn late_result_does_not_replace_a_stored_edit() {
+        let (arrival_tx, arrival_rx) = crossbeam_channel::unbounded();
+        let (release_tx, release_rx) = crossbeam_channel::unbounded();
+        let mut scene = Scene::new();
+        // One thread, so the old task reports before the new one.
+        scene.set_streaming_threads(1);
+        let id = scene.add_grid(GridTransform::identity());
+        let g = scene.grid_mut(id).unwrap();
+        g.set_generator(Some(Arc::new(BlockingGenerator {
+            arrival_tx,
+            release_rx,
+            call_count: Arc::default(),
+        })));
+        g.set_chunk_store(Some(Arc::new(MemStore::default())));
+        g.stream_radius = StreamRadius::new(10.0, 50.0);
+        let near = DVec3::new(64.0, 64.0, 128.0);
+        scene.pump_streaming(near);
+        arrival_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("task didn't start");
+
+        let edited = IVec3::new(10, 11, 12);
+        let g = scene.grid_mut(id).unwrap();
+        g.set_voxel(edited, Some(VoxColor(0x80_de_ad_be)));
+        // No chunk is in reach from here: this only evicts.
+        scene.grid_mut(id).unwrap().stream_radius = StreamRadius::new(0.0, 50.0);
+        scene.pump_streaming(DVec3::new(10_000.0, 64.0, 128.0));
+        assert_eq!(scene.grid(id).unwrap().chunk_count(), 0);
+        scene.grid_mut(id).unwrap().stream_radius = StreamRadius::new(10.0, 50.0);
+        scene.pump_streaming(near);
+
+        release_tx.send(()).unwrap();
+        pump_until_idle(&mut scene, near, id, Some(&release_tx));
+        let g = scene.grid(id).unwrap();
+        assert!(g.voxel_solid(edited), "the stored edit was lost");
+        assert_eq!(g.chunk_version(IVec3::ZERO), 1);
     }
 
     #[test]

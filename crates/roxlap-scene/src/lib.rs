@@ -602,6 +602,10 @@ pub struct Grid {
     /// [`Scene::pump_streaming_sync`] is used — that path generates
     /// inline on the calling thread.
     pub pending_gen: HashSet<IVec3>,
+    /// Ticket of the newest task for each entry of [`Self::pending_gen`].
+    /// An evicted chunk can be dispatched again while its old task still
+    /// runs; the ticket tells their results apart.
+    gen_tickets: HashMap<IVec3, u64>,
     /// Cross-frame DDA brick-occupancy cache (Substage DDA.7 perf).
     /// Keyed by `(chunk, mip)` + the chunk's edit version, so a static
     /// chunk's brick map is built once and reused every frame. Skipped
@@ -714,6 +718,7 @@ impl Grid {
             water_volumes: Vec::new(),
             chunk_versions: HashMap::new(),
             pending_gen: HashSet::new(),
+            gen_tickets: HashMap::new(),
             dda_brick_cache: roxlap_core::BrickCache::new(),
             chunk_dirty: HashMap::new(),
             mutations: 0,
@@ -1141,6 +1146,9 @@ impl Scene {
     /// SC — debug-asserts `transform.voxel_world_size` is finite and `> 0`
     /// (catches a direct `GridTransform { .. }` literal that bypasses
     /// [`GridTransform::at_scale`]); a `0` breaks the scaled marcher.
+    ///
+    /// # Panics
+    /// If every `u32` id has been used.
     pub fn add_grid(&mut self, transform: GridTransform) -> GridId {
         debug_assert!(
             transform.voxel_world_size.is_finite() && transform.voxel_world_size > 0.0,
@@ -1148,7 +1156,7 @@ impl Scene {
             transform.voxel_world_size
         );
         let id = GridId(self.next_grid_id);
-        self.next_grid_id += 1;
+        self.next_grid_id = id.0.checked_add(1).expect("grid ids used up");
         self.grids.insert(id, Grid::new(transform));
         id
     }
@@ -1445,6 +1453,12 @@ impl Scene {
                 // in-flight. Drop silently.
                 continue;
             };
+            if grid.gen_tickets.get(&result.chunk_idx) != Some(&result.ticket) {
+                // The chunk was evicted since, and maybe dispatched again:
+                // that newer task may load an edit this one never saw.
+                continue;
+            }
+            grid.gen_tickets.remove(&result.chunk_idx);
             // Clearing pending_gen here both for "result delivered"
             // and "we shouldn't try to re-dispatch this chunk just
             // because it's missing".
@@ -1495,6 +1509,7 @@ impl Scene {
         // grids via `&mut self.grids`. Hold both at once.
         let pool: &rayon::ThreadPool = self.streaming.pool.as_ref().expect("ensure_pool just ran");
         let tx_template = &self.streaming.tx;
+        let next_ticket = &mut self.streaming.next_ticket;
         // FW.1 — never stream a presentation-only twin (derived state).
         // Inline here (not `query_grids_mut`) because the streaming
         // pool/tx borrow of `self.streaming.*` must coexist with the
@@ -1502,7 +1517,14 @@ impl Scene {
         // `Grid::queryable` so the rule stays single-sourced.
         for (grid_id, grid) in self.grids.iter_mut().filter(|(_, g)| g.queryable()) {
             evict_grid_chunks(grid, camera_world_pos);
-            dispatch_grid_async(*grid_id, grid, camera_world_pos, pool, tx_template);
+            dispatch_grid_async(
+                *grid_id,
+                grid,
+                camera_world_pos,
+                pool,
+                tx_template,
+                next_ticket,
+            );
         }
     }
 
@@ -1631,9 +1653,11 @@ fn evict_grid_chunks_with_cam(grid: &mut Grid, cam_local: DVec3) {
         // background task is still running, its result will be
         // dropped on arrival (was_pending = false).
         grid.pending_gen.remove(idx);
+        grid.gen_tickets.remove(idx);
     }
     for idx in &to_evict_pending {
         grid.pending_gen.remove(idx);
+        grid.gen_tickets.remove(idx);
     }
     if !to_evict.is_empty() {
         // Bounding sphere can shrink → impostor projections would
@@ -1695,6 +1719,7 @@ fn dispatch_grid_async(
     camera_world_pos: DVec3,
     pool: &rayon::ThreadPool,
     tx: &crossbeam_channel::Sender<streaming::ChunkResult>,
+    next_ticket: &mut u64,
 ) {
     let radius = grid.stream_radius;
     if radius.is_disabled() || radius.r_active <= 0.0 {
@@ -1731,6 +1756,9 @@ fn dispatch_grid_async(
             return;
         }
         grid.pending_gen.insert(idx);
+        let ticket = *next_ticket;
+        *next_ticket += 1;
+        grid.gen_tickets.insert(idx, ticket);
         let version_at_dispatch = grid.chunk_version(idx);
         let tx_clone = tx.clone();
         let gen_clone = generator.clone();
@@ -1750,6 +1778,7 @@ fn dispatch_grid_async(
             let _ = tx_clone.send(streaming::ChunkResult {
                 grid_id,
                 chunk_idx: idx,
+                ticket,
                 version_at_dispatch,
                 vxl,
                 restored_version,
