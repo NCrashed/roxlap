@@ -835,7 +835,8 @@ pub fn update_lighting_chunk<'r>(
 /// itself).
 ///
 /// # Panics
-/// If two columns of the region share bytes of `target_data`.
+/// If two columns of the region share bytes of `target_data`, or one reaches
+/// past its end.
 pub fn apply_lighting_with_cache(
     target_data: &mut [u8],
     target_column_offsets: &[u32],

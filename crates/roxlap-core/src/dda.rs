@@ -1220,24 +1220,24 @@ struct Chunk<'a> {
 #[derive(Clone, Copy)]
 struct Cursor<'a> {
     sampler: &'a Sampler<'a>,
-    chunk: Option<Chunk<'a>>,
+    chunk: Chunk<'a>,
 }
 
 impl<'a> Cursor<'a> {
     fn new(sampler: &'a Sampler<'a>) -> Self {
         Self {
             sampler,
-            chunk: None,
+            chunk: sampler.chunk([0; 3]),
         }
     }
 
     /// The chunk at `index`, looked up only if it isn't the current one.
     #[inline]
     fn chunk(&mut self, index: [i32; 3]) -> &Chunk<'a> {
-        if self.chunk.is_none_or(|chunk| chunk.index != index) {
-            self.chunk = Some(self.sampler.chunk(index));
+        if self.chunk.index != index {
+            self.chunk = self.sampler.chunk(index);
         }
-        self.chunk.as_ref().expect("just set")
+        &self.chunk
     }
 
     /// Hit colour for grid-local mip-cell `c`, or `None` for air /
