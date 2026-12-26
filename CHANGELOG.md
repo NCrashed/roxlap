@@ -56,6 +56,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and fractionally placed grids. It could stop short of a surface there and
   never count as grounded. Bodies with a zero radius or a very small height
   also move and collide properly.
+- `Grid::set_columns` keeps the colour of each span when a column has several.
+- `Island::to_kv6` no longer takes time proportional to the bounding box,
+  which could stall for seconds on a long thin island.
 
 ## [0.33.0] — 2026-12-10
 

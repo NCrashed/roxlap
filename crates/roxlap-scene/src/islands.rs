@@ -25,7 +25,7 @@ use std::collections::{HashMap, VecDeque};
 
 use glam::{DVec3, IVec3, Vec3};
 use roxlap_formats::color::VoxColor;
-use roxlap_formats::kv6::Kv6;
+use roxlap_formats::kv6::{Kv6, Voxel};
 use roxlap_formats::vxl::Vxl;
 
 use crate::{BakeMode, CHUNK_SIZE_XY, CHUNK_SIZE_Z, Grid, GridTransform, grid_local_to_world};
@@ -91,24 +91,62 @@ impl Island {
     /// and colours are the detected ones with the high byte normalised
     /// to `0x80` (full-bright — the sprite paths do their own
     /// lighting, and a baked brightness byte would double-darken).
-    /// Surface-only ([`Kv6::from_fn`]): the interior is invisible in
-    /// flight, and a shatter samples [`Self::voxels`], not the model.
-    /// The model pivot is the bbox centre (`from_fn`'s convention) —
-    /// pose it with [`Self::world_pivot`].
+    /// Surface-only: the interior is invisible in flight, and a shatter
+    /// samples [`Self::voxels`], not the model. The model pivot is the
+    /// bbox centre — pose it with [`Self::world_pivot`].
+    ///
+    /// Same result as [`Kv6::from_fn`], but that visits the whole bbox,
+    /// which is huge for a long thin island.
     #[must_use]
-    #[allow(clippy::cast_possible_wrap)]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn to_kv6(&self) -> Kv6 {
         let (lo, hi) = self.bbox;
         let dims = (hi - lo + IVec3::ONE).as_uvec3();
-        let map: HashMap<IVec3, u32> = self
+        let solid: HashMap<IVec3, u32> = self
             .voxels
             .iter()
+            .filter(|(v, _)| v.cmpge(lo).all() && v.cmple(hi).all())
             .map(|&(v, c)| (v - lo, (c.0 & 0x00ff_ffff) | 0x8000_0000))
             .collect();
-        Kv6::from_fn(dims.x, dims.y, dims.z, |x, y, z| {
-            map.get(&IVec3::new(x as i32, y as i32, z as i32))
-                .map(|&c| VoxColor(c))
-        })
+        let faces = [IVec3::X, IVec3::Y, IVec3::Z];
+        let mut surface: Vec<(IVec3, u32)> = solid
+            .iter()
+            .filter(|(v, _)| {
+                let covered = |f| solid.contains_key(&(**v - f)) && solid.contains_key(&(**v + f));
+                !faces.into_iter().all(covered)
+            })
+            .map(|(&v, &c)| (v, c))
+            .collect();
+        // The order the format stores.
+        surface.sort_unstable_by_key(|(v, _)| v.to_array());
+
+        let mut xlen = vec![0u32; dims.x as usize];
+        let mut ylen = vec![vec![0u16; dims.y as usize]; dims.x as usize];
+        for (v, _) in &surface {
+            xlen[v.x as usize] += 1;
+            ylen[v.x as usize][v.y as usize] += 1;
+        }
+        let pivot = dims.as_vec3() * 0.5;
+        Kv6 {
+            xsiz: dims.x,
+            ysiz: dims.y,
+            zsiz: dims.z,
+            xpiv: pivot.x,
+            ypiv: pivot.y,
+            zpiv: pivot.z,
+            voxels: surface
+                .iter()
+                .map(|&(v, col)| Voxel {
+                    col,
+                    z: v.z as u16,
+                    vis: 63,
+                    dir: 0,
+                })
+                .collect(),
+            xlen,
+            ylen,
+            palette: None,
+        }
     }
 
     /// DT.1 — the world-space position of the island's **minimum
@@ -946,6 +984,22 @@ mod tests {
             kv6.voxels.iter().all(|v| v.col == STONE.0),
             "the model normalises every brightness byte to 0x80"
         );
+    }
+
+    /// A solid box with a tail: interior voxels and a sparse bbox.
+    #[test]
+    fn to_kv6_matches_the_dense_builder() {
+        let mut isl = box_island(IVec3::new(4, 5, 3));
+        isl.voxels
+            .extend((1..40).map(|i| (IVec3::new(3 + i, 4 + i / 2, 2 + i / 3), STONE)));
+        isl.bbox.1 = IVec3::new(42, 23, 15);
+        let dims = (isl.bbox.1 - isl.bbox.0 + 1).as_uvec3();
+        let want = Kv6::from_fn(dims.x, dims.y, dims.z, |x, y, z| {
+            let v = isl.bbox.0 + glam::UVec3::new(x, y, z).as_ivec3();
+            let color = isl.voxels.iter().find(|(p, _)| *p == v)?.1;
+            Some(VoxColor((color.0 & 0x00ff_ffff) | 0x8000_0000))
+        });
+        assert_eq!(format!("{:?}", isl.to_kv6()), format!("{want:?}"));
     }
 
     /// A hand-constructed empty island (detection never yields one)

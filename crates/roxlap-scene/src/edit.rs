@@ -147,7 +147,7 @@ impl Grid {
         }
     }
 
-    /// Write one z span per column, every column in a single edit batch.
+    /// Write z spans, usually one per column, in a single edit batch.
     ///
     /// **What a terrain of reliefs needs, and what a rect cannot say.**
     /// Ground whose surface is not flat is a height per column, so writing
@@ -212,19 +212,23 @@ impl Grid {
                 lo = lo.min(IVec3::new(c.x, c.y, c.z0));
                 hi = hi.max(IVec3::new(c.x, c.y, c.z1));
             }
-            // What each column is painted, in the order the context will
-            // ask about it: the colour function is set once for the whole
-            // batch and looks the column up rather than being rebuilt per
-            // column, which would be an allocation each.
-            let paint: Vec<((i32, i32), VoxColor)> =
-                list.iter().map(|c| ((c.x, c.y), c.color)).collect();
             {
                 let vxl = self.ensure_chunk(idx);
                 let mut ctx = ScumCtx::new(vxl);
-                ctx.set_colfunc(|x, y, _z| {
-                    paint
-                        .binary_search_by_key(&(y, x), |&((px, py), _)| (py, px))
-                        .map_or(VoxColor(0), |i| paint[i].1)
+                // Set once for the whole batch: rebuilding it per column
+                // would be an allocation each. Where spans of one column
+                // overlap, the first has written the voxel already.
+                ctx.set_colfunc(|x, y, z| {
+                    let first = list.partition_point(|c| (c.y, c.x) < (y, x));
+                    let column = list[first..].iter().take_while(|c| (c.y, c.x) == (y, x));
+                    let mut color = VoxColor(0);
+                    for c in column {
+                        color = c.color;
+                        if (c.z0..=c.z1).contains(&z) {
+                            break;
+                        }
+                    }
+                    color
                 });
                 for c in &list {
                     ctx.with_column(c.x, c.y, |spans| insslab(spans, c.z0, c.z1 + 1));
@@ -1054,6 +1058,31 @@ mod batched_columns {
                     scene.grid(b).expect("grid").voxel_color(at),
                     "at {at:?}",
                 );
+            }
+        }
+    }
+
+    /// Layers of one column (soil under grass) keep their own colours,
+    /// whatever order they come in.
+    #[test]
+    fn spans_of_one_column_keep_their_colours() {
+        let (grass, soil) = (
+            span(5, 5, 50, 50, 0x8011_1111),
+            span(5, 5, 51, 60, 0x8022_2222),
+        );
+        for cols in [[grass, soil], [soil, grass]] {
+            let mut scene = Scene::new();
+            let id = scene.add_grid(GridTransform::identity());
+            let grid = scene.grid_mut(id).expect("grid");
+            grid.set_columns(&cols);
+            for c in cols {
+                for z in c.z0..=c.z1 {
+                    assert_eq!(
+                        grid.voxel_color(IVec3::new(5, 5, z)),
+                        Some(c.color),
+                        "z {z}"
+                    );
+                }
             }
         }
     }
