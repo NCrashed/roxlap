@@ -39,6 +39,35 @@ use crate::dda::{
 use crate::opticast::OpticastSettings;
 use crate::raster_target::RasterTarget;
 
+#[cfg(target_arch = "x86_64")]
+#[path = "dda_sprite/packet_avx2.rs"]
+mod packet;
+
+/// No packet version here; every ray goes through [`cast_local`].
+#[cfg(not(target_arch = "x86_64"))]
+mod packet {
+    use super::{CameraState, Hit, Mat3, OpticastSettings, SpriteDense, Vec3};
+
+    pub(super) enum Packets {}
+
+    impl Packets {
+        pub(super) fn new(
+            _: &SpriteDense,
+            _: &CameraState,
+            _: &OpticastSettings,
+            _: Mat3,
+            _: Vec3,
+        ) -> Option<Self> {
+            None
+        }
+
+        pub(super) fn cast8(&self, _: u32, _: u32) -> [Option<Hit>; 8] {
+            match *self {}
+        }
+    }
+}
+use packet::Packets;
+
 /// Near-plane parameter: voxels nearer than this (camera-forward) are
 /// dropped, keeping the pinhole divide finite.
 const NEAR_Z: f32 = 1.0;
@@ -287,6 +316,9 @@ fn voxel_center_world(basis: Mat3, pos: Vec3, pivot: Vec3, cell: [i32; 3]) -> Ve
     pos + basis * (IVec3::from(cell).as_vec3() + 0.5 - pivot)
 }
 
+/// A [`cast_local`] hit: `(color, t, normal_local, cell)`.
+type Hit = (u32, f32, [f32; 3], [i32; 3]);
+
 /// Cast one ray (already in the sprite's local voxel space) into the
 /// dense KV6 and return `(colour, t)` of the first solid voxel — `t` is
 /// the world-units ray parameter (shared with the world ray).
@@ -296,11 +328,7 @@ fn voxel_center_world(basis: Mat3, pos: Vec3, pivot: Vec3, cell: [i32; 3]) -> Ve
 /// (points back toward the ray; zero for the entry voxel, no face crossed) —
 /// the caller rotates it to world for dynamic lighting (DL.7); `cell` is the
 /// hit voxel for the flat-per-voxel world centre.
-fn cast_local(
-    dense: &SpriteDense,
-    origin: [f32; 3],
-    dir: [f32; 3],
-) -> Option<(u32, f32, [f32; 3], [i32; 3])> {
+fn cast_local(dense: &SpriteDense, origin: [f32; 3], dir: [f32; 3]) -> Option<Hit> {
     #[allow(clippy::cast_precision_loss)]
     let hi = dense.dims.map(|d| d as f32);
     let (t0, t1) = intersect_aabb(origin, dir, [0.0; 3], hi)?;
@@ -966,6 +994,15 @@ pub fn draw_sprite_dense_shaded(
     let layers =
         shade_ctx.filter(|s| !dense.mat.is_empty() || !s.materials.get(s.material).is_opaque());
 
+    // The camera position is the origin of every ray.
+    let origin_local = minv * (Vec3::from(cam.pos) - pos) + pivot;
+    let packets = if layers.is_none() {
+        Packets::new(dense, cam, settings, minv, origin_local)
+    } else {
+        None
+    };
+    let origin_local = origin_local.to_array();
+
     debug_assert_eq!(fb.len(), zb.len());
     let target = RasterTarget::new(fb, zb);
     // PF.8 — one row of the sprite's screen rect; rows are disjoint, every
@@ -974,17 +1011,16 @@ pub fn draw_sprite_dense_shaded(
     let draw_row = |py: u32| -> u32 {
         let mut written = 0u32;
         let row = py as usize * pitch_pixels;
+        let mut hits = [None; 8];
         for px in rect.0..rect.2 {
-            let (origin, dir) = pixel_ray(cam, settings, px, py);
+            let world_dir = || Vec3::from(pixel_ray(cam, settings, px, py).1);
             // World ray → sprite-local voxel space.
-            let dir = Vec3::from(dir);
-            let origin_local = (minv * (Vec3::from(origin) - pos) + pivot).to_array();
-            let dir_local = (minv * dir).to_array();
-            let fwd_dot = dir.dot(cam_forward);
+            let local_dir = || (minv * world_dir()).to_array();
             let idx = row + px as usize;
 
             if let Some(shade_ctx) = layers {
                 // ---- translucent: accumulate front-to-back ----
+                let fwd_dot = world_dir().dot(cam_forward);
                 if fwd_dot <= 1e-6 {
                     continue;
                 }
@@ -1000,7 +1036,7 @@ pub fn draw_sprite_dense_shaded(
                 let Some(acc) = cast_local_layers(
                     dense,
                     origin_local,
-                    dir_local,
+                    local_dir(),
                     fwd_dot,
                     max_t,
                     shade_ctx,
@@ -1042,11 +1078,19 @@ pub fn draw_sprite_dense_shaded(
                 written += u32::from(wrote);
             } else {
                 // ---- opaque: first-hit path ----
-                let Some((color, t, n_local, cell)) = cast_local(dense, origin_local, dir_local)
-                else {
+                let hit = if let Some(packets) = &packets {
+                    let ray = (px - rect.0) as usize % 8;
+                    if ray == 0 {
+                        hits = packets.cast8(px, py);
+                    }
+                    hits[ray]
+                } else {
+                    cast_local(dense, origin_local, local_dir())
+                };
+                let Some((color, t, n_local, cell)) = hit else {
                     continue;
                 };
-                let depth = t * fwd_dot;
+                let depth = t * world_dir().dot(cam_forward);
                 if depth < NEAR_Z {
                     continue;
                 }

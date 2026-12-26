@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`to_euler` returns yaw, pitch, roll). Unlike the old type,
   `normalize` gives NaN for a zero quaternion and `from_axis_angle` needs
   a unit axis. This also fixes `to_euler` at a pitch of ±90°.
+- Opaque CPU sprites are cast 8 pixels at a time on x86-64 CPUs with AVX2,
+  detected at run time. Light bakes read voxel neighbourhoods as bitmasks.
+  Both are faster, with the same output.
 
 ### Fixed
 

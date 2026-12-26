@@ -189,6 +189,169 @@ pub(crate) fn bit256(bits: &[u32; 8], z: usize) -> bool {
     (bits[z >> 5] >> (z & 31)) & 1 != 0
 }
 
+// The neighbourhood masks below hold exactly 5x5x5 voxels.
+const _: () = assert!(ESTNORMRAD == 2);
+
+/// Bit of the voxel at offset `(dx, dy, dz)`, each `-2..=2`, in a
+/// 5x5x5 neighbourhood mask. Ascending bits follow the `dy, dx, dz` loops.
+const fn cube_bit(dx: i32, dy: i32, dz: i32) -> usize {
+    ((dy + 2) * 25 + (dx + 2) * 5 + (dz + 2)) as usize
+}
+
+/// Inverse of [`cube_bit`]: `[dx, dy, dz]`.
+const fn cube_offset(bit: usize) -> [i32; 3] {
+    let b = bit as i32;
+    [b / 5 % 5 - 2, b / 25 - 2, b % 5 - 2]
+}
+
+/// The inner 3x3x3 voxels (offsets `-1..=1`).
+const INNER_CUBE: u128 = {
+    let mut mask = 0;
+    let mut bit = 0;
+    while bit < 125 {
+        let [dx, dy, dz] = cube_offset(bit);
+        if dx.abs() <= 1 && dy.abs() <= 1 && dz.abs() <= 1 {
+            mask |= 1 << bit;
+        }
+        bit += 1;
+    }
+    mask
+};
+
+/// Masks for adding up offsets along one axis by counting bits. Entry `k`
+/// holds the voxels whose `offset + 2` (`0..=4`) has binary digit `k` set.
+const X_OFFSET: [u128; 3] = offset_digits(0);
+const Y_OFFSET: [u128; 3] = offset_digits(1);
+const Z_OFFSET: [u128; 3] = offset_digits(2);
+
+const fn offset_digits(axis: usize) -> [u128; 3] {
+    let mut masks = [0; 3];
+    let mut bit = 0;
+    while bit < 125 {
+        let value = cube_offset(bit)[axis] + 2;
+        let mut k = 0;
+        while k < 3 {
+            if (value >> k) & 1 != 0 {
+                masks[k] |= 1 << bit;
+            }
+            k += 1;
+        }
+        bit += 1;
+    }
+    masks
+}
+
+/// Sum of the offsets of all solid voxels along one axis.
+#[inline]
+fn sum_offsets(cube: u128, digits: &[u128; 3]) -> i32 {
+    let count = |mask: u128| (cube & mask).count_ones() as i32;
+    // Digits are worth 1, 2 and 4. They encode `offset + 2`, so take the 2
+    // back off once per solid voxel.
+    count(digits[0]) + 2 * count(digits[1]) + 4 * count(digits[2]) - 2 * count(!0)
+}
+
+/// One side of a voxel, as neighbourhood masks.
+#[derive(Clone, Copy)]
+struct AoFace {
+    /// The voxel touching this side; if solid, the side is covered.
+    neighbour: u128,
+    /// All voxels in front of this side, within the radius.
+    front: u128,
+}
+
+/// Ambient occlusion lookups for one radius.
+struct AoTable {
+    faces: [AoFace; 6],
+    /// Sum of the front weights of all exposed faces, by 6-bit face mask.
+    total: [f32; 64],
+}
+
+/// Tables for radius 1 and 2.
+static AO_TABLES: [AoTable; 2] = [AoTable::new(1), AoTable::new(2)];
+
+/// `1 / distance` of each neighbour, by [`cube_bit`].
+static AO_WEIGHTS: [f32; 125] = {
+    let mut weights = [0.0; 125];
+    let mut bit = 0;
+    while bit < 125 {
+        weights[bit] = ao_weight(bit);
+        bit += 1;
+    }
+    weights
+};
+
+/// `1 / sqrt(d)` for the squared distance `d` of a neighbour. Spelled out
+/// because `sqrt` is not `const`; the centre is never sampled.
+const fn ao_weight(bit: usize) -> f32 {
+    let [dx, dy, dz] = cube_offset(bit);
+    match dx * dx + dy * dy + dz * dz {
+        0 => 0.0,
+        1 => 1.0,
+        2 => 0.707_106_77,
+        3 => 0.577_350_26,
+        4 => 0.5,
+        5 => 0.447_213_6,
+        6 => 0.408_248_28,
+        8 => 0.353_553_38,
+        9 => 0.333_333_34,
+        12 => 0.288_675_13,
+        _ => unreachable!(),
+    }
+}
+
+impl AoTable {
+    const fn new(radius: i32) -> Self {
+        let dirs = [
+            [-1, 0, 0],
+            [1, 0, 0],
+            [0, -1, 0],
+            [0, 1, 0],
+            [0, 0, -1],
+            [0, 0, 1],
+        ];
+        let mut faces = [AoFace {
+            neighbour: 0,
+            front: 0,
+        }; 6];
+        let mut f = 0;
+        while f < 6 {
+            let [x, y, z] = dirs[f];
+            faces[f].neighbour = 1 << cube_bit(x, y, z);
+            let mut bit = 0;
+            while bit < 125 {
+                let [dx, dy, dz] = cube_offset(bit);
+                let in_reach = dx.abs() <= radius && dy.abs() <= radius && dz.abs() <= radius;
+                if in_reach && dx * x + dy * y + dz * z > 0 {
+                    faces[f].front |= 1 << bit;
+                }
+                bit += 1;
+            }
+            f += 1;
+        }
+
+        // Add in face order, then bit order: float sums depend on the order.
+        let mut total = [0.0; 64];
+        let mut exposed = 0;
+        while exposed < 64 {
+            let mut f = 0;
+            while f < 6 {
+                let mut front = if (exposed >> f) & 1 != 0 {
+                    faces[f].front
+                } else {
+                    0
+                };
+                while front != 0 {
+                    total[exposed] += ao_weight(front.trailing_zeros() as usize);
+                    front &= front - 1;
+                }
+                f += 1;
+            }
+            exposed += 1;
+        }
+        Self { faces, total }
+    }
+}
+
 /// Per-column solid/air bitset grid covering a 2D bounding region —
 /// `(x1 - x0 + 2*RAD) × (y1 - y0 + 2*RAD)` columns. Decoding each
 /// column to a bitset once turns the estnorm 5×5×5 neighbourhood query
@@ -414,6 +577,43 @@ impl EstNormCache {
         (col[z >> 5] >> (z & 31)) & 1 != 0
     }
 
+    /// Which voxels within `R` of `(cx, cy, z)` are solid, one bit each
+    /// (layout: see [`cube_bit`]). Bits further out are 0.
+    #[inline]
+    fn solid_cube<const R: i32>(&self, cx: i32, cy: i32, z: i32) -> u128 {
+        let mut cube = 0;
+        for dy in -R..=R {
+            // Collect a 25-bit row first: `u128` shifts are slow.
+            let mut row = 0;
+            for dx in -R..=R {
+                let five = self.five_voxels((cx + dx) as usize, (cy + dy) as usize, z);
+                row |= five << (5 * (dx + 2));
+            }
+            cube |= u128::from(row) << cube_bit(-2, dy, -2);
+        }
+        // Each column read covers dz = -2..=2; drop the ends for radius 1.
+        if R == 1 { cube & INNER_CUBE } else { cube }
+    }
+
+    /// The voxels `z - 2 ..= z + 2` of one column, as the low 5 bits.
+    #[inline]
+    fn five_voxels(&self, xi: usize, yi: usize, z: i32) -> u32 {
+        if z < 2 || z + 2 >= MAXZDIM {
+            // Reaches past the top or bottom: ask voxel by voxel.
+            return (0..5).fold(0, |bits, i| {
+                bits | (u32::from(self.solid(xi, yi, z - 2 + i)) << i)
+            });
+        }
+        // The 5 bits may span two words, so join them before shifting.
+        // For the last word `& 7` wraps, but then the 5 bits fit in `low`.
+        let col = &self.bits[yi * self.width + xi];
+        let first = (z - 2) as usize;
+        let word = first / 32;
+        let low = u64::from(col[word & 7]);
+        let high = u64::from(col[(word + 1) & 7]);
+        ((low | (high << 32)) >> (first % 32)) as u32 & 0b1_1111
+    }
+
     /// Estimate the surface orientation at solid voxel `(x, y, z)` as
     /// the **occupancy gradient** of its 5×5×5 neighbourhood:
     ///
@@ -437,18 +637,12 @@ impl EstNormCache {
         let cx = (x - self.origin_x) as i32;
         let cy = (y - self.origin_y) as i32;
 
-        let mut n = IVec3::ZERO;
-        for dy in -ESTNORMRAD..=ESTNORMRAD {
-            let yi = (cy + dy) as usize;
-            for dx in -ESTNORMRAD..=ESTNORMRAD {
-                let xi = (cx + dx) as usize;
-                for dz in -ESTNORMRAD..=ESTNORMRAD {
-                    if self.solid(xi, yi, z + dz) {
-                        n += IVec3::new(dx, dy, dz);
-                    }
-                }
-            }
-        }
+        let cube = self.solid_cube::<ESTNORMRAD>(cx, cy, z);
+        let n = IVec3::new(
+            sum_offsets(cube, &X_OFFSET),
+            sum_offsets(cube, &Y_OFFSET),
+            sum_offsets(cube, &Z_OFFSET),
+        );
 
         let len_sq = n.length_squared();
         if len_sq == 0 {
@@ -477,41 +671,29 @@ impl EstNormCache {
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
     pub fn ambient_occlusion(&self, x: i32, y: i32, z: i32, radius: i32) -> f32 {
-        const FACES: [[i32; 3]; 6] = [
-            [-1, 0, 0],
-            [1, 0, 0],
-            [0, -1, 0],
-            [0, 1, 0],
-            [0, 0, -1],
-            [0, 0, 1],
-        ];
-        let r = radius.clamp(1, ESTNORMRAD);
-        let cx = (x - self.origin_x) as i32;
-        let cy = (y - self.origin_y) as i32;
+        let cx = x - self.origin_x;
+        let cy = y - self.origin_y;
+        let (cube, table) = if radius <= 1 {
+            (self.solid_cube::<1>(cx, cy, z), &AO_TABLES[0])
+        } else {
+            (self.solid_cube::<2>(cx, cy, z), &AO_TABLES[1])
+        };
         let mut occ = 0.0f32;
-        let mut total = 0.0f32;
-        for f in FACES {
+        let mut exposed = 0usize;
+        for (f, face) in table.faces.iter().enumerate() {
             // Only exposed faces (immediate neighbour is air) contribute.
-            if self.solid((cx + f[0]) as usize, (cy + f[1]) as usize, z + f[2]) {
+            if cube & face.neighbour != 0 {
                 continue;
             }
-            for dy in -r..=r {
-                for dx in -r..=r {
-                    for dz in -r..=r {
-                        // Only the half-space strictly in front of this face.
-                        if dx * f[0] + dy * f[1] + dz * f[2] <= 0 {
-                            continue;
-                        }
-                        let d = [dx as f32, dy as f32, dz as f32];
-                        let w = 1.0 / (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-                        total += w;
-                        if self.solid((cx + dx) as usize, (cy + dy) as usize, z + dz) {
-                            occ += w;
-                        }
-                    }
-                }
+            exposed |= 1 << f;
+            // Visit just the solid voxels in front, lowest bit first.
+            let mut solid = cube & face.front;
+            while solid != 0 {
+                occ += AO_WEIGHTS[solid.trailing_zeros() as usize];
+                solid &= solid - 1; // clear the lowest set bit
             }
         }
+        let total = table.total[exposed];
         if total <= 0.0 { 0.0 } else { occ / total }
     }
 
@@ -1024,6 +1206,104 @@ fn clamp_to_byte(f: f32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bitmask lookups must match a plain voxel-by-voxel scan exactly,
+    /// including at the top and bottom of a chunk and across a z-seam.
+    #[test]
+    fn neighbourhood_masks_match_a_voxel_scan() {
+        fn normal(c: &EstNormCache, x: i32, y: i32, z: i32) -> [f32; 3] {
+            let mut n = IVec3::ZERO;
+            for_offsets(2, |d| {
+                if solid_at(c, x + d.x, y + d.y, z + d.z) {
+                    n += d;
+                }
+            });
+            if n == IVec3::ZERO {
+                return [0.0; 3];
+            }
+            let inv = 1.0 / (n.length_squared() as f32).sqrt();
+            (n.as_vec3() * inv).to_array()
+        }
+        fn occlusion(c: &EstNormCache, x: i32, y: i32, z: i32, r: i32) -> f32 {
+            let (mut occ, mut total) = (0.0f32, 0.0f32);
+            for f in [
+                IVec3::NEG_X,
+                IVec3::X,
+                IVec3::NEG_Y,
+                IVec3::Y,
+                IVec3::NEG_Z,
+                IVec3::Z,
+            ] {
+                if solid_at(c, x + f.x, y + f.y, z + f.z) {
+                    continue;
+                }
+                for_offsets(r, |d| {
+                    if d.dot(f) > 0 {
+                        let w = 1.0 / (d.length_squared() as f32).sqrt();
+                        total += w;
+                        if solid_at(c, x + d.x, y + d.y, z + d.z) {
+                            occ += w;
+                        }
+                    }
+                });
+            }
+            if total <= 0.0 { 0.0 } else { occ / total }
+        }
+        fn for_offsets(r: i32, mut f: impl FnMut(IVec3)) {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    for dz in -r..=r {
+                        f(IVec3::new(dx, dy, dz));
+                    }
+                }
+            }
+        }
+        fn solid_at(c: &EstNormCache, x: i32, y: i32, z: i32) -> bool {
+            c.solid((x - c.origin_x) as usize, (y - c.origin_y) as usize, z)
+        }
+
+        const SIZE: i32 = 6;
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let columns = ((SIZE + 4) * (SIZE + 4)) as usize;
+        let mut cache = EstNormCache::build_with_reader(|_, _| None, 0, 0, SIZE, SIZE);
+        // Sparse, half full, dense.
+        for density in 0..3 {
+            for word in cache.bits.iter_mut().flatten() {
+                let (a, b) = (random() as u32, random() as u32);
+                *word = [a & b, a, a | b][density];
+            }
+            for z_aware in [false, true] {
+                let overlay = if z_aware { columns } else { 0 };
+                cache.z_below = (0..overlay).map(|_| random() as u8 & 3).collect();
+                cache.z_above = (0..overlay).map(|_| random() as u8 & 3).collect();
+                for y in 0..SIZE {
+                    for x in 0..SIZE {
+                        for z in -3..MAXZDIM + 3 {
+                            let bits = |n: [f32; 3]| n.map(f32::to_bits);
+                            assert_eq!(
+                                bits(cache.estnorm(x, y, z)),
+                                bits(normal(&cache, x, y, z)),
+                                "normal at ({x}, {y}, {z})"
+                            );
+                            for r in 1..=2 {
+                                assert_eq!(
+                                    cache.ambient_occlusion(x, y, z, r).to_bits(),
+                                    occlusion(&cache, x, y, z, r).to_bits(),
+                                    "occlusion at ({x}, {y}, {z}), radius {r}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// AO.2 — only **concave** edges occlude: a raised block on a floor has a
     /// **convex** top (flat + edge) that must stay open (AO ≈ 0), while the
