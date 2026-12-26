@@ -391,7 +391,7 @@ fn grid_local_centre_and_radius(grid: &Grid) -> (DVec3, f64) {
     let sz = f64::from(CHUNK_SIZE_Z);
     let size = DVec3::new(sx, sx, sz);
     let lo_v = lo.as_dvec3() * size;
-    let hi_v = (hi + IVec3::ONE).as_dvec3() * size;
+    let hi_v = (hi.as_dvec3() + DVec3::ONE) * size;
     let centre = (lo_v + hi_v) * 0.5;
     let half_extent = (hi_v - lo_v) * 0.5;
     let radius = half_extent.length();
@@ -479,6 +479,10 @@ fn snapshot_settings(resolution: u32, d: f64, r: f64, max_scan_dist: i32) -> Opt
     }
 }
 
+/// Largest impostor half-extent [`billboard_blit_into`] scales to, in
+/// pixels.
+const MAX_PIXEL_RADIUS: f64 = (1u64 << 30) as f64;
+
 /// Blit one [`BillboardSnapshot`] into a `(fb, zb)` pair as a
 /// camera-aligned 2D quad — the S6.3 Far-tier render path.
 ///
@@ -555,46 +559,36 @@ pub fn billboard_blit_into(
         // Sub-pixel impostor — invisible at this resolution.
         return;
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let pixel_radius = pixel_radius_f.ceil() as i32;
-    let dst_size = pixel_radius * 2;
-    if dst_size <= 0 {
-        return;
-    }
+    // Far past any real screen, and small enough that the `i64` math
+    // below can't overflow.
+    let pixel_radius_f = pixel_radius_f.min(MAX_PIXEL_RADIUS);
+    #[allow(clippy::cast_possible_truncation)]
+    let dst_size = pixel_radius_f.ceil() as i64 * 2;
     // Source dims.
-    let src_w = snapshot.width as i32;
-    let src_h = snapshot.height as i32;
-    if src_w <= 0 || src_h <= 0 {
+    let src_w = i64::from(snapshot.width);
+    let src_h = i64::from(snapshot.height);
+    if src_w == 0 || src_h == 0 {
         return;
     }
-    // Quad's top-left destination corner. Clamped to screen at
-    // sampling time so partially-off-screen quads still render
-    // their visible portion.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let dst_left = (cx - pixel_radius_f) as i32;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let dst_top = (cy - pixel_radius_f) as i32;
+    // Quad's top-left destination corner, possibly off-screen.
+    #[allow(clippy::cast_possible_truncation)]
+    let dst_left = (cx - pixel_radius_f) as i64;
+    #[allow(clippy::cast_possible_truncation)]
+    let dst_top = (cy - pixel_radius_f) as i64;
     // Z value used for every non-sky billboard pixel.
     #[allow(clippy::cast_possible_truncation)]
     let z = depth as f32;
 
-    let w_i = width as i32;
-    let h_i = height as i32;
-    for dy in 0..dst_size {
-        let screen_y = dst_top + dy;
-        if screen_y < 0 || screen_y >= h_i {
-            continue;
-        }
+    // Walk only the on-screen part of the quad.
+    let visible =
+        |start: i64, len: u32| start.max(0)..start.saturating_add(dst_size).min(i64::from(len));
+    for screen_y in visible(dst_top, height) {
         // Nearest-neighbour source y.
-        let sy = (dy * src_h) / dst_size;
+        let sy = ((screen_y - dst_top) * src_h) / dst_size;
         let row_src_base = (sy as usize) * (src_w as usize);
         let row_dst_base = (screen_y as usize) * pitch_pixels;
-        for dx in 0..dst_size {
-            let screen_x = dst_left + dx;
-            if screen_x < 0 || screen_x >= w_i {
-                continue;
-            }
-            let sx = (dx * src_w) / dst_size;
+        for screen_x in visible(dst_left, width) {
+            let sx = ((screen_x - dst_left) * src_w) / dst_size;
             let src_idx = row_src_base + sx as usize;
             // Sky pixels: skip. Two redundant signals — colour
             // matches [`SKY_SENTINEL`] (opticast's skycast write)
@@ -784,6 +778,52 @@ mod tests {
         let cache = BillboardCache::new_empty(32);
         assert!(cache.is_empty());
         assert!(cache.pick_nearest(DVec3::X).is_none());
+    }
+
+    #[test]
+    fn blit_handles_quads_far_larger_than_the_screen() {
+        // 2x2 snapshot, one colour per quadrant, centred on a 4x4 screen.
+        let snapshot = BillboardSnapshot {
+            view_dir: DVec3::X,
+            width: 2,
+            height: 2,
+            color: vec![1, 2, 3, 4],
+            depth: vec![1.0; 4],
+        };
+        let camera = Camera {
+            pos: [0.0; 3],
+            right: [1.0, 0.0, 0.0],
+            down: [0.0, 1.0, 0.0],
+            forward: [0.0, 0.0, 1.0],
+        };
+        let mut settings = snapshot_settings(4, 1.0, 1.0, 64);
+        settings.hz = 1.0;
+        for radius in [2.0, 1e6, 2e7, 1e9, 1e12, 1e300] {
+            let (mut fb, mut zb) = ([0u32; 16], [f32::INFINITY; 16]);
+            billboard_blit_into(
+                &mut fb,
+                &mut zb,
+                4,
+                4,
+                4,
+                &snapshot,
+                DVec3::Z,
+                radius,
+                &camera,
+                &settings,
+            );
+            #[rustfmt::skip]
+            assert_eq!(
+                fb,
+                [
+                    1, 1, 2, 2,
+                    1, 1, 2, 2,
+                    3, 3, 4, 4,
+                    3, 3, 4, 4,
+                ],
+                "radius {radius}"
+            );
+        }
     }
 
     #[test]

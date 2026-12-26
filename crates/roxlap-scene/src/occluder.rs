@@ -145,8 +145,10 @@ fn grid_voxel_aabb(grid: &Grid) -> Option<([f32; 3], [f32; 3])> {
     #[allow(clippy::cast_precision_loss)]
     let cs_z = CHUNK_SIZE_Z as i32;
     let size = IVec3::new(cs_xy, cs_xy, cs_z);
-    let lo = (min * size).as_vec3().to_array();
-    let hi = ((max + 1) * size).as_vec3().to_array();
+    // Saturating: the outermost chunk's far edge is one past `i32::MAX`.
+    let lo = min.saturating_mul(size).as_vec3().to_array();
+    let hi = max.saturating_add(IVec3::ONE).saturating_mul(size);
+    let hi = hi.as_vec3().to_array();
     Some((lo, hi))
 }
 
@@ -232,16 +234,19 @@ fn occluded_in_grid(g: &GridOcc<'_>, ow: DVec3, dw: DVec3, max_t: f32) -> bool {
         let skip_box: Option<([i32; 3], [i32; 3])> = if vxl.is_none() {
             let size = IVec3::new(cs_xy, cs_xy, cs_z);
             let lo = chunk_idx * size;
-            Some((lo.to_array(), (lo + size).to_array()))
+            Some((lo.to_array(), lo.saturating_add(size).to_array()))
         } else {
             let ch = chunk_idx.to_array();
             let in_c = in_chunk.as_ivec3().to_array();
             if cache.super_occupied_at(ch, 0, in_c) == Some(false) {
                 let lo: IVec3 = (IVec3::from_array(cell) >> 6) << 6;
-                Some((lo.to_array(), (lo + 64).to_array()))
+                Some((
+                    lo.to_array(),
+                    lo.saturating_add(IVec3::splat(64)).to_array(),
+                ))
             } else if cache.brick_occupied_at(ch, 0, in_c) == Some(false) {
                 let lo: IVec3 = (IVec3::from_array(cell) >> 3) << 3;
-                Some((lo.to_array(), (lo + 8).to_array()))
+                Some((lo.to_array(), lo.saturating_add(IVec3::splat(8)).to_array()))
             } else {
                 None
             }

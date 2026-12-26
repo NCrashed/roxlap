@@ -389,6 +389,13 @@ pub enum FromSnapshotError {
         /// The side length the chunk declared.
         vsid: u32,
     },
+    /// A chunk sits where its voxel coordinates don't fit in an `i32`.
+    ChunkIndex {
+        /// The grid that holds the chunk.
+        grid: GridId,
+        /// The chunk's index within `grid`.
+        chunk: IVec3,
+    },
 }
 
 impl std::fmt::Display for FromSnapshotError {
@@ -408,6 +415,11 @@ impl std::fmt::Display for FromSnapshotError {
             Self::ChunkSize { grid, chunk, vsid } => write!(
                 f,
                 "scene snapshot: grid {} chunk {chunk:?} has vsid {vsid}, expected {CHUNK_SIZE_XY}",
+                grid.raw()
+            ),
+            Self::ChunkIndex { grid, chunk } => write!(
+                f,
+                "scene snapshot: grid {} chunk {chunk:?} is out of range",
                 grid.raw()
             ),
         }
@@ -509,7 +521,9 @@ impl Scene {
     /// all-or-nothing.
     ///
     /// [`FromSnapshotError::ChunkSize`] if a chunk parses but its side
-    /// length is not [`CHUNK_SIZE_XY`].
+    /// length is not [`CHUNK_SIZE_XY`], and
+    /// [`FromSnapshotError::ChunkIndex`] if its voxel coordinates don't fit
+    /// in an `i32`.
     pub fn from_snapshot(snap: &SceneSnapshot) -> Result<Self, FromSnapshotError> {
         Self::restore(snap, true)
     }
@@ -520,6 +534,12 @@ impl Scene {
         for (id, gsnap) in &snap.grids {
             let mut grid = Grid::new(gsnap.validated_transform(*id));
             for (addr, bytes) in &gsnap.chunks {
+                if !chunk_index_in_range(*addr) {
+                    return Err(FromSnapshotError::ChunkIndex {
+                        grid: *id,
+                        chunk: *addr,
+                    });
+                }
                 let mut vxl =
                     vxl::parse(bytes).map_err(|source| FromSnapshotError::ChunkParse {
                         grid: *id,
@@ -554,7 +574,7 @@ impl Scene {
             grid.render_sky = gsnap.render_sky;
             grid.mip_levels_override = gsnap.mip_levels_override;
             grid.lod_thresholds = gsnap.lod_thresholds;
-            grid.stream_radius = gsnap.stream_radius;
+            grid.stream_radius = gsnap.validated_stream_radius(*id);
             // WT.0 — restore the water volumes VERBATIM. No corner
             // re-normalisation: `WaterVolume::depth_local` accepts
             // either corner order, so normalising here would make a
@@ -570,7 +590,26 @@ impl Scene {
     }
 }
 
+/// Whether every voxel of the chunk has `i32` coordinates, as anything a
+/// live scene can edit does.
+fn chunk_index_in_range(chunk: IVec3) -> bool {
+    let (min, _) = crate::voxel_split(IVec3::MIN);
+    let (max, _) = crate::voxel_split(IVec3::MAX);
+    chunk.cmpge(min).all() && chunk.cmple(max).all()
+}
+
 impl GridSnapshot {
+    /// The saved radii, or [`StreamRadius::DISABLED`] if they are invalid or
+    /// too large to walk every frame.
+    fn validated_stream_radius(&self, id: GridId) -> StreamRadius {
+        let radius = self.stream_radius;
+        if radius.is_loadable() {
+            return radius;
+        }
+        log::warn!("load_snapshot: grid {id:?} has unusable {radius:?}: streaming disabled");
+        StreamRadius::DISABLED
+    }
+
     fn validated_transform(&self, id: GridId) -> GridTransform {
         // SC.snap — `transform`'s wire form omits `voxel_world_size`
         // (`#[serde(skip)]`); the persisted value rides in the sibling
@@ -1118,6 +1157,66 @@ mod tests {
             Scene::from_snapshot(&snap),
             Err(FromSnapshotError::ChunkSize { vsid: 8, .. })
         ));
+    }
+
+    #[test]
+    fn chunk_indices_outside_voxel_space_are_rejected() {
+        let restore = |idx| {
+            let mut snap = one_voxel_snapshot();
+            snap.grids[0].1.chunks[0].0 = idx;
+            Scene::from_snapshot(&snap)
+        };
+        for voxel in [IVec3::MIN, IVec3::MAX] {
+            let (idx, _) = crate::voxel_split(voxel);
+            let scene = restore(idx).expect("an editable chunk restores");
+            let (_, g) = scene.grids().next().unwrap();
+            // The far edge is one past `i32::MAX`; none of these may overflow.
+            let (lo, hi) = g.footprint_cells().unwrap();
+            assert!(lo.cmplt(hi).all(), "{lo} {hi}");
+            assert!(g.bounding_radius() < 200.0);
+            assert!(!crate::occluder::SceneOccluder::build(&scene, None).is_empty());
+
+            for axis in [IVec3::X, IVec3::Y, IVec3::Z] {
+                let out = idx + axis * voxel.signum();
+                assert!(
+                    matches!(restore(out), Err(FromSnapshotError::ChunkIndex { chunk, .. }) if chunk == out),
+                    "{out}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unusable_stream_radii_disable_streaming() {
+        let restore = |r_active, r_evict| {
+            let mut snap = one_voxel_snapshot();
+            snap.grids[0].1.stream_radius = StreamRadius { r_active, r_evict };
+            let scene = Scene::from_snapshot(&snap).expect("restore");
+            scene.grids().next().unwrap().1.stream_radius
+        };
+        for (active, evict) in [
+            (0.0, f64::INFINITY),
+            (0.0, 0.0),
+            (150.0, 300.0),
+            (16_384.0, f64::INFINITY),
+        ] {
+            assert_eq!(restore(active, evict), StreamRadius::new(active, evict));
+        }
+        for (active, evict) in [
+            (f64::NAN, 1.0),
+            (1.0, f64::NAN),
+            (-1.0, 1.0),
+            (0.0, -1.0),
+            (500.0, 100.0),
+            (1e6, 2e6),
+            (f64::INFINITY, f64::INFINITY),
+        ] {
+            assert_eq!(
+                restore(active, evict),
+                StreamRadius::DISABLED,
+                "{active} {evict}"
+            );
+        }
     }
 
     #[test]

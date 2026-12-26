@@ -149,6 +149,11 @@ pub struct StreamRadius {
     pub r_evict: f64,
 }
 
+/// Largest `r_active` accepted from a snapshot, in voxels. Each pump visits
+/// every chunk index in range: about 8 million here, and it grows with the
+/// cube of the radius.
+const MAX_LOADED_ACTIVE_RADIUS: f64 = 16_384.0;
+
 impl StreamRadius {
     /// `r_active = 0`, `r_evict = ∞` — `pump_streaming_sync`
     /// never streams a chunk in or evicts one. The default for
@@ -182,6 +187,12 @@ impl StreamRadius {
             "StreamRadius: r_evict must be >= 0, got {r_evict}"
         );
         Self { r_active, r_evict }
+    }
+
+    /// Whether a restored pair passes [`Self::new`]'s rules and its active
+    /// radius is small enough to walk every frame.
+    pub(crate) fn is_loadable(self) -> bool {
+        (0.0..=MAX_LOADED_ACTIVE_RADIUS).contains(&self.r_active) && self.r_evict >= self.r_active
     }
 
     /// `true` for the [`Self::DISABLED`] sentinel pair. Lets

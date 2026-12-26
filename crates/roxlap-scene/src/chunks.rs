@@ -598,7 +598,8 @@ impl Grid {
     /// over this grid's XY chunk footprint at `chz = 0`.
     ///
     /// Returns `None` if no chz=0 chunk is populated (the entire
-    /// grid would render as implicit air anyway).
+    /// grid would render as implicit air anyway), or if the table would
+    /// pass [`MAX_BACKING_CHUNKS`].
     ///
     /// Iterates `chunks` once to find the chx/chy bounding box,
     /// then a second time to fill the row-major
@@ -645,12 +646,9 @@ impl Grid {
         if !any {
             return None;
         }
-        #[allow(clippy::cast_sign_loss)]
-        let chunks_x = (max_x - min_x + 1) as u32;
-        #[allow(clippy::cast_sign_loss)]
-        let chunks_y = (max_y - min_y + 1) as u32;
-        let mut table: Vec<Option<roxlap_core::GridView<'_>>> =
-            vec![None; (chunks_x * chunks_y) as usize];
+        let ([chunks_x, chunks_y, _], len) =
+            table_dims(IVec3::new(min_x, min_y, 0), IVec3::new(max_x, max_y, 0))?;
+        let mut table: Vec<Option<roxlap_core::GridView<'_>>> = vec![None; len];
         for chunk_idx in self.chunk_indices() {
             let vxl = self.chunk(*chunk_idx).expect("indexed chunk");
             if chunk_idx.z != 0 {
@@ -683,7 +681,8 @@ impl Grid {
     /// Index layout: `[(dz * chunks_y + dy) * chunks_x + dx]` —
     /// matches [`roxlap_core::ChunkGrid`]'s indexing exactly.
     ///
-    /// Returns `None` for empty grids.
+    /// Returns `None` for empty grids, and for chunks spread so far apart
+    /// that the table would pass [`MAX_BACKING_CHUNKS`].
     #[must_use]
     pub fn chunk_xyz_backing(&self) -> Option<ChunkXyBacking<'_>> {
         let mut min_x = i32::MAX;
@@ -705,14 +704,11 @@ impl Grid {
         if !any {
             return None;
         }
-        #[allow(clippy::cast_sign_loss)]
-        let chunks_x = (max_x - min_x + 1) as u32;
-        #[allow(clippy::cast_sign_loss)]
-        let chunks_y = (max_y - min_y + 1) as u32;
-        #[allow(clippy::cast_sign_loss)]
-        let chunks_z = (max_z - min_z + 1) as u32;
-        let mut table: Vec<Option<roxlap_core::GridView<'_>>> =
-            vec![None; (chunks_x * chunks_y * chunks_z) as usize];
+        let ([chunks_x, chunks_y, chunks_z], len) = table_dims(
+            IVec3::new(min_x, min_y, min_z),
+            IVec3::new(max_x, max_y, max_z),
+        )?;
+        let mut table: Vec<Option<roxlap_core::GridView<'_>>> = vec![None; len];
         for chunk_idx in self.chunk_indices() {
             let vxl = self.chunk(*chunk_idx).expect("indexed chunk");
             let dx = chunk_idx.x - min_x;
@@ -732,6 +728,26 @@ impl Grid {
             chunks_z,
         })
     }
+}
+
+/// Most chunk slots, empty ones included, that a [`ChunkXyBacking`] may
+/// cover (about 300 MB). The table spans the chunks' whole bounding box, so
+/// a few chunks placed far apart could otherwise ask for any amount of
+/// memory.
+pub const MAX_BACKING_CHUNKS: usize = 1 << 22;
+
+/// Size per axis and total length of the table over chunks `min..=max`.
+/// `None`, with a warning, past [`MAX_BACKING_CHUNKS`].
+fn table_dims(min: IVec3, max: IVec3) -> Option<([u32; 3], usize)> {
+    let dims = [0, 1, 2].map(|a| max[a].abs_diff(min[a]).saturating_add(1));
+    let len = dims
+        .iter()
+        .try_fold(1usize, |n, &d| n.checked_mul(d as usize))
+        .filter(|&n| n <= MAX_BACKING_CHUNKS);
+    if len.is_none() {
+        log::warn!("grid chunks {min}..={max} are too far apart to draw as one grid");
+    }
+    Some((dims, len?))
 }
 
 /// S4B.2.c.3: chx/chy chunk table built from a [`Grid`].
@@ -973,6 +989,22 @@ pub(crate) mod tests {
 
     /// S4B.6.a: chunk_xyz_backing with negative chz origin —
     /// origin_chunk_z = min_z must reflect the actual minimum chz.
+    #[test]
+    fn backing_refuses_chunks_spread_too_far_apart() {
+        for far in [IVec3::splat(1000), IVec3::splat(i32::MAX)] {
+            let mut g = Grid::new(GridTransform::identity());
+            g.ensure_chunk(IVec3::ZERO);
+            g.ensure_chunk(far);
+            assert!(g.chunk_xyz_backing().is_none(), "{far}");
+        }
+        let mut g = Grid::new(GridTransform::identity());
+        g.ensure_chunk(IVec3::new(-100, 0, 0));
+        g.ensure_chunk(IVec3::new(100, 50, 1));
+        let b = g.chunk_xyz_backing().expect("a wide but usable grid");
+        assert_eq!([b.chunks_x, b.chunks_y, b.chunks_z], [201, 51, 2]);
+        assert_eq!(b.chunks.iter().flatten().count(), 2);
+    }
+
     #[test]
     fn chunk_xyz_backing_with_negative_origin_chunk_z() {
         let mut g = Grid::new(GridTransform::identity());

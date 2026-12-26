@@ -30,6 +30,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The CPU renderer now draws terrain from mounted archives alongside
   editable voxels. Read-only chunks keep their original ownership.
+- Loading a damaged or hostile scene snapshot no longer overflows, hangs or
+  runs out of memory. Chunk indices outside `i32` voxel space are rejected
+  with `FromSnapshotError::ChunkIndex`, and an unusable `stream_radius` turns
+  streaming off for that grid. A grid whose chunks are spread too far apart
+  to fit one table (`chunks::MAX_BACKING_CHUNKS`) is not drawn.
+- `billboard_blit_into` no longer overflows on very large impostors, and
+  visits only the pixels on screen.
 
 ## [0.33.0] — 2026-12-10
 

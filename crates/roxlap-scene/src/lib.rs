@@ -1064,7 +1064,10 @@ impl Grid {
             min = min.min(idx.truncate());
             max = max.max(idx.truncate());
         }
-        Some((min * cs, (max + glam::IVec2::ONE) * cs))
+        // Saturating: the outermost chunk's far edge is one past `i32::MAX`.
+        let cs = glam::IVec2::splat(cs);
+        let end = max.saturating_add(glam::IVec2::ONE);
+        Some((min.saturating_mul(cs), end.saturating_mul(cs)))
     }
 
     /// Bounding-sphere radius of the populated chunk set in
@@ -1103,7 +1106,7 @@ impl Grid {
         let sz = f64::from(CHUNK_SIZE_Z);
         let size = DVec3::new(sx, sx, sz);
         let lo = min.as_dvec3() * size;
-        let hi = (max + IVec3::ONE).as_dvec3() * size;
+        let hi = (max.as_dvec3() + DVec3::ONE) * size;
         let half_extent = (hi - lo) * 0.5;
         // SC.3 — voxel half-extent → world radius (byte-identical at vws==1).
         half_extent.length() * self.transform.voxel_world_size
