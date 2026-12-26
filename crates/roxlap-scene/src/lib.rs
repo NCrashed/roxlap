@@ -1855,6 +1855,12 @@ mod tests {
         let cut = scene.raycast_clipped(o, d, 256.0).expect("floor visible");
         assert_eq!(cut.voxel, IVec3::new(10, 10, 100));
         assert!((cut.t - 100.0).abs() < 1e-6, "t≈100, got {}", cut.t);
+        // The clip layer itself is kept, the one above it is not.
+        for (clip, z) in [(40, 40), (41, 100)] {
+            scene.set_grid_z_clip(id, Some(clip));
+            let hit = scene.raycast_clipped(o, d, 256.0).expect("a plate");
+            assert_eq!(hit.voxel.z, z, "clip {clip}");
+        }
         // With the clip removed both variants agree again.
         scene.set_grid_z_clip(id, None);
         let back = scene.raycast_clipped(o, d, 256.0).expect("roof again");
@@ -1933,6 +1939,19 @@ mod tests {
              voxel-local units (20 > 6) — the t-conversion must decide by world"
         );
         assert!((hit.t - 10.0).abs() < 1e-4, "world t≈10, got {}", hit.t);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn add_grid_rejects_a_bad_voxel_size() {
+        for size in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+            let transform = GridTransform {
+                voxel_world_size: size,
+                ..GridTransform::identity()
+            };
+            let add = || Scene::new().add_grid(transform);
+            assert!(std::panic::catch_unwind(add).is_err(), "size {size}");
+        }
     }
 
     #[test]

@@ -152,10 +152,9 @@ impl LodThresholds {
         mid_mip_scan_dist: i32,
     ) -> Self {
         Self {
-            r_near: bounding_radius,
-            r_mid: 10.0 * bounding_radius,
             mid_mip_levels: Some(mid_mip_levels),
             mid_mip_scan_dist: Some(mid_mip_scan_dist),
+            ..Self::from_radius(bounding_radius)
         }
     }
 }

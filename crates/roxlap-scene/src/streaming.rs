@@ -581,8 +581,7 @@ pub(crate) mod tests {
 
     #[test]
     fn pump_streaming_sync_with_disabled_radius_is_noop() {
-        // Disabled (default) → never generates, never evicts. This is
-        // the byte-stability guarantee for any pre-S7.1 caller.
+        // Disabled (default) → never generates, never evicts.
         let mut scene = Scene::new();
         let id = scene.add_grid(GridTransform::identity());
         let generator = StubGenerator::new();
@@ -1328,10 +1327,7 @@ pub(crate) mod tests {
 
     #[test]
     fn pump_streaming_sync_eviction_clears_billboard_cache() {
-        // S7.4 will hand off invalidation more carefully; for S7.1
-        // we just pin that eviction nukes the cache so a future Far
-        // render rebuilds it. (Cache stays untouched when nothing
-        // gets evicted.)
+        // Eviction clears the cache so the next Far render rebuilds it.
         use crate::BillboardCache;
         let mut scene = Scene::new();
         let id = scene.add_grid(GridTransform::identity());

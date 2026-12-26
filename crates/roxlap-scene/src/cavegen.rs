@@ -390,6 +390,31 @@ mod tests {
     }
 
     #[test]
+    fn a_crystal_light_floats_three_voxels_off_the_wall() {
+        let mut params = CrystalParams {
+            color: crate::VoxColor(0x8020_ffff),
+            count: 1,
+            crystal_radius: 2,
+            light_radius: 40.0,
+            light_strength: 2000.0,
+            guaranteed: None,
+            salt: 0,
+        };
+        for (height, light_z) in [(10, 97.0), (2, 98.0)] {
+            let mut grid = Grid::new(GridTransform::identity());
+            let floor = Some(crate::VoxColor(0x8080_8080));
+            grid.set_rect(IVec3::new(0, 0, 100), IVec3::new(127, 127, 110), floor);
+            params.guaranteed = Some(IVec3::new(60, 60, 100 - height));
+            plant_crystals(&mut grid, 1, &params);
+            assert_eq!(grid.bake_lights.len(), 1);
+            assert_eq!(
+                grid.bake_lights[0].pos,
+                glam::Vec3::new(60.0, 60.0, light_z)
+            );
+        }
+    }
+
+    #[test]
     fn adapter_works_with_mag_preset() {
         // Sanity that the generic wrapper accepts MagCaveGenerator
         // identically — type-level check + a deterministic round-trip.

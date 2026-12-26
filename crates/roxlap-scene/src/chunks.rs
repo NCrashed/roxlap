@@ -875,10 +875,8 @@ pub(crate) mod tests {
         assert!(g.chunk_mut(IVec3::ZERO).is_none());
     }
 
-    /// S4B.6.a: legacy `chunk_xy_backing` ignores chz!=0 chunks and
-    /// always returns `chunks_z=1 origin_chunk_z=0`. Sanity-check
-    /// the new field defaults so pre-S4B.6 render path stays
-    /// byte-identical.
+    /// `chunk_xy_backing` ignores chz!=0 chunks and always returns
+    /// `chunks_z=1 origin_chunk_z=0`.
     #[test]
     fn chunk_xy_backing_returns_chunks_z_one() {
         let mut g = Grid::new(GridTransform::identity());
@@ -894,7 +892,7 @@ pub(crate) mod tests {
         assert_eq!(backing.chunks.len(), 2);
     }
 
-    /// S4B.6.a: new `chunk_xyz_backing` enumerates ALL chunks
+    /// `chunk_xyz_backing` enumerates ALL chunks
     /// including chz!=0. Indexing layout must match
     /// `roxlap_core::ChunkGrid`: row-major per z slab.
     #[test]

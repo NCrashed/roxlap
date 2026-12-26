@@ -2385,6 +2385,17 @@ mod tests {
     }
 
     #[test]
+    fn memory_never_falls_below_a_floor_above_the_sustain_level() {
+        let g = open_room();
+        let mut c = cfg();
+        (c.memory_intensity, c.memory_floor) = (10, 20);
+        let mut fow = FogOfWar::new(c);
+        fow.update(&g, &observer(IVec2::ZERO, Vec2::X), SETTLE);
+        fow.update(&g, &observer(IVec2::ZERO, -Vec2::X), SETTLE);
+        assert_eq!(fow.state(0, IVec2::new(20, 0)), (CellState::Memory, 20));
+    }
+
+    #[test]
     fn light_gate_caps_dark_cells() {
         // Lit floor up to x = 9, dark floor beyond (built disjoint —
         // inserting over an existing solid voxel keeps its colour, so
@@ -2528,6 +2539,12 @@ mod tests {
             IVec3::new(40, 32, 85),
             Some(VoxColor::rgb(120, 120, 120).with_brightness(15)),
         );
+        // There, a lit platform stands on a dark floor: only its top counts.
+        let (lo, hi) = (IVec3::new(10, -32, FLOOR_Z), IVec3::new(40, 32, FLOOR_Z));
+        let color = VoxColor::rgb(120, 120, 120);
+        g.set_rect(lo, hi, None);
+        g.set_rect(lo, hi, Some(color.with_brightness(15)));
+        g.set_rect(lo - IVec3::Z, hi - IVec3::Z, Some(color));
         let mut c = cfg();
         c.light_gate = Some(LightGate {
             lit_brightness: 100,

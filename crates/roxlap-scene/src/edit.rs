@@ -834,6 +834,36 @@ mod tests {
     }
 
     #[test]
+    fn set_rect_with_colfunc_uses_grid_local_coords_in_every_chunk() {
+        let encode = |x: i32, y: i32, z: i32| {
+            VoxColor(((x & 0xff) << 16 | (y & 0xff) << 8 | (z & 0xff)) as u32)
+        };
+        let mut g = Grid::new(GridTransform::identity());
+        let (lo, hi) = (IVec3::new(126, -2, 255), IVec3::new(129, 1, 257));
+        g.set_rect_with_colfunc(lo, hi, SpanOp::Insert, encode);
+        for p in [lo, hi, IVec3::new(128, -1, 256), IVec3::new(127, 0, 255)] {
+            assert_eq!(g.voxel_color(p), Some(encode(p.x, p.y, p.z)), "{p}");
+        }
+    }
+
+    #[test]
+    fn an_edit_marks_one_voxel_around_it_as_changed() {
+        let mut g = Grid::new(GridTransform::identity());
+        g.ensure_chunk(IVec3::ZERO);
+        let last = CHUNK_SIZE - 1;
+        for (at, lo, hi) in [
+            (IVec3::splat(50), IVec3::splat(49), IVec3::splat(51)),
+            (IVec3::ZERO, IVec3::ZERO, IVec3::ONE),
+            (last.with_z(9), (last - 1).with_z(8), last.with_z(10)),
+        ] {
+            let _ = g.take_chunk_dirty(IVec3::ZERO);
+            g.set_voxel(at, Some(TEST_COL));
+            let dirty = g.take_chunk_dirty(IVec3::ZERO);
+            assert_eq!(dirty, Some(crate::DirtyExtent::Bbox(lo, hi)), "{at}");
+        }
+    }
+
+    #[test]
     fn set_rect_with_colfunc_carve_paints_exposed_face() {
         const WALL: VoxColor = VoxColor(0x00_12_34_56);
         let mut g = Grid::new(GridTransform::identity());

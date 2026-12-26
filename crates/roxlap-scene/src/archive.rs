@@ -341,6 +341,16 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_archive_mounts() {
+        let path = std::env::temp_dir().join(format!("roxlap-empty-{}.rxp", std::process::id()));
+        let mut grid = Grid::new(GridTransform::identity());
+        write_archive(&path, &grid, |_| vec![1]).unwrap();
+        grid.mount_archive(&path, IVec3::ZERO).unwrap();
+        assert_eq!(grid.chunk_indices().count(), 0);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn bad_index_is_atomic_and_a_bad_detail_block_does_not_replace_the_preview() {
         let path = std::env::temp_dir().join(format!("roxlap-bad-{}.rxp", std::process::id()));
         let mut g = Grid::new(GridTransform::identity());
