@@ -110,12 +110,9 @@ impl Scene {
     /// identity/yaw-only water grids), and converted back to world
     /// units (`× voxel_world_size`).
     ///
-    /// Deterministic: on an exact depth tie between grids (two
-    /// identity grids sharing a waterline at their seam), the
-    /// smallest [`GridId`] wins — [`Scene::grids`] iterates a
-    /// `HashMap`, so without the explicit tie-break the winner would
-    /// flip between runs (and WT.2/WT.3 hang per-grid state off this
-    /// id).
+    /// On an exact depth tie between grids (two identity grids sharing a
+    /// waterline at their seam), the smallest [`GridId`] wins:
+    /// WT.2/WT.3 hang per-grid state off this id.
     #[must_use]
     pub fn water_depth_at(&self, world: DVec3) -> Option<(GridId, f64)> {
         self.query_grids()

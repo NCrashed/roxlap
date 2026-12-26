@@ -288,6 +288,11 @@ impl CharacterBody {
         self.pos - DVec3::new(0.0, 0.0, self.def.eye_height)
     }
 
+    /// The top of the body.
+    fn head_pos(&self) -> DVec3 {
+        self.pos - DVec3::new(0.0, 0.0, self.def.height)
+    }
+
     /// Current velocity, world units per second.
     #[must_use]
     pub fn vel(&self) -> DVec3 {
@@ -344,8 +349,11 @@ impl CharacterBody {
         if let Some((_, depth)) = scene.water_depth_at(self.pos) {
             return (depth / self.def.height).clamp(0.0, 1.0);
         }
-        let head = self.pos - DVec3::new(0.0, 0.0, self.def.height);
-        if scene.in_water(head) { 1.0 } else { 0.0 }
+        if scene.in_water(self.head_pos()) {
+            1.0
+        } else {
+            0.0
+        }
     }
 
     /// WT.1 — `true` while the EYE (the camera anchor,
@@ -370,14 +378,11 @@ impl CharacterBody {
     /// flags. No collision check — placing inside solid is allowed
     /// (the stuck-escape rule below makes it recoverable).
     pub fn teleport(&mut self, pos: DVec3) {
-        self.pos = pos;
-        self.vel = DVec3::ZERO;
-        self.on_ground = false;
-        self.hit_head = false;
-        self.since_grounded = f64::INFINITY;
-        self.jump_buffer_left = 0.0;
-        self.swimming = false;
-        self.breach_latched = false;
+        *self = Self {
+            pos,
+            mode: self.mode,
+            ..Self::new(self.def)
+        };
     }
 
     /// Advance the body by `dt` seconds against `scene`. Behaviour
@@ -533,8 +538,7 @@ impl CharacterBody {
         // jump must not re-impulse to full `-jump_speed` every frame
         // (the body would leave any pool at jump speed with no
         // ballistic decay and overshoot a normal jump's apex).
-        let head = self.pos - DVec3::new(0.0, 0.0, self.def.height);
-        let breach = input.jump && !self.breach_latched && !scene.in_water(head);
+        let breach = input.jump && !self.breach_latched && !scene.in_water(self.head_pos());
         self.breach_latched = input.jump && (self.breach_latched || breach);
         if breach {
             self.vel.z = -self.def.jump_speed;
@@ -622,11 +626,13 @@ impl CharacterBody {
         // consecutive poses leave no gap. The floor keeps a point-sized
         // body moving.
         let max_step = self.def.radius.min(self.def.height).clamp(0.01, 0.5);
+        let longest = disp.abs().max_element();
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let substeps = ((disp.abs().max_element() / max_step).ceil() as u32).clamp(1, MAX_SUBSTEPS);
-        if disp.abs().max_element() > f64::from(MAX_SUBSTEPS) * max_step {
+        let substeps = ((longest / max_step).ceil() as u32).clamp(1, MAX_SUBSTEPS);
+        let max_disp = f64::from(MAX_SUBSTEPS) * max_step;
+        if longest > max_disp {
             // Anti-hang truncation — keeps probes-per-cell dense.
-            disp *= f64::from(MAX_SUBSTEPS) * max_step / disp.abs().max_element();
+            disp *= max_disp / longest;
         }
         let step = disp / f64::from(substeps);
 
@@ -659,8 +665,7 @@ impl CharacterBody {
     fn try_step_up(&mut self, scene: &Scene, axis: usize, delta: f64) -> bool {
         let saved = self.pos;
 
-        let mut lifted = self.pos;
-        lifted.z -= self.def.step_up;
+        let lifted = saved - DVec3::new(0.0, 0.0, self.def.step_up);
         if self.blocked_at(scene, lifted) {
             return false; // no headroom for the lifted body
         }
