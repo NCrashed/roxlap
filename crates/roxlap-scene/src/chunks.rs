@@ -12,7 +12,8 @@ use glam::IVec3;
 use roxlap_formats::edit::{Vspan, set_spans};
 use roxlap_formats::vxl::Vxl;
 
-use crate::{CHUNK_SIZE_XY, CHUNK_SIZE_Z, Grid};
+use crate::addr::CHUNK_SIZE;
+use crate::{CHUNK_SIZE_XY, Grid};
 
 /// Bytes of edit-pool headroom reserved per chunk on creation.
 /// 256 bytes/column × 128² columns ≈ 4 MiB; a generous budget for
@@ -247,15 +248,10 @@ impl BakeLight {
     /// influence sphere misses the chunk's voxel box entirely.
     #[allow(clippy::cast_possible_wrap, clippy::cast_precision_loss)]
     fn chunk_local(&self, chunk_idx: IVec3) -> Option<roxlap_core::LightSrc> {
-        let size = IVec3::new(
-            CHUNK_SIZE_XY as i32,
-            CHUNK_SIZE_XY as i32,
-            CHUNK_SIZE_Z as i32,
-        );
-        let base = (chunk_idx * size).as_vec3();
+        let base = (chunk_idx * CHUNK_SIZE).as_vec3();
         let local = self.pos - base;
         // Sphere-vs-chunk-AABB cull: nearest box point to the light.
-        let ext = size.as_vec3();
+        let ext = CHUNK_SIZE.as_vec3();
         let nearest = local.clamp(glam::Vec3::ZERO, ext);
         if (nearest - local).length_squared() > self.radius * self.radius {
             return None;
@@ -368,10 +364,7 @@ impl Grid {
         if lightmode == 0 {
             return;
         }
-        #[allow(clippy::cast_possible_wrap)]
-        let cs_xy = CHUNK_SIZE_XY as i32;
-        #[allow(clippy::cast_possible_wrap)]
-        let cs_z = CHUNK_SIZE_Z as i32;
+        let (cs_xy, cs_z) = (CHUNK_SIZE.x, CHUNK_SIZE.z);
         let chunk_idxs: Vec<IVec3> = self.chunk_indices().copied().collect();
         // PF.11 — wave-parallel cache phase: each chunk's estnorm cache
         // reads the grid immutably and is independent of the others, so a
@@ -458,8 +451,7 @@ impl Grid {
         if lightmode == 0 {
             return;
         }
-        let cs_xy = CHUNK_SIZE_XY as i32;
-        let cs_z = CHUNK_SIZE_Z as i32;
+        let (cs_xy, cs_z) = (CHUNK_SIZE.x, CHUNK_SIZE.z);
         let pad = roxlap_core::ESTNORMRAD;
         // Padded half-open apply region in grid-local voxel coords.
         let a_lo = lo - IVec3::splat(pad);
@@ -468,9 +460,8 @@ impl Grid {
             return;
         }
         // Chunk range the padded region touches (inclusive).
-        let size = IVec3::new(cs_xy, cs_xy, cs_z);
-        let c_lo = a_lo.div_euclid(size);
-        let c_hi = (a_hi - IVec3::ONE).div_euclid(size);
+        let c_lo = a_lo.div_euclid(CHUNK_SIZE);
+        let c_hi = (a_hi - IVec3::ONE).div_euclid(CHUNK_SIZE);
         for chz in c_lo.z..=c_hi.z {
             for chy in c_lo.y..=c_hi.y {
                 for chx in c_lo.x..=c_hi.x {
@@ -479,7 +470,7 @@ impl Grid {
                         continue;
                     }
                     // Clip the padded region to this chunk, chunk-local.
-                    let base = IVec3::new(chx * cs_xy, chy * cs_xy, chz * cs_z);
+                    let base = chunk_idx * CHUNK_SIZE;
                     let lx0 = (a_lo.x - base.x).max(0);
                     let ly0 = (a_lo.y - base.y).max(0);
                     let lz0 = (a_lo.z - base.z).max(0);
@@ -628,46 +619,7 @@ impl Grid {
     /// here.
     #[must_use]
     pub fn chunk_xy_backing(&self) -> Option<ChunkXyBacking<'_>> {
-        let mut min_x = i32::MAX;
-        let mut min_y = i32::MAX;
-        let mut max_x = i32::MIN;
-        let mut max_y = i32::MIN;
-        let mut any = false;
-        for chunk_idx in self.chunk_indices() {
-            if chunk_idx.z != 0 {
-                continue;
-            }
-            min_x = min_x.min(chunk_idx.x);
-            min_y = min_y.min(chunk_idx.y);
-            max_x = max_x.max(chunk_idx.x);
-            max_y = max_y.max(chunk_idx.y);
-            any = true;
-        }
-        if !any {
-            return None;
-        }
-        let ([chunks_x, chunks_y, _], len) =
-            table_dims(IVec3::new(min_x, min_y, 0), IVec3::new(max_x, max_y, 0))?;
-        let mut table: Vec<Option<roxlap_core::GridView<'_>>> = vec![None; len];
-        for chunk_idx in self.chunk_indices() {
-            let vxl = self.chunk(*chunk_idx).expect("indexed chunk");
-            if chunk_idx.z != 0 {
-                continue;
-            }
-            let dx = chunk_idx.x - min_x;
-            let dy = chunk_idx.y - min_y;
-            #[allow(clippy::cast_sign_loss)]
-            let i = (dy as u32 * chunks_x + dx as u32) as usize;
-            table[i] = Some(roxlap_core::GridView::from_single_vxl(vxl));
-        }
-        Some(ChunkXyBacking {
-            chunks: table,
-            origin_chunk_xy: [min_x, min_y],
-            origin_chunk_z: 0,
-            chunks_x,
-            chunks_y,
-            chunks_z: 1,
-        })
+        self.backing_over(|idx| idx.z == 0)
     }
 
     /// S4B.6.a: 3D-aware version of [`Self::chunk_xy_backing`].
@@ -685,49 +637,41 @@ impl Grid {
     /// that the table would pass [`MAX_BACKING_CHUNKS`].
     #[must_use]
     pub fn chunk_xyz_backing(&self) -> Option<ChunkXyBacking<'_>> {
-        let mut min_x = i32::MAX;
-        let mut min_y = i32::MAX;
-        let mut min_z = i32::MAX;
-        let mut max_x = i32::MIN;
-        let mut max_y = i32::MIN;
-        let mut max_z = i32::MIN;
-        let mut any = false;
-        for chunk_idx in self.chunk_indices() {
-            min_x = min_x.min(chunk_idx.x);
-            min_y = min_y.min(chunk_idx.y);
-            min_z = min_z.min(chunk_idx.z);
-            max_x = max_x.max(chunk_idx.x);
-            max_y = max_y.max(chunk_idx.y);
-            max_z = max_z.max(chunk_idx.z);
-            any = true;
-        }
-        if !any {
-            return None;
-        }
-        let ([chunks_x, chunks_y, chunks_z], len) = table_dims(
-            IVec3::new(min_x, min_y, min_z),
-            IVec3::new(max_x, max_y, max_z),
-        )?;
-        let mut table: Vec<Option<roxlap_core::GridView<'_>>> = vec![None; len];
-        for chunk_idx in self.chunk_indices() {
-            let vxl = self.chunk(*chunk_idx).expect("indexed chunk");
-            let dx = chunk_idx.x - min_x;
-            let dy = chunk_idx.y - min_y;
-            let dz = chunk_idx.z - min_z;
-            #[allow(clippy::cast_sign_loss)]
-            let (dx, dy, dz) = (dx as u32, dy as u32, dz as u32);
-            let i = ((dz * chunks_y + dy) * chunks_x + dx) as usize;
-            table[i] = Some(roxlap_core::GridView::from_single_vxl(vxl));
+        self.backing_over(|_| true)
+    }
+
+    /// The chunk table over the bounding box of the chunks `keep` accepts.
+    fn backing_over(&self, keep: impl Fn(IVec3) -> bool) -> Option<ChunkXyBacking<'_>> {
+        let kept = || self.chunk_indices().copied().filter(|&idx| keep(idx));
+        let (min, max) = index_bounds(kept())?;
+        let ([chunks_x, chunks_y, chunks_z], len) = table_dims(min, max)?;
+        let mut chunks = vec![None; len];
+        for idx in kept() {
+            let vxl = self.chunk(idx).expect("indexed chunk");
+            let d = (idx - min).as_uvec3();
+            let i = (d.z * chunks_y + d.y) * chunks_x + d.x;
+            chunks[i as usize] = Some(roxlap_core::GridView::from_single_vxl(vxl));
         }
         Some(ChunkXyBacking {
-            chunks: table,
-            origin_chunk_xy: [min_x, min_y],
-            origin_chunk_z: min_z,
+            chunks,
+            origin_chunk_xy: [min.x, min.y],
+            origin_chunk_z: min.z,
             chunks_x,
             chunks_y,
             chunks_z,
         })
     }
+}
+
+/// Lowest and highest index per axis, both inclusive. `None` if there are
+/// none.
+pub(crate) fn index_bounds(indices: impl Iterator<Item = IVec3>) -> Option<(IVec3, IVec3)> {
+    let (mut lo, mut hi) = (IVec3::MAX, IVec3::MIN);
+    indices.for_each(|idx| {
+        lo = lo.min(idx);
+        hi = hi.max(idx);
+    });
+    lo.cmple(hi).all().then_some((lo, hi))
 }
 
 /// Most chunk slots, empty ones included, that a [`ChunkXyBacking`] may

@@ -63,19 +63,12 @@ pub struct GridLocalPos {
     pub fract: Vec3,
 }
 
-/// Per-axis chunk size as an [`IVec3`]. Used as the divisor for
-/// `div_euclid` / `rem_euclid` when splitting a grid-local voxel
-/// coordinate into chunk + voxel-in-chunk.
-#[inline]
-fn chunk_size_ivec3() -> IVec3 {
-    // `as i32` is exact: both constants are well under `i32::MAX`.
-    #[allow(clippy::cast_possible_wrap)]
-    IVec3::new(
-        CHUNK_SIZE_XY as i32,
-        CHUNK_SIZE_XY as i32,
-        CHUNK_SIZE_Z as i32,
-    )
-}
+/// Voxels per chunk along each axis.
+pub(crate) const CHUNK_SIZE: IVec3 = IVec3::new(
+    CHUNK_SIZE_XY as i32,
+    CHUNK_SIZE_XY as i32,
+    CHUNK_SIZE_Z as i32,
+);
 
 /// Split a grid-local voxel coordinate into `(chunk, voxel-in-chunk)`.
 ///
@@ -86,9 +79,8 @@ fn chunk_size_ivec3() -> IVec3 {
 /// each component `as u32` is safe.
 #[must_use]
 pub fn voxel_split(voxel: IVec3) -> (IVec3, UVec3) {
-    let cs = chunk_size_ivec3();
-    let chunk = voxel.div_euclid(cs);
-    let in_chunk_i = voxel.rem_euclid(cs);
+    let chunk = voxel.div_euclid(CHUNK_SIZE);
+    let in_chunk_i = voxel.rem_euclid(CHUNK_SIZE);
     // rem_euclid postcondition: each component in [0, divisor).
     // Cast is safe.
     let in_chunk = in_chunk_i.as_uvec3();
@@ -107,11 +99,10 @@ pub fn voxel_global(chunk: IVec3, voxel_in_chunk: UVec3) -> IVec3 {
     debug_assert!(voxel_in_chunk.x < CHUNK_SIZE_XY, "voxel.x out of range");
     debug_assert!(voxel_in_chunk.y < CHUNK_SIZE_XY, "voxel.y out of range");
     debug_assert!(voxel_in_chunk.z < CHUNK_SIZE_Z, "voxel.z out of range");
-    let cs = chunk_size_ivec3();
     // The cast is safe: voxel_in_chunk components are < CHUNK_SIZE_*,
     // which fit comfortably in i32.
     let in_chunk_i = voxel_in_chunk.as_ivec3();
-    chunk * cs + in_chunk_i
+    chunk * CHUNK_SIZE + in_chunk_i
 }
 
 /// Project a world-space position into the grid-local frame and

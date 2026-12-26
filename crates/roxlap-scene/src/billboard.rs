@@ -49,12 +49,12 @@
 //! S6.2's `mip_levels = 1` keeps the snapshot rendering simple.
 //! Multi-mip and bigger resolutions are a S6.4 polish concern.
 
-use glam::{DVec3, IVec3};
+use glam::DVec3;
 use roxlap_core::Camera;
 use roxlap_core::dda::{DdaEnv, RasterSink, render_dda};
 use roxlap_core::opticast::OpticastSettings;
 
-use crate::{CHUNK_SIZE_XY, CHUNK_SIZE_Z, Grid};
+use crate::{CHUNK_SIZE_XY, Grid};
 
 /// Per-grid bounding metadata in grid-local space — computed once
 /// per render dispatch by `grid_local_centre_and_radius`.
@@ -378,20 +378,9 @@ pub fn canonical_viewpoints() -> Vec<DVec3> {
 /// snapshot camera still renders to all-sky in this case (no
 /// chunks → opticast skips the dispatch).
 fn grid_local_centre_and_radius(grid: &Grid) -> (DVec3, f64) {
-    if grid.chunk_count() == 0 {
+    let Some((lo_v, hi_v)) = grid.voxel_bounds() else {
         return (DVec3::ZERO, 0.0);
-    }
-    let mut lo = IVec3::splat(i32::MAX);
-    let mut hi = IVec3::splat(i32::MIN);
-    for &idx in grid.chunk_indices() {
-        lo = lo.min(idx);
-        hi = hi.max(idx);
-    }
-    let sx = f64::from(CHUNK_SIZE_XY);
-    let sz = f64::from(CHUNK_SIZE_Z);
-    let size = DVec3::new(sx, sx, sz);
-    let lo_v = lo.as_dvec3() * size;
-    let hi_v = (hi.as_dvec3() + DVec3::ONE) * size;
+    };
     let centre = (lo_v + hi_v) * 0.5;
     let half_extent = (hi_v - lo_v) * 0.5;
     let radius = half_extent.length();
@@ -612,6 +601,7 @@ pub fn billboard_blit_into(
 mod tests {
     use super::*;
     use crate::GridTransform;
+    use glam::IVec3;
     use roxlap_formats::color::VoxColor;
 
     // Sky pixels in built snapshots are tagged with SKY_SENTINEL

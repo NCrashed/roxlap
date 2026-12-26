@@ -69,6 +69,7 @@ use glam::{DQuat, DVec3, IVec3, UVec3};
 use roxlap_formats::vxl::Vxl;
 use serde::{Deserialize, Serialize};
 
+use addr::CHUNK_SIZE;
 pub use addr::{GridLocalPos, grid_local_to_world, voxel_global, voxel_split, world_to_grid_local};
 pub use billboard::{BillboardCache, BillboardSnapshot, canonical_viewpoints};
 pub use character::{CharacterBody, CharacterDef, MoveMode, WalkInput};
@@ -152,27 +153,6 @@ fn ray_box(o: DVec3, d: DVec3, blo: DVec3, bhi: DVec3) -> Option<(f64, f64)> {
     Some((tmin, tmax))
 }
 
-/// The populated chunk extent of `grid` as a grid-local voxel-space AABB
-/// `[lo, hi)`, or `None` for an empty grid. O(chunks) HashMap key walk —
-/// fine for per-call raycast use.
-fn grid_voxel_aabb_f64(grid: &Grid) -> Option<(DVec3, DVec3)> {
-    let mut min = IVec3::splat(i32::MAX);
-    let mut max = IVec3::splat(i32::MIN);
-    let mut any = false;
-    for idx in grid.chunk_indices() {
-        any = true;
-        min = min.min(*idx);
-        max = max.max(*idx);
-    }
-    if !any {
-        return None;
-    }
-    let cs_xy = i64::from(CHUNK_SIZE_XY as i32);
-    let size = glam::I64Vec3::new(cs_xy, cs_xy, i64::from(CHUNK_SIZE_Z as i32));
-    let v = |i: IVec3, add: i64| ((i.as_i64vec3() + add) * size).as_dvec3();
-    Some((v(min, 0), v(max, 1)))
-}
-
 /// CA.4 — a grid's cutaway volume, precomputed for the **footprint
 /// rule**: the grid's world→local transform + its materialised XY
 /// chunk footprint + the clip plane, hoisted out of the per-point test
@@ -236,7 +216,7 @@ impl CutawayVolume {
 #[allow(clippy::cast_possible_truncation)]
 fn voxel_dda(grid: &Grid, lo: DVec3, ld: DVec3, max_t: f64, z_clip: i32) -> Option<(IVec3, f64)> {
     // Clip to the populated chunk AABB: everything outside is air.
-    let (blo, bhi) = grid_voxel_aabb_f64(grid)?;
+    let (blo, bhi) = grid.voxel_bounds()?;
     let (t0, t1) = ray_box(lo, ld, blo, bhi)?;
     let t_enter = t0.max(0.0);
     let t_exit = t1.min(max_t);
@@ -287,10 +267,7 @@ fn voxel_dda(grid: &Grid, lo: DVec3, ld: DVec3, max_t: f64, z_clip: i32) -> Opti
 
     #[allow(clippy::cast_sign_loss)]
     let max_steps = (max_t * 3.0) as u64 + 8;
-    let (cs_xy, cs_z) = (
-        f64::from(CHUNK_SIZE_XY as i32),
-        f64::from(CHUNK_SIZE_Z as i32),
-    );
+    let size = CHUNK_SIZE.as_dvec3();
     for _ in 0..max_steps {
         let (chunk_idx, in_chunk) = voxel_split(p);
         if let Some(vxl) = sampler.chunk_at(chunk_idx) {
@@ -321,7 +298,6 @@ fn voxel_dda(grid: &Grid, lo: DVec3, ld: DVec3, max_t: f64, z_clip: i32) -> Opti
             t_curr = t;
         } else {
             // Absent chunk ⇒ guaranteed air: jump to its exit face.
-            let size = DVec3::new(cs_xy, cs_xy, cs_z);
             let clo = chunk_idx.as_dvec3() * size;
             let chi = clo + size;
             let exit = match ray_box(lo, ld, clo, chi) {
@@ -828,7 +804,7 @@ impl Grid {
     #[must_use]
     pub fn cutaway_volume(&self) -> Option<CutawayVolume> {
         let zc = self.z_clip?;
-        let (blo, bhi) = grid_voxel_aabb_f64(self)?;
+        let (blo, bhi) = self.voxel_bounds()?;
         Some(CutawayVolume {
             origin: self.transform.origin,
             rot_inv: self.transform.rotation.inverse(),
@@ -1056,18 +1032,19 @@ impl Grid {
             let hi = (oc + glam::IVec2::new(dims[0] as i32, dims[1] as i32)) * cs;
             return Some((lo, hi));
         }
-        if self.chunk_count() == 0 {
-            return None;
-        }
-        let (mut min, mut max) = (glam::IVec2::splat(i32::MAX), glam::IVec2::splat(i32::MIN));
-        for idx in self.chunk_indices() {
-            min = min.min(idx.truncate());
-            max = max.max(idx.truncate());
-        }
-        // Saturating: the outermost chunk's far edge is one past `i32::MAX`.
-        let cs = glam::IVec2::splat(cs);
-        let end = max.saturating_add(glam::IVec2::ONE);
-        Some((min.saturating_mul(cs), end.saturating_mul(cs)))
+        // The outermost chunk's far edge is one past `i32::MAX`; the casts
+        // saturate.
+        let (lo, hi) = self.voxel_bounds()?;
+        Some((lo.truncate().as_ivec2(), hi.truncate().as_ivec2()))
+    }
+
+    /// Box around the populated chunks, in grid-local voxels `[lo, hi)`.
+    /// `None` for an empty grid. Walks every chunk key. In `f64`, which is
+    /// exact for every chunk index.
+    pub(crate) fn voxel_bounds(&self) -> Option<(DVec3, DVec3)> {
+        let (min, max) = chunks::index_bounds(self.chunk_indices().copied())?;
+        let size = CHUNK_SIZE.as_dvec3();
+        Some((min.as_dvec3() * size, (max.as_dvec3() + DVec3::ONE) * size))
     }
 
     /// Bounding-sphere radius of the populated chunk set in
@@ -1090,26 +1067,8 @@ impl Grid {
     /// [`Scene`]-level cache (added when S6.2 needs it).
     #[must_use]
     pub fn bounding_radius(&self) -> f64 {
-        if self.chunk_count() == 0 {
-            return 0.0;
-        }
-        let mut min = IVec3::splat(i32::MAX);
-        let mut max = IVec3::splat(i32::MIN);
-        for &idx in self.chunk_indices() {
-            min = min.min(idx);
-            max = max.max(idx);
-        }
-        // Chunk-index bbox → voxel-space half-extent. `+1` on max
-        // converts inclusive chunk index to exclusive voxel upper
-        // bound (chunk `idx` covers voxels `[idx*size, (idx+1)*size)`).
-        let sx = f64::from(CHUNK_SIZE_XY);
-        let sz = f64::from(CHUNK_SIZE_Z);
-        let size = DVec3::new(sx, sx, sz);
-        let lo = min.as_dvec3() * size;
-        let hi = (max.as_dvec3() + DVec3::ONE) * size;
-        let half_extent = (hi - lo) * 0.5;
-        // SC.3 — voxel half-extent → world radius (byte-identical at vws==1).
-        half_extent.length() * self.transform.voxel_world_size
+        // SC.3 — voxel radius → world radius (byte-identical at vws==1).
+        billboard::grid_bounds(self).radius * self.transform.voxel_world_size
     }
 
     /// Pick this grid's LOD tier for the given world-space camera

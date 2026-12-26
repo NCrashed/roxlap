@@ -26,7 +26,7 @@ use std::fmt;
 use glam::{DVec3, IVec3};
 use roxlap_formats::vxl::Vxl;
 
-use crate::{CHUNK_SIZE_XY, CHUNK_SIZE_Z};
+use crate::addr::CHUNK_SIZE;
 
 /// Pluggable per-chunk procedural generator.
 ///
@@ -222,9 +222,7 @@ impl Default for StreamRadius {
 /// Returns `0.0` if `p_local` is inside the chunk.
 #[must_use]
 pub(crate) fn chunk_aabb_dist_sq(p_local: DVec3, chunk_idx: IVec3) -> f64 {
-    let sxy = f64::from(CHUNK_SIZE_XY);
-    let sz = f64::from(CHUNK_SIZE_Z);
-    let size = DVec3::new(sxy, sxy, sz);
+    let size = CHUNK_SIZE.as_dvec3();
     let lo = chunk_idx.as_dvec3() * size;
     let hi = lo + size;
     // Operand order matters for a NaN position: `DVec3::max` keeps its

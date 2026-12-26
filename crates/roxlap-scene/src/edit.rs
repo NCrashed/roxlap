@@ -26,8 +26,8 @@ use roxlap_formats::edit::{
     set_sphere_with_colfunc,
 };
 
-use crate::addr::{GridLocalPos, voxel_split};
-use crate::{CHUNK_SIZE_XY, CHUNK_SIZE_Z, Grid};
+use crate::Grid;
+use crate::addr::{CHUNK_SIZE, GridLocalPos, voxel_split};
 
 /// Re-export of [`roxlap_formats::edit::SpanOp`] so scene callers can
 /// name the add-vs-carve flag without depending on `roxlap-formats`
@@ -49,19 +49,6 @@ pub struct ColumnSpan {
     pub z1: i32,
     /// What the span is filled with.
     pub color: VoxColor,
-}
-
-/// Per-axis chunk size as an [`IVec3`]. Duplicated from
-/// [`crate::addr`]'s private helper; kept local because exposing
-/// it would leak an implementation detail.
-#[inline]
-fn chunk_size_ivec3() -> IVec3 {
-    #[allow(clippy::cast_possible_wrap)]
-    IVec3::new(
-        CHUNK_SIZE_XY as i32,
-        CHUNK_SIZE_XY as i32,
-        CHUNK_SIZE_Z as i32,
-    )
 }
 
 impl Grid {
@@ -126,13 +113,13 @@ impl Grid {
         }
         for (key, mut list) in chunks {
             let idx = IVec3::from_array(key);
-            let origin = idx * chunk_size_ivec3();
+            let origin = idx * CHUNK_SIZE;
             let Some(vxl) = self.chunk_mut(idx) else {
                 continue;
             };
             list.sort_unstable_by_key(|p| (p.y, p.x, p.z));
             list.dedup();
-            let mut lo = chunk_size_ivec3();
+            let mut lo = CHUNK_SIZE;
             let mut hi = IVec3::ZERO;
             let mut spans = Vec::new();
             for run in list.chunk_by(|a, b| *a + glam::UVec3::Z == *b) {
@@ -188,7 +175,7 @@ impl Grid {
         }
         // S6.2: edit invalidates billboard cache (see set_voxel doc).
         self.billboards = None;
-        let cs = chunk_size_ivec3();
+        let cs = CHUNK_SIZE;
 
         // Chunk-local spans, grouped by the chunk they land in.
         let mut by_chunk: BTreeMap<(i32, i32, i32), Vec<ColumnSpan>> = BTreeMap::new();
@@ -272,7 +259,7 @@ impl Grid {
         let hi_n = lo.max(hi);
         let (lo_c, _) = voxel_split(lo_n);
         let (hi_c, _) = voxel_split(hi_n);
-        let cs = chunk_size_ivec3();
+        let cs = CHUNK_SIZE;
 
         for cz in lo_c.z..=hi_c.z {
             for cy in lo_c.y..=hi_c.y {
@@ -311,7 +298,7 @@ impl Grid {
         let hi = centre + IVec3::splat(r_i);
         let (lo_c, _) = voxel_split(lo);
         let (hi_c, _) = voxel_split(hi);
-        let cs = chunk_size_ivec3();
+        let cs = CHUNK_SIZE;
 
         for cz in lo_c.z..=hi_c.z {
             for cy in lo_c.y..=hi_c.y {
@@ -362,7 +349,7 @@ impl Grid {
         let hi = centre + IVec3::splat(r_i);
         let (lo_c, _) = voxel_split(lo);
         let (hi_c, _) = voxel_split(hi);
-        let cs = chunk_size_ivec3();
+        let cs = CHUNK_SIZE;
         let inserting = op == SpanOp::Insert;
 
         for cz in lo_c.z..=hi_c.z {
@@ -409,7 +396,7 @@ impl Grid {
         let hi_n = lo.max(hi);
         let (lo_c, _) = voxel_split(lo_n);
         let (hi_c, _) = voxel_split(hi_n);
-        let cs = chunk_size_ivec3();
+        let cs = CHUNK_SIZE;
         let inserting = op == SpanOp::Insert;
 
         for cz in lo_c.z..=hi_c.z {
@@ -497,7 +484,7 @@ fn apply_set_sphere(
 /// the exposed-face records of ADJACENT columns/voxels too) and clamp it
 /// to the chunk footprint.
 fn dirty_pad(lo: IVec3, hi: IVec3) -> (IVec3, IVec3) {
-    let cs = chunk_size_ivec3();
+    let cs = CHUNK_SIZE;
     (
         (lo - IVec3::ONE).max(IVec3::ZERO),
         (hi + IVec3::ONE).min(cs - IVec3::ONE),
@@ -518,6 +505,7 @@ pub fn voxel_at(local: &GridLocalPos) -> IVec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CHUNK_SIZE_XY;
     use crate::GridTransform;
     use crate::chunks::tests::voxel_is_solid;
 
