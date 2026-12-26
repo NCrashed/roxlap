@@ -25,11 +25,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`to_euler` returns yaw, pitch, roll). Unlike the old type,
   `normalize` gives NaN for a zero quaternion and `from_axis_angle` needs
   a unit axis. This also fixes `to_euler` at a pitch of ±90°.
+- Opaque CPU sprites are cast 8 pixels at a time on x86-64 CPUs with AVX2,
+  detected at run time. Light bakes read voxel neighbourhoods as bitmasks.
+- Dynamically lit CPU sprites light each visible voxel face once instead of
+  once per pixel, and light bakes skip lights that can't reach a column.
+- CPU terrain renders about 1.4x faster.
 
 ### Fixed
 
 - The CPU renderer now draws terrain from mounted archives alongside
   editable voxels. Read-only chunks keep their original ownership.
+- CPU lighting: faces on the edge of a sprite's or grid's box now use their
+  real normal (a sprite's front face could be black), and a sprite's scale no
+  longer changes its brightness.
+- CPU shadows: point-light shadow rays end at the light instead of past
+  it, and coarse terrain mips no longer shadow themselves.
+- CPU sprites: rays no longer skip the outer voxels of small-scaled sprites,
+  and volumetric sprites stop thickening behind the terrain they touch.
 
 ## [0.33.0] — 2026-12-10
 

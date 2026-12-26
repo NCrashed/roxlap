@@ -113,7 +113,7 @@ fn a_repair_cancels_both_stale_measurements_and_uncommitted_cuts() {
         scene.grid_mut(arcade.grid).unwrap().set_rect(
             IVec3::new(X - 3, -3, 133),
             IVec3::new(X - 2, 3, 137),
-            Some(crate::architecture::paint(0xaabbcc)),
+            Some(crate::architecture::paint(0x00aa_bbcc)),
         );
         let start = std::time::Instant::now();
         while arcade.pending() {
