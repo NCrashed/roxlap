@@ -19,26 +19,6 @@
 //! The surface normal `n` comes from [`EstNormCache::estnorm`] — the
 //! occupancy gradient of a voxel's 5×5×5 neighbourhood.
 
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
-    clippy::similar_names,
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    clippy::doc_markdown,
-    clippy::many_single_char_names,
-    clippy::must_use_candidate,
-    clippy::unnecessary_cast,
-    clippy::cast_lossless,
-    clippy::needless_bool_assign,
-    clippy::needless_range_loop,
-    clippy::no_effect,
-    clippy::identity_op,
-    clippy::if_not_else
-)]
-
 use glam::{IVec2, IVec3, Vec3};
 use rayon::prelude::*;
 
@@ -92,7 +72,7 @@ impl Default for AoParams {
 /// [`expandbit256`] to fill from an air→solid transition up to the
 /// top of a 32-bit word.
 pub(crate) const fn xbsflor(k: usize) -> u32 {
-    if k >= 32 { 0 } else { (-1i32 << k) as u32 }
+    u32::MAX.unbounded_shl(k as u32)
 }
 
 /// `~xbsflor[k]` — low `k` bits set. Fills from the bottom of a word
@@ -357,7 +337,6 @@ impl AoTable {
 /// column to a bitset once turns the estnorm 5×5×5 neighbourhood query
 /// into O(1) bit tests. A 448×448 bake (extending to 452×452 with
 /// padding) needs about 6.4 MB.
-#[allow(dead_code)] // vsid field/method preserved for inspection
 pub struct EstNormCache {
     /// Per-column bit arrays. `bits[yidx * width + xidx]` is the
     /// solid/air bitset of column `(origin_x + xidx, origin_y + yidx)`.
@@ -368,12 +347,8 @@ pub struct EstNormCache {
     origin_y: i32,
     /// Cached-region width (= `x1 - x0 + 2 * RAD`).
     width: usize,
-    /// Reserved for symmetric debugging — kept so the cache layout
-    /// can be inspected without recomputing from `bits.len()`.
-    #[allow(dead_code)]
+    /// Cached-region height (= `y1 - y0 + 2 * RAD`).
     height: usize,
-    /// Voxel-grid limit (= `vsid`) used for out-of-bounds clamps.
-    vsid: i32,
     /// AO cross-chunk z continuity (stacked grids, S4B.6). When
     /// non-empty (a z-aware build via [`Self::build_with_reader_z`]),
     /// these hold the solidity of the `ESTNORMRAD` voxels just outside
@@ -415,9 +390,7 @@ impl EstNormCache {
             // terminates via nextptr.
             Some(&world_data[off_start..])
         };
-        let mut cache = Self::build_with_reader(reader, x0, y0, x1, y1);
-        cache.vsid = vsid_i;
-        cache
+        Self::build_with_reader(reader, x0, y0, x1, y1)
     }
 
     /// Z-aware variant of [`Self::build_with_reader`] for **stacked
@@ -543,7 +516,6 @@ impl EstNormCache {
             origin_y: pad_y0,
             width,
             height,
-            vsid: 0,
             z_below: Vec::new(),
             z_above: Vec::new(),
         }
@@ -632,10 +604,9 @@ impl EstNormCache {
     /// (the padded border supplies the ±2 neighbours); `z` is
     /// unconstrained.
     #[must_use]
-    #[allow(clippy::cast_precision_loss)]
     pub fn estnorm(&self, x: i32, y: i32, z: i32) -> [f32; 3] {
-        let cx = (x - self.origin_x) as i32;
-        let cy = (y - self.origin_y) as i32;
+        let cx = x - self.origin_x;
+        let cy = y - self.origin_y;
 
         let cube = self.solid_cube::<ESTNORMRAD>(cx, cy, z);
         let n = IVec3::new(
@@ -669,7 +640,6 @@ impl EstNormCache {
     /// `radius` is the sampling reach (clamped to `ESTNORMRAD`, the cache's
     /// padding); `1` = a tight 1-voxel concave edge, `2` = a wider contact.
     #[must_use]
-    #[allow(clippy::cast_precision_loss)]
     pub fn ambient_occlusion(&self, x: i32, y: i32, z: i32, radius: i32) -> f32 {
         let cx = x - self.origin_x;
         let cy = y - self.origin_y;
@@ -695,13 +665,6 @@ impl EstNormCache {
         }
         let total = table.total[exposed];
         if total <= 0.0 { 0.0 } else { occ / total }
-    }
-
-    /// Voxel-grid limit; used by callers to bound their iteration.
-    #[must_use]
-    #[allow(dead_code)]
-    pub(crate) fn vsid(&self) -> i32 {
-        self.vsid
     }
 }
 
@@ -801,7 +764,6 @@ pub fn update_lighting(
 /// `lightmode`, `lights`, and the per-voxel arithmetic match
 /// [`update_lighting`]; only the cache build + write-region
 /// scoping differ.
-#[allow(clippy::too_many_arguments)]
 pub fn update_lighting_chunk<'r>(
     target_data: &mut [u8],
     target_column_offsets: &[u32],
@@ -877,7 +839,9 @@ pub fn update_lighting_chunk<'r>(
 /// padding is the caller's responsibility — typically built via
 /// `build_with_reader(.., x0, y0, x1, y1)` which adds the padding
 /// itself).
-#[allow(clippy::too_many_arguments)]
+///
+/// # Panics
+/// If two columns of the region share bytes of `target_data`.
 pub fn apply_lighting_with_cache(
     target_data: &mut [u8],
     target_column_offsets: &[u32],
@@ -906,95 +870,48 @@ pub fn apply_lighting_with_cache(
 
     // Byte extents of the region's columns. Edited columns are scattered in
     // the slab pool, so `column_offsets[i + 1]` is not where column `i`
-    // ends: walk its slab chain. Done up front, before `target_data` moves
-    // into the parallel view.
-    let region_w = (x1 - x0) as usize;
-    let region_h = (y1 - y0) as usize;
-    let mut column_extents: Vec<(usize, usize)> = Vec::with_capacity(region_w * region_h);
-    for yi in 0..region_h {
-        let y = y0 + yi as i32;
-        for xi in 0..region_w {
-            let x = x0 + xi as i32;
+    // ends: walk its slab chain.
+    let mut extents: Vec<_> = (y0..y1)
+        .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+        .map(|(x, y)| {
             let col_idx = (y as u32) * target_vsid + (x as u32);
             let start = target_column_offsets[col_idx as usize] as usize;
-            let end = start + roxlap_formats::vxl::slng(&target_data[start..]);
-            column_extents.push((start, end));
-        }
-    }
+            let len = roxlap_formats::vxl::slng(&target_data[start..]);
+            (start, len, x, y)
+        })
+        .collect();
 
-    let world_view = WorldDataMutView::new(target_data);
-    let row_body = |y: i32| {
-        let yi = (y - y0) as usize;
-        let mut nearby = Vec::new();
-        for x in x0..x1 {
-            let xi = (x - x0) as usize;
-            let (off_start, off_end) = column_extents[yi * region_w + xi];
-            // SAFETY: per-column byte ranges are pairwise disjoint
-            // across distinct `(x, y)` (voxalloc invariant).
-            let column = unsafe { world_view.column_slice(off_start, off_end) };
+    // Cut the data into one slice per column, front to back.
+    extents.sort_unstable();
+    let mut rest = target_data;
+    let mut rest_start = 0;
+    let mut columns: Vec<_> = extents
+        .into_iter()
+        .map(|(start, len, x, y)| {
+            let gap = start
+                .checked_sub(rest_start)
+                .expect("columns must not overlap");
+            let mut take = |n| rest.split_off_mut(..n).expect("column is in the data");
+            take(gap);
+            rest_start = start + len;
+            let column = take(len);
+            (x, y, column)
+        })
+        .collect();
+
+    columns
+        .par_iter_mut()
+        .for_each_init(Vec::new, |nearby, (x, y, column)| {
             if lightmode >= 2 {
                 nearby.clear();
-                nearby.extend(lights.iter().filter(|(l, _)| reaches_column(l, x, y)));
+                nearby.extend(lights.iter().filter(|(l, _)| reaches_column(l, *x, *y)));
             }
-            shade_column(column, x, y, z0, z1, lightmode, &nearby, cache, ao);
-        }
-    };
-
-    (y0..y1).into_par_iter().for_each(row_body);
-}
-
-/// Raw-pointer view of `world_data` so the parallel
-/// [`update_lighting`] body can hand out per-column `&mut [u8]`
-/// slices to multiple threads without each thread needing
-/// `&mut Vec<u8>` (which is exclusive). Constructed from a single
-/// `&mut [u8]` borrow at the start of the parallel section; the
-/// borrow's lifetime gates `WorldDataMutView`'s usable lifetime.
-///
-/// # Safety contract
-/// Callers that hand out concurrent `column_slice` references MUST
-/// guarantee the requested ranges are pairwise non-overlapping
-/// across threads. [`update_lighting`]'s call site relies on
-/// voxalloc's per-column-disjoint-byte-range invariant.
-struct WorldDataMutView<'a> {
-    ptr: *mut u8,
-    len: usize,
-    _marker: std::marker::PhantomData<&'a mut [u8]>,
-}
-
-// SAFETY: `WorldDataMutView` is morally a `&mut [u8]` re-exposed as
-// raw pointers. The disjoint-write invariant is enforced by the
-// caller; concurrent reads of `ptr` / `len` fields are race-free
-// (immutable scalar fields).
-unsafe impl Send for WorldDataMutView<'_> {}
-unsafe impl Sync for WorldDataMutView<'_> {}
-
-impl<'a> WorldDataMutView<'a> {
-    fn new(buf: &'a mut [u8]) -> Self {
-        Self {
-            ptr: buf.as_mut_ptr(),
-            len: buf.len(),
-            _marker: std::marker::PhantomData,
-        }
-    }
-
-    /// Carve out a sub-slice. Caller upholds the disjoint-write
-    /// invariant (see struct doc).
-    ///
-    /// # Safety
-    /// `off_start <= off_end <= self.len`, and the requested range
-    /// must not overlap with ranges concurrently held by other
-    /// threads.
-    unsafe fn column_slice(&self, off_start: usize, off_end: usize) -> &'a mut [u8] {
-        debug_assert!(off_start <= off_end, "column slice: start > end");
-        debug_assert!(off_end <= self.len, "column slice: end past buffer");
-        // SAFETY: caller asserts in-bounds + disjoint-from-other-threads.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(off_start), off_end - off_start) }
-    }
+            shade_column(column, *x, *y, z0, z1, lightmode, nearby, cache, ao);
+        });
 }
 
 /// Walk one column's slab chain and shade every visible voxel
 /// inside `[z_lo, z_hi)`. `lights` pairs each light with its `1 / r³`.
-#[allow(clippy::cast_lossless)]
 fn shade_column(
     column: &mut [u8],
     x: i32,
@@ -1013,22 +930,7 @@ fn shade_column(
     let mut cstat = false;
     loop {
         let (sz0, sz1, voxel_byte_offset_signed): (i32, i32, isize);
-        if !cstat {
-            // Floor colours of the current slab. Voxel z=v[1]..=v[2].
-            // Alpha byte at offset (z - v[1]) * 4 + 7 from header
-            // (header is 4 bytes, voxel record is 4 bytes BGRA, +3
-            // for alpha). The formula encodes this as
-            // `(z << 2) + offs` with `offs = 7 - (v[1] << 2)`.
-            if v_off + 2 >= column.len() {
-                break;
-            }
-            let v1 = i32::from(column[v_off + 1]);
-            let v2 = i32::from(column[v_off + 2]);
-            sz0 = v1;
-            sz1 = v2 + 1;
-            voxel_byte_offset_signed = (v_off as isize) + 7 - ((sz0 as isize) << 2);
-            cstat = true;
-        } else {
+        if cstat {
             // Ceiling colours of the next slab — must read v[0]
             // BEFORE advancing v_off.
             if v_off + 2 >= column.len() {
@@ -1050,6 +952,21 @@ fn shade_column(
             sz0 = prev_offset + sz1;
             voxel_byte_offset_signed = (v_off as isize) + 3 - ((sz1 as isize) << 2);
             cstat = false;
+        } else {
+            // Floor colours of the current slab. Voxel z=v[1]..=v[2].
+            // Alpha byte at offset (z - v[1]) * 4 + 7 from header
+            // (header is 4 bytes, voxel record is 4 bytes BGRA, +3
+            // for alpha). The formula encodes this as
+            // `(z << 2) + offs` with `offs = 7 - (v[1] << 2)`.
+            if v_off + 2 >= column.len() {
+                break;
+            }
+            let v1 = i32::from(column[v_off + 1]);
+            let v2 = i32::from(column[v_off + 2]);
+            sz0 = v1;
+            sz1 = v2 + 1;
+            voxel_byte_offset_signed = (v_off as isize) + 7 - ((sz0 as isize) << 2);
+            cstat = true;
         }
 
         let lo = sz0.max(z_lo);
@@ -1079,7 +996,7 @@ fn shade_column(
 fn ao_byte(cache: &EstNormCache, x: i32, y: i32, z: i32, params: AoParams) -> u8 {
     let ao = cache.ambient_occlusion(x, y, z, params.radius);
     let factor = (1.0 - params.strength * ao).max(params.min_floor);
-    clamp_to_byte(128.0 * factor)
+    (128.0 * factor) as u8
 }
 
 /// Whether a light can touch any voxel of column `(x, y)`: its horizontal
@@ -1107,7 +1024,7 @@ fn compute_brightness(
         // direction baked into a hardcoded coefficient pair.
         // i = (tp.y * 0.5 + tp.z) * 64 + 103.5, clamped to [0, 255].
         let f = (tp[1] * 0.5 + tp[2]) * 64.0 + 103.5;
-        clamp_to_byte(f)
+        f as u8 // `as` clamps to 0..=255
     } else {
         // Point-light path. Base brightness
         // 47.5..63.5 + per-light front-face contribution.
@@ -1133,19 +1050,7 @@ fn compute_brightness(
             let g = 1.0 / (g_sq * g_sq.sqrt()) - bias;
             f -= g * h * light.sc;
         }
-        clamp_to_byte(f)
-    }
-}
-
-#[inline]
-fn clamp_to_byte(f: f32) -> u8 {
-    // Clamp the brightness into the `[0, 255]` byte range.
-    if f >= 255.0 {
-        255
-    } else if f <= 0.0 {
-        0
-    } else {
-        f as u8
+        f as u8 // `as` clamps to 0..=255
     }
 }
 

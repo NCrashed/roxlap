@@ -5,8 +5,6 @@
 //! and zero for "no". The float operations match the scalar code in kind
 //! and order, so the results are bit-identical.
 
-#![allow(clippy::wildcard_imports, clippy::needless_range_loop)]
-
 use std::arch::x86_64::*;
 
 use glam::{Mat3, Vec3};
@@ -125,12 +123,12 @@ fn local_dirs(
     }
 
     let mut local = world;
-    for a in 0..3 {
+    for (a, local) in local.iter_mut().enumerate() {
         let row = minv.row(a);
         let x = _mm256_mul_ps(_mm256_set1_ps(row.x), world[0]);
         let y = _mm256_mul_ps(_mm256_set1_ps(row.y), world[1]);
         let z = _mm256_mul_ps(_mm256_set1_ps(row.z), world[2]);
-        local[a] = _mm256_add_ps(_mm256_add_ps(x, y), z);
+        *local = _mm256_add_ps(_mm256_add_ps(x, y), z);
     }
     local
 }

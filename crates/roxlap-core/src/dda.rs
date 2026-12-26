@@ -43,7 +43,6 @@ use crate::grid_view::GridView;
 use crate::grid_walk::{BoxSkip, GridWalk};
 use crate::layers::{Layers, f32_to_rgb, rgb_to_f32};
 use crate::opticast::OpticastSettings;
-use crate::raster_target::RasterTarget;
 use crate::sky::Sky;
 use roxlap_formats::Rgb;
 use roxlap_formats::material::{Material, MaterialTable, material_for_color};
@@ -337,13 +336,10 @@ pub trait PixelSink {
 
 /// [`PixelSink`] over a borrowed `(framebuffer, zbuffer)` pair.
 ///
-/// Wraps a [`RasterTarget`] so the DDA path writes through the same
-/// raw-pointer mechanism the scalar rasterizer uses — which keeps the
-/// door open for the same strip/tile-disjoint parallel writes in
-/// DDA.7.
+/// Pixels outside the buffers are ignored.
 pub struct RasterSink<'a> {
-    target: RasterTarget<'a>,
-    len: usize,
+    framebuffer: &'a mut [u32],
+    zbuffer: &'a mut [f32],
 }
 
 impl<'a> RasterSink<'a> {
@@ -352,23 +348,18 @@ impl<'a> RasterSink<'a> {
     #[must_use]
     pub fn new(framebuffer: &'a mut [u32], zbuffer: &'a mut [f32]) -> Self {
         debug_assert_eq!(framebuffer.len(), zbuffer.len());
-        let len = framebuffer.len();
         Self {
-            target: RasterTarget::new(framebuffer, zbuffer),
-            len,
+            framebuffer,
+            zbuffer,
         }
     }
 }
 
 impl PixelSink for RasterSink<'_> {
     fn put(&mut self, idx: usize, color: u32, dist: f32) {
-        if idx < self.len {
-            // SAFETY: bounds checked above; single-threaded writer in
-            // DDA.0 so the disjoint-write invariant holds trivially.
-            unsafe {
-                self.target.write_color(idx, color);
-                self.target.write_depth(idx, dist);
-            }
+        if let (Some(c), Some(z)) = (self.framebuffer.get_mut(idx), self.zbuffer.get_mut(idx)) {
+            *c = color;
+            *z = dist;
         }
     }
 }
@@ -390,16 +381,12 @@ pub(crate) mod prof {
         pub static SURF: Cell<u64> = const { Cell::new(0) };
     }
     pub fn reset() {
-        CELLS.with(|x| x.set(0));
-        BRICKS.with(|x| x.set(0));
-        SURF.with(|x| x.set(0));
+        CELLS.set(0);
+        BRICKS.set(0);
+        SURF.set(0);
     }
     pub fn read() -> (u64, u64, u64) {
-        (
-            CELLS.with(Cell::get),
-            BRICKS.with(Cell::get),
-            SURF.with(Cell::get),
-        )
+        (CELLS.get(), BRICKS.get(), SURF.get())
     }
 }
 
@@ -762,7 +749,6 @@ fn apply_fog(color: u32, depth: f32, env: &DdaEnv<'_>) -> u32 {
     if env.fog_max_dist <= 0.0 {
         return color;
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let f = ((depth / env.fog_max_dist).clamp(0.0, 1.0) * 256.0) as u32; // 0..256
     let g = 256 - f;
     let fog = env.fog_color;
@@ -801,11 +787,6 @@ fn finalize_exit(layers: &Layers, env: &DdaEnv<'_>, dir: [f32; 3], dist: f32) ->
 /// component), the y axis is azimuth (`atan2` around the vertical). A
 /// `ysiz == 1` panorama (e.g. [`Sky::blue_gradient`]) is a pure
 /// horizon→zenith gradient.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)]
 fn sample_sky(sky: &Sky, dir: [f32; 3]) -> u32 {
     let dir = Vec3::from(dir);
     let len = dir.length();
@@ -843,7 +824,6 @@ fn sample_sky(sky: &Sky, dir: [f32; 3]) -> u32 {
 /// (finite z) and composited translucent pixels untouched. The z-buffer is
 /// not modified. `cam`/`settings` are the same per-frame projection the
 /// renderer used.
-#[allow(clippy::cast_possible_truncation)]
 pub fn render_sky_fill(
     fb: &mut [u32],
     zb: &[f32],
@@ -863,7 +843,6 @@ pub fn render_sky_fill(
         .enumerate()
         .for_each(|(py, frow)| {
             let row = py * pitch_pixels;
-            #[allow(clippy::cast_possible_truncation)]
             let py = py as u32;
             for px in 0..width {
                 let idx = row + px as usize;
@@ -895,9 +874,7 @@ pub fn pixel_ray(
     py: u32,
 ) -> ([f32; 3], [f32; 3]) {
     // u32 → f32 is exact for any realistic screen coordinate.
-    #[allow(clippy::cast_precision_loss)]
     let sx = px as f32 - settings.hx;
-    #[allow(clippy::cast_precision_loss)]
     let sy = py as f32 - settings.hy;
     let [right, down, forward] = [cs.right, cs.down, cs.forward].map(Vec3::from);
     let dir = sx * right + sy * down + settings.hz * forward;
@@ -928,7 +905,7 @@ pub(crate) fn intersect_aabb(
             let mut ta = (lo[a] - o[a]) * inv;
             let mut tb = (hi[a] - o[a]) * inv;
             if ta > tb {
-                core::mem::swap(&mut ta, &mut tb);
+                std::mem::swap(&mut ta, &mut tb);
             }
             t0 = t0.max(ta);
             t1 = t1.min(tb);
@@ -979,20 +956,13 @@ const SUPER: i32 = BRICK * BRICK;
 impl BrickMap {
     /// Scan every mip-`mip` column of `grid`, building brick + super-
     /// brick occupancy. `mip` must be `< grid.mip_count()`.
-    #[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
     fn build(grid: &GridView<'_>, mip: u32) -> Self {
-        let vsid_m = (grid.vsid >> mip).max(1) as i32;
-        let z_m = (crate::grid_view::CHUNK_SIZE_Z >> mip).max(1) as i32;
-        let nb = [
-            (vsid_m + BRICK - 1) / BRICK,
-            (vsid_m + BRICK - 1) / BRICK,
-            (z_m + BRICK - 1) / BRICK,
-        ];
-        let ns = [
-            (nb[0] + BRICK - 1) / BRICK,
-            (nb[1] + BRICK - 1) / BRICK,
-            (nb[2] + BRICK - 1) / BRICK,
-        ];
+        let vsid_m = (grid.vsid >> mip).max(1);
+        let z_m = (crate::grid_view::CHUNK_SIZE_Z >> mip).max(1);
+        let nb = [vsid_m, vsid_m, z_m].map(|n| n.div_ceil(BRICK as u32));
+        let ns = nb.map(|n| n.div_ceil(BRICK as u32) as i32);
+        let nb = nb.map(|n| n as i32);
+        let vsid_m = vsid_m as i32;
         let count = (nb[0] * nb[1] * nb[2]) as usize;
         let scount = (ns[0] * ns[1] * ns[2]) as usize;
         let mut bits = vec![0u64; count.div_ceil(64)];
@@ -1033,7 +1003,6 @@ impl BrickMap {
 
     /// Bit of block `b` in a bitset of `n` blocks per axis; `false` outside.
     #[inline]
-    #[allow(clippy::cast_sign_loss)]
     fn bit(bits: &[u64], n: [i32; 3], b: [i32; 3]) -> bool {
         // As `u32`, a negative index is out of range too.
         let within = |a: usize| (b[a] as u32) < n[a] as u32;
@@ -1114,7 +1083,6 @@ impl BrickCache {
 /// `grid` at the effective mip — for the sequential [`render_dda`] /
 /// tests, where no persistent cache is threaded in. Returns
 /// `(cache, effective_mip)`.
-#[allow(clippy::cast_possible_wrap)]
 fn local_cache(grid: &GridView<'_>, requested_mip: u32) -> (BrickCache, u32) {
     let mip = effective_mip(grid, requested_mip);
     let mut cache = BrickCache::new();
@@ -1216,7 +1184,6 @@ impl<'a> Sampler<'a> {
             "chunk dims must be powers of two for the shift/mask split"
         );
         let size = IVec3::new(cs_xy as i32, cs_xy as i32, cs_z as i32);
-        #[allow(clippy::cast_possible_wrap)]
         Self {
             grid,
             bricks,
@@ -1267,10 +1234,9 @@ impl<'a> Sampler<'a> {
     /// fallback colour) instead of being stepped through; see
     /// [`GridView::surface_color_mip`]. Brick-gated so air inside a
     /// populated chunk costs only a bit test, not a slab walk.
-    #[allow(clippy::cast_possible_wrap)]
     fn hit(&mut self, c: [i32; 3]) -> Option<u32> {
         #[cfg(test)]
-        prof::SURF.with(|x| x.set(x.get() + 1));
+        prof::SURF.set(prof::SURF.get() + 1);
         // CA.1 — cutaway: cells above the clip plane (z-down, so
         // `z < z_clip`) read as air. `c[2]` is the grid-local ABSOLUTE
         // mip-cell z (spanning stacked chz chunks) — testing the
@@ -1412,12 +1378,6 @@ fn fow_verdict_at(styler: &dyn FowStyler, cell: [i32; 3], mip: u32) -> FowVerdic
 ///
 /// `cell_size` is the mip-cell edge in mip-0 voxels (`1 << mip`);
 /// `fwd_dot = dir·forward` → perpendicular depth.
-#[allow(
-    clippy::too_many_arguments,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)]
 fn cell_walk_skip(
     origin: [f32; 3],
     dir: [f32; 3],
@@ -1498,7 +1458,7 @@ fn cell_walk_skip(
         // brick. Skipping only empty boxes can never miss a surface.
         if let Some(shift) = sampler.empty_box(walk.cell) {
             #[cfg(test)]
-            prof::BRICKS.with(|x| x.set(x.get() + 1));
+            prof::BRICKS.set(prof::BRICKS.get() + 1);
             if !skip.leave(&mut walk, shift) {
                 return finalize_exit(&layers, env, dir, max_dist);
             }
@@ -1508,7 +1468,7 @@ fn cell_walk_skip(
 
         // Occupied brick: dense per-cell surface test.
         #[cfg(test)]
-        prof::CELLS.with(|x| x.set(x.get() + 1));
+        prof::CELLS.set(prof::CELLS.get() + 1);
         // OC.1 — keyhole hide rule (view cutout), decided per CELL by
         // its centre (whole cubes in or out — no sub-cell fragments;
         // see [`CpuCutout`]): a HIT cell above the focus plane whose
@@ -1553,7 +1513,6 @@ fn cell_walk_skip(
                     // reference = the nearest character-column point at
                     // the cell's own height — the plane z (feet) mirrored
                     // around the focus gives the column top (head).
-                    #[allow(clippy::cast_precision_loss)]
                     let plane = c.focus_z as f32;
                     let top = 2.0 * c.focus_local[2] - plane;
                     let rz = center.z.clamp(top.min(plane), top.max(plane));
@@ -1721,7 +1680,6 @@ fn cast_ray(
     let (lo_f, hi_f) = (lo.as_vec3().to_array(), hi.as_vec3().to_array());
     let (t_enter, t_exit) = intersect_aabb(origin, dir, lo_f, hi_f)?;
     let fwd_dot = Vec3::from(dir).dot(forward.into());
-    #[allow(clippy::cast_precision_loss)]
     let max_dist = settings.max_scan_dist.max(1) as f32;
     let cell_size = (1i32 << sampler.mip) as f32;
     let lo_c = (lo >> sampler.mip).to_array();
@@ -1813,7 +1771,10 @@ fn pixel_result(
 /// conventions (`0x80RRGGBB`; z = perp distance, smaller = closer); a
 /// miss writes nothing unless [`DdaEnv::sky`] is set. `pitch_pixels` is
 /// the row stride.
-#[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
+///
+/// # Panics
+/// If the pixels `settings` asks for don't fit in `fb`, `zb` and
+/// `pitch_pixels`.
 pub fn render_dda_parallel(
     camera: &Camera,
     settings: &OpticastSettings,
@@ -1838,7 +1799,6 @@ pub fn render_dda_parallel(
         settings.hy,
         settings.hz,
     );
-    let target = RasterTarget::new(fb, zb);
 
     // PF.7 (C5) — small fixed bands + rayon work-stealing instead of one
     // equal band per thread: sky-heavy rows finish instantly while
@@ -1846,31 +1806,29 @@ pub fn render_dda_parallel(
     // for the tail of every frame. 8 rows amortises the per-band
     // `Sampler` construction while staying fine-grained enough to
     // balance. Bit-identical (pixels are independent; rows disjoint).
-    let band = 8u32;
-    let bands: Vec<(u32, u32)> = (y0..y1)
-        .step_by(band as usize)
-        .map(|s| (s, (s + band).min(y1)))
-        .collect();
-
-    bands.par_iter().for_each(|&(by0, by1)| {
-        let mut sampler = Sampler::new(grid, cache, mip, env.z_clip);
-        for py in by0..by1 {
-            let row = py as usize * pitch_pixels;
-            for px in settings.x_start..settings.x_end {
-                if let Some((color, dist)) = pixel_result(&cs, settings, &mut sampler, env, px, py)
-                {
-                    let idx = row + px as usize;
-                    // SAFETY: bands cover disjoint row ranges, so writes
-                    // never alias across threads; `idx` is in-bounds for
-                    // a `pitch * height`-sized buffer.
-                    unsafe {
-                        target.write_color(idx, color);
-                        target.write_depth(idx, dist);
+    const BAND: usize = 8;
+    let rows = y0 as usize * pitch_pixels..y1 as usize * pitch_pixels;
+    // The last row may stop at its last pixel instead of the full pitch.
+    let rows = rows.start..rows.end.min(fb.len());
+    fb[rows.clone()]
+        .par_chunks_mut(BAND * pitch_pixels)
+        .zip(zb[rows].par_chunks_mut(BAND * pitch_pixels))
+        .zip((y0..y1).into_par_iter().step_by(BAND))
+        .for_each(|((fb, zb), band_y)| {
+            let mut sampler = Sampler::new(grid, cache, mip, env.z_clip);
+            let fb_rows = fb.chunks_mut(pitch_pixels);
+            let zb_rows = zb.chunks_mut(pitch_pixels);
+            for (py, (fb, zb)) in (band_y..y1).zip(fb_rows.zip(zb_rows)) {
+                for px in settings.x_start..settings.x_end {
+                    if let Some((color, dist)) =
+                        pixel_result(&cs, settings, &mut sampler, env, px, py)
+                    {
+                        fb[px as usize] = color;
+                        zb[px as usize] = dist;
                     }
                 }
             }
-        }
-    });
+        });
 }
 
 /// Dense per-voxel reference cast for a **single-chunk** grid: walks
@@ -1879,7 +1837,6 @@ pub fn render_dda_parallel(
 /// resolution. The equivalence oracle the brickmap + sampler
 /// [`cast_ray`] is checked against in tests.
 #[cfg(test)]
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 fn cast_ray_reference(
     origin: [f32; 3],
     dir: [f32; 3],
@@ -1888,8 +1845,7 @@ fn cast_ray_reference(
     settings: &OpticastSettings,
 ) -> Option<Hit> {
     let nx = grid.vsid as f32;
-    let nz = f32::from(u16::try_from(crate::grid_view::CHUNK_SIZE_Z).unwrap_or(256));
-    #[allow(clippy::cast_possible_wrap)]
+    let nz = crate::grid_view::CHUNK_SIZE_Z as f32;
     let n_i = [
         grid.vsid as i32,
         grid.vsid as i32,
@@ -2444,7 +2400,6 @@ mod tests {
         let settings = OpticastSettings::for_oracle_framebuffer(640, 480);
         let cs = camera_math::derive(&oracle_camera(), 640, 480, 320.0, 240.0, 320.0);
         // hx = hy = 320 / 240 → use the exact principal point.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let (origin, dir) = pixel_ray(&cs, &settings, settings.hx as u32, settings.hy as u32);
         assert_eq!(origin, [0.0, 0.0, 0.0]);
         // hz·forward = 320·[0,1,0].

@@ -20,6 +20,7 @@
 //! brightness model, not voxlap's `dir`-LUT reflection shading.
 
 use glam::{DVec3, IVec3, Mat3, Vec3};
+use rayon::prelude::*;
 use roxlap_formats::Rgb;
 use roxlap_formats::kv6::Kv6;
 use roxlap_formats::material::{MaterialTable, material_for_color};
@@ -39,7 +40,6 @@ use crate::dda::{
 use crate::grid_walk::GridWalk;
 use crate::layers::{Layers, f32_to_rgb, rgb_to_f32};
 use crate::opticast::OpticastSettings;
-use crate::raster_target::RasterTarget;
 
 #[cfg(target_arch = "x86_64")]
 #[path = "dda_sprite/packet_avx2.rs"]
@@ -145,7 +145,6 @@ pub struct SpriteDense {
 impl SpriteDense {
     /// Decode a [`Kv6`]'s surface-voxel run tables into a dense grid.
     #[must_use]
-    #[allow(clippy::cast_possible_wrap)]
     pub fn from_kv6(kv6: &Kv6) -> Self {
         let dims = [kv6.xsiz as i32, kv6.ysiz as i32, kv6.zsiz as i32];
         let n = (dims[0].max(0) * dims[1].max(0) * dims[2].max(0)) as usize;
@@ -188,19 +187,9 @@ impl SpriteDense {
     /// [`draw_sprite_dense_shaded`] accumulate path. An empty map yields the
     /// same all-opaque (uniform) result as `from_kv6`.
     #[must_use]
-    #[allow(clippy::cast_possible_wrap)]
     pub fn from_kv6_with_materials(kv6: &Kv6, material_map: &[(Rgb, u8)]) -> Self {
         let mut dense = Self::from_kv6(kv6);
-        if !material_map.is_empty() {
-            let n = dense.col.len();
-            let mut mat = vec![0u8; n];
-            for (idx, slot) in mat.iter_mut().enumerate() {
-                if dense.occ[idx] {
-                    *slot = material_for_color(material_map, dense.col[idx]);
-                }
-            }
-            dense.mat = mat;
-        }
+        dense.classify(material_map);
         dense
     }
 
@@ -210,9 +199,8 @@ impl SpriteDense {
     /// an ascending-z colour run — walked here into the raycaster's
     /// `(x·my + y)·mz + z` grid.
     #[must_use]
-    #[allow(clippy::cast_possible_wrap)]
     pub fn from_voxel_frame(frame: &VoxelFrame, dims: [u32; 3], pivot: [f32; 3]) -> Self {
-        let (mx, my, mz) = (dims[0], dims[1], dims[2]);
+        let [mx, my, mz] = dims;
         let owpc = mz.div_ceil(32).max(1) as usize;
         let n = (mx * my * mz) as usize;
         let mut occupied = Occupied::EMPTY;
@@ -235,7 +223,7 @@ impl SpriteDense {
             }
         }
         Self {
-            dims: [mx as i32, my as i32, mz as i32],
+            dims: dims.map(|d| d as i32),
             occupied,
             occ,
             col,
@@ -266,21 +254,28 @@ impl SpriteDense {
         material_map: &[(Rgb, u8)],
     ) -> Self {
         let mut dense = Self::from_voxel_frame(frame, dims, pivot);
-        if !material_map.is_empty() {
-            let n = dense.col.len();
-            let mut mat = vec![0u8; n];
-            for (idx, slot) in mat.iter_mut().enumerate() {
-                if dense.occ[idx] {
-                    *slot = material_for_color(material_map, dense.col[idx]);
-                }
-            }
-            dense.mat = mat;
-        }
+        dense.classify(material_map);
         dense
     }
 
+    /// Give each solid voxel the material `material_map` has for its colour.
+    /// An empty map leaves the sprite without per-voxel materials.
+    fn classify(&mut self, material_map: &[(Rgb, u8)]) {
+        if !material_map.is_empty() {
+            let voxels = self.occ.iter().zip(&self.col);
+            self.mat = voxels
+                .map(|(&solid, &color)| {
+                    if solid {
+                        material_for_color(material_map, color)
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+        }
+    }
+
     #[inline]
-    #[allow(clippy::cast_sign_loss)]
     fn idx_of(&self, c: [i32; 3]) -> usize {
         ((c[0] * self.dims[1] + c[1]) * self.dims[2] + c[2]) as usize
     }
@@ -458,7 +453,6 @@ impl WorldOccluder for SpriteOccluder {
 
 /// March one sprite entry's dense occupancy along a world-space ray; `true` if
 /// a solid voxel blocks it within `max_t` world units.
-#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 fn sprite_entry_occluded(e: &SpriteOccEntry, ow: [f64; 3], dw: [f32; 3], max_t: f32) -> bool {
     // World → sprite-local voxel space (same transform as the draw). SC.2 —
     // the origin subtraction runs in f64 (both are large world coords, so this
@@ -672,7 +666,6 @@ impl VoxelShader<'_> {
 ///
 /// `fwd_dot = dir · camera forward` converts the ray parameter to
 /// perpendicular depth; `dir_len` converts it to voxel units.
-#[allow(clippy::type_complexity)]
 fn cast_layers(
     shader: &VoxelShader,
     ctx: &SpriteShade,
@@ -725,11 +718,6 @@ fn cast_layers(
 /// sprite and terrain share one pinhole and z convention. `pitch_pixels`
 /// is the framebuffer row stride. Honours `SPRITE_FLAG_INVISIBLE`
 /// (skip) and `SPRITE_FLAG_NO_Z` (write without the depth test).
-#[allow(
-    clippy::too_many_arguments,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
 #[must_use]
 pub fn draw_sprite_dda(
     fb: &mut [u32],
@@ -761,7 +749,6 @@ pub fn draw_sprite_dda(
 /// stage) — the [`draw_sprite_dense_shaded`] counterpart of
 /// [`draw_sprite_dda`]. `shade_ctx == None` (or an opaque effective
 /// material) renders the sprite opaque, byte-for-byte unchanged.
-#[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn draw_sprite_dda_shaded(
     fb: &mut [u32],
@@ -812,7 +799,6 @@ pub fn draw_sprite_dda_shaded(
 ///
 /// Fully opaque (the existing first-hit path). For translucent sprites use
 /// [`draw_sprite_dense_shaded`].
-#[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn draw_sprite_dense(
     fb: &mut [u32],
@@ -858,11 +844,6 @@ pub fn draw_sprite_dense(
 ///   of the model). Opaque voxels write the model surface depth; purely
 ///   translucent pixels composite over the framebuffer without touching the
 ///   z-buffer (they do not occlude). See `PORTING-TRANSPARENCY.md`.
-#[allow(
-    clippy::too_many_arguments,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
 #[must_use]
 pub fn draw_sprite_dense_shaded(
     fb: &mut [u32],
@@ -921,19 +902,17 @@ pub fn draw_sprite_dense_shaded(
     let origin_local = origin_local.to_array();
 
     debug_assert_eq!(fb.len(), zb.len());
-    let target = RasterTarget::new(fb, zb);
-    // PF.8 — one row of the sprite's screen rect; rows are disjoint, every
-    // pixel reads/writes only its own index, so rows parallelise safely
-    // (the terrain DDA's `RasterTarget` band contract).
-    let draw_row = |faces: &mut FaceCache, py: u32| -> u32 {
+    // PF.8 — draws one row of the sprite's screen rect; rows are separate
+    // slices, so they can be drawn in parallel.
+    let draw_row = |faces: &mut FaceCache, (py, (fb, zb)): (usize, (&mut [u32], &mut [f32]))| {
+        let py = py as u32;
         let mut written = 0u32;
-        let row = py as usize * pitch_pixels;
         let mut hits = None;
         for px in rect.0..rect.2 {
             let world_dir = || Vec3::from(pixel_ray(cam, settings, px, py).1);
             // World ray → sprite-local voxel space.
             let local_dir = || minv * world_dir();
-            let idx = row + px as usize;
+            let (pixel, pixel_z) = (&mut fb[px as usize], &mut zb[px as usize]);
 
             let first = if let Some(packets) = &packets {
                 let ray = (px - rect.0) as usize % 8;
@@ -956,46 +935,30 @@ pub fn draw_sprite_dense_shaded(
                 }
                 // Terrain/opaque depth cutoff (perpendicular distance, NOT a
                 // ray parameter, since the CPU `dir` is unnormalised).
-                // SAFETY: idx in rect ⊂ (width,height).
-                let max_depth = if no_z {
-                    f32::INFINITY
-                } else {
-                    unsafe { target.read_depth(idx) }
-                };
+                let max_depth = if no_z { f32::INFINITY } else { *pixel_z };
                 let dir_len = local_dir().length();
                 let Some((acc, opaque)) =
                     cast_layers(&shader, ctx, faces, walk, dir_len, fwd_dot, max_depth)
                 else {
                     continue;
                 };
-                // SAFETY: idx in bounds; no other row writes to it.
-                let wrote = unsafe {
-                    match opaque {
-                        Some((bg_color, t)) => {
-                            // Opaque model surface behind the translucent
-                            // layers: composite over it, write surface depth.
-                            let out = acc.over(bg_color);
-                            let depth = t * fwd_dot;
-                            if no_z {
-                                target.write_color(idx, out);
-                                target.write_depth(idx, depth);
-                                true
-                            } else {
-                                target.z_test_write(idx, out, depth)
-                            }
-                        }
-                        None => {
-                            // Ray exited (or fully attenuated) with no opaque
-                            // model voxel: composite over the framebuffer
-                            // (terrain/sky). Translucent layers do not occlude,
-                            // so the z-buffer is left untouched.
-                            let out = acc.over(target.read_color(idx));
-                            target.write_color(idx, out);
-                            true
-                        }
+                if let Some((bg_color, t)) = opaque {
+                    // Opaque model surface behind the translucent layers:
+                    // composite over it, write surface depth.
+                    let depth = t * fwd_dot;
+                    if no_z || depth < *pixel_z {
+                        *pixel = acc.over(bg_color);
+                        *pixel_z = depth;
+                        written += 1;
                     }
-                };
-                written += u32::from(wrote);
+                } else {
+                    // Ray exited (or fully attenuated) with no opaque model
+                    // voxel: composite over the framebuffer (terrain/sky).
+                    // Translucent layers do not occlude, so the z-buffer is
+                    // left untouched.
+                    *pixel = acc.over(*pixel);
+                    written += 1;
+                }
             } else {
                 // ---- opaque: first-hit path ----
                 let depth = walk.t * world_dir().dot(cam_forward);
@@ -1008,17 +971,11 @@ pub fn draw_sprite_dense_shaded(
                     ctx.materials.get(mat_id).emissive
                 });
                 let lit = shader.color(faces, &walk, voxel, emissive);
-                // SAFETY: idx in bounds; no other row writes to it.
-                let wrote = unsafe {
-                    if no_z {
-                        target.write_color(idx, lit);
-                        target.write_depth(idx, depth);
-                        true
-                    } else {
-                        target.z_test_write(idx, lit, depth)
-                    }
-                };
-                written += u32::from(wrote);
+                if no_z || depth < *pixel_z {
+                    *pixel = lit;
+                    *pixel_z = depth;
+                    written += 1;
+                }
             }
         }
         written
@@ -1037,25 +994,28 @@ pub fn draw_sprite_dense_shaded(
     let lit = shade_ctx.is_some_and(|s| s.lights.enabled);
     let new_cache = || FaceCache::new(lit && rows * cols >= 4 * largest_side);
     if rows >= 2 && rows * cols >= SPRITE_PAR_MIN_PIXELS {
-        use rayon::prelude::*;
-        (rect.1..rect.3)
-            .into_par_iter()
+        fb.par_chunks_mut(pitch_pixels)
+            .zip(zb.par_chunks_mut(pitch_pixels))
+            .enumerate()
+            .skip(rect.1 as usize)
+            .take(rows)
             .map_init(new_cache, draw_row)
             .sum()
     } else {
         let mut faces = new_cache();
-        (rect.1..rect.3).map(|py| draw_row(&mut faces, py)).sum()
+        fb.chunks_mut(pitch_pixels)
+            .zip(zb.chunks_mut(pitch_pixels))
+            .enumerate()
+            .skip(rect.1 as usize)
+            .take(rows)
+            .map(|row| draw_row(&mut faces, row))
+            .sum()
     }
 }
 
 /// Project the sprite's local voxel AABB to a clamped screen rectangle
 /// `(x0, y0, x1, y1)` (half-open). `None` if it can't appear; falls back
 /// to the full viewport when the box straddles the near plane (rare).
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)]
 fn project_screen_rect(
     dense: &SpriteDense,
     pos: Vec3,
@@ -1076,9 +1036,9 @@ fn project_screen_rect(
     let [right, down, forward] = [cam.right, cam.down, cam.forward].map(Vec3::from);
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     let mut all_front = true;
-    for &cx in &[x_min, x_max] {
-        for &cy in &[y_min, y_max] {
-            for &cz in &[z_min, z_max] {
+    for cx in [x_min, x_max] {
+        for cy in [y_min, y_max] {
+            for cz in [z_min, z_max] {
                 // Local → world via the sprite basis about the pivot.
                 let l = Vec3::new(cx, cy, cz) - pivot;
                 let world = pos + l.x * s + l.y * h + l.z * f;
@@ -1192,19 +1152,16 @@ impl ClipFlipbook {
     /// editor's single-frame edit (no re-decode of the other frames).
     /// Returns `false` if `frame` is out of range.
     pub fn set_frame(&mut self, frame: usize, dense: SpriteDense) -> bool {
-        match self.frames.get_mut(frame) {
-            Some(slot) => {
-                *slot = Arc::new(dense);
-                true
-            }
-            None => false,
-        }
+        let Some(slot) = self.frames.get_mut(frame) else {
+            return false;
+        };
+        *slot = Arc::new(dense);
+        true
     }
 
     /// Draw frame `frame` at a world pose via [`draw_sprite_dense`] —
     /// `pos` is the world pivot, `s`/`h`/`f` the model→world basis columns.
     /// Returns pixels written (0 if `frame` is out of range).
-    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn draw_frame(
         &self,
@@ -1244,7 +1201,6 @@ impl ClipFlipbook {
     /// — the [`draw_sprite_dense_shaded`] counterpart of
     /// [`draw_frame`](Self::draw_frame). `shade_ctx == None` (or an opaque
     /// effective material) renders the frame opaque, unchanged.
-    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn draw_frame_shaded(
         &self,

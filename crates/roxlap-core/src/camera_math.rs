@@ -49,11 +49,6 @@ pub struct CameraState {
 // `f64 → f32` narrows the basis to the render precision; `u32 → f32` for
 // the framebuffer dimensions is exact for any realistic screen (≤ 16M,
 // within f32's 24-bit mantissa). Both are intentional.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    clippy::cast_lossless
-)]
 #[must_use]
 pub fn derive(camera: &Camera, xres: u32, yres: u32, hx: f32, hy: f32, hz: f32) -> CameraState {
     let [pos, right, down, forward] =
