@@ -325,7 +325,7 @@ impl Grid {
 
     /// Bake per-voxel lighting (voxlap `updatevxl`/`estnorm` shading)
     /// into every materialised chunk's brightness bytes, in place.
-    /// Both the CPU rasteriser and the GPU marcher read these
+    /// Both the CPU renderer and the GPU marcher read these
     /// pre-baked brightness bytes, so call this once after building a
     /// grid and again over edited chunks after a carve (then bump
     /// their versions so the GPU re-uploads — edits already do, via
@@ -591,22 +591,15 @@ impl Grid {
     /// );
     /// ```
     ///
-    /// Only chz=0 chunks contribute (multi-z handoff lands in
-    /// S4B.3); higher-chz chunks in [`Self::chunks`] are ignored
-    /// here.
+    /// Only chz=0 chunks contribute; the renderers use
+    /// [`Self::chunk_xyz_backing`].
     #[must_use]
     pub fn chunk_xy_backing(&self) -> Option<ChunkXyBacking<'_>> {
         self.backing_over(|idx| idx.z == 0)
     }
 
-    /// S4B.6.a: 3D-aware version of [`Self::chunk_xy_backing`].
-    /// Enumerates ALL chunks across the chx/chy/chz bounding box
-    /// (not just `chz=0`) so a stacked grid can be rendered once
-    /// S4B.6.c switches the rasterizer to a chunk-z-aware column
-    /// walker.
+    /// [`Self::chunk_xy_backing`] over every chunk layer.
     ///
-    /// Iterates `chunks` once for the XYZ bbox, then a second time
-    /// to fill the row-major-per-z `Vec<Option<GridView<'_>>>`.
     /// Index layout: `[(dz * chunks_y + dy) * chunks_x + dx]` —
     /// matches [`roxlap_core::ChunkGrid`]'s indexing exactly.
     ///
@@ -671,18 +664,11 @@ fn table_dims(min: IVec3, max: IVec3) -> Option<([u32; 3], usize)> {
     Some((dims, len?))
 }
 
-/// S4B.2.c.3: chx/chy chunk table built from a [`Grid`].
+/// Chunk table built from a [`Grid`].
 ///
 /// Owns the `Vec<Option<GridView>>` so [`roxlap_core::ChunkGrid`]
 /// (which borrows the table) can live alongside the GridView
-/// constructed from it. Used by the Approach B render path —
-/// see [`Grid::chunk_xy_backing`].
-///
-/// S4B.6.a: gained `chunks_z` + `origin_chunk_z` for tall-world
-/// support. Pre-S4B.6.a `chunk_xy_backing` always populates these
-/// as `chunks_z=1 origin_chunk_z=0` (= chz=0 only); S4B.6.c will
-/// switch the render path to `chunk_xyz_backing` once the
-/// rasterizer is stack-aware.
+/// constructed from it. See [`Grid::chunk_xyz_backing`].
 pub struct ChunkXyBacking<'a> {
     /// Per-chunk views over the chx/chy/chz extent.
     /// Length `chunks_x * chunks_y * chunks_z`; index layout
@@ -699,7 +685,7 @@ pub struct ChunkXyBacking<'a> {
     /// Number of chunks along the Y axis.
     pub chunks_y: u32,
     /// Number of chunks along the Z axis. `1` from
-    /// [`Grid::chunk_xy_backing`]; `>1` only via the S4B.6.a
+    /// [`Grid::chunk_xy_backing`]; `>1` only via
     /// [`Grid::chunk_xyz_backing`].
     pub chunks_z: u32,
 }

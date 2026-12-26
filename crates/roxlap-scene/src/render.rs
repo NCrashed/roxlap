@@ -36,12 +36,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 /// Sentinel colour stamped into a `render_sky = false` grid's
-/// temporary framebuffer wherever the rasterizer would have drawn
-/// sky. After opticast, [`render_scene_composed`] walks the temp
-/// buffer and resets `temp_zb` to [`f32::INFINITY`] for any pixel
-/// still carrying this value — those pixels then always lose
-/// [`compose_into`]'s min-z test and the underlying grid's sky
-/// (or another grid's hit) wins.
+/// temporary framebuffer wherever no voxel was hit. After the ray march,
+/// `mask_sky` gives those pixels infinite depth, so they always lose the
+/// min-z merge and another grid's sky or voxels show instead.
 ///
 /// Alpha byte is `0x00`. Voxlap voxel slabs carry an alpha-encoded
 /// shade in `[0x00, 0x80]`, but a `0x00` alpha **with this exact
@@ -51,9 +48,7 @@ use std::ops::Range;
 /// ever leaks through to the screen, making the bug obvious.
 const SKY_MASK_SENTINEL: u32 = 0x00_DE_AD_BE;
 
-/// CPU fog + per-face shading config for the DDA backend, passed by
-/// value into the scene render entry points (replaces the old
-/// `&mut ScratchPool` parameter the voxlap path threaded fog through).
+/// CPU fog + per-face shading config for the scene render entry points.
 ///
 /// `max_scan_dist <= 0` disables fog (no distance blend). Otherwise the
 /// DDA renderer linearly ramps a hit's colour toward [`Self::color`]
@@ -74,10 +69,8 @@ pub struct CpuFog {
 /// `transform.rotation.inverse()` to the position and the
 /// orthonormal basis (`right` / `down` / `forward`).
 ///
-/// Identity rotation collapses to pure translation, byte-identical
-/// to the pre-S5 path (`DQuat::IDENTITY * v == v`). For a rotated
-/// grid the rasterizer still sees an axis-aligned chunk grid —
-/// rotation is invisible below this layer per PORTING-SCENE.md § S5.
+/// Even for a rotated grid the ray march sees an axis-aligned chunk grid:
+/// rotation is invisible below this layer.
 ///
 /// The basis is rotated as a free vector (no translation
 /// component); position is rotated about the grid origin.
@@ -85,10 +78,8 @@ fn world_camera_to_grid_local(camera: &Camera, transform: &GridTransform) -> Cam
     // SC — un-rotate into the grid frame, then divide the origin AND the
     // pinhole basis by the grid's world units per voxel so the whole
     // world ray `pos + t·(px·right + py·down + hz·forward)` maps into
-    // voxel space; opticast then marches integer voxels and its depth
-    // comes back in VOXEL units (the caller scales it back to world by
-    // `voxel_world_size` before compositing). `vws == 1.0` is the pre-SC
-    // path, bit-for-bit.
+    // voxel space. The caller scales the depth back to world units, see
+    // `scale_depth_rect`.
     let vws = transform.voxel_world_size;
     let local_dir = |d| transform.world_dir_to_local(DVec3::from_array(d)) / vws;
     let local_pos = transform.world_to_local(DVec3::from_array(camera.pos));
@@ -107,7 +98,7 @@ fn world_camera_to_grid_local(camera: &Camera, transform: &GridTransform) -> Cam
 /// cross-grid min-z compose ([`compose_into`] / [`compose_rect`]) stays
 /// world-comparable across grids of different scale.
 ///
-/// The factor is **`voxel_world_size²`**, not `vws`. opticast writes
+/// The factor is **`voxel_world_size²`**, not `vws`. The ray march writes
 /// `depth = t · (dir·forward)` (`dda.rs`, perpendicular depth). With a
 /// `world_camera_to_grid_local` camera whose whole pinhole basis is
 /// divided by `vws`, the ray parameter `t` stays the world value, but
@@ -131,9 +122,9 @@ fn scale_depth_rect(zb: &mut [f32], pitch_pixels: usize, rect: ScreenRect, voxel
 }
 
 /// SC — the world→grid-local camera divides the whole pinhole basis by
-/// `vws` (see [`world_camera_to_grid_local`]), so opticast writes
-/// `depth = world / vws²` (see [`scale_depth_rect`]). Any WORLD distance
-/// opticast compares against that depth must be divided by `vws²` so the
+/// `vws` (see [`world_camera_to_grid_local`]), so the ray march
+/// writes `depth = world / vws²` (see [`scale_depth_rect`]). Any WORLD distance
+/// it compares against that depth must be divided by `vws²` so the
 /// comparison fires at the intended world range.
 ///
 /// This governs the two ray-*terminating* thresholds — the scan cutoff
@@ -142,11 +133,6 @@ fn scale_depth_rect(zb: &mut [f32], pitch_pixels: usize, rect: ScreenRect, voxel
 /// leaving them unscaled is **geometry-affecting**, not merely cosmetic: a
 /// fine grid (`vws < 1`) would have its visible terrain clipped to
 /// `range · vws²` — only 6 % of the intended distance at `vws = 0.25`.
-///
-/// (`mip_scan_dist` is a *scene-LOD-picker* input, not compared against the
-/// depth buffer inside the ray, so it is not scaled here. It is also dead
-/// config for the DDA backend — vws-aware projected-size LOD is an optional
-/// future perf optimization, not a scale bug; see the SC.3 status.)
 ///
 /// Identity — and byte-identical — at `vws == 1.0`.
 fn scale_world_dist_f32(world_dist: f32, voxel_world_size: f64) -> f32 {
@@ -159,7 +145,7 @@ fn scale_world_dist_f32(world_dist: f32, voxel_world_size: f64) -> f32 {
 }
 
 /// SC — [`scale_world_dist_f32`] for the integer `max_scan_dist` handed to
-/// opticast. Rounds and clamps to `[1, i32::MAX]`. Identity at
+/// the ray march. Rounds and clamps to `[1, i32::MAX]`. Identity at
 /// `vws == 1.0` (byte-identical). The world-space grid distance cull uses
 /// the *unscaled* `settings.max_scan_dist`, so only the copy passed to the
 /// ray is rescaled here.

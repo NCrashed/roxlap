@@ -1,25 +1,11 @@
-//! Streaming + procedural-generation hooks.
+//! Streaming: chunks are generated, or loaded from a [`ChunkStore`], as the
+//! camera nears them and evicted as it leaves.
 //!
-//! S7 of the scene-graph port (see `PORTING-SCENE.md` § S7). This
-//! module lands incrementally:
-//!
-//! - **S7.0** (this commit): the [`ChunkGenerator`] trait and the
-//!   synchronous [`Grid::ensure_chunk_generated`](crate::Grid::ensure_chunk_generated) helper. Generators
-//!   are plain `Box<dyn ChunkGenerator>` — no rayon, no channels,
-//!   no async dispatch yet.
-//! - S7.1: per-grid `StreamRadius { r_active, r_evict }` policy and
-//!   `Scene::pump_streaming_sync(camera)`.
-//! - S7.2: per-chunk version counter for the edit-vs-generate race.
-//! - S7.3: async dispatch through a dedicated rayon pool +
-//!   `crossbeam_channel`.
-//! - S7.4: render integration (pending-chunk reads, billboard cache
-//!   invalidation on stream-in).
-//! - S7.5: `roxlap-cavegen` adapter as the first concrete generator.
-//! - S7.6: streaming demo.
-//!
-//! The `Send + Sync` bound on [`ChunkGenerator`] is needed by S7.3
-//! but is cheap to require now — generators are typically stateless
-//! noise configs that already satisfy it.
+//! - [`ChunkGenerator`] and [`ChunkStore`] supply the chunks.
+//! - [`StreamRadius`] sets the distances, per grid.
+//! - [`Scene::pump_streaming`](crate::Scene::pump_streaming) does the work on
+//!   a background pool,
+//!   [`pump_streaming_sync`](crate::Scene::pump_streaming_sync) in place.
 
 use std::fmt;
 
@@ -41,9 +27,9 @@ use crate::addr::CHUNK_SIZE;
 /// `chunk_idx` plus their own configuration: calling `generate` with
 /// the same index twice should return equivalent chunks. This is
 /// what makes "evict + re-stream" sound under [`crate::Grid`]'s
-/// no-persistence default (see S7 scope brief, decision 5).
+/// no-persistence default.
 ///
-/// `Send + Sync` is required so S7.3 can dispatch generation onto a
+/// `Send + Sync` is required so generation can run on a
 /// background rayon pool without per-call locking. `Debug` is
 /// required so [`crate::Grid`] can derive `Debug` while holding a
 /// `Box<dyn ChunkGenerator>`.
@@ -60,15 +46,11 @@ pub trait ChunkGenerator: fmt::Debug + Send + Sync {
     /// map and `origin_chunk_z` (etc.) reflect only the indices the
     /// generator actually materialises.
     ///
-    /// Used to avoid creating placeholder bedrock-only chunks for
-    /// layers the generator has no real content for (e.g. the
-    /// streaming-hills demo's `HillsChunkGenerator` declines
-    /// `chunk_idx.z != 0` so the camera can fly above the world
-    /// without triggering the S4B.6.j cross-chunk look-down
-    /// limitation).
+    /// Used to avoid creating empty chunks for layers the generator has no
+    /// content for (e.g. the streaming-hills demo's `HillsChunkGenerator`
+    /// declines `chunk_idx.z != 0`).
     ///
-    /// Default returns `true` — pre-fix behaviour, every dispatched
-    /// chunk gets generated.
+    /// Default returns `true`.
     fn should_generate(&self, _chunk_idx: IVec3) -> bool {
         true
     }

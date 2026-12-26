@@ -1,22 +1,10 @@
-//! Per-grid LOD tier selection — S6.0 of `PORTING-SCENE.md` § S6.
+//! Per-grid LOD tier selection for the CPU renderer.
 //!
-//! S6 introduces three discrete render tiers per grid:
+//! - [`Lod::Near`]: full voxel ray march.
+//! - [`Lod::Mid`]: the same at one of the grid's coarser mip levels.
+//! - [`Lod::Far`]: a pre-rendered [billboard](crate::billboard).
 //!
-//! - [`Lod::Near`]: full voxel raycast (the existing S1..S5 path).
-//! - [`Lod::Mid`]: voxel raycast at the grid's coarser mip level.
-//!   Wires through the R4.5 multi-mip infrastructure via
-//!   [`crate::Grid::mip_levels_override`] in S6.1.
-//! - [`Lod::Far`]: pre-rendered orthographic billboard blit. Lands
-//!   in S6.2 (impostor cache) + S6.3 (blit path).
-//!
-//! S6.0 lands only the **picker infrastructure**: an enum, a
-//! threshold pair on every grid, and a `select_lod` helper. The
-//! render path computes the LOD per grid each frame but always
-//! dispatches the existing `Near` code, so a workspace at S6.0 is
-//! byte-identical to one at the end of S5 — assuming the default
-//! [`LodThresholds::always_near`] (which it is, courtesy of
-//! [`Default`]). Tests pin both the picker's tier dispatch and the
-//! framebuffer invariance.
+//! The default, [`LodThresholds::always_near`], never leaves `Near`.
 //!
 //! Distance metric is **world-space centre-to-centre**:
 //! `(camera_pos - grid.transform.origin).length()`. The grid's
@@ -34,18 +22,16 @@ use crate::GridTransform;
 /// Discrete LOD tier per [PORTING-SCENE.md] § S6.
 ///
 /// Picker output of [`select_lod`]; consumed by
-/// [`crate::render::render_scene_composed`] (S6.1+) to choose
+/// [`crate::render::render_scene_composed`] to choose
 /// between full voxel, low-mip voxel, and billboard impostor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Lod {
-    /// Full voxel raycast through the cross-chunk gline path.
-    /// Default for every grid pre-S6.1.
+    /// Full voxel ray march.
     Near,
-    /// Voxel raycast at the grid's coarser mip level — reuses the
-    /// R4.5 multi-mip infrastructure. Wired in S6.1.
+    /// Voxel ray march at one of the grid's coarser mip levels.
     Mid,
-    /// Pre-rendered orthographic billboard blit. The voxel
-    /// rasterizer is bypassed entirely. Wired in S6.3.
+    /// Pre-rendered orthographic billboard blit, with no voxels
+    /// visited.
     Far,
 }
 
@@ -59,8 +45,7 @@ pub enum Lod {
 ///
 /// All thresholds default to [`f64::INFINITY`] via [`Default`] /
 /// [`Self::always_near`], so a freshly-constructed [`crate::Grid`]
-/// always lands on [`Lod::Near`] — the S5-and-earlier byte-stable
-/// behaviour. Callers that want real LOD opt in by writing a
+/// always lands on [`Lod::Near`]. Callers that want real LOD opt in by writing a
 /// non-default value into [`crate::Grid::lod_thresholds`].
 ///
 /// `NaN` thresholds are treated as "always [`Lod::Far`]" because
@@ -103,8 +88,7 @@ impl LodThresholds {
     /// Always-`Near` thresholds. Both distance fields set to
     /// [`f64::INFINITY`]; the picker can never enter the Mid/Far
     /// branches. Mid-tier mip overrides set to `None` (irrelevant
-    /// since Mid is never selected). Use as the byte-identical
-    /// default during the S6.0..S6.3 staged rollout.
+    /// since Mid is never selected).
     #[must_use]
     pub const fn always_near() -> Self {
         Self {

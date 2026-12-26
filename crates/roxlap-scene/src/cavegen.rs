@@ -20,10 +20,7 @@
 //! where a fresh cave begins. The result still streams cleanly +
 //! looks "cave-like" everywhere, but the seams are visible.
 //!
-//! S7.5.b will refactor cavegen to support neighbour-aware seed
-//! pools (each chunk's classification reads seeds from a 3×3 pool
-//! of neighbours), erasing the seams. Deferred per [[s7-scope]]
-//! risk R-S7.4's "start with (a), refactor if needed" guidance.
+//! Erasing the seams would need seed pools shared with the neighbours.
 //!
 //! [`Vxl`]: roxlap_formats::vxl::Vxl
 //! [`Generator`]: roxlap_cavegen::Generator

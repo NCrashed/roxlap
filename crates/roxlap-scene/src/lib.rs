@@ -445,10 +445,8 @@ pub struct GridAddr {
 /// and a sparse map of populated chunks. Empty chunk slots are
 /// implicit air and skipped during rendering / raycasts.
 ///
-/// Each chunk is internally a [`Vxl`] with `vsid = CHUNK_SIZE_XY`
-/// — the existing per-chunk renderer (opticast + grouscan +
-/// sprites + lighting in `roxlap-core`) runs on each chunk
-/// unchanged. Vertical worlds are built by stacking chunks along
+/// Each chunk is internally a [`Vxl`] with `vsid = CHUNK_SIZE_XY`.
+/// Vertical worlds are built by stacking chunks along
 /// grid-local `+z`.
 #[derive(Debug)]
 pub struct Grid {
@@ -473,11 +471,8 @@ pub struct Grid {
     /// Cap on the mip levels the CPU renderer may use for this grid, at
     /// every LOD tier. `None` ⇒ no cap. `Some(n)` ⇒ mips `0..n`. Use
     /// to disable multi-mip on a per-grid basis — small grids
-    /// (rotating ships, billboards) don't benefit from deep mips
-    /// and CAN trigger the
-    /// `[[project_axis_aligned_mip_beams]]`-style cf-cancellation
-    /// artifact when near-axis-aligned rays hit the rotated grid.
-    /// `Some(1)` = mip-0 only, byte-stable to single-mip.
+    /// (rotating ships) don't benefit from deep mips.
+    /// `Some(1)` = mip-0 only.
     pub mip_levels_override: Option<u32>,
     /// CA.0 — cutaway deck clip: grid-local **absolute** voxel z
     /// (z-down, spanning stacked chz chunks — the same space
@@ -497,14 +492,11 @@ pub struct Grid {
     pub z_clip: Option<i32>,
     /// World-distance thresholds for per-grid LOD tier selection
     /// (S6.0). Defaults to [`LodThresholds::always_near`], so a
-    /// freshly-constructed grid always renders at full voxel (the
-    /// S5-and-earlier byte-stable behaviour). S6.1 plugs `Mid` into
-    /// the existing multi-mip path; S6.3 plugs `Far` into the
-    /// billboard impostor cache. See [`crate::lod`].
+    /// freshly-constructed grid always renders at full voxel. See
+    /// [`crate::lod`].
     pub lod_thresholds: LodThresholds,
     /// Lazy [`BillboardCache`] for the `Lod::Far` tier (S6.2).
-    /// `None` until the first time S6.3's render dispatch needs
-    /// it; populated then via [`BillboardCache::build`] and
+    /// `None` until the first Far-tier render needs it; populated then via [`BillboardCache::build`] and
     /// cleared by edits ([`Self::set_voxel`] / [`Self::set_rect`]
     /// / [`Self::set_sphere`]) to force a rebuild on next Far use.
     /// Callers may also force-invalidate via direct assignment.
@@ -513,15 +505,14 @@ pub struct Grid {
     /// [`Self::ensure_chunk_generated`] uses it to materialise
     /// chunks that are still absent from [`Self::chunks`].
     ///
-    /// Streaming layers (S7.1+) walk the active radius around the
-    /// camera and call `ensure_chunk_generated` for missing chunks;
-    /// later stages dispatch this onto a background rayon pool. The
+    /// Streaming generates the missing chunks around the camera with it,
+    /// on a background pool in [`Scene::pump_streaming`]. The
     /// trait bound is `Send + Sync` (needed for S7.3 async
     /// dispatch) + `Debug` (needed so [`Grid`] keeps deriving
     /// `Debug`).
     ///
-    /// `None` is the default — a grid without a generator behaves
-    /// exactly like the pre-S7 grids: absent chunks stay absent.
+    /// `None` is the default — a grid without a generator
+    /// leaves absent chunks absent.
     ///
     /// `Arc` (not `Box`) so S7.3's async dispatch can clone the
     /// generator into background rayon tasks without moving it out
@@ -538,8 +529,7 @@ pub struct Grid {
     /// eviction pass hands every `chunk_version != 0` chunk to
     /// [`ChunkStore::store`] before dropping it, and stream-in asks
     /// [`ChunkStore::load`] before running the generator. `None` (the
-    /// default) keeps the pre-QE.5 behaviour: evicting an edited
-    /// chunk discards the edits.
+    /// default) means evicting an edited chunk discards the edits.
     pub store: Option<Arc<dyn ChunkStore>>,
     /// Streaming activity / eviction radii used by
     /// [`Scene::pump_streaming_sync`] (S7.1). Defaults to
@@ -608,8 +598,8 @@ pub struct Grid {
     gen_tickets: HashMap<IVec3, u64>,
     /// Cross-frame DDA brick-occupancy cache (Substage DDA.7 perf).
     /// Keyed by `(chunk, mip)` + the chunk's edit version, so a static
-    /// chunk's brick map is built once and reused every frame. Skipped
-    /// entirely on the voxlap render path. Not serialised.
+    /// chunk's brick map is built once and reused every frame.
+    /// Not serialised.
     pub dda_brick_cache: roxlap_core::BrickCache,
     /// PF.12 — per-chunk change extent accumulated since a consumer
     /// last [`Self::take_chunk_dirty`]'d it: the partial-refresh /
@@ -999,7 +989,7 @@ impl Grid {
             return false;
         };
         // S7.6+: generator may decline specific indices (e.g. a
-        // single-z-layer generator skipping placeholder bedrock
+        // single-z-layer generator skipping empty
         // chunks at chz != 0). Respect the filter so we don't
         // materialise an unwanted chunk.
         if !generator.should_generate(chunk_idx) {
@@ -1071,8 +1061,8 @@ impl Grid {
     /// sphere errs on the side of `Near`.
     ///
     /// Cost: `O(chunks.len())`; recomputed on every call. Callers
-    /// who need this every frame should memoize at the
-    /// [`Scene`]-level cache (added when S6.2 needs it).
+    /// who need this every frame should keep the result until
+    /// chunks are added or removed.
     #[must_use]
     pub fn bounding_radius(&self) -> f64 {
         // SC.3 — voxel radius → world radius (byte-identical at vws==1).
@@ -1106,9 +1096,8 @@ impl Default for SceneInstance {
 /// Top-level scene container. Holds a flat collection of grids
 /// keyed by [`GridId`].
 ///
-/// S2.0 only exposes registration / removal / lookup. Address math
-/// helpers (S2.x), edit API (S2.x), and rendering composition (S3)
-/// land in later sub-substages.
+/// Grids are edited through [`Scene::grid_mut`] and drawn together by
+/// [`render::render_scene_composed`].
 #[derive(Debug, Default)]
 pub struct Scene {
     /// Ordered, so rendering and queries do not depend on hash order.
@@ -1406,8 +1395,7 @@ impl Scene {
     ///
     /// # Panics
     /// Panics on native if `n == 0` (zero-thread pools are not
-    /// supported; the scene crate's S7.1 helper already disallows
-    /// the equivalent for `StreamRadius::r_active < 0`).
+    /// supported).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_streaming_threads(&mut self, n: usize) {
         self.streaming.set_thread_count(n);
@@ -1537,10 +1525,8 @@ impl Scene {
     ///
     /// Both passes use the f64 grid-local position so rotation +
     /// non-axis-aligned grids stream and evict correctly. The
-    /// generate path is blocking — S7.3 will move it to a
-    /// background rayon pool with `pump_streaming` (non-blocking).
-    /// Callers that want the async variant in S7.0/S7.1 stages
-    /// should keep `r_active` small.
+    /// generate path is blocking; [`Self::pump_streaming`] does the same
+    /// work on a background pool.
     pub fn pump_streaming_sync(&mut self, camera_world_pos: DVec3) {
         // FW.1 — skip presentation-only twins (derived state).
         for (_, grid) in self.query_grids_mut() {
@@ -1694,10 +1680,7 @@ fn dispatch_grid_async(
         // S7.6+: respect the generator's per-chunk filter — same
         // contract as `Grid::ensure_chunk_generated` (sync helper).
         // Lets a generator decline to materialise specific indices
-        // (e.g. `HillsChunkGenerator` skipping placeholder bedrock
-        // chunks at chz != 0 so the camera-above-grid path doesn't
-        // create chz < 0 entries that would shift `origin_chunk_z`
-        // and trigger the S4B.6.j cross-chunk look-down bug).
+        // (e.g. `HillsChunkGenerator` skipping empty chunks at chz != 0).
         // QE.5a — with a store attached the chunk is still
         // dispatched: a persisted edit wins over the decline (edits
         // can materialise chunks the generator never would); the
