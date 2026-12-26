@@ -41,6 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   within `max_scan_dist`. Range is measured by view depth, as the rays do.
 - `Grid::mip_levels_override` now caps the mip of `Lod::Mid` grids on the CPU
   renderer. It previously had no effect.
+- `Scene` iterates its grids in ascending `GridId` order. Equal-depth pixels
+  and equal-distance raycast hits between grids now go to the lowest id
+  instead of varying from run to run.
 
 ## [0.33.0] — 2026-12-10
 

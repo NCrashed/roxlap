@@ -62,7 +62,7 @@ pub mod streaming;
 /// see `docs/porting/PORTING-WATER.md`.
 pub mod water;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use glam::{DQuat, DVec3, IVec3, UVec3};
@@ -1102,7 +1102,8 @@ impl Default for SceneInstance {
 /// land in later sub-substages.
 #[derive(Debug, Default)]
 pub struct Scene {
-    grids: HashMap<GridId, Grid>,
+    /// Ordered, so rendering and queries do not depend on hash order.
+    grids: BTreeMap<GridId, Grid>,
     instance: SceneInstance,
     // Transient camera intent. Never copied into a saved scene.
     detail_preload: Option<(DVec3, std::time::Instant)>,
@@ -1209,15 +1210,13 @@ impl Scene {
             .any(|(_, g)| g.cutaway_hides_point(world))
     }
 
-    /// Iterator over all `(id, grid)` pairs in registration order
-    /// is **not** guaranteed — the underlying map is a `HashMap`.
-    /// Callers that need a stable order must sort by [`GridId`].
+    /// Iterator over all `(id, grid)` pairs in ascending [`GridId`] order.
     pub fn grids(&self) -> impl Iterator<Item = (GridId, &Grid)> {
         self.grids.iter().map(|(id, g)| (*id, g))
     }
 
-    /// Mutable iterator over all `(id, grid)` pairs. Yield order
-    /// is not guaranteed (HashMap-backed).
+    /// Mutable iterator over all `(id, grid)` pairs in ascending
+    /// [`GridId`] order.
     pub fn grids_mut(&mut self) -> impl Iterator<Item = (GridId, &mut Grid)> {
         self.grids.iter_mut().map(|(id, g)| (*id, g))
     }

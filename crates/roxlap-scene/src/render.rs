@@ -1875,6 +1875,39 @@ mod tests {
     }
 
     #[test]
+    fn equal_depth_pixels_go_to_the_lowest_grid_id() {
+        // Rebuild the scene each time: the order must not depend on the run.
+        for _ in 0..8 {
+            let mut scene = Scene::new();
+            for shade in 1..=6 {
+                let id = scene.add_grid(GridTransform::at(DVec3::ZERO));
+                scene.grid_mut(id).unwrap().set_rect(
+                    IVec3::splat(40),
+                    IVec3::splat(80),
+                    Some(VoxColor(0x80_00_00_00 | shade)),
+                );
+            }
+            let mut fb = vec![0; pixel_count(XRES, YRES)];
+            let mut zb = vec![f32::INFINITY; pixel_count(XRES, YRES)];
+            let _ = render_scene_composed(
+                &mut fb,
+                &mut zb,
+                XRES as usize,
+                XRES,
+                YRES,
+                CpuFog::default(),
+                &mut scene,
+                &camera_at([60.0, -40.0, 60.0]),
+                &OpticastSettings::for_oracle_framebuffer(XRES, YRES),
+                0,
+                None,
+            );
+            let centre = fb[(YRES / 2 * XRES + XRES / 2) as usize];
+            assert_eq!(centre & 0x00ff_ffff, 1, "first grid wins");
+        }
+    }
+
+    #[test]
     fn compose_into_takes_smaller_z() {
         let mut shared_fb = vec![0xff_ff_ff_ff_u32; 4];
         let mut shared_zb = vec![10.0f32; 4];
