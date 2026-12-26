@@ -15,7 +15,7 @@
 // apart with longer names just hurts readability.
 #![allow(clippy::similar_names)]
 
-use glam::DVec3;
+use glam::{BVec3, DVec2, DVec3, UVec2};
 use roxlap_core::dda::{
     CpuCutout, CpuLights, CpuPointLight, DdaEnv, FowStyler, render_dda_parallel,
 };
@@ -252,7 +252,6 @@ fn grid_local_lights<'a>(
         return CpuLights::default();
     }
     let vws = transform.voxel_world_size;
-    #[allow(clippy::cast_possible_truncation)]
     let sun_dir = if world.sun {
         let d = transform.world_dir_to_local(DVec3::from_array(world.sun_dir.map(f64::from)));
         d.as_vec3().to_array()
@@ -278,7 +277,6 @@ fn grid_local_lights<'a>(
         let lp = transform.world_to_local(DVec3::from_array(p.pos.map(f64::from)));
         // SL — the cone axis is a vector: inverse-rotate only (no origin).
         let sd = transform.world_dir_to_local(DVec3::from_array(p.spot_dir.map(f64::from)));
-        #[allow(clippy::cast_possible_truncation)]
         scratch.push(CpuPointLight {
             pos: lp.as_vec3().to_array(),
             color: p.color,
@@ -591,12 +589,7 @@ pub fn compose_into(
     debug_assert_eq!(shared_fb.len(), shared_zb.len());
     debug_assert_eq!(shared_fb.len(), temp_fb.len());
     debug_assert_eq!(shared_fb.len(), temp_zb.len());
-    for i in 0..shared_fb.len() {
-        if temp_zb[i] < shared_zb[i] {
-            shared_fb[i] = temp_fb[i];
-            shared_zb[i] = temp_zb[i];
-        }
-    }
+    compose_pixels(shared_fb, shared_zb, temp_fb, temp_zb);
 }
 
 /// Half-open screen rectangle `[x0, x1) × [y0, y1)` a grid's
@@ -632,52 +625,45 @@ impl ScreenRect {
     }
 }
 
-/// Project a world-space bounding sphere `(centre, radius)` to a
-/// conservative screen rectangle under opticast's pinhole — focal `hz`,
-/// principal point `(hx, hy)`, ray for pixel `(px, py)` being
-/// `(px-hx)·right + (py-hy)·down + hz·forward` (camera_math). Returns:
+/// The screen rectangle that can show a grid whose chunks fill the
+/// grid-local voxel box `lo..hi`, clamped to the viewport. It may be empty.
+/// `None` if the box reaches behind the camera or close to it, where it has
+/// no finite projection: the caller must render the grid full-frame.
 ///
-/// - `Some(rect)` clamped to the viewport when the sphere is safely in
-///   front of the camera. The rect may be **empty** (sphere off to one
-///   side) → the grid can't appear, so the caller skips it entirely.
-/// - `None` when the camera is inside or near the sphere (forward-depth
-///   `z ≤ radius`), where a finite screen bound is unsafe → the caller
-///   must render the grid full-frame.
-///
-/// Conservative on purpose (never clips a pixel the full render would
-/// touch): the projected radius uses the over-estimate `hz·R/(z−R)`
-/// (exact is `hz·R/√(z²−R²)`) and pads by `anginc + 1`, matching the
-/// projection's `anginc` viewport padding.
-fn project_sphere_to_screen(
+/// The projection is the pinhole the rays use: focal `hz`, principal point
+/// `(hx, hy)`. Padded by `anginc + 1` pixels, so it never clips a pixel the
+/// full render would touch.
+fn project_box_to_screen(
     camera: &Camera,
-    centre: DVec3,
-    radius: f64,
+    transform: &crate::GridTransform,
+    (lo, hi): (DVec3, DVec3),
     settings: &OpticastSettings,
 ) -> Option<ScreenRect> {
-    let d = centre - DVec3::from_array(camera.pos);
-    let z = d.dot(DVec3::from_array(camera.forward));
-    if z <= radius {
-        return None; // camera inside / in front of the sphere shell
+    let [pos, right, down, forward] =
+        [camera.pos, camera.right, camera.down, camera.forward].map(DVec3::from_array);
+    let principal = DVec2::new(settings.hx.into(), settings.hy.into());
+    let (mut min, mut max) = (DVec2::INFINITY, DVec2::NEG_INFINITY);
+    for corner in 0..8 {
+        let upper = BVec3::new(corner & 1 != 0, corner & 2 != 0, corner & 4 != 0);
+        let local = DVec3::select(upper, hi, lo) * transform.voxel_world_size;
+        let d = transform.origin + transform.rotation * local - pos;
+        let depth = d.dot(forward);
+        if depth < 1.0 {
+            return None;
+        }
+        let at = DVec2::new(d.dot(right), d.dot(down)) * f64::from(settings.hz) / depth;
+        min = min.min(principal + at);
+        max = max.max(principal + at);
     }
-    let x = d.dot(DVec3::from_array(camera.right));
-    let y = d.dot(DVec3::from_array(camera.down));
-    let (hx, hy, hz) = (
-        f64::from(settings.hx),
-        f64::from(settings.hy),
-        f64::from(settings.hz),
-    );
-    let sr = hz * radius / (z - radius); // over-estimated screen radius
-    let sx = hx + x / z * hz;
-    let sy = hy + y / z * hz;
     let pad = f64::from(settings.anginc) + 1.0;
-    let (xres, yres) = (f64::from(settings.xres), f64::from(settings.yres));
-    let clamp = |v: f64, hi: f64| v.clamp(0.0, hi);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let size = UVec2::new(settings.xres, settings.yres).as_dvec2();
+    let min = (min - pad).floor().clamp(DVec2::ZERO, size).as_uvec2();
+    let max = (max + pad).ceil().clamp(DVec2::ZERO, size).as_uvec2();
     Some(ScreenRect {
-        x0: clamp((sx - sr - pad).floor(), xres) as u32,
-        x1: clamp((sx + sr + pad).ceil(), xres) as u32,
-        y0: clamp((sy - sr - pad).floor(), yres) as u32,
-        y1: clamp((sy + sr + pad).ceil(), yres) as u32,
+        x0: min.x,
+        x1: max.x,
+        y0: min.y,
+        y1: max.y,
     })
 }
 
@@ -694,9 +680,8 @@ fn fill_rect<T: Copy>(buf: &mut [T], pitch: usize, rect: ScreenRect, val: T) {
 fn mask_sky(fb: &[u32], zb: &mut [f32], pitch: usize, rect: ScreenRect) {
     for row in rect.rows(pitch) {
         for (&px, z) in fb[row.clone()].iter().zip(&mut zb[row]) {
-            if px == SKY_MASK_SENTINEL {
-                *z = f32::INFINITY;
-            }
+            let sky = bit_mask(px == SKY_MASK_SENTINEL);
+            *z = f32::from_bits(select(sky, f32::INFINITY.to_bits(), z.to_bits()));
         }
     }
 }
@@ -717,27 +702,53 @@ fn compose_rect(
     rect: ScreenRect,
 ) {
     use rayon::prelude::*;
-    let (y0, y1) = (rect.y0 as usize, rect.y1 as usize);
-    let (x0, x1) = (rect.x0 as usize, rect.x1 as usize);
-    if y0 >= y1 {
+    if rect.is_empty() {
         return;
     }
+    let cols = rect.x0 as usize..rect.x1 as usize;
     // The last row may be short of a full `pitch` when the buffer is
     // exactly `width*height` — clamp the slice end.
-    let end = (y1 * pitch).min(fb.len());
-    fb[y0 * pitch..end]
+    let rows = rect.y0 as usize * pitch..(rect.y1 as usize * pitch).min(fb.len());
+    let temp = temp_fb[rows.clone()]
+        .par_chunks(pitch)
+        .zip(temp_zb[rows.clone()].par_chunks(pitch));
+    fb[rows.clone()]
         .par_chunks_mut(pitch)
-        .zip(zb[y0 * pitch..end].par_chunks_mut(pitch))
-        .enumerate()
-        .for_each(|(dy, (frow, zrow))| {
-            let row = (y0 + dy) * pitch;
-            for x in x0..x1 {
-                if temp_zb[row + x] < zrow[x] {
-                    zrow[x] = temp_zb[row + x];
-                    frow[x] = temp_fb[row + x];
-                }
-            }
+        .zip(zb[rows].par_chunks_mut(pitch))
+        .zip(temp)
+        .with_min_len(COMPOSE_MIN_PIXELS.div_ceil(cols.len()))
+        .for_each(|((fb, zb), (temp_fb, temp_zb))| {
+            compose_pixels(
+                &mut fb[cols.clone()],
+                &mut zb[cols.clone()],
+                &temp_fb[cols.clone()],
+                &temp_zb[cols.clone()],
+            );
         });
+}
+
+/// Fewest pixels worth handing to another thread in [`compose_rect`].
+const COMPOSE_MIN_PIXELS: usize = 16 * 1024;
+
+/// Take each `temp` pixel that is strictly closer. Written with bit masks
+/// so that it vectorises on plain SSE2, where a conditional store or a
+/// float select does not.
+fn compose_pixels(fb: &mut [u32], zb: &mut [f32], temp_fb: &[u32], temp_zb: &[f32]) {
+    for (((px, z), &temp_px), &temp_z) in fb.iter_mut().zip(zb).zip(temp_fb).zip(temp_zb) {
+        let closer = bit_mask(temp_z < *z);
+        *px = select(closer, temp_px, *px);
+        *z = f32::from_bits(select(closer, temp_z.to_bits(), z.to_bits()));
+    }
+}
+
+/// All ones for `true`, zero for `false`.
+fn bit_mask(condition: bool) -> u32 {
+    u32::from(condition).wrapping_neg()
+}
+
+/// `a` where the mask bits are set, `b` elsewhere.
+fn select(mask: u32, a: u32, b: u32) -> u32 {
+    (a & mask) | (b & !mask)
 }
 
 /// PF.7 (C6) — reusable scratch for the composed scene render: the
@@ -980,10 +991,11 @@ fn render_scene_composed_scissored(
 
         // Confine the render, temp reset and compose to the screen rect the
         // grid projects to (conservative, so no pixel changes). `None` means
-        // the camera is inside or near the sphere: render full-frame.
-        let rect = scissor
-            .then(|| project_sphere_to_screen(camera, centre, radius, settings))
-            .flatten()
+        // the camera is inside or near the grid: render full-frame.
+        let rect = grid
+            .voxel_bounds()
+            .filter(|_| scissor)
+            .and_then(|bounds| project_box_to_screen(camera, &grid.transform, bounds, settings))
             .unwrap_or(ScreenRect::full(width, height));
         if rect.is_empty() {
             continue;
@@ -1103,7 +1115,7 @@ fn out_of_scan_range(camera: &Camera, centre: DVec3, radius: f64, max_scan_dist:
 mod tests {
     use super::*;
     use crate::{CHUNK_SIZE_XY, GridTransform, Scene};
-    use glam::{DVec3, IVec3};
+    use glam::{DQuat, DVec3, IVec3};
     use roxlap_core::opticast::OpticastSettings;
     use roxlap_core::{Camera, Engine};
     use roxlap_formats::color::VoxColor;
@@ -1459,7 +1471,6 @@ mod tests {
     /// grid-local at `(10, 0, 0)` looking grid-local `+x`.
     #[test]
     fn world_camera_to_grid_local_90deg_z_rotates_basis_and_pos() {
-        use glam::DQuat;
         let camera = Camera {
             pos: [0.0, 10.0, 0.0],
             right: [1.0, 0.0, 0.0],
@@ -1506,7 +1517,6 @@ mod tests {
     /// its handedness (rotations are orientation-preserving).
     #[test]
     fn world_camera_to_grid_local_preserves_basis_orthonormality() {
-        use glam::DQuat;
         // Right-handed voxlap basis (`right × down == forward`):
         // looking +y, right = -x makes the cross product land on +y.
         let camera = Camera {
@@ -1577,7 +1587,6 @@ mod tests {
     /// chunk / voxel boundaries.
     #[test]
     fn s5_1_180deg_z_rotated_grid_byte_identical_to_axis_aligned() {
-        use glam::DQuat;
         // Right-handed voxlap basis (right × down == forward).
         let axis_aligned_camera = Camera {
             pos: [40.0, -20.0, 50.0],
@@ -1626,7 +1635,6 @@ mod tests {
     /// frustum.
     #[test]
     fn s5_1_45deg_z_rotated_grid_renders_marker() {
-        use glam::DQuat;
         let rotation = DQuat::from_rotation_z(std::f64::consts::FRAC_PI_4);
         let (mut scene, _, marker) = build_one_grid_marker_scene(GridTransform {
             origin: DVec3::ZERO,
@@ -1924,6 +1932,78 @@ mod tests {
         assert_eq!(shared_fb[2], 0xff_ff_ff_ff);
         // i=3: INFINITY > 10 → keep shared.
         assert_eq!(shared_fb[3], 0xff_ff_ff_ff);
+    }
+
+    /// Every point of the box lands inside the rectangle, and the corners
+    /// touch its edges, so it is neither too small nor loose.
+    #[test]
+    fn projected_box_rect_is_tight() {
+        let mut settings = OpticastSettings::for_oracle_framebuffer(4000, 3000);
+        settings.hz = 500.0;
+        let camera = camera_at([3.0, -7.0, 2.0]);
+        let bounds = (
+            DVec3::new(-128.0, 0.0, 0.0),
+            DVec3::new(128.0, 128.0, 256.0),
+        );
+        for step in 0..60 {
+            let angle = f64::from(step) * 0.37;
+            let transform = GridTransform {
+                origin: DVec3::new(angle.sin() * 90.0, 420.0, angle.cos() * 60.0),
+                rotation: DQuat::from_euler(glam::EulerRot::ZYX, angle, angle * 0.7, angle * 1.9),
+                voxel_world_size: 0.5 + f64::from(step % 3) * 0.25,
+            };
+            let rect = project_box_to_screen(&camera, &transform, bounds, &settings).unwrap();
+            let (mut lo, mut hi) = (DVec2::INFINITY, DVec2::NEG_INFINITY);
+            for i in 0..125 {
+                let part = DVec3::new((i % 5).into(), (i / 5 % 5).into(), (i / 25).into()) / 4.0;
+                let local = bounds.0 + (bounds.1 - bounds.0) * part;
+                let d = transform.origin
+                    + transform.rotation * (local * transform.voxel_world_size)
+                    - DVec3::from_array(camera.pos);
+                // `camera_at` looks along +y with -x to the right.
+                let px = DVec2::new(-d.x, d.z) * 500.0 / d.y + DVec2::new(2000.0, 1500.0);
+                (lo, hi) = (lo.min(px), hi.max(px));
+            }
+            let min = DVec2::new(rect.x0.into(), rect.y0.into());
+            let max = DVec2::new(rect.x1.into(), rect.y1.into());
+            assert!(((lo - min).cmpge(DVec2::ONE) & (lo - min).cmple(DVec2::splat(3.01))).all());
+            assert!(((max - hi).cmpge(DVec2::ONE) & (max - hi).cmple(DVec2::splat(3.01))).all());
+        }
+        let around = GridTransform::at(DVec3::new(0.0, -50.0, -100.0));
+        assert!(project_box_to_screen(&camera, &around, bounds, &settings).is_none());
+    }
+
+    /// Widths around the vector and serial cutoffs, against the plain rule.
+    #[test]
+    fn compose_rect_keeps_the_closer_pixel_inside_the_rect_only() {
+        let (pitch, height) = (300usize, 200usize);
+        let depth = |i: usize, step: usize| match i * step % 11 {
+            0 => f32::INFINITY,
+            1 => f32::NAN,
+            n => n as f32,
+        };
+        let len = pitch * height;
+        let (temp_fb, temp_zb): (Vec<u32>, Vec<f32>) =
+            (0..len).map(|i| (i as u32, depth(i, 7))).unzip();
+        for (x0, x1, y0, y1) in [
+            (3, 4, 5, 6),
+            (1, 14, 0, 200),
+            (0, 300, 0, 200),
+            (9, 9, 0, 9),
+        ] {
+            let rect = ScreenRect { x0, x1, y0, y1 };
+            let mut fb = vec![u32::MAX; len];
+            let mut zb: Vec<f32> = (0..len).map(|i| depth(i, 3)).collect();
+            let (mut want_fb, mut want_zb) = (fb.clone(), zb.clone());
+            for i in rect.rows(pitch).flatten() {
+                if temp_zb[i] < want_zb[i] {
+                    (want_fb[i], want_zb[i]) = (temp_fb[i], temp_zb[i]);
+                }
+            }
+            compose_rect(&mut fb, &mut zb, &temp_fb, &temp_zb, pitch, rect);
+            let bits = |z: &[f32]| z.iter().map(|z| z.to_bits()).collect::<Vec<_>>();
+            assert!(fb == want_fb && bits(&zb) == bits(&want_zb), "{rect:?}");
+        }
     }
 
     #[test]
