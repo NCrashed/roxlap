@@ -1017,14 +1017,14 @@ fn render_scene_composed_scissored(
             }
             continue; // Far blits an impostor; no brick cache / mip needed.
         }
-        let req = match lod {
-            Lod::Mid => grid
-                .lod_thresholds
-                .mid_mip_levels
-                .map_or(0, |n| n.saturating_sub(1)),
-            Lod::Near | Lod::Far => 0,
+        let mut levels = match lod {
+            Lod::Mid => grid.lod_thresholds.mid_mip_levels.unwrap_or(1),
+            Lod::Near | Lod::Far => 1,
         };
-        eff_mips.insert(id, grid.ensure_dda_bricks(req));
+        if let Some(cap) = grid.mip_levels_override {
+            levels = levels.min(cap);
+        }
+        eff_mips.insert(id, grid.ensure_dda_bricks(levels.saturating_sub(1)));
     }
 
     // Reborrow immutably for phase B + the shadow occluder.
@@ -1148,22 +1148,18 @@ fn render_scene_composed_scissored(
             continue;
         };
 
-        // Out-of-range early-out: skip the per-grid opticast pass
-        // when the grid's bounding sphere is entirely beyond
-        // `max_scan_dist`. Each opticast call walks ~width*height
-        // rays even when no ray reaches a voxel, so far-away marker
-        // pillars / pickups otherwise cost ~9 ms each at the bench
-        // pose. Safe: if the closest point of the sphere is past
-        // max_scan_dist, no ray can possibly reach the grid, so
-        // dropping the opticast pass is byte-identical.
-        //
-        // `grid_bounds` walks `grid.chunks.keys()`; for the ground's
-        // ~1024 chunks it costs ~10 µs amortised against the ~50 ms
-        // it might save by culling 4-of-5 markers in the live demo.
+        // Skip a grid no ray can reach. Rays stop by depth along the view
+        // direction, not by straight-line distance, which is larger towards
+        // the screen edges. A grid wholly behind the camera has no depth to
+        // compare, so distance decides there.
         let (centre_world, world_radius) = grid_world_bounds(grid);
-        let cam_pos = DVec3::from_array(camera.pos);
-        let dist_to_centre = (centre_world - cam_pos).length();
-        if dist_to_centre - world_radius > f64::from(settings.max_scan_dist) {
+        let to_centre = centre_world - DVec3::from_array(camera.pos);
+        let depth = to_centre.dot(DVec3::from_array(camera.forward));
+        let max_depth = f64::from(settings.max_scan_dist);
+        let behind = depth + world_radius < 0.0;
+        if depth - world_radius > max_depth
+            || behind && to_centre.length() - world_radius > max_depth
+        {
             continue;
         }
 
@@ -2665,6 +2661,55 @@ mod tests {
         );
         assert_eq!(outcome, RenderOutcome::Rendered { grids_drawn: 1 });
         fb
+    }
+
+    #[test]
+    fn mip_levels_override_caps_the_mid_tier() {
+        let render = |mid: Option<u32>, cap: Option<u32>| {
+            let (mut scene, id) = build_one_grid_scene(DVec3::ZERO);
+            let grid = scene.grid_mut(id).unwrap();
+            grid.chunk_mut(IVec3::ZERO).unwrap().generate_mips(3);
+            grid.lod_thresholds.r_near = 0.0;
+            grid.lod_thresholds.mid_mip_levels = mid;
+            grid.mip_levels_override = cap;
+            render_with_multi_mip(&mut scene, &camera_at([64.0, -40.0, 64.0]))
+        };
+        let full_detail = render(None, None);
+        assert!(render(Some(3), None) != full_detail, "mip 2 is coarser");
+        assert!(render(Some(3), Some(1)) == full_detail, "capped at mip 0");
+        let capped = render(Some(3), Some(2));
+        assert!(capped == render(Some(2), None), "capped at mip 1");
+    }
+
+    #[test]
+    fn grid_near_the_screen_edge_is_drawn_up_to_the_scan_depth() {
+        // Depth 900 is within the 1000 scan range, but the straight-line
+        // distance to the grid's bounding sphere is not.
+        let mut scene = Scene::new();
+        let id = scene.add_grid(GridTransform::at(DVec3::new(-850.0, 860.0, -48.0)));
+        scene.grid_mut(id).unwrap().set_rect(
+            IVec3::splat(40),
+            IVec3::splat(55),
+            Some(VoxColor(0x80_88_88_88)),
+        );
+        let mut settings = OpticastSettings::for_oracle_framebuffer(XRES, YRES);
+        settings.max_scan_dist = 1000;
+        let mut fb = vec![0; pixel_count(XRES, YRES)];
+        let mut zb = vec![f32::INFINITY; pixel_count(XRES, YRES)];
+        let _ = render_scene_composed(
+            &mut fb,
+            &mut zb,
+            XRES as usize,
+            XRES,
+            YRES,
+            CpuFog::default(),
+            &mut scene,
+            &camera_at([0.0; 3]),
+            &settings,
+            0,
+            None,
+        );
+        assert!(zb.iter().any(|z| z.is_finite()), "block is visible");
     }
 
     // DDA.9: `s6_1_mid_overrides_produce_different_framebuffer_than_near`

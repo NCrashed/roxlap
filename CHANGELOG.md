@@ -37,6 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to fit one table (`chunks::MAX_BACKING_CHUNKS`) is not drawn.
 - `billboard_blit_into` no longer overflows on very large impostors, and
   visits only the pixels on screen.
+- The CPU renderer no longer drops grids near the screen edges that are still
+  within `max_scan_dist`. Range is measured by view depth, as the rays do.
+- `Grid::mip_levels_override` now caps the mip of `Lod::Mid` grids on the CPU
+  renderer. It previously had no effect.
 
 ## [0.33.0] — 2026-12-10
 
