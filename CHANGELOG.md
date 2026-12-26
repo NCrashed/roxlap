@@ -36,6 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The CPU renderer now draws terrain from mounted archives alongside
   editable voxels. Read-only chunks keep their original ownership.
+- CPU lighting: faces on the edge of a sprite's or grid's box now use their
+  real normal (a sprite's front face could be black), and a sprite's scale no
+  longer changes its brightness.
+- CPU shadows: point-light shadow rays end at the light instead of 1.5 voxels
+  behind it, and coarse terrain mips no longer shadow themselves.
+- CPU sprites: rays no longer skip the outer voxels of small-scaled sprites,
+  and volumetric sprites stop thickening behind the terrain they touch.
 
 ## [0.33.0] — 2026-12-10
 

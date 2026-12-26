@@ -32,7 +32,8 @@ pub(crate) struct GridWalk {
     /// `+inf` on axes the ray runs parallel to, so those are never stepped.
     pub t_max: [f32; 3],
     pub t_delta: [f32; 3],
-    /// Axis of the last step; [`Self::NO_AXIS`] in the first cell.
+    /// Axis of the face crossed into this cell; [`Self::NO_AXIS`] if the ray
+    /// started in it.
     pub last_axis: usize,
 }
 
@@ -73,7 +74,9 @@ impl GridWalk {
         walk
     }
 
-    /// Start where the ray enters the box of cells `lo..hi`, at `t`.
+    /// Start where the ray enters the box of cells `lo..hi`, at `t`. The face
+    /// it enters through counts as the last step; a ray starting inside the
+    /// box has none.
     #[inline]
     pub(crate) fn enter_box(
         lo: [i32; 3],
@@ -83,11 +86,34 @@ impl GridWalk {
         cell_size: f32,
         (t, t_exit): (f32, f32),
     ) -> Self {
-        // Nudged past the face, then clamped in case rounding fell short.
-        let p = (Vec3::from(origin) + Vec3::from(dir) * (t + 1e-4)) / cell_size;
+        let p = (Vec3::from(origin) + Vec3::from(dir) * t) / cell_size;
         let cell = p.floor().as_ivec3();
-        let cell = cell.clamp(IVec3::from(lo), IVec3::from(hi) - 1).to_array();
-        Self::from_cell(cell, origin, dir, cell_size, (t, t_exit))
+        let mut cell = cell.clamp(IVec3::from(lo), IVec3::from(hi) - 1).to_array();
+
+        // The ray is inside once it has crossed the near plane of every axis,
+        // so it enters through the plane it crosses last.
+        let mut entry_axis = Self::NO_AXIS;
+        let mut entry_t = 0.0;
+        for a in 0..3 {
+            if dir[a].abs() <= 1e-9 {
+                continue;
+            }
+            let near = if dir[a] > 0.0 { lo[a] } else { hi[a] };
+            let near_t = (near as f32 * cell_size - origin[a]) / dir[a];
+            if near_t >= entry_t {
+                entry_axis = a;
+                entry_t = near_t;
+            }
+        }
+        if entry_axis != Self::NO_AXIS {
+            // `p` is on the boundary here and may round to either side.
+            let a = entry_axis;
+            cell[a] = if dir[a] > 0.0 { lo[a] } else { hi[a] - 1 };
+        }
+
+        let mut walk = Self::from_cell(cell, origin, dir, cell_size, (t, t_exit));
+        walk.last_axis = entry_axis;
+        walk
     }
 
     /// Still in the box of cells `lo..hi` and not past `t_exit`?
@@ -114,8 +140,8 @@ impl GridWalk {
         self.last_axis = a;
     }
 
-    /// Normal of the face crossed into the current cell; zero in the first
-    /// cell, where none was crossed.
+    /// Normal of the face crossed into the current cell; zero if the ray
+    /// started in it.
     #[inline]
     pub(crate) fn normal(&self) -> [f32; 3] {
         let mut n = [0.0; 3];

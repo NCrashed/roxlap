@@ -398,9 +398,8 @@ struct SpriteOccEntry {
 /// [`Self::push`].
 ///
 /// A world-space shadow ray is transformed into each sprite's local frame and
-/// the dense occupancy is DDA-marched. Assumes orthonormal unit instance bases
-/// (as the sprite draw does); a non-uniform scale would skew the `max_t`
-/// distance bound. Empty ⇒ casts nothing.
+/// the dense occupancy is DDA-marched. The ray parameter is the same in both
+/// frames, so `max_t` holds for scaled instances too. Empty ⇒ casts nothing.
 #[derive(Default)]
 pub struct SpriteOccluder {
     entries: Vec<SpriteOccEntry>,
@@ -576,20 +575,21 @@ fn shade_dynamic_mode(
     albedo: Vec3,
     n_world: Vec3,
     center: Vec3,
+    shadow_offset: f32,
     lights: &CpuLights<'_>,
     tester: Option<&mut dyn ShadowTester>,
 ) -> u32 {
+    let lit =
+        |n, lights, tester| shade_dynamic(albedo, 1.0, n, center, shadow_offset, lights, tester);
     match mode {
-        SpriteLightMode::FaceNormal => shade_dynamic(albedo, 1.0, n_world, center, lights, tester),
-        SpriteLightMode::WorldUp => {
-            shade_dynamic(albedo, 1.0, SPRITE_WORLD_UP, center, lights, tester)
-        }
+        SpriteLightMode::FaceNormal => lit(n_world, lights, tester),
+        SpriteLightMode::WorldUp => lit(SPRITE_WORLD_UP, lights, tester),
         SpriteLightMode::AmbientOnly => {
             let mut amb = *lights;
             amb.sun = false;
             amb.points = &[];
             amb.bands = 0; // smooth ambient (no cel ramp toward shadow_tint)
-            shade_dynamic(albedo, 1.0, n_world, center, &amb, None)
+            lit(n_world, &amb, None)
         }
         // Emissive: the voxel colour at full intensity, ignoring the rig.
         SpriteLightMode::FullBright => f32_to_rgb(albedo),
@@ -601,6 +601,8 @@ struct VoxelShader<'a> {
     dense: &'a SpriteDense,
     /// Instance pose: model→world basis and pivot position.
     basis: Mat3,
+    /// Inverse of `basis`.
+    minv: Mat3,
     pos: Vec3,
     light_mode: SpriteLightMode,
     ctx: Option<&'a SpriteShade<'a>>,
@@ -644,12 +646,16 @@ impl VoxelShader<'_> {
             ctx: WorldShadowCtx::identity(occ),
         });
         let tester = shadow.as_mut().map(|t| t as &mut dyn ShadowTester);
-        let normal = self.basis * n_local;
+        // The basis may be scaled: normals go through the inverse transpose,
+        // and the shadow offset, given in voxels, grows with the voxel.
+        let normal = (self.minv.transpose() * n_local).normalize_or_zero();
+        let shadow_offset = lights.shadow_bias * (self.basis * n_local).length();
         shade_dynamic_mode(
             self.light_mode,
             rgb_to_f32(color),
             normal,
             center,
+            shadow_offset,
             lights,
             tester,
         )
@@ -694,7 +700,9 @@ fn cast_layers(
                 return Some((layers, Some((color, walk.t))));
             }
             let alpha = f32::from(m.alpha) / 255.0 * alpha_mul;
-            let path_len = || (walk.t_leave() - walk.t).max(0.0) * dir_len;
+            // Only the part of the voxel in front of the terrain counts.
+            let t_end = || walk.t_leave().min(max_depth / fwd_dot);
+            let path_len = || (t_end() - walk.t).max(0.0) * dir_len;
             if let Some(opacity) = layers.opacity(m, mat_id, alpha, path_len) {
                 let lit = shader.color(faces, &walk, idx, m.emissive);
                 if layers.add(m, mat_id, opacity, lit) {
@@ -890,6 +898,7 @@ pub fn draw_sprite_dense_shaded(
     let shader = VoxelShader {
         dense,
         basis,
+        minv,
         pos,
         light_mode: SpriteLightMode::from_flags(flags),
         ctx: shade_ctx.as_ref(),
@@ -1342,6 +1351,7 @@ mod tests {
             a,
             up_n,
             c,
+            0.0,
             &lights,
             None,
         ));
@@ -1350,6 +1360,7 @@ mod tests {
             a,
             side_n,
             c,
+            0.0,
             &lights,
             None,
         ));
@@ -1358,6 +1369,7 @@ mod tests {
             a,
             up_n,
             c,
+            0.0,
             &lights,
             None,
         ));
@@ -1366,6 +1378,7 @@ mod tests {
             a,
             side_n,
             c,
+            0.0,
             &lights,
             None,
         ));
@@ -1383,6 +1396,7 @@ mod tests {
             a,
             side_n,
             c,
+            0.0,
             &lights,
             None,
         ));
@@ -1394,8 +1408,7 @@ mod tests {
 
     /// DL.7 — `first_solid` reports the hit's model-local face normal (used to
     /// light sprites/clips). A ray crossing air then a solid block via the
-    /// z face gets a back-facing (-z) normal; the entry voxel (immediately
-    /// solid) gets a zero normal.
+    /// z face gets a back-facing (-z) normal.
     #[test]
     fn first_solid_reports_face_normal() {
         // Solid only at z >= 4 (air below), full in x/y.
@@ -2043,6 +2056,145 @@ mod tests {
         fb[(h / 2 * w + w / 2) as usize]
     }
 
+    /// Centre pixel of a cube with 8 voxels per side, `scale` units each, lit
+    /// only by a sun shining straight at the visible face.
+    fn sunlit_cube(scale: f32, flags: u32, shadow: Option<&dyn WorldOccluder>) -> u32 {
+        let dense = SpriteDense::from_kv6(&Kv6::solid_cube(8, VoxColor(0x80_C0_40_20)))
+            .with_voxel_world_size(scale);
+        let lights = CpuLights {
+            enabled: true,
+            sun: true,
+            sun_dir: [0.0, -1.0, 0.0],
+            sun_color: [1.0; 3],
+            sun_intensity: 1.0,
+            sun_casts_shadow: true,
+            shadow_strength: 1.0,
+            shadow_bias: 1.5,
+            shadow_max_dist: 100.0,
+            ..CpuLights::default()
+        };
+        let sh = SpriteShade {
+            materials: &MaterialTable::new(),
+            lights,
+            material: 0,
+            alpha_mul: 255,
+            tint: 0x00FF_FFFF,
+            shadow,
+        };
+        let (w, h) = (64u32, 64u32);
+        let mut fb = vec![0u32; (w * h) as usize];
+        let mut zb = vec![f32::INFINITY; (w * h) as usize];
+        let cs = camera_math::derive(&cam_looking_y(), w, h, 32.0, 32.0, 32.0);
+        let _ = draw_sprite_dense_shaded(
+            &mut fb,
+            &mut zb,
+            w as usize,
+            w,
+            h,
+            &cs,
+            &settings(w, h),
+            &dense,
+            [0.0, 40.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            flags,
+            Some(sh),
+        );
+        fb[(h / 2 * w + w / 2) as usize]
+    }
+
+    fn assert_close(got: u32, want: u32, what: &str) {
+        for shift in [0, 8, 16] {
+            let (g, w) = ((got >> shift) & 0xff, (want >> shift) & 0xff);
+            assert!(g.abs_diff(w) <= 2, "{what}: got {got:08x}, want {want:08x}");
+        }
+    }
+
+    /// The face a ray enters the sprite's box through is lit like any other,
+    /// and lighting does not depend on the sprite's scale.
+    #[test]
+    fn front_face_gets_full_sun_at_any_scale() {
+        for scale in [0.25, 1.0, 3.0] {
+            let got = sunlit_cube(scale, 0, None);
+            assert_close(got, 0x80_C0_40_20, &format!("scale {scale}"));
+        }
+    }
+
+    /// The shadow offset scales with the voxels, so a sprite never shadows
+    /// its own sunlit face.
+    #[test]
+    fn sprite_does_not_shadow_its_own_lit_face() {
+        for scale in [0.25, 1.0, 4.0] {
+            let dense = SpriteDense::from_kv6(&Kv6::solid_cube(8, VoxColor(0x80_C0_40_20)))
+                .with_voxel_world_size(scale);
+            let mut occ = SpriteOccluder::new();
+            occ.push(
+                Arc::new(dense),
+                [0.0, 40.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            );
+            let got = sunlit_cube(scale, 0, Some(&occ));
+            assert_close(got, 0x80_C0_40_20, &format!("scale {scale}"));
+        }
+    }
+
+    /// Ray directions get longer with resolution and smaller voxels; the
+    /// outer voxel layer must be hit all the same.
+    #[test]
+    fn long_directions_do_not_skip_the_outer_layer() {
+        let dense = SpriteDense::from_kv6(&Kv6::solid_cube(8, VoxColor(0x80_C0_40_20)));
+        for length in [1.0, 1e3, 1e4, 1e5] {
+            let walk = first_solid(&dense, [4.3, -50.0, 4.2], [0.0, length, 0.0]).unwrap();
+            assert_eq!(walk.cell, [4, 0, 4], "direction length {length}");
+            assert_eq!(walk.normal(), [0.0, -1.0, 0.0]);
+        }
+    }
+
+    /// Only the part of a volume in front of the terrain adds opacity.
+    #[test]
+    fn volumetric_stops_at_the_terrain() {
+        let red_at = |terrain: f32| {
+            let mut table = MaterialTable::new();
+            table.set(1, Material::volumetric(128));
+            let white = |_, _, _| Some(VoxColor(0x80_FF_FF_FF));
+            let kv6 = Kv6::from_fn_keep_interior(8, 8, 8, white, |_| true);
+            let sh = SpriteShade {
+                materials: &table,
+                lights: CpuLights::default(),
+                material: 1,
+                alpha_mul: 255,
+                tint: 0x00FF_FFFF,
+                shadow: None,
+            };
+            let (w, h) = (64u32, 64u32);
+            let mut fb = vec![0x8000_0000u32; (w * h) as usize];
+            let mut zb = vec![terrain; (w * h) as usize];
+            let cs = camera_math::derive(&cam_looking_y(), w, h, 32.0, 32.0, 32.0);
+            let sprite = Sprite::axis_aligned(kv6, [0.0, 40.0, 0.0]);
+            let _ = draw_sprite_dda_shaded(
+                &mut fb,
+                &mut zb,
+                w as usize,
+                w,
+                h,
+                &cs,
+                &settings(w, h),
+                &sprite,
+                Some(sh),
+            );
+            fb[(h / 2 * w + w / 2) as usize] & 0xff
+        };
+        // The box starts at y = 36; alpha 128 is about half per voxel.
+        let expect = |depth: f32| 255.0 * (1.0 - (1.0f32 - 128.0 / 255.0).powf(depth));
+        for depth in [0.1, 0.5, 1.0, 1.5] {
+            let (got, want) = (red_at(36.0 + depth) as f32, expect(depth));
+            assert!((got - want).abs() < 2.0, "{depth}: got {got}, want {want}");
+        }
+    }
+
     /// EV — an **opaque emissive** sprite voxel renders at its albedo × the
     /// emissive factor, independent of the dynamic rig: a zero-ambient rig
     /// blacks out a plain cube but leaves the glowing one untouched, and the
@@ -2404,9 +2556,7 @@ mod tests {
     /// shadow it casts on the visible sprite.
     #[test]
     fn sprite_receives_hard_shadow() {
-        // Drawn target: a voxel sphere at world (0,40,0). A sphere (unlike a
-        // face-on cube, whose visible face is the normal-less AABB-entry voxel)
-        // gives real per-voxel normals, so its −y hemisphere is genuinely
+        // Drawn target: a voxel sphere at world (0,40,0), its −y hemisphere
         // sunlit (to-sun = −y, toward the camera). A blocker cube at (0,25,0)
         // between sphere and sun shadows that lit hemisphere.
         let target = SpriteDense::from_kv6(&Kv6::from_fn(16, 16, 16, |x, y, z| {

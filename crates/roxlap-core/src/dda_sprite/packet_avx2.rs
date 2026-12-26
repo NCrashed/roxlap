@@ -175,7 +175,7 @@ struct Rays {
     t_exit: __m256,
     t_max: [__m256; 3],
     t_delta: [__m256; 3],
-    /// Axis of the last step, or `NO_AXIS` before the first.
+    /// Axis of the face crossed into the current voxel, or `NO_AXIS`.
     last_axis: __m256i,
 }
 
@@ -203,21 +203,44 @@ impl Rays {
             t_delta: [inf; 3],
             last_axis: _mm256_set1_epi32(GridWalk::NO_AXIS as i32),
         };
-        let t_inside = _mm256_add_ps(t, _mm256_set1_ps(1e-4));
+
+        // Entry face: the near plane crossed last.
+        let mut entry_t = _mm256_setzero_ps();
+        for a in 0..3 {
+            let abs = _mm256_andnot_ps(_mm256_set1_ps(-0.0), dir[a]);
+            let moves = _mm256_cmp_ps::<_CMP_GT_OQ>(abs, _mm256_set1_ps(PARALLEL));
+            let down = _mm256_cmp_ps::<_CMP_LT_OQ>(dir[a], _mm256_setzero_ps());
+            // Near plane: 0 going up, `dims` going down.
+            let near = _mm256_and_ps(down, _mm256_set1_ps(dense.dims[a] as f32));
+            let near_t = _mm256_div_ps(_mm256_sub_ps(near, _mm256_set1_ps(origin[a])), dir[a]);
+            let later = _mm256_and_ps(moves, _mm256_cmp_ps::<_CMP_GE_OQ>(near_t, entry_t));
+            entry_t = select(later, near_t, entry_t);
+            rays.last_axis = _mm256_blendv_epi8(
+                rays.last_axis,
+                _mm256_set1_epi32(a as i32),
+                _mm256_castps_si256(later),
+            );
+        }
+
         for a in 0..3 {
             let start = _mm256_set1_ps(origin[a]);
             let stride = _mm256_set1_epi32(stride[a]);
             let last = _mm256_set1_epi32(dense.dims[a] - 1);
 
-            let point = _mm256_add_ps(start, _mm256_mul_ps(dir[a], t_inside));
+            let up = _mm256_cmp_ps::<_CMP_GT_OQ>(dir[a], _mm256_set1_ps(PARALLEL));
+            let down = _mm256_cmp_ps::<_CMP_LT_OQ>(dir[a], _mm256_set1_ps(-PARALLEL));
+
+            let point = _mm256_add_ps(start, _mm256_mul_ps(dir[a], t));
             let cell = _mm256_cvttps_epi32(_mm256_floor_ps(point));
             let cell = _mm256_min_epi32(_mm256_max_epi32(cell, zero), last);
+            // On the entry axis `point` is on the boundary: take the edge cell.
+            let edge = _mm256_and_si256(_mm256_castps_si256(down), last);
+            let entered = _mm256_cmpeq_epi32(rays.last_axis, _mm256_set1_epi32(a as i32));
+            let cell = _mm256_blendv_epi8(cell, edge, entered);
             rays.cell[a] = cell;
             rays.index = _mm256_add_epi32(rays.index, _mm256_mullo_epi32(cell, stride));
 
             // A set mask is -1 as an integer, so `down - up` is the sign.
-            let up = _mm256_cmp_ps::<_CMP_GT_OQ>(dir[a], _mm256_set1_ps(PARALLEL));
-            let down = _mm256_cmp_ps::<_CMP_LT_OQ>(dir[a], _mm256_set1_ps(-PARALLEL));
             let moves = _mm256_or_ps(up, down);
             let up_int = _mm256_castps_si256(up);
             rays.step[a] = _mm256_sub_epi32(_mm256_castps_si256(down), up_int);

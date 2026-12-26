@@ -482,8 +482,8 @@ fn spot_cone(ldir: Vec3, axis: Vec3, cos_inner: f32, cos_outer: f32) -> f32 {
 }
 
 // CPU.1 — face normal (grid-local) from the crossed axis + step: points back
-// toward the incoming ray. `axis == 3` (entry voxel, no face) falls back to up
-// (-z, voxlap z-down).
+// toward the incoming ray. `axis == 3` (the camera is inside the voxel, so no
+// face was crossed) falls back to up (-z, voxlap z-down).
 #[inline]
 fn face_normal_cpu(axis: usize, step: [i32; 3]) -> Vec3 {
     let mut n = [0.0f32; 3];
@@ -498,7 +498,7 @@ fn face_normal_cpu(axis: usize, step: [i32; 3]) -> Vec3 {
 /// CPU.2 — a hard-shadow occlusion test for the dynamic-lighting shade.
 /// `occluded(origin, dir, max_t)` returns `true` if a solid voxel blocks
 /// the segment from `origin` (grid-local, already biased off the surface)
-/// in unit direction `dir` within `max_t` voxel units. Terrain hits pass
+/// along `dir` for `t` in `0..=max_t`. Terrain hits pass
 /// a [`SamplerShadow`] (marches the current grid only) or a
 /// [`WorldShadow`] (cross-grid + sprites, XS.1/XS.2); sprites that don't
 /// cast/receive shadows pass `None`.
@@ -640,12 +640,17 @@ fn shade_lit_cpu(
     let n = face_normal_cpu(axis, step);
     // Voxel centre (grid-local) — flat per-voxel sample point.
     let center = (IVec3::from(cellc).as_vec3() + 0.5) * cell_size;
-    shade_dynamic(rgb_to_f32(color), ao, n, center, l, shadow)
+    // `shadow_bias` is meant for one-unit voxels, where the face is 0.5 from
+    // the centre. Coarse voxels reach further, so start from their face.
+    let shadow_offset = l.shadow_bias - 0.5 + cell_size / 2.0;
+    let albedo = rgb_to_f32(color);
+    shade_dynamic(albedo, ao, n, center, shadow_offset, l, shadow)
 }
 
 /// CPU.1/DL.7 — the shared dynamic-lighting core (terrain + sprites): raw
 /// `albedo` × (ambient/AO + sun + point lights), sampled **flat per voxel**
-/// at `sample` with surface normal `n`. `bands > 0` quantizes (cel) and
+/// at `sample` with unit surface normal `n`; shadow rays start
+/// `shadow_offset` off `sample` along it. `bands > 0` quantizes (cel) and
 /// gradient-maps the sun key from `shadow_tint` (cool) to the sun colour
 /// (warm). Optional water caustics are additive. Returns a packed `0x80RRGGBB` colour.
 pub(crate) fn shade_dynamic(
@@ -653,6 +658,7 @@ pub(crate) fn shade_dynamic(
     ao: f32,
     n: Vec3,
     sample: Vec3,
+    shadow_offset: f32,
     l: &CpuLights<'_>,
     mut shadow: Option<&mut dyn ShadowTester>,
 ) -> u32 {
@@ -660,7 +666,7 @@ pub(crate) fn shade_dynamic(
     // CPU.2 — shadow ray origin: bias off the surface along the normal to
     // avoid self-shadow acne (shared by every caster). Light kept in
     // shadow = `1 - shadow_strength` (1.0 ⇒ shadows effectively off).
-    let shadow_origin = sample + n * l.shadow_bias;
+    let shadow_origin = sample + n * shadow_offset;
     let in_shadow = 1.0 - l.shadow_strength;
 
     // Sun key (0..1): N·L × shadow factor.
@@ -696,8 +702,7 @@ pub(crate) fn shade_dynamic(
     }
 
     accumulate_points(&mut lit, albedo, n, sample, l, shadow_origin, shadow);
-    let pack = |v: f32| -> u32 { (v.clamp(0.0, 1.0) * 255.0) as u32 };
-    0x8000_0000 | (pack(lit.x) << 16) | (pack(lit.y) << 8) | pack(lit.z)
+    f32_to_rgb(lit)
 }
 
 // Keep the shadow origin shared with the sun. The caustic projection
@@ -728,11 +733,13 @@ fn accumulate_points(
             // before the shadow march so an off-cone spot skips it entirely.
             let cone = spot_cone(ldir, p.spot_dir.into(), p.cos_inner, p.cos_outer);
             if ndl > 0.0 && cone > 0.0 {
-                // Shadow ray marches from the surface to the light (`dist`).
+                // The shadow ray starts off the surface, so aim it from there:
+                // it has to end at the light, not in the ceiling behind it.
+                let to_light = (Vec3::from(p.pos) - shadow_origin) / dist;
                 let sh = if p.casts_shadow
                     && shadow
                         .as_deref_mut()
-                        .is_some_and(|s| s.occluded(shadow_origin, ldir, dist))
+                        .is_some_and(|s| s.occluded(shadow_origin, to_light, dist))
                 {
                     in_shadow
                 } else {
@@ -1682,7 +1689,7 @@ fn cell_walk_skip(
 }
 
 /// Per-face brightness reduction for the hit face. `axis` is the axis
-/// the ray crossed to enter the hit voxel (`3` = entry voxel, no face);
+/// the ray crossed to enter the hit voxel (`3` = camera inside it, no face);
 /// `step[axis]` gives the crossing direction. Maps to the
 /// `[x-, x+, y-, y+, z-, z+]` `side_shades` entry of the face the ray
 /// looks at (a `+step` crossing enters through the low / `-` face).
@@ -1948,7 +1955,7 @@ mod tests {
                 caustics: Some((field, basis)),
                 ..CpuLights::default()
             };
-            shade_dynamic(Vec3::splat(0.6), 1.0, n, p, &rig, None)
+            shade_dynamic(Vec3::splat(0.6), 1.0, n, p, 1.5, &rig, None)
         };
         let origin = Vec3::new(74.0, 20.0, 62.0);
         let grid = Affine3A::from_scale_rotation_translation(
@@ -2023,7 +2030,7 @@ mod tests {
                 points: &pts,
                 ..CpuLights::default()
             };
-            shade_dynamic(albedo, 0.0, n, sample, &l, None)
+            shade_dynamic(albedo, 0.0, n, sample, 1.5, &l, None)
         };
         // A pure point light (cos_outer = -1) ignores the axis entirely.
         let point = shade([0.0, 0.0, 1.0], -1.0, -1.0);
@@ -2102,8 +2109,8 @@ mod tests {
         let albedo = Vec3::splat(0.8);
         let n = Vec3::NEG_Z; // up face, faces the sun
         let s = Vec3::splat(0.5);
-        let lit = shade_dynamic(albedo, 1.0, n, s, &l, Some(&mut Mock(false)));
-        let shadowed = shade_dynamic(albedo, 1.0, n, s, &l, Some(&mut Mock(true)));
+        let lit = shade_dynamic(albedo, 1.0, n, s, 1.5, &l, Some(&mut Mock(false)));
+        let shadowed = shade_dynamic(albedo, 1.0, n, s, 1.5, &l, Some(&mut Mock(true)));
         assert!(
             lum(shadowed) < lum(lit),
             "an occluded sun face must darken: shadowed={shadowed:#08x} lit={lit:#08x}",
@@ -2114,9 +2121,109 @@ mod tests {
             ..l
         };
         assert_eq!(
-            shade_dynamic(albedo, 1.0, n, s, &l0, Some(&mut Mock(true))),
-            shade_dynamic(albedo, 1.0, n, s, &l0, Some(&mut Mock(false))),
+            shade_dynamic(albedo, 1.0, n, s, 1.5, &l0, Some(&mut Mock(true))),
+            shade_dynamic(albedo, 1.0, n, s, 1.5, &l0, Some(&mut Mock(false))),
             "shadow_strength 0 ⇒ shadows invisible",
+        );
+    }
+
+    /// Remembers the shadow ray it was asked about; nothing is in shadow.
+    struct RecordRay(Option<(Vec3, Vec3, f32)>);
+    impl ShadowTester for RecordRay {
+        fn occluded(&mut self, origin: Vec3, dir: Vec3, max_t: f32) -> bool {
+            self.0 = Some((origin, dir, max_t));
+            false
+        }
+    }
+
+    /// A point light's shadow ray ends at the light, so what is behind the
+    /// light (the ceiling a lamp hangs from) casts no shadow.
+    #[test]
+    fn point_shadow_ray_ends_at_the_light() {
+        let light = CpuPointLight {
+            pos: [6.0, 3.0, -7.0],
+            color: [1.0; 3],
+            intensity: 1.0,
+            radius: 50.0,
+            casts_shadow: true,
+            spot_dir: [0.0; 3],
+            cos_inner: -1.0,
+            cos_outer: -1.0,
+        };
+        let rig = CpuLights {
+            enabled: true,
+            points: &[light],
+            shadow_strength: 1.0,
+            shadow_bias: 1.5,
+            ..CpuLights::default()
+        };
+        let mut ray = RecordRay(None);
+        let floor = 0x80_80_80_80;
+        shade_lit_cpu(floor, 0, 2, [0, 0, 1], [0; 3], 1.0, &rig, Some(&mut ray));
+        let (origin, dir, max_t) = ray.0.expect("the light reaches the floor");
+        let miss = (origin + dir * max_t).distance(light.pos.into());
+        assert!(miss < 1e-3, "ray ends {miss} away from the light");
+    }
+
+    /// Shadow rays start just off the lit face at every mip, never inside
+    /// the voxel they belong to.
+    #[test]
+    fn shadow_ray_starts_outside_its_voxel_at_every_mip() {
+        let rig = CpuLights {
+            enabled: true,
+            sun: true,
+            sun_dir: [0.0, 0.0, -1.0],
+            sun_casts_shadow: true,
+            shadow_strength: 1.0,
+            shadow_bias: 1.5,
+            shadow_max_dist: 50.0,
+            ..CpuLights::default()
+        };
+        for size in [1.0, 2.0, 4.0, 8.0] {
+            let mut ray = RecordRay(None);
+            let floor = 0x80_80_80_80;
+            shade_lit_cpu(floor, 0, 2, [0, 0, 1], [0; 3], size, &rig, Some(&mut ray));
+            let (origin, ..) = ray.0.unwrap();
+            // The voxel spans z = 0..size; up is -z.
+            assert!((origin.z + 1.0).abs() < 1e-4, "voxel size {size}: {origin}");
+        }
+    }
+
+    /// A wall on the side of the grid's box faces outwards, not up.
+    #[test]
+    fn wall_on_the_grid_side_is_lit_from_the_side() {
+        let wall = |_, _, z| (z >= 20).then_some(VoxColor(0x80_80_80_80));
+        let vxl = roxlap_formats::vxl::Vxl::from_dense(32, wall);
+        let grid = GridView::from_single_vxl(&vxl);
+        let cam = Camera {
+            pos: [-10.0, 16.0, 100.0],
+            right: [0.0, -1.0, 0.0],
+            down: [0.0, 0.0, 1.0],
+            forward: [1.0, 0.0, 0.0],
+        };
+        let centre = |sun_dir, side_shades| {
+            let env = DdaEnv {
+                side_shades,
+                lights: CpuLights {
+                    enabled: true,
+                    sun: true,
+                    sun_dir,
+                    sun_color: [1.0; 3],
+                    sun_intensity: 1.0,
+                    ambient: [0.25; 3],
+                    ..CpuLights::default()
+                },
+                ..DdaEnv::default()
+            };
+            lum(render_brickmap_env(grid, &cam, 32, 32, &env).0[16 * 32 + 16])
+        };
+        let from_side = centre([-1.0, 0.0, 0.0], [0; 6]);
+        let from_above = centre([0.0, 0.0, -1.0], [0; 6]);
+        assert!(from_side > 2 * from_above, "{from_side} vs {from_above}");
+        let shaded = centre([0.0, 0.0, -1.0], [64, 0, 0, 0, 0, 0]);
+        assert!(
+            shaded < from_above,
+            "x- side shade: {shaded} vs {from_above}"
         );
     }
 
