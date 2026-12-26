@@ -44,6 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Scene` iterates its grids in ascending `GridId` order. Equal-depth pixels
   and equal-distance raycast hits between grids now go to the lowest id
   instead of varying from run to run.
+- `FogOfWar::set_config` now bumps `mask_version` and `sprite_epoch`, so a
+  restyled fog reaches the GPU even when no cell changes.
+- With a `VisionConfig::cell_span` above 1, the vision cone no longer reaches
+  one mask cell past `range`.
 
 ## [0.33.0] — 2026-12-10
 

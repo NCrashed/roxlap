@@ -703,6 +703,11 @@ impl FogOfWar {
         }
         self.config = config;
         self.config_gen += 1;
+        // The mask snapshot carries the bands and styling, and sprite
+        // hiding reads the bands, so both caches are stale now even if no
+        // cell changes.
+        self.mask_version += 1;
+        self.sprite_epoch = self.sprite_epoch.wrapping_add(1);
     }
 
     /// One mask cell's width in grid columns.
@@ -725,15 +730,15 @@ impl FogOfWar {
         cell << self.span_shift
     }
 
-    /// Bumped whenever any mask byte changes — FW.3 gates the GPU
-    /// mask re-upload on it.
+    /// Bumped whenever any mask byte or the config changes — FW.3 gates
+    /// the GPU mask re-upload on it.
     #[must_use]
     pub fn mask_version(&self) -> u64 {
         self.mask_version
     }
 
-    /// FW.4 — bumped ONLY when the Visible-cell set changes (see the
-    /// field docs). Sprite visibility depends on nothing else, so the
+    /// FW.4 — bumped ONLY when the Visible-cell set or the config changes
+    /// (see the field docs). Sprite visibility depends on nothing else, so the
     /// GPU sprite-cull skip cache keys on this instead of `mask_version`
     /// — an intensity fade re-uploads the mask but does not re-cull the
     /// sprites (review perf #1).
@@ -1887,7 +1892,7 @@ impl LosScan<'_> {
             if ang <= self.cfg.cone_half_angle {
                 let ang_t = ((self.cfg.cone_half_angle - ang) / self.cfg.cone_taper.max(1e-3))
                     .clamp(0.0, 1.0);
-                let rad_t = ((self.cfg.range - d) / taper).clamp(0.0, 1.0);
+                let rad_t = ((self.reach.range - d) / taper).clamp(0.0, 1.0);
                 vis = vis.max(ang_t.min(rad_t));
             }
         }
@@ -2213,6 +2218,40 @@ mod tests {
     /// A span is a power of two and no wider than a chunk, so a mask
     /// cell never straddles the seam a chunk index is taken at. What a
     /// caller writes is rounded down to one.
+    /// Renderers re-upload the mask and re-cull sprites only when these
+    /// counters move, so a restyle on a quiet frame has to move them.
+    #[test]
+    fn set_config_invalidates_renderer_caches() {
+        let g = open_room();
+        let mut fow = FogOfWar::new(cfg());
+        let obs = observer(IVec2::new(64, 64), Vec2::X);
+        fow.update(&g, &obs, 0.0);
+        let before = (fow.mask_version(), fow.sprite_epoch());
+        let mut restyled = cfg();
+        restyled.memory_dim = 0.1;
+        fow.set_config(restyled);
+        fow.update(&g, &obs, 0.0);
+        assert_ne!(fow.mask_version(), before.0);
+        assert_ne!(fow.sprite_epoch(), before.1);
+    }
+
+    /// The cone's rim is exclusive whatever the cell span is.
+    #[test]
+    fn cone_range_is_measured_in_mask_cells() {
+        let g = open_room();
+        for span in [1, 4] {
+            let mut c = cfg();
+            c.cell_span = span;
+            c.range = 32.0;
+            c.peripheral_range = 4.0;
+            let mut fow = FogOfWar::new(c);
+            fow.update(&g, &observer(IVec2::new(64, 64), Vec2::X), 0.0);
+            let state = |x| fow.state(0, IVec2::new(x, 64)).0;
+            assert_eq!(state(64 + 31), CellState::Visible, "span {span}");
+            assert_eq!(state(64 + 32), CellState::Unseen, "span {span}");
+        }
+    }
+
     #[test]
     fn a_span_is_rounded_to_a_power_of_two_within_a_chunk() {
         let span_of = |ask: u32| {
