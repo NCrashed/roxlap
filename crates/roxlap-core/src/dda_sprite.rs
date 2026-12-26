@@ -125,14 +125,14 @@ impl Occupied {
 pub struct SpriteDense {
     occupied: Occupied,
     dims: [i32; 3],
-    occ: Vec<bool>,
-    col: Vec<u32>,
+    occ: Box<[bool]>,
+    col: Box<[u32]>,
     /// Per-voxel material id (TV stage), parallel to [`col`](Self::col) /
     /// [`occ`](Self::occ) (same dense index). **Empty** means every voxel
     /// uses the draw-time uniform material (the TV.1 path); a non-empty
     /// array gives mixed-material models (opaque frame + glass, TV.3). Only
     /// consulted on the [`draw_sprite_dense_shaded`] accumulate path.
-    mat: Vec<u8>,
+    mat: Box<[u8]>,
     pivot: [f32; 3],
     /// World units per voxel (the clip's `voxel_world_size`; `1.0`
     /// for kv6 models). The draw + occluder entries scale the
@@ -149,8 +149,8 @@ impl SpriteDense {
         let dims = [kv6.xsiz as i32, kv6.ysiz as i32, kv6.zsiz as i32];
         let n = (dims[0].max(0) * dims[1].max(0) * dims[2].max(0)) as usize;
         let mut occupied = Occupied::EMPTY;
-        let mut occ = vec![false; n];
-        let mut col = vec![0u32; n];
+        let mut occ = vec![false; n].into_boxed_slice();
+        let mut col = vec![0u32; n].into_boxed_slice();
         let mut vi = 0usize;
         for x in 0..kv6.xsiz as usize {
             for y in 0..kv6.ysiz as usize {
@@ -173,7 +173,7 @@ impl SpriteDense {
             occupied,
             occ,
             col,
-            mat: Vec::new(),
+            mat: Box::default(),
             pivot: [kv6.xpiv, kv6.ypiv, kv6.zpiv],
             voxel_world_size: 1.0,
         }
@@ -204,8 +204,8 @@ impl SpriteDense {
         let owpc = mz.div_ceil(32).max(1) as usize;
         let n = (mx * my * mz) as usize;
         let mut occupied = Occupied::EMPTY;
-        let mut occ = vec![false; n];
-        let mut col = vec![0u32; n];
+        let mut occ = vec![false; n].into_boxed_slice();
+        let mut col = vec![0u32; n].into_boxed_slice();
         for col_idx in 0..(mx * my) as usize {
             let x = col_idx as u32 % mx;
             let y = col_idx as u32 / mx;
@@ -227,7 +227,7 @@ impl SpriteDense {
             occupied,
             occ,
             col,
-            mat: Vec::new(),
+            mat: Box::default(),
             pivot,
             voxel_world_size: 1.0,
         }
@@ -301,13 +301,16 @@ fn invert_basis(basis: Mat3) -> Option<Mat3> {
     Some(adjugate * (1.0 / det))
 }
 
+/// `(voxel index, normal, lit colour)`.
+type LitFace = (usize, [f32; 3], u32);
+
 /// Lit colours of recently drawn voxel faces.
 ///
 /// Lighting is flat per voxel face, so the pixels a face covers share one
 /// colour and one set of shadow rays.
 struct FaceCache {
-    /// `(voxel index, normal, colour)`; empty when caching is off.
-    slots: Vec<(usize, [f32; 3], u32)>,
+    /// `None` when caching is off.
+    slots: Option<Box<[LitFace; 1 << Self::BITS]>>,
 }
 
 impl FaceCache {
@@ -317,9 +320,8 @@ impl FaceCache {
     /// `enabled: false` lights every pixel, for sprites whose voxels are too
     /// small on screen to repeat.
     fn new(enabled: bool) -> Self {
-        let len = if enabled { 1 << Self::BITS } else { 0 };
         Self {
-            slots: vec![(usize::MAX, [0.0; 3], 0); len],
+            slots: enabled.then(|| Box::new([(usize::MAX, [0.0; 3], 0); 1 << Self::BITS])),
         }
     }
 
@@ -327,12 +329,12 @@ impl FaceCache {
     /// it is cached.
     #[inline]
     fn get(&mut self, idx: usize, n: [f32; 3], light: impl FnOnce() -> u32) -> u32 {
-        if self.slots.is_empty() {
+        let Some(slots) = &mut self.slots else {
             return light();
-        }
+        };
         // Multiplicative hash: spreads neighbouring voxels over the slots.
         let hash = (idx as u32).wrapping_mul(0x9E37_79B1);
-        let slot = &mut self.slots[(hash >> (32 - Self::BITS)) as usize];
+        let slot = &mut slots[(hash >> (32 - Self::BITS)) as usize];
         if slot.0 != idx || slot.1 != n {
             *slot = (idx, n, light());
         }
@@ -1086,7 +1088,7 @@ fn project_screen_rect(
 pub struct ClipFlipbook {
     /// PF.8 — `Arc` per frame so the shadow occluder shares the cached
     /// decode instead of deep-cloning the current frame per rebuild.
-    frames: Vec<Arc<SpriteDense>>,
+    frames: Box<[Arc<SpriteDense>]>,
 }
 
 impl ClipFlipbook {
@@ -1094,7 +1096,9 @@ impl ClipFlipbook {
     /// [`draw_frame`](Self::draw_frame) always draws nothing.
     #[must_use]
     pub fn empty() -> Self {
-        Self { frames: Vec::new() }
+        Self {
+            frames: Box::default(),
+        }
     }
 
     /// Decode + cache every frame of `clip` (one [`SpriteDense`] each).

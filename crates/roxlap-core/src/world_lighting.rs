@@ -340,7 +340,7 @@ impl AoTable {
 pub struct EstNormCache {
     /// Per-column bit arrays. `bits[yidx * width + xidx]` is the
     /// solid/air bitset of column `(origin_x + xidx, origin_y + yidx)`.
-    bits: Vec<[u32; 8]>,
+    bits: Box<[[u32; 8]]>,
     /// Top-left of the cache window in world coords (= original
     /// `x0 - RAD`).
     origin_x: i32,
@@ -358,8 +358,8 @@ pub struct EstNormCache {
     /// `i` of `z_above[col]` ⇒ the voxel at `z = MAXZDIM + i` is solid.
     /// Empty ⇒ single-layer bake, [`Self::solid`] uses the implicit
     /// air-above / bedrock-below boundary (unchanged).
-    z_below: Vec<u8>,
-    z_above: Vec<u8>,
+    z_below: Box<[u8]>,
+    z_above: Box<[u8]>,
 }
 
 impl EstNormCache {
@@ -419,8 +419,8 @@ impl EstNormCache {
         let mut cache = Self::build_with_reader(|x, y| column_reader(x, y, 0), x0, y0, x1, y1);
 
         let n = cache.bits.len();
-        let mut z_below = vec![0u8; n];
-        let mut z_above = vec![0u8; n];
+        let mut z_below = vec![0u8; n].into_boxed_slice();
+        let mut z_above = vec![0u8; n].into_boxed_slice();
         // `chz_delta = -1` is the chunk above in world-z; its bottom-most
         // world-z voxels (its z-local `MAXZDIM-1, MAXZDIM-2`) sit at our
         // `z = -1, -2`. `chz_delta = +1` is below; its top voxels (z-local
@@ -477,10 +477,6 @@ impl EstNormCache {
     /// bakes use a closure that resolves `(x, y)` to a neighbour
     /// chunk via `Grid::chunk(IVec3)` so the 2-voxel padding
     /// extends seamlessly across chunk boundaries.
-    ///
-    /// The cache's `Self::vsid` field is left at `0` for chunk-
-    /// aware builds — the field is dead-code anyway, preserved
-    /// only for inspection.
     #[must_use]
     pub fn build_with_reader<'r>(
         column_reader: impl Fn(i32, i32) -> Option<&'r [u8]>,
@@ -497,7 +493,7 @@ impl EstNormCache {
         let width = (pad_x1 - pad_x0) as usize;
         let height = (pad_y1 - pad_y0) as usize;
 
-        let mut bits = vec![[0u32; 8]; width * height];
+        let mut bits = vec![[0u32; 8]; width * height].into_boxed_slice();
         for yi in 0..height {
             let y = pad_y0 + yi as i32;
             for xi in 0..width {
@@ -516,8 +512,8 @@ impl EstNormCache {
             origin_y: pad_y0,
             width,
             height,
-            z_below: Vec::new(),
-            z_above: Vec::new(),
+            z_below: Box::default(),
+            z_above: Box::default(),
         }
     }
 
@@ -871,9 +867,10 @@ pub fn apply_lighting_with_cache(
     // Byte extents of the region's columns. Edited columns are scattered in
     // the slab pool, so `column_offsets[i + 1]` is not where column `i`
     // ends: walk its slab chain.
-    let mut extents: Vec<_> = (y0..y1)
-        .flat_map(|y| (x0..x1).map(move |x| (x, y)))
-        .map(|(x, y)| {
+    let width = (x1 - x0) as usize;
+    let mut extents: Vec<_> = (0..width * (y1 - y0) as usize)
+        .map(|i| {
+            let (x, y) = (x0 + (i % width) as i32, y0 + (i / width) as i32);
             let col_idx = (y as u32) * target_vsid + (x as u32);
             let start = target_column_offsets[col_idx as usize] as usize;
             let len = roxlap_formats::vxl::slng(&target_data[start..]);

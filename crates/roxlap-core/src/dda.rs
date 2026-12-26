@@ -939,7 +939,7 @@ pub(crate) struct BrickMap {
     nb: [i32; 3],
     /// Brick occupancy bitset; brick `(bx, by, bz)` is bit
     /// `(bz * nb[1] + by) * nb[0] + bx`.
-    bits: Vec<u64>,
+    bits: Box<[u64]>,
     /// Super-brick counts (one entry per `BRICK³` *bricks* = `SUPER³`
     /// cells), `ceil(nb / BRICK)`.
     ns: [i32; 3],
@@ -947,7 +947,7 @@ pub(crate) struct BrickMap {
     /// through open air above the terrain skips `SUPER` cells per outer
     /// step instead of `BRICK`. A super-brick is set iff any child brick
     /// is set.
-    super_bits: Vec<u64>,
+    super_bits: Box<[u64]>,
 }
 
 /// Super-brick edge in cells (`BRICK` bricks per axis).
@@ -965,8 +965,8 @@ impl BrickMap {
         let vsid_m = vsid_m as i32;
         let count = (nb[0] * nb[1] * nb[2]) as usize;
         let scount = (ns[0] * ns[1] * ns[2]) as usize;
-        let mut bits = vec![0u64; count.div_ceil(64)];
-        let mut super_bits = vec![0u64; scount.div_ceil(64)];
+        let mut bits = vec![0u64; count.div_ceil(64)].into_boxed_slice();
+        let mut super_bits = vec![0u64; scount.div_ceil(64)].into_boxed_slice();
         for y in 0..vsid_m {
             for x in 0..vsid_m {
                 let (bx, by) = (x / BRICK, y / BRICK);
