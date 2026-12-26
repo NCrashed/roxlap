@@ -3217,3 +3217,66 @@ fn volumetric_light_respects_occluders_cones_and_camera_depth() {
     assert!(blue(20.0) > 5);
     assert_eq!(blue(12.0), 0);
 }
+
+/// Open, flat ground has nothing to cast a shadow on it, at any mip.
+#[test]
+fn scene_dda_flat_ground_never_shadows_itself() {
+    let Some((gpu, _lock)) = try_init() else {
+        return;
+    };
+    let vsid = 64u32;
+    let grid = GridUpload {
+        vsid,
+        origin_chunk: [0, 0, 0],
+        chunks_dims: [1, 1, 1],
+        pool_dims: [1, 1, 1],
+        chunks: vec![([0, 0, 0], decompress_chunk(&block_chunk(vsid, 96, 200)))],
+    };
+    let scene = GpuSceneResident::upload(&gpu.device, &SceneUpload { grids: vec![grid] });
+    let mut renderer = HeadlessSceneRenderer::new(&gpu.device, &gpu.queue, 32, 32);
+    // Straight down from 56 voxels above the ground.
+    let cam = Camera {
+        position: [32.0, 32.0, 40.0],
+        right: [1.0, 0.0, 0.0],
+        down: [0.0, 1.0, 0.0],
+        forward: [0.0, 0.0, 1.0],
+        fov_y_rad: 40f32.to_radians(),
+    };
+    // Shorter scan distances pick coarser mips: 0, 1, 2 and 3 here.
+    for mip_scan_dist in [0.0, 25.0, 12.0, 6.0] {
+        for (style_bands, degrees) in [(0, 10f32), (3, 10.0), (3, 20.0), (3, 30.0), (3, 60.0)] {
+            let (s, c) = degrees.to_radians().sin_cos();
+            let mut render = |sun_casts_shadow| {
+                renderer.set_scene_lights(SceneLights {
+                    enabled: true,
+                    grid_sun_dirs: vec![[c, 0.0, -s]],
+                    sun_color: [1.0; 3],
+                    sun_intensity: 3.0,
+                    sun_casts_shadow,
+                    ambient: [0.2; 3],
+                    shadow_strength: 1.0,
+                    shadow_bias: 1.5,
+                    shadow_max_dist: 512.0,
+                    shadow_max_steps: 256,
+                    style_bands,
+                    shadow_tint: [0.1; 3],
+                    ..SceneLights::default()
+                });
+                let (device, queue) = (&gpu.device, &gpu.queue);
+                renderer.render(
+                    device,
+                    queue,
+                    &scene,
+                    &[cam],
+                    cam.fov_y_rad,
+                    64,
+                    mip_scan_dist,
+                )
+            };
+            assert!(
+                render(true) == render(false),
+                "bands {style_bands}, mip scan {mip_scan_dist}, sun at {degrees} degrees",
+            );
+        }
+    }
+}
