@@ -22,6 +22,11 @@ use std::io;
 const MASS: f64 = 72.;
 const START: DVec3 = DVec3::new(-143., 0., 146.);
 pub const SCALE: f64 = 16.;
+pub(crate) const DEBRIS_STREAM: roxlap_physics::DebrisConfig = roxlap_physics::DebrisConfig {
+    prefetch: 2. * SCALE,
+    retain: 4. * SCALE,
+    max_in_flight: 4,
+};
 const HALF_HEIGHT: f64 = 14.;
 const REACH: f64 = 5. * SCALE;
 
@@ -259,11 +264,7 @@ impl Playground {
                 center: start,
                 radius: physics_radius,
             }],
-            debris: roxlap_physics::DebrisStream::new(roxlap_physics::DebrisConfig {
-                prefetch: 2. * SCALE,
-                retain: 4. * SCALE,
-                max_in_flight: 4,
-            })?,
+            debris: roxlap_physics::DebrisStream::new(DEBRIS_STREAM)?,
             cooldown: 0,
             touching: false,
             scene,
@@ -603,7 +604,7 @@ impl Playground {
         Ok(())
     }
 
-    pub fn tick(&mut self, input: &mut Controls) -> io::Result<bool> {
+    fn prepare_step(&mut self, input: &mut Controls) -> io::Result<bool> {
         self.anchors[0].center = self.centre();
         if !self
             .works
@@ -612,6 +613,15 @@ impl Playground {
             return Ok(false);
         }
         self.prepare_input(input)?;
+        // Shots and impulses affect which piles the next step can reach.
+        self.works
+            .stream_rubble(&self.world, &mut self.scene, &mut self.chips, &self.anchors)
+    }
+
+    pub fn tick(&mut self, input: &mut Controls) -> io::Result<bool> {
+        if !self.prepare_step(input)? {
+            return Ok(false);
+        }
         if !self
             .world
             .step_with_impacts(&self.scene, &self.anchors, &mut self.impacts)?
@@ -1265,6 +1275,39 @@ mod tests {
         let late = swing(120);
         assert!((6.5..8.5).contains(&radius));
         assert!(early > 8. && late < early * 0.08);
+    }
+
+    #[test]
+    fn walking_away_streams_the_pile_and_returns_a_grabbable_stone() {
+        let mut p = Playground::open(Location::Temple).unwrap();
+        let mut input = Controls::default();
+        p.anchors[0].radius = 32.;
+        let visit = |p: &mut Playground, x| {
+            p.world.remove(p.walker);
+            p.walker = walker(&mut p.world, DVec3::new(x, 0., 146.)).unwrap();
+        };
+        visit(&mut p, -119.);
+        p.works.drop_test_stone(&mut p.world, [-93, 0, 152].into());
+        court_steps(&mut p, &mut input, 450, |_, w| w.rubble_count() == 1);
+        assert_eq!(p.works.rubble_count(), 1);
+        let hit = p
+            .scene
+            .raycast([-93., 0., 152.].into(), DVec3::Z, 20.)
+            .unwrap();
+        assert!(p.works.is_rubble(hit.grid));
+        visit(&mut p, 25.);
+        run(&mut p, &mut input, 4);
+        assert_eq!(p.works.rubble_count(), 0);
+        assert!(p.debris_summary().contains("1 cached stone"));
+        assert_eq!(p.scene.grid(hit.grid).unwrap().chunk_count(), 0);
+        visit(&mut p, -119.);
+        run(&mut p, &mut input, 1);
+        assert_eq!(p.works.rubble_count(), 1);
+        assert!(p.scene.grid(hit.grid).unwrap().voxel_solid(hit.voxel));
+        p.pitch = (23f64).atan2(26.);
+        p.begin_drag().unwrap();
+        assert!(p.drag_point().is_some());
+        assert_eq!(p.works.fragments(), 1);
     }
 
     #[test]

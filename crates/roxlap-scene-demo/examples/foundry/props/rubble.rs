@@ -2,7 +2,7 @@
 //! tick. Unsupported deposits take priority over adding new ones.
 use super::{Works, cascade::PAVING, shards::is_grit};
 use glam::DVec3;
-use roxlap_physics::{BodyId, PhysicsWorld, RubbleLayer, TerrainChipping, TerrainPiece};
+use roxlap_physics::{Anchor, BodyId, PhysicsWorld, RubbleLayer, TerrainChipping, TerrainPiece};
 use roxlap_scene::{GridId, GridTransform, RayHit, Scene};
 use std::io;
 
@@ -15,15 +15,34 @@ pub(super) struct Pile {
 
 impl Works {
     pub(super) fn enable_rubble(&mut self, scene: &mut Scene, grid: GridId) -> io::Result<()> {
-        self.rubble = Some(Pile {
-            layer: RubbleLayer::new(scene, grid)?,
-            cursor: 0,
-        });
+        let mut layer = RubbleLayer::new(scene, grid)?;
+        layer.enable_streaming(crate::play::DEBRIS_STREAM)?;
+        self.rubble = Some(Pile { layer, cursor: 0 });
         Ok(())
     }
 
     pub fn rubble_count(&self) -> usize {
         self.rubble.as_ref().map_or(0, |p| p.layer.len())
+    }
+
+    pub fn cached_stones(&self) -> usize {
+        self.rubble.as_ref().map_or(0, |p| p.layer.archived())
+    }
+
+    pub fn stream_rubble(
+        &mut self,
+        world: &PhysicsWorld,
+        scene: &mut Scene,
+        chips: &mut TerrainChipping,
+        anchors: &[Anchor],
+    ) -> io::Result<bool> {
+        let Some(pile) = &mut self.rubble else {
+            return Ok(true);
+        };
+        let status = pile
+            .layer
+            .pump(world, scene, &mut chips.materials, anchors)?;
+        Ok(status.blocking == 0)
     }
 
     pub fn is_rubble(&self, grid: GridId) -> bool {

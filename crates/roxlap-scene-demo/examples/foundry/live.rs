@@ -115,11 +115,11 @@ struct Chunk {
     grid: GridId,
     at: IVec3,
     extent: DirtyExtent,
-    data: Vxl,
+    data: Option<Vxl>,
 }
 
-// Foundry locations have fixed, resident grids. Only their voxel columns
-// change. Preserve the renderer's scene identity and partial upload bounds.
+// Grid IDs stay fixed. Chunks can appear and disappear as rubble streams.
+// Preserve the renderer's scene identity and partial upload bounds.
 fn mirror(scene: &mut Scene) -> Scene {
     let mut copy = Scene::new();
     let mut grids: Vec<_> = scene.grids_mut().collect();
@@ -140,15 +140,13 @@ fn mirror(scene: &mut Scene) -> Scene {
 fn terrain(scene: &mut Scene) -> Vec<Chunk> {
     let mut changed = Vec::new();
     for (grid, g) in scene.grids_mut() {
-        for at in g.chunks.keys().copied().collect::<Vec<_>>() {
-            if let Some(extent) = g.take_chunk_dirty(at) {
-                changed.push(Chunk {
-                    grid,
-                    at,
-                    extent,
-                    data: g.chunks[&at].packed_base(),
-                });
-            }
+        for (at, extent) in g.take_dirty_chunks() {
+            changed.push(Chunk {
+                grid,
+                at,
+                extent,
+                data: g.chunks.get(&at).map(Vxl::packed_base),
+            });
         }
     }
     changed
@@ -157,7 +155,12 @@ fn terrain(scene: &mut Scene) -> Vec<Chunk> {
 impl Chunk {
     fn install(self, scene: &mut Scene) {
         let g = scene.grid_mut(self.grid).unwrap();
-        g.chunks.insert(self.at, self.data);
+        let Some(data) = self.data else {
+            g.chunks.remove(&self.at);
+            g.bump_chunk_version(self.at);
+            return;
+        };
+        g.chunks.insert(self.at, data);
         match self.extent {
             DirtyExtent::Full => g.bump_chunk_version(self.at),
             DirtyExtent::Bbox(lo, hi) => g.bump_chunk_version_bbox(self.at, lo, hi),
@@ -413,6 +416,32 @@ mod tests {
             copy.take_chunk_dirty(IVec3::ZERO),
             Some(DirtyExtent::Bbox(a - 1, b + 1))
         );
+    }
+
+    #[test]
+    fn a_streamed_chunk_leaves_the_render_mirror_and_can_return_at_the_same_key() {
+        let mut scene = Scene::new();
+        let id = scene.add_grid(GridTransform::identity());
+        let at = IVec3::new(1, 2, 3);
+        scene.grid_mut(id).unwrap().set_voxel(at, Some(paint(JADE)));
+        let mut render = mirror(&mut scene);
+        let grid = scene.grid_mut(id).unwrap();
+        let data = grid.chunks.remove(&IVec3::ZERO).unwrap();
+        grid.bump_chunk_version(IVec3::ZERO);
+        for update in terrain(&mut scene) {
+            update.install(&mut render);
+        }
+        assert_eq!(render.grid(id).unwrap().chunk_count(), 0);
+        let grid = scene.grid_mut(id).unwrap();
+        grid.chunks.insert(IVec3::ZERO, data);
+        grid.bump_chunk_version(IVec3::ZERO);
+        for update in terrain(&mut scene) {
+            update.install(&mut render);
+        }
+        let g = render.grid(id).unwrap();
+        assert_eq!(g.voxel_color(at), Some(paint(JADE)));
+        assert!(g.chunk_version(IVec3::ZERO) >= 3);
+        assert!(terrain(&mut scene).is_empty());
     }
 
     #[test]

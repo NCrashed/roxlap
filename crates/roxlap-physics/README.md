@@ -731,9 +731,8 @@ A resting body's pose is resampled at the centres of terrain voxels.
 This can shift an oblique edge slightly. The layer rejects scale mismatches,
 overlaps, passable colours, disconnected projections, more than 5% volume
 change and sampling boxes above 65,536 cells. The sampled colours and
-material IDs survive later cuts, including buried cells. Deposits keep
-this data and their support contacts in memory. They do not enter the disk cache for free
-bodies. Only the terrain colliders stream with the physics anchors.
+material IDs survive later cuts, including buried cells. Deposits and
+their support contacts stay resident until you enable streaming.
 
 Collision baking merges adjacent boxes with identical shared faces.
 For irregular pages it tries both horizontal orders and keeps the smaller
@@ -741,6 +740,60 @@ cover, preserving openings and the original order on ties. The same
 routine applies to moving voxel parts and static pages. With
 `PhysicsWorld::with_paged_terrain`, a deposit patches affected 16³ pages
 in installed chunks. New chunks use the usual asynchronous load path.
+
+#### Streaming settled rubble
+
+Foundry enables streaming when it creates the temple pile. To see it
+within the compact courtyard, run
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --temple --physics-radius=32
+```
+
+Chip a nearby stone column, wait for the **merged** count to rise,
+then walk to the far side of the court. **Cached stones** counts deposits
+outside the scene, including transfers. Return, grab a stone or dig under
+it. At the default radius of 230 most of the court can stay resident.
+**X** and **G** keep an extra anchor in the court until reset.
+
+1. Call [`layer.enable_streaming(config)`](src/chips/rubble/streaming.rs)
+   once with a `DebrisConfig`. Use `enable_streaming_in(config, dir)` for a
+   disk-backed directory if the system temp directory lives in RAM.
+   Each layer has its own worker and transfer limit, independent of the
+   [free fragment stream](#streaming-debris).
+2. Restore free fragments and apply input first, then call
+   `layer.pump(&world, &mut scene, &mut chips.materials, &anchors)`
+   before each physics step. Use the same anchors for both. Retry while
+   `status.blocking > 0` without stepping or repeating impulses. The
+   predicted travel of active bodies also counts, including fast shots.
+   To prepare a teleport, include both ends and wait for `status.is_ready()`.
+3. Continue calling `release` after edits and impacts. It checks restored
+   stones against the current foundation, including cuts made while away.
+   Pending edits keep the pile resident until processed.
+
+Foundry prefetches 32 scene units beyond each radius and unloads beyond
+64. These margins are in world units even for scaled or rotated grids.
+The worker rebuilds packed voxel columns, buried colours, material IDs
+and original supports. A stone crossing a chunk boundary links both
+chunks into one transfer. Such links can join several chunks, so the
+four concurrent transfers per stream can vary in size. Each poll
+starts at most one new write per layer. Archived chunks stay reserved
+against overlapping deposits. `DebrisStatus` counts groups of chunks.
+`layer.len()` and `layer.archived()` count resident and cached stones.
+
+Keep the foundation resident. In a separate render scene, mirror removals
+as well as insertions (see [Foundry](../roxlap-scene-demo/examples/foundry/live.rs)).
+A failed write keeps the group in memory and pauses further writes.
+Failed reads leave the record available for retry. The cache lasts only
+for this session. Dropping the layer deletes its temporary files.
+
+To stress the cache without a window, visit 32 piles four times. Each
+visit checks that only the local 240 of 7,680 stones are in the scene
+and that the worker retires the previous temporary file.
+
+```sh
+cargo test --release -p roxlap-physics --lib travel_across_settled_rubble -- --ignored
+```
 
 ### Applying live loads
 

@@ -62,13 +62,14 @@ fn report_collapse(play: &Playground) {
     if play.experiment == Experiment::Collapse {
         let a = play.arcade.as_ref().unwrap();
         println!(
-            "Remaining supports: {} columns, {} galleries, {} gate piers. {} secondary hits, {} resident fragments, {} merged",
+            "Remaining supports: {} columns, {} galleries, {} gate piers. {} secondary hits, {} resident fragments, {} merged, {} cached stones",
             a.columns().count(),
             a.standing(),
             a.gate_piers().count(),
             play.works.secondary_hits(),
             play.works.fragments(),
-            play.works.rubble_count()
+            play.works.rubble_count(),
+            play.works.cached_stones()
         );
     }
 }

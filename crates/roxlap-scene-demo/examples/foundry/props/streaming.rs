@@ -61,11 +61,12 @@ impl Works {
     pub fn debris_summary(&self, cold: usize) -> String {
         let live = self.fragments();
         let merged = self.rubble_count();
-        if live + cold + merged == 0 {
+        let stones = self.cached_stones();
+        if live + cold + merged + stones == 0 {
             return String::new();
         }
         format!(
-            "   |   Debris   {} live   {} static   {cold} cached   {merged} merged",
+            "   |   Debris   {} live   {} static   {cold} cached   {merged} merged   {stones} cached stones",
             live.saturating_sub(self.fixed),
             self.fixed
         )
