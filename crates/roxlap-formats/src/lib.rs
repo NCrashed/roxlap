@@ -41,6 +41,7 @@ pub mod fuzz_driver;
 #[cfg(feature = "gif")]
 pub mod gif_import;
 pub mod kfa;
+mod kv;
 pub mod kv6;
 pub mod kvx;
 /// Voxel materials — per-voxel opacity + blend mode (alpha / additive) for

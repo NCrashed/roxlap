@@ -36,6 +36,7 @@ use std::collections::HashMap;
 use crate::Rgb6;
 use crate::bytes::{Cursor, OutOfBounds};
 use crate::color::VoxColor;
+use crate::kv::{self, PALETTE_LEN};
 
 // Voxlap kv6 `vis` face bits. These must match the `mask` the CPU
 // sprite rasteriser ANDs `vis` with (`roxlap_core::sprite::kv6_iterate`
@@ -517,9 +518,9 @@ impl From<OutOfBounds> for ParseError {
 }
 
 const HEADER_LEN: usize = 32;
+const VOXEL_BYTES: usize = 8;
 const MAGIC: &[u8; 4] = b"Kvxl";
 const PALETTE_MAGIC: &[u8; 4] = b"SPal";
-const PALETTE_LEN: usize = 768;
 
 /// Parse a `.kv6` file's bytes into a [`Kv6`].
 ///
@@ -527,8 +528,8 @@ const PALETTE_LEN: usize = 768;
 ///
 /// Returns [`ParseError`] if `bytes` is shorter than the 32-byte
 /// header, if the `"Kvxl"` magic does not match, or if a sequential
-/// read for any of the voxel / xlen / ylen / palette regions runs past
-/// EOF.
+/// read for the voxels or length tables runs past EOF. A partial
+/// optional palette is ignored.
 ///
 /// # Examples
 ///
@@ -556,61 +557,22 @@ pub fn parse(bytes: &[u8]) -> Result<Kv6, ParseError> {
     }
 
     let mut cur = Cursor::new(bytes);
-    let magic = cur.read_bytes(4)?;
-    if magic != MAGIC {
-        return Err(ParseError::BadMagic {
-            got: [magic[0], magic[1], magic[2], magic[3]],
-        });
+    let magic = cur.read_array()?;
+    if &magic != MAGIC {
+        return Err(ParseError::BadMagic { got: magic });
     }
-    let xsiz = cur.read_u32()?;
-    let ysiz = cur.read_u32()?;
-    let zsiz = cur.read_u32()?;
-    let xpiv = cur.read_f32()?;
-    let ypiv = cur.read_f32()?;
-    let zpiv = cur.read_f32()?;
-    let numvoxs = cur.read_u32()?;
+    let [xsiz, ysiz, zsiz] = cur.read_u32x3()?;
+    let [xpiv, ypiv, zpiv] = cur.read_f32x3()?;
+    let voxels = read_voxels(&mut cur)?;
+    let xlen = cur.read_vec(xsiz as usize, 4, Cursor::read_u32)?;
+    let ylen = cur.read_rows(xlen.len(), ysiz as usize, 2, Cursor::read_u16)?;
 
-    // QE.6b — every capacity is clamped by the bytes actually left
-    // (8 B/voxel, 4 B/xlen, 2 B/ylen), so a crafted count errors as
-    // Truncated instead of allocation-bombing first.
-    let mut voxels = Vec::with_capacity(cur.clamped_capacity(numvoxs as usize, 8));
-    for _ in 0..numvoxs {
-        let col = cur.read_u32()?;
-        let z = cur.read_u16()?;
-        let vis = cur.read_u8()?;
-        let dir = cur.read_u8()?;
-        voxels.push(Voxel { col, z, vis, dir });
-    }
-
-    let mut xlen = Vec::with_capacity(cur.clamped_capacity(xsiz as usize, 4));
-    for _ in 0..xsiz {
-        xlen.push(cur.read_u32()?);
-    }
-
-    let row_bytes = (ysiz as usize).saturating_mul(2);
-    let mut ylen = Vec::with_capacity(cur.clamped_capacity(xsiz as usize, row_bytes));
-    for _ in 0..xsiz {
-        let mut row = Vec::with_capacity(cur.clamped_capacity(ysiz as usize, 2));
-        for _ in 0..ysiz {
-            row.push(cur.read_u16()?);
-        }
-        ylen.push(row);
-    }
-
-    // Optional "SPal" + 768-byte palette trailer.
-    let palette =
-        if cur.remaining() >= 4 + PALETTE_LEN && cur.peek(4) == Some(PALETTE_MAGIC.as_slice()) {
-            cur.read_bytes(4)?;
-            let mut pal = [Rgb6::default(); 256];
-            for entry in &mut pal {
-                entry.r = cur.read_u8()?;
-                entry.g = cur.read_u8()?;
-                entry.b = cur.read_u8()?;
-            }
-            Some(pal)
-        } else {
-            None
-        };
+    // Incomplete or unrecognised trailers were ignored by the original loader.
+    let palette = cur
+        .rest()
+        .strip_prefix(PALETTE_MAGIC)
+        .and_then(<[u8]>::first_chunk)
+        .map(kv::palette);
 
     Ok(Kv6 {
         xsiz,
@@ -626,6 +588,18 @@ pub fn parse(bytes: &[u8]) -> Result<Kv6, ParseError> {
     })
 }
 
+fn read_voxels(cur: &mut Cursor<'_>) -> Result<Vec<Voxel>, OutOfBounds> {
+    let count = cur.read_u32()? as usize;
+    cur.read_vec(count, VOXEL_BYTES, |cur| {
+        Ok(Voxel {
+            col: cur.read_u32()?,
+            z: cur.read_u16()?,
+            vis: cur.read_u8()?,
+            dir: cur.read_u8()?,
+        })
+    })
+}
+
 /// Serialise a [`Kv6`] back to bytes. The output round-trips byte-
 /// equally with the input that produced this `Kv6` via [`parse`],
 /// including the optional `"SPal"` palette trailer.
@@ -638,14 +612,13 @@ pub fn parse(bytes: &[u8]) -> Result<Kv6, ParseError> {
 #[must_use]
 pub fn serialize(kv6: &Kv6) -> Vec<u8> {
     let pal_bytes = if kv6.palette.is_some() {
-        4 + PALETTE_LEN
+        PALETTE_MAGIC.len() + PALETTE_LEN
     } else {
         0
     };
-    let body_bytes = kv6.voxels.len() * 8
-        + kv6.xlen.len() * 4
-        + kv6.ylen.iter().map(|row| row.len() * 2).sum::<usize>();
-    let mut out = Vec::with_capacity(HEADER_LEN + body_bytes + pal_bytes);
+    let body_bytes = kv6.voxels.len() * VOXEL_BYTES + kv::table_bytes(&kv6.xlen, &kv6.ylen);
+    let file_len = HEADER_LEN + body_bytes + pal_bytes;
+    let mut out = Vec::with_capacity(file_len);
 
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&kv6.xsiz.to_le_bytes());
@@ -664,23 +637,12 @@ pub fn serialize(kv6: &Kv6) -> Vec<u8> {
         out.push(v.vis);
         out.push(v.dir);
     }
-    for v in &kv6.xlen {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    for row in &kv6.ylen {
-        for v in row {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-    }
+    kv::write_tables(&mut out, &kv6.xlen, &kv6.ylen);
     if let Some(pal) = &kv6.palette {
         out.extend_from_slice(PALETTE_MAGIC);
-        for e in pal {
-            out.push(e.r);
-            out.push(e.g);
-            out.push(e.b);
-        }
+        kv::write_palette(&mut out, pal);
     }
-
+    debug_assert_eq!(out.len(), file_len);
     out
 }
 
@@ -1101,8 +1063,10 @@ mod tests {
     fn parse_bad_magic_fails() {
         let mut bad = COCO_KV6.to_vec();
         bad[0] = b'X';
-        let r = parse(&bad);
-        assert!(matches!(r, Err(ParseError::BadMagic { .. })));
+        assert_eq!(
+            parse(&bad).unwrap_err(),
+            ParseError::BadMagic { got: *b"Xvxl" }
+        );
     }
 
     /// QE.6b — a 36-byte file claiming `u32::MAX` voxels (≈32 GiB of
