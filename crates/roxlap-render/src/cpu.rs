@@ -7,6 +7,8 @@
 //! and the post pipeline.
 
 mod frame;
+#[cfg(test)]
+mod overlay_tests;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::num::NonZeroU32;
@@ -1263,7 +1265,9 @@ impl CpuBackend {
     /// [`SceneRenderer::wait_idle`](crate::SceneRenderer::wait_idle)).
     #[allow(clippy::unused_self)]
     pub(crate) fn wait_idle(&mut self) {}
+}
 
+impl<P> CpuBackend<P> {
     /// Rasterise depth-tested world-space [`Line3`] segments over the
     /// framebuffer the last [`render`](Self::render) composited. Uses that
     /// frame's pinhole projection (`last_hxyz` / `last_dims`) and z-buffer
@@ -1508,7 +1512,9 @@ impl CpuBackend {
             }
         }
     }
+}
 
+impl CpuBackend {
     /// Borrow the owned buffer a [`CpuSrc`] names (disjoint from the rest of
     /// `self` via destructure at the call site).
     fn src_slice<'a>(
