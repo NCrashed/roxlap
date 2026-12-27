@@ -457,8 +457,10 @@ mod tests {
 
     #[test]
     fn falling_temple_grit_goes_to_particles_except_at_mounts() {
-        let mut works = Works::default();
-        works.secondary = Some(0);
+        let mut works = Works {
+            secondary: Some(0),
+            ..Default::default()
+        };
         let mut batch = works.chip_batch(None);
         batch.pins.push(IVec3::X);
         let pieces = [(0, 95), (1, 1), (2, 96)].map(|(x, n)| TerrainPiece {
