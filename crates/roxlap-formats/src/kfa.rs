@@ -42,6 +42,8 @@ use core::fmt;
 use crate::bytes::{Cursor, OutOfBounds};
 use crate::xform::BoneXform;
 
+mod playback;
+
 const MAGIC: u32 = 0x6b6c_774b; // "Kwlk" little-endian
 pub(crate) const HINGE_SIZE: usize = 64;
 const SEQ_SIZE: usize = 8;
@@ -461,8 +463,8 @@ impl KfaSprite {
     /// `limbs.len()` must equal `hinges.len()`. The first bone with
     /// `parent < 0` is the root.
     ///
-    /// `kfaval` is initialised to all zeros; the host should set
-    /// per-bone angles before / between render calls.
+    /// Each bone starts at [`BoneXform::IDENTITY`]. The host can set its
+    /// transform directly or attach a curve with [`Self::set_animation`].
     ///
     /// # Panics
     ///
@@ -502,172 +504,6 @@ impl KfaSprite {
         self.frmval = frmval;
         self.seq = seq;
     }
-
-    /// Advance the animation by `ti` milliseconds and recompute every
-    /// child bone's [`kfaval`](Self::kfaval) — a faithful port of
-    /// voxlap's `animsprite` (``).
-    ///
-    /// Walks the sequence forward from the current
-    /// [`kfatim`](Self::kfatim) (honouring `!target` jump/loop
-    /// entries), then piecewise-linearly interpolates the two bracketing
-    /// keyframes per hinge. Interpolation is angle-wrap-aware: a free
-    /// hinge (`vmin == vmax`) takes the shortest path, a limited hinge
-    /// winds in its allowed direction. When the active entry is itself a
-    /// blend marker (`seq[z].frm < 0`), the pose cross-fades from the
-    /// [`okfatim`](Self::okfatim)-derived frame.
-    ///
-    /// No-op when no animation curve is attached (see
-    /// [`Self::set_animation`]).
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_possible_wrap,
-        clippy::cast_sign_loss,
-        clippy::similar_names
-    )]
-    pub fn animsprite(&mut self, mut ti: i32) {
-        if self.seq.is_empty() || self.frmval.is_empty() {
-            return;
-        }
-        let numhin = self.hinges.len();
-        let seqnum = self.seq.len();
-
-        // Phase 1 — advance kfatim by `ti` ms through the sequence,
-        // following `!target` jump entries.
-        let mut z = kfatime2seq(&self.seq, self.kfatim) as i32;
-        while ti > 0 {
-            z += 1;
-            if z as usize >= seqnum {
-                break;
-            }
-            let dt = self.seq[z as usize].tim - self.kfatim;
-            if dt <= 0 {
-                break;
-            }
-            if dt > ti {
-                self.kfatim += ti;
-                break;
-            }
-            ti -= dt;
-            let jump = !self.seq[z as usize].frm; // ~frm
-            if jump >= 0 {
-                if z == jump {
-                    break;
-                }
-                z = jump;
-            }
-            self.kfatim = self.seq[z as usize].tim;
-        }
-
-        // Phase 2 — resolve the bracketing frames + 16.16 blend ratios
-        // for the current segment.
-        let z_seq = kfatime2seq(&self.seq, self.kfatim);
-        let zz_idx = z_seq + 1;
-        let (trat, zz_frm) = if zz_idx < seqnum && self.seq[zz_idx].frm != !(zz_idx as i32) {
-            let span = self.seq[zz_idx].tim - self.seq[z_seq].tim;
-            let trat = if span != 0 {
-                shldiv16(self.kfatim - self.seq[z_seq].tim, span)
-            } else {
-                0
-            };
-            let i = self.seq[zz_idx].frm;
-            let zz_frm = if i < 0 {
-                self.seq[(!i) as usize].frm
-            } else {
-                i
-            };
-            (trat, zz_frm)
-        } else {
-            (0, 0)
-        };
-
-        let z_frm = self.seq[z_seq].frm;
-        // trat2 < 0 signals "no okfatim cross-fade" (the common path).
-        let mut trat2 = -1i32;
-        let mut z0_frm = 0i32;
-        let mut zz0_frm = 0i32;
-        if z_frm < 0 {
-            let z0_seq = kfatime2seq(&self.seq, self.okfatim);
-            let zz0_idx = z0_seq + 1;
-            if zz0_idx < seqnum && self.seq[zz0_idx].frm != !(zz0_idx as i32) {
-                let span = self.seq[zz0_idx].tim - self.seq[z0_seq].tim;
-                trat2 = if span != 0 {
-                    shldiv16(self.okfatim - self.seq[z0_seq].tim, span)
-                } else {
-                    0
-                };
-                let i = self.seq[zz0_idx].frm;
-                zz0_frm = if i < 0 {
-                    self.seq[(!i) as usize].frm
-                } else {
-                    i
-                };
-            } else {
-                trat2 = 0;
-            }
-            z0_frm = self.seq[z0_seq].frm;
-            if z0_frm < 0 {
-                z0_frm = zz0_frm;
-                trat2 = 0;
-            }
-        }
-
-        // Phase 3 — per-hinge interpolation into kfaval
-        //. Root bones (parent < 0) keep their
-        // value untouched, exactly as voxlap's `continue`.
-        // `trat` / `trat2` are 16.16 fixed-point blend ratios; `/ 65536` gives
-        // the `[0, 1]` factor for the TRS blend.
-        for i in (0..numhin).rev() {
-            if self.hinges[i].parent < 0 {
-                continue;
-            }
-            let mut x = if trat2 < 0 {
-                self.frmval[z_frm as usize][i]
-            } else {
-                let base = self.frmval[z0_frm as usize][i];
-                if trat2 > 0 {
-                    base.blend(self.frmval[zz0_frm as usize][i], trat2 as f32 / 65536.0)
-                } else {
-                    base
-                }
-            };
-            if trat > 0 {
-                x = x.blend(self.frmval[zz_frm as usize][i], trat as f32 / 65536.0);
-            }
-            self.kfaval[i] = x;
-        }
-    }
-}
-
-/// 16.16 fixed-point signed shift-divide — voxlap's `shldiv16`
-/// (``): `((i64)a << 16) / b`, truncating toward zero
-/// (matching x86 `idiv`).
-#[inline]
-#[allow(clippy::cast_possible_truncation)]
-fn shldiv16(a: i32, b: i32) -> i32 {
-    ((i64::from(a) << 16) / i64::from(b)) as i32
-}
-
-/// Binary-search the seq entry whose `tim` brackets `tim` from below —
-/// voxlap's `kfatime2seq` (`voxlap5.c`). Returns the index `a` such
-/// that `seq[a].tim <= tim < seq[a+1].tim` (clamped to the ends).
-/// Caller guarantees `seq` is non-empty.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss
-)]
-fn kfatime2seq(seq: &[Seq], tim: i32) -> usize {
-    let mut a: isize = 0;
-    let mut b: isize = seq.len() as isize - 1;
-    while b - a >= 2 {
-        let i = (a + b) >> 1;
-        if tim >= seq[i as usize].tim {
-            a = i;
-        } else {
-            b = i;
-        }
-    }
-    a as usize
 }
 
 /// Build the hinge-sort order — voxlap's `kfasorthinge`
@@ -876,8 +712,12 @@ mod tests {
     fn parse_bad_magic_fails() {
         let mut bytes = serialize(&synthetic_kfa());
         bytes[0] ^= 0xff;
-        let r = parse(&bytes);
-        assert!(matches!(r, Err(ParseError::BadMagic { .. })));
+        let err = parse(&bytes).unwrap_err();
+        assert!(matches!(err, ParseError::BadMagic { .. }));
+        assert_eq!(
+            err.to_string(),
+            "kfa bad magic: got 0x6b6c77b4, expected 0x6b6c774b"
+        );
     }
 
     #[test]
@@ -885,8 +725,26 @@ mod tests {
         let bytes = serialize(&synthetic_kfa());
         // Truncate inside the first hinge.
         let truncated = &bytes[..30];
-        let r = parse(truncated);
-        assert!(matches!(r, Err(ParseError::Truncated { .. })));
+        let err = parse(truncated).unwrap_err();
+        assert!(matches!(err, ParseError::Truncated { .. }));
+        assert_eq!(err.to_string(), "kfa truncated: need 4 bytes at offset 27");
+    }
+
+    fn hinge_with_parent(parent: i32) -> Hinge {
+        let p = Point3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        Hinge {
+            parent,
+            p: [p, p],
+            v: [Point3 { x: 1.0, ..p }; 2],
+            vmin: 0,
+            vmax: 0,
+            htype: 0,
+            filler: [0; 7],
+        }
     }
 
     /// `sort_hinges` puts roots at high indices and children at low.
@@ -894,18 +752,7 @@ mod tests {
     #[test]
     #[allow(clippy::cast_sign_loss)] // p >= 0 checked at the assert site
     fn sort_hinges_three_bone_chain() {
-        let axis = |x: f32, y: f32, z: f32| Point3 { x, y, z };
-        let h = |parent: i32| Hinge {
-            parent,
-            p: [axis(0.0, 0.0, 0.0); 2],
-            v: [axis(1.0, 0.0, 0.0); 2],
-            vmin: 0,
-            vmax: 0,
-            htype: 0,
-            filler: [0; 7],
-        };
-        // hinge[0] = root, hinge[1] child of 0, hinge[2] child of 1.
-        let hinges = vec![h(-1), h(0), h(1)];
+        let hinges = [-1, 0, 1].map(hinge_with_parent);
         let sort = sort_hinges(&hinges);
         // Walking sort[i] for i=n-1..=0 must visit each bone's parent
         // before the bone itself.
@@ -925,74 +772,24 @@ mod tests {
 
     // --- animsprite playback ------------------------------------------
 
-    /// Minimal two-bone sprite (root + one child hinge) for driving
-    /// [`KfaSprite::animsprite`]. `limbs` is empty — `animsprite` reads
-    /// only the hinges + curve, never the limb geometry — so we build
-    /// the struct directly to avoid needing a kv6.
-    fn anim_sprite(
-        child_vmin: i16,
-        child_vmax: i16,
-        frmval: Vec<Vec<i16>>,
-        seq: Vec<Seq>,
-    ) -> KfaSprite {
-        let zero = Point3 {
-            x: 0.0,
-            y: 0.0,
-            z: 0.0,
-        };
-        let axis = Point3 {
-            x: 1.0,
-            y: 0.0,
-            z: 0.0,
-        };
-        let hinges = vec![
-            Hinge {
-                parent: -1,
-                p: [zero, zero],
-                v: [axis, axis],
-                vmin: 0,
-                vmax: 0,
-                htype: 0,
-                filler: [0; 7],
-            },
-            Hinge {
-                parent: 0,
-                p: [zero, zero],
-                v: [axis, axis],
-                vmin: child_vmin,
-                vmax: child_vmax,
-                htype: 0,
-                filler: [0; 7],
-            },
-        ];
-        // Tests author keyframes as Q15 angles; migrate them to rotation-only
-        // BoneXforms about each bone's hinge axis (the runtime model is TRS).
-        let frmval: Vec<Vec<BoneXform>> = frmval
-            .into_iter()
-            .map(|row| {
-                row.into_iter()
-                    .enumerate()
-                    .map(|(b, a)| {
-                        let v = hinges[b].v[0];
-                        BoneXform::from_hinge_angle([v.x, v.y, v.z], a)
-                    })
-                    .collect()
+    fn two_bone_sprite() -> KfaSprite {
+        let mesh = crate::kv6::Kv6::from_fn(1, 1, 1, |_, _, _| None);
+        let limb = crate::sprite::Sprite::axis_aligned(mesh, [0.0; 3]);
+        let hinges = vec![hinge_with_parent(-1), hinge_with_parent(0)];
+        KfaSprite::new(vec![limb; 2], hinges, [0.0; 3])
+    }
+
+    fn rotating_sprite(angles: &[i16], seq: Vec<Seq>) -> KfaSprite {
+        let mut sprite = two_bone_sprite();
+        let frames = angles
+            .iter()
+            .map(|&angle| {
+                let child = BoneXform::from_hinge_angle([1.0, 0.0, 0.0], angle);
+                vec![BoneXform::IDENTITY, child]
             })
             .collect();
-        KfaSprite {
-            limbs: Vec::new(),
-            hinge_sort: sort_hinges(&hinges),
-            kfaval: vec![BoneXform::IDENTITY; hinges.len()],
-            hinges,
-            p: [0.0; 3],
-            s: [1.0, 0.0, 0.0],
-            h: [0.0, 1.0, 0.0],
-            f: [0.0, 0.0, 1.0],
-            frmval,
-            seq,
-            kfatim: 0,
-            okfatim: 0,
-        }
+        sprite.set_animation(frames, seq);
+        sprite
     }
 
     /// Recover bone `i`'s Q15 hinge angle about the test axis (`+x`) from its
@@ -1006,10 +803,8 @@ mod tests {
     #[test]
     fn animsprite_lerps_free_hinge_midpoint() {
         // Free hinge: vmin == vmax.
-        let mut kfa = anim_sprite(
-            0,
-            0,
-            vec![vec![0, 0], vec![0, 16384]],
+        let mut kfa = rotating_sprite(
+            &[0, 16384],
             vec![Seq { tim: 0, frm: 0 }, Seq { tim: 1000, frm: 1 }],
         );
         kfa.animsprite(500);
@@ -1028,10 +823,8 @@ mod tests {
     /// lands at the wrap boundary, not near 0.
     #[test]
     fn animsprite_free_hinge_takes_shortest_wrap() {
-        let mut kfa = anim_sprite(
-            0,
-            0,
-            vec![vec![0, 30000], vec![0, -30000]],
+        let mut kfa = rotating_sprite(
+            &[30000, -30000],
             vec![Seq { tim: 0, frm: 0 }, Seq { tim: 1000, frm: 1 }],
         );
         kfa.animsprite(500);
@@ -1047,10 +840,8 @@ mod tests {
     /// jump entry loops back to `target` and keeps consuming `ti`.
     #[test]
     fn animsprite_follows_loop_jump_entry() {
-        let mut kfa = anim_sprite(
-            0,
-            0,
-            vec![vec![0, 0], vec![0, 16384]],
+        let mut kfa = rotating_sprite(
+            &[0, 16384],
             vec![
                 Seq { tim: 0, frm: 0 },
                 Seq { tim: 1000, frm: 1 },
@@ -1064,52 +855,150 @@ mod tests {
         assert_eq!(kfa.kfatim, 500, "looped back and advanced 500 ms");
     }
 
+    fn moving_sprite(keys: &[(i32, i32)]) -> KfaSprite {
+        let mut sprite = two_bone_sprite();
+        let frames = [0.0, 12.0, 20.0, 32.0].map(|x| {
+            let pose = BoneXform {
+                t: [x, -x, 0.0],
+                s: [1.0, x + 1.0, 2.0],
+                ..BoneXform::IDENTITY
+            };
+            vec![pose; 2]
+        });
+        let seq = keys.iter().map(|&(tim, frm)| Seq { tim, frm }).collect();
+        sprite.set_animation(frames.into(), seq);
+        sprite
+    }
+
+    #[test]
+    fn animsprite_cross_fades_from_the_previous_segment_and_leaves_roots_alone() {
+        let mut sprite = moving_sprite(&[(0, 0), (100, 1), (200, !0), (300, 3)]);
+        let root = sprite.frmval[2][0];
+        sprite.kfaval[0] = root;
+        sprite.okfatim = 25;
+        sprite.kfatim = 200;
+        sprite.animsprite(50);
+        // A quarter of 0 → 12 gives 3. Blend that halfway toward 32.
+        assert_eq!(sprite.kfaval[1].t, [17.5, -17.5, 0.0]);
+        assert_eq!(sprite.kfaval[1].s, [1.0, 18.5, 2.0]);
+        assert_eq!(sprite.kfaval[0], root);
+        assert_eq!((sprite.kfatim, sprite.okfatim), (250, 25));
+
+        // A marker on the previous timeline takes its destination directly.
+        sprite.okfatim = 225;
+        sprite.animsprite(0);
+        assert_eq!(sprite.kfaval[1], sprite.frmval[3][1]);
+    }
+
+    #[test]
+    fn animsprite_cross_fades_from_the_first_pose_before_the_first_key() {
+        let mut sprite = moving_sprite(&[(10, 1), (20, 2), (30, !0), (40, 3)]);
+        // The default previous time (0) precedes this clip's first key.
+        sprite.kfatim = 30;
+        sprite.animsprite(5);
+        assert_eq!(sprite.kfaval[1].t, [22.0, -22.0, 0.0]);
+    }
+
+    #[test]
+    fn animsprite_resolves_a_loop_target_by_sequence_index_on_both_timelines() {
+        let mut sprite = moving_sprite(&[(0, 3), (100, 1), (200, !0), (300, 2)]);
+        sprite.animsprite(150);
+        assert_eq!(sprite.kfaval[1].t, [22.0, -22.0, 0.0]);
+        sprite.okfatim = 150;
+        sprite.kfatim = 225;
+        sprite.animsprite(0);
+        assert_eq!(sprite.kfaval[1].t, [21.5, -21.5, 0.0]);
+
+        sprite.kfatim = 150;
+        sprite.animsprite(50);
+        assert_eq!(sprite.kfatim, 0);
+        assert_eq!(sprite.kfaval[1], sprite.frmval[3][1]);
+        sprite.animsprite(425);
+        assert_eq!(sprite.kfatim, 25);
+        assert_eq!(sprite.kfaval[1].t, [27.0, -27.0, 0.0]);
+    }
+
+    #[test]
+    fn animsprite_stops_before_a_self_jump_and_holds_the_last_pose() {
+        let mut sprite = moving_sprite(&[(0, 2), (100, !1)]);
+        sprite.animsprite(75);
+        assert_eq!(sprite.kfatim, 75);
+        assert_eq!(sprite.kfaval[1], sprite.frmval[2][1]);
+        sprite.animsprite(25);
+        assert_eq!(sprite.kfatim, 75);
+
+        let mut sprite = moving_sprite(&[(0, 2), (100, 3)]);
+        sprite.animsprite(101);
+        assert_eq!(sprite.kfatim, 100);
+        assert_eq!(sprite.kfaval[1], sprite.frmval[3][1]);
+    }
+
+    #[test]
+    fn animsprite_quantizes_the_fraction_before_blending() {
+        let mut sprite = moving_sprite(&[(0, 0), (3, 3)]);
+        sprite.animsprite(1);
+        // Truncate one third to 16 fractional bits before applying the translation.
+        let x = 32.0 * 21845.0 / 65536.0;
+        assert_eq!(sprite.kfaval[1].t, [x, -x, 0.0]);
+        sprite.animsprite(-1);
+        assert_eq!(sprite.kfatim, 1);
+    }
+
+    #[test]
+    fn animsprite_holds_single_keys_and_zero_duration_segments() {
+        for keys in [&[(0, 1)][..], &[(0, 1), (0, 2)]] {
+            let mut sprite = moving_sprite(keys);
+            sprite.animsprite(5);
+            assert_eq!(sprite.kfatim, 0);
+            assert_eq!(sprite.kfaval[1], sprite.frmval[1][1]);
+        }
+    }
+
+    #[test]
+    fn animsprite_stops_on_a_repeated_timestamp_and_samples_its_last_key() {
+        let mut sprite = moving_sprite(&[(0, 3), (1, 0), (1, 2), (4, 1)]);
+        sprite.animsprite(3);
+        assert_eq!(sprite.kfatim, 1);
+        assert_eq!(sprite.kfaval[1], sprite.frmval[2][1]);
+        sprite.animsprite(3);
+        assert_eq!(sprite.kfaval[1], sprite.frmval[1][1]);
+    }
+
+    #[test]
+    fn animsprite_preserves_the_authored_rotation_at_a_key() {
+        let mut sprite = moving_sprite(&[(0, 2), (10, 0), (20, 1)]);
+        let half = core::f32::consts::FRAC_1_SQRT_2;
+        // Even a zero-weight nlerp would renormalize the stored rotation.
+        sprite.frmval[0][1].r = crate::xform::Quat::from_xyzw(half, 0.0, 0.0, half);
+        sprite.animsprite(10);
+        assert_eq!(sprite.kfaval[1], sprite.frmval[0][1]);
+    }
+
+    #[test]
+    fn animsprite_uses_frame_zero_for_a_lone_blend_marker() {
+        let mut sprite = moving_sprite(&[(0, !0)]);
+        sprite.animsprite(1);
+        assert_eq!(sprite.kfaval[1], sprite.frmval[0][1]);
+    }
+
     /// With no curve attached, animsprite leaves kfaval alone so hosts
     /// that drive kfaval[] directly are unaffected.
     #[test]
     fn animsprite_no_curve_is_noop() {
-        let mut kfa = anim_sprite(0, 0, Vec::new(), Vec::new());
-        kfa.kfaval[1] = BoneXform::from_hinge_angle([1.0, 0.0, 0.0], 1234);
-        kfa.animsprite(500);
-        assert_eq!(angle_of(&kfa, 1), 1234);
-        assert_eq!(kfa.kfatim, 0);
-    }
-
-    #[test]
-    fn kfatime2seq_brackets_from_below() {
-        let seq = vec![
-            Seq { tim: 0, frm: 0 },
-            Seq { tim: 100, frm: 1 },
-            Seq { tim: 200, frm: 2 },
-            Seq { tim: 300, frm: 3 },
-        ];
-        assert_eq!(kfatime2seq(&seq, 0), 0);
-        assert_eq!(kfatime2seq(&seq, 99), 0);
-        assert_eq!(kfatime2seq(&seq, 100), 1);
-        assert_eq!(kfatime2seq(&seq, 250), 2);
-        // Never returns the final index: the last entry is always the
-        // *upper* bracket, so beyond it we stay on the last segment.
-        assert_eq!(kfatime2seq(&seq, 9999), 2, "last segment's lower bracket");
+        for (angles, keys) in [
+            (&[][..], Vec::new()),
+            (&[0], Vec::new()),
+            (&[], vec![Seq { tim: 0, frm: 0 }]),
+        ] {
+            let mut kfa = rotating_sprite(angles, keys);
+            kfa.kfaval[1] = BoneXform::from_hinge_angle([1.0, 0.0, 0.0], 1234);
+            kfa.animsprite(500);
+            assert_eq!(angle_of(&kfa, 1), 1234);
+            assert_eq!(kfa.kfatim, 0);
+        }
     }
 
     // ---- QE.6b adversarial skeletons: error, never panic/hang ----
-
-    fn hinge_with_parent(parent: i32) -> Hinge {
-        let p = Point3 {
-            x: 0.0,
-            y: 0.0,
-            z: 0.0,
-        };
-        Hinge {
-            parent,
-            p: [p, p],
-            v: [p, p],
-            vmin: 0,
-            vmax: 0,
-            htype: 0,
-            filler: [0; 7],
-        }
-    }
 
     fn kfa_with_hinges(hinges: Vec<Hinge>) -> Vec<u8> {
         serialize(&Kfa {
@@ -1127,23 +1016,24 @@ mod tests {
         // The last two fields of this file are the frame and sequence counts.
         let frame_count = bytes.len() - 8;
         bytes[frame_count..frame_count + 4].copy_from_slice(&1_u32.to_le_bytes());
-        assert!(matches!(
-            parse(&bytes),
-            Err(ParseError::FramesWithoutHinges { numfrm: 1 })
-        ));
+        let err = parse(&bytes).unwrap_err();
+        assert_eq!(err, ParseError::FramesWithoutHinges { numfrm: 1 });
+        assert_eq!(err.to_string(), "kfa declares 1 frame(s) but zero hinges");
     }
 
     #[test]
     fn parse_rejects_out_of_range_hinge_parent() {
         // Pre-QE.6b: an OOB panic later, in sort_hinges.
         let bytes = kfa_with_hinges(vec![hinge_with_parent(5)]);
-        assert!(matches!(
-            parse(&bytes),
-            Err(ParseError::BadHingeParent {
+        let err = parse(&bytes).unwrap_err();
+        assert_eq!(
+            err,
+            ParseError::BadHingeParent {
                 hinge: 0,
                 parent: 5
-            })
-        ));
+            }
+        );
+        assert_eq!(err.to_string(), "kfa hinge 0: parent 5 out of range");
         let bytes = kfa_with_hinges(vec![hinge_with_parent(-2)]);
         assert!(matches!(
             parse(&bytes),
@@ -1159,7 +1049,9 @@ mod tests {
         assert!(matches!(parse(&bytes), Err(ParseError::HingeCycle { .. })));
         // Self-parent is the 1-cycle.
         let bytes = kfa_with_hinges(vec![hinge_with_parent(0)]);
-        assert!(matches!(parse(&bytes), Err(ParseError::HingeCycle { .. })));
+        let err = parse(&bytes).unwrap_err();
+        assert_eq!(err, ParseError::HingeCycle { hinge: 0 });
+        assert_eq!(err.to_string(), "kfa hinge 0: parent links form a cycle");
     }
 
     #[test]
