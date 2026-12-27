@@ -14,8 +14,8 @@ use crate::{
 use glam::DVec3;
 use roxlap_core::Camera;
 use roxlap_physics::{
-    Anchor, Attachment, Body, BodyId, Config, DT, Hit, Impacts, Joint, JointId, PhysicsWorld,
-    Shape, TerrainChipping,
+    Anchor, Attachment, Body, BodyId, Config, Hit, Impacts, Joint, JointId, PhysicsWorld, Shape,
+    TerrainChipping, WalkerDrive,
 };
 use roxlap_scene::Scene;
 use std::io;
@@ -539,6 +539,20 @@ impl Playground {
                     )) < 68.))
     }
 
+    fn motion(&self, input: &Controls) -> WalkerDrive {
+        let (s, c) = self.yaw.sin_cos();
+        let dir = glam::DVec2::new(
+            input.forward * c - input.right * s,
+            input.forward * s + input.right * c,
+        );
+        WalkerDrive {
+            target: dir.clamp_length_max(1.) * 3.6 * SCALE,
+            ground_acceleration: 28. * SCALE,
+            air_acceleration: 6. * SCALE,
+            ground_reach: HALF_HEIGHT + 1.5,
+        }
+    }
+
     fn drive(&mut self, input: &mut Controls) -> io::Result<()> {
         if std::mem::take(&mut input.release)
             && self.can_release()
@@ -547,24 +561,17 @@ impl Playground {
             self.world.disconnect(latch);
         }
         let player = self.world.body(self.walker).unwrap();
-        let (s, c) = self.yaw.sin_cos();
-        let dir = DVec3::new(
-            input.forward * c - input.right * s,
-            input.forward * s + input.right * c,
-            0.,
-        );
-        let wish = dir.clamp_length_max(1.) * 3.6 * SCALE;
+        let motion = self.motion(input);
         let grounded = self
             .world
             .ray(
                 player.position,
                 DVec3::Z,
-                HALF_HEIGHT + 1.5,
+                motion.ground_reach,
                 Some(self.walker),
             )
             .is_some_and(|hit| hit.normal.z < -0.65);
-        let mut change = (wish - player.velocity.with_z(0.))
-            .clamp_length_max(if grounded { 28. } else { 6. } * DT * SCALE);
+        let mut change = motion.delta(player.velocity, grounded);
         if std::mem::take(&mut input.jump) && grounded {
             change.z = -4.4 * SCALE;
         }
@@ -648,6 +655,10 @@ impl Playground {
     }
 
     pub fn tick(&mut self, input: &mut Controls) -> io::Result<bool> {
+        self.tick_live(input, 0)
+    }
+
+    pub fn tick_live(&mut self, input: &mut Controls, missed: u32) -> io::Result<bool> {
         if !self.prepare_step(input)? {
             return Ok(false);
         }
@@ -658,8 +669,17 @@ impl Playground {
         {
             return Ok(false);
         }
+        if missed > 0 {
+            self.world
+                .catch_up_walker(&self.scene, self.walker, self.motion(input), missed)?;
+        }
         self.resolve_damage(std::mem::take(&mut input.demolish))?;
         self.driven = false;
+        self.respawn_if_fallen()?;
+        Ok(true)
+    }
+
+    fn respawn_if_fallen(&mut self) -> io::Result<()> {
         if self.centre().z > 212. {
             self.end_drag();
             self.world.remove(self.walker);
@@ -667,7 +687,7 @@ impl Playground {
             (start, self.yaw, self.pitch) = self.experiment.spawn(self.location);
             self.walker = walker(&mut self.world, start)?;
         }
-        Ok(true)
+        Ok(())
     }
 }
 

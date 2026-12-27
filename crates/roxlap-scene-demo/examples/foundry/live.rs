@@ -57,6 +57,7 @@ pub enum Action {
 
 #[derive(Default)]
 struct Input {
+    missed: u32,
     save: Option<Save>,
     actions: Vec<(Aim, Action)>,
     movement: Option<(Aim, Controls)>,
@@ -69,6 +70,12 @@ struct World {
 }
 
 impl World {
+    fn spawn(self) -> io::Result<SimulationThread<Self>> {
+        SimulationThread::spawn_coalescing(self, |input, missed| {
+            input.missed = missed.min(roxlap_physics::WalkerDrive::MAX_CATCH_UP);
+        })
+    }
+
     fn command(&mut self, action: Action) -> io::Result<()> {
         let p = &mut self.play;
         match action {
@@ -195,8 +202,9 @@ impl Simulation for World {
     type Frame = Frame;
 
     fn step(&mut self, input: Input) -> io::Result<bool> {
+        let missed = input.missed;
         self.receive(input)?;
-        let advanced = self.play.tick(&mut self.controls)?;
+        let advanced = self.play.tick_live(&mut self.controls, missed)?;
         if advanced && let Some(save) = self.save.take() {
             save.run(&mut self.play);
         }
@@ -226,6 +234,8 @@ struct CameraTrack {
     eye: DVec3,
     previous: DVec3,
     at: Instant,
+    span: f64,
+    tick: u64,
 }
 
 impl CameraTrack {
@@ -235,6 +245,8 @@ impl CameraTrack {
             eye,
             previous: eye,
             at: Instant::now(),
+            span: DT,
+            tick: 0,
         }
     }
 
@@ -243,7 +255,13 @@ impl CameraTrack {
         self.aim.pitch = (self.aim.pitch + dy).clamp(-1.45, 1.45);
     }
 
-    fn advance(&mut self, at: Instant, eye: DVec3, aim: Aim) {
+    fn advance(&mut self, tick: u64, at: Instant, eye: DVec3, aim: Aim) {
+        // Estimate the cost of one physics update even if a slow renderer
+        // skipped several snapshots. Bound added latency after a stall.
+        let steps = tick.saturating_sub(self.tick).max(1);
+        let elapsed = at.saturating_duration_since(self.at).as_secs_f64();
+        self.span = (elapsed / steps as f64).clamp(DT, 0.1);
+        self.tick = tick;
         self.at = at;
         self.previous = self.eye;
         self.eye = eye;
@@ -255,7 +273,8 @@ impl CameraTrack {
 
     fn sample(&self, now: Instant) -> (Camera, f64) {
         // Never extrapolate through the floor if a heavy step runs late.
-        let alpha = (now.duration_since(self.at).as_secs_f64() / DT).min(1.);
+        let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
+        let alpha = (elapsed / self.span).min(1.);
         let eye = self.previous.lerp(self.eye, alpha);
         (
             Camera::from_yaw_pitch(eye.to_array(), self.aim.yaw, self.aim.pitch),
@@ -294,7 +313,7 @@ impl Live {
         let frame = world.snapshot();
         models.accept(frame.drawing, r);
         Ok(Self {
-            thread: SimulationThread::spawn(world)?,
+            thread: world.spawn()?,
             saving: None,
             camera: CameraTrack::new(frame.aim, frame.eye),
             location,
@@ -346,6 +365,26 @@ impl Live {
         self.thread.completed_steps()
     }
 
+    fn accept(
+        &mut self,
+        sample: roxlap_physics::SimulationFrame<Frame>,
+        models: &mut Models,
+        renderer: &mut SceneRenderer,
+    ) -> Option<Strike> {
+        let frame = sample.data;
+        self.camera
+            .advance(sample.tick, sample.at, frame.eye, frame.aim);
+        self.hud = frame.hud;
+        self.summary = frame.summary;
+        self.fragments = frame.fragments;
+        self.particles = frame.particles;
+        for chunk in frame.terrain {
+            chunk.install(&mut self.scene);
+        }
+        models.accept(frame.drawing, renderer);
+        frame.strike
+    }
+
     pub fn draw(
         &mut self,
         controls: Controls,
@@ -359,21 +398,10 @@ impl Live {
             *aim = self.camera.aim;
             pending.merge(controls);
         });
-        let result = if let Some(sample) = self.thread.try_take()? {
-            let frame = sample.data;
-            self.camera.advance(sample.at, frame.eye, frame.aim);
-            self.hud = frame.hud;
-            self.summary = frame.summary;
-            self.fragments = frame.fragments;
-            self.particles = frame.particles;
-            for chunk in frame.terrain {
-                chunk.install(&mut self.scene);
-            }
-            models.accept(frame.drawing, r);
-            frame.strike
-        } else {
-            None
-        };
+        let result = self
+            .thread
+            .try_take()?
+            .and_then(|sample| self.accept(sample, models, r));
         let (camera, alpha) = self.camera.sample(Instant::now());
         self.hud.camera = camera;
         models.pose(alpha, r);
@@ -417,8 +445,9 @@ mod tests {
         let mut track = CameraTrack::new(spawn, DVec3::ZERO);
         track.look(0.25, 0.6);
         let at = Instant::now();
-        track.advance(at, DVec3::X, spawn);
-        track.advance(at, DVec3::X * 4., spawn);
+        track.advance(1, at, DVec3::X, spawn);
+        let at = at + Duration::from_millis(50);
+        track.advance(4, at, DVec3::X * 4., spawn);
         let (camera, alpha) = track.sample(at + Duration::from_secs_f64(DT * 0.5));
         assert!((alpha - 0.5).abs() < 1e-6);
         assert!((camera.pos[0] - 2.5).abs() < 1e-6);
@@ -430,14 +459,23 @@ mod tests {
             track.sample(at + Duration::from_secs(2)).0.pos,
             [4., 0., 0.]
         );
+        let late = at + Duration::from_millis(50);
+        track.advance(5, late, DVec3::X * 7., spawn);
+        let (halfway, alpha) = track.sample(late + Duration::from_millis(25));
+        assert_eq!(halfway.pos, [5.5, 0., 0.]);
+        assert_eq!(alpha, 0.5);
+        assert_eq!(
+            track.sample(late + Duration::from_secs(1)).0.pos,
+            [7., 0., 0.]
+        );
         track.look(0., -5.);
         assert!((track.aim.pitch + 1.45).abs() < 1e-9);
         let fresh = Aim {
             walker: world.spawn(body()).unwrap(),
             ..spawn
         };
-        track.advance(at, DVec3::Y, fresh);
-        let (reset, _) = track.sample(at);
+        track.advance(6, late, DVec3::Y, fresh);
+        let (reset, _) = track.sample(late);
         assert_eq!(reset.pos, DVec3::Y.to_array());
         assert_eq!(reset.forward, DVec3::X.to_array());
     }
@@ -537,6 +575,7 @@ mod tests {
             ..old
         };
         sim.receive(Input {
+            missed: 0,
             save: None,
             actions: vec![
                 (old, Action::Editing(true)),
@@ -560,5 +599,94 @@ mod tests {
         sim.command(Action::Blur).unwrap();
         assert_eq!(sim.controls.forward, 0.);
         assert!(!sim.controls.jump);
+    }
+
+    #[test]
+    fn walking_and_jumping_keep_wall_time_when_the_world_slows_down() {
+        fn travel(hz: u32) -> [DVec3; 10] {
+            let mut sim = World {
+                save: None,
+                play: Playground::open(Location::Foundry).unwrap(),
+                controls: Controls::default(),
+            };
+            let until = Instant::now() + Duration::from_secs(8);
+            let step = |sim: &mut World, missed| {
+                while !sim
+                    .step(Input {
+                        missed,
+                        ..Input::default()
+                    })
+                    .unwrap()
+                {
+                    assert!(Instant::now() < until);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            for _ in 0..15 {
+                step(&mut sim, 0);
+            }
+            let start = DVec3::from(sim.play.camera().pos);
+            sim.controls.forward = 1.;
+            sim.controls.jump = true;
+            std::array::from_fn(|_| {
+                for _ in 0..hz / 10 {
+                    step(&mut sim, 60 / hz - 1);
+                }
+                DVec3::from(sim.play.camera().pos) - start
+            })
+        }
+        let normal = travel(60);
+        assert!(normal[3].z < -15. && normal[9].x > 45.);
+        for hz in [20, 10] {
+            let busy = travel(hz);
+            for (fast, slow) in normal.iter().zip(busy).take(9) {
+                assert!(slow.distance(*fast) < 0.1, "{hz} Hz {fast:?} {slow:?}");
+            }
+            // Both walks cross a page seam immediately after touchdown.
+            // Compare forward speed separately from sub-voxel contact corrections.
+            assert!((busy[9].x - normal[9].x).abs() < 0.1);
+            assert!(busy[9].z.abs() < 0.6 && busy[9].y.abs() < 0.3);
+        }
+    }
+
+    #[test]
+    fn run_across_the_landing_while_the_temple_collapses() {
+        let mut sim = World {
+            save: None,
+            play: Playground::open(Location::Temple).unwrap(),
+            controls: Controls::default(),
+        };
+        sim.play.cut(crate::props::cascade::Cut::Collapse);
+        let start = Instant::now();
+        while sim.play.works.fragments() < 15 {
+            sim.step(Input::default()).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+            assert!(start.elapsed() < Duration::from_secs(30));
+        }
+        let eye = DVec3::from(sim.play.camera().pos);
+        sim.controls.right = 1.;
+        sim.controls.jump = true;
+        let mut max_height: f64 = 0.;
+        let mut steps = 0;
+        while steps < 10 {
+            if sim
+                .step(Input {
+                    missed: 5,
+                    ..Input::default()
+                })
+                .unwrap()
+            {
+                max_height = max_height.max(eye.z - sim.play.camera().pos[2]);
+                steps += 1;
+            }
+            assert!(start.elapsed() < Duration::from_secs(30));
+        }
+        let displacement = DVec3::from(sim.play.camera().pos) - eye;
+        eprintln!(
+            "10 Hz collapse, peak height {max_height:.2}, displacement {displacement:?}, {} fragments",
+            sim.play.works.fragments()
+        );
+        assert!((15.0..16.5).contains(&max_height));
+        assert!(displacement.y > 45. && displacement.z.abs() < 1.);
     }
 }

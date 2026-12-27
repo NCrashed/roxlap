@@ -202,12 +202,34 @@ Count limits cannot bound the duration of a single very large edit.
 ### Running physics on a separate thread
 
 Interactive Foundry runs Rapier, terrain edits, fracture and structural loads
-on a fixed 60 Hz simulation thread. Mouse look, audio and rendering stay on
-the window thread. The window interpolates the last two body and camera
-poses over one tick (about 17 ms). If physics falls behind, the camera can
-still turn, while simulated objects hold their last completed pose.
+on a dedicated thread with fixed 1/60 s steps. Mouse look, audio and
+rendering stay on the window thread. The window interpolates the eye and
+body poses together over the observed time per simulation step, bounded
+between one tick and 100 ms. It never extrapolates beyond a completed pose.
 
-To use the same scheduling in a native host, implement
+Foundry uses [`SimulationThread::spawn_coalescing`](src/simulation.rs) so
+a slow collapse can take fewer world steps per second while the player
+keeps walking and jumping at wall-clock speed. Each successful tick runs
+the full solver once, including jump input, pushes, bridge loading and
+other two-way contacts. Before applying damage, the host passes missed
+periods to [`PhysicsWorld::catch_up_walker`](src/walker.rs). A local Rapier
+simulation advances the upright capsule at the same fixed step with the
+same gravity, horizontal acceleration and continuous collision detection.
+It shares nearby shapes and holds them at their last solved poses.
+A moving plank or falling stone can react again on the next world step.
+New movement input takes effect at a world step. Mouse look remains local.
+
+The host caps the total at 250 ms of movement per update and drops extra
+periods if terrain in the swept region is still loading. Blocked attempts
+never spend the same movement twice. For a reproducible check during an
+active collapse, the following test supplies ten world ticks for one second
+of running and jumping on the entrance landing.
+
+```sh
+cargo test --release -p roxlap-scene-demo --example foundry run_across_the_landing -- --nocapture
+```
+
+To use the standard fixed-step loop in a native host, implement
 [`Simulation`](src/simulation.rs) and pass its owned state to
 `SimulationThread::spawn`. Use `submit` for the latest movement axes and
 ordered actions. Each `step` receives only new input, including when it
@@ -779,10 +801,11 @@ collapse benchmark. This gives delayed failures time to reach the lower floor.
 cargo run --release -p roxlap-scene-demo --example foundry -- --colonnade --bench --bench-blast --masonry-seed=1
 ```
 
-The window benchmarks use the interactive simulation thread. Catch-up is
-capped at six steps. Compare ticks/s with FPS and frame p95 to distinguish
-a slow simulation from a slow renderer. Headless runs, fragment publication
-measurements and recorded tours advance synchronously by step count.
+The window benchmarks use the interactive simulation thread. The tick
+counter excludes the player's extra steps. Compare ticks/s with FPS and
+frame p95 to distinguish a slow simulation from a slow renderer. Headless
+runs, fragment publication measurements and recorded tours advance
+synchronously by step count.
 Add `--masonry-seed=1` to repeat the same stone weaknesses. Worker timing
 can still change the order of later impacts and the number of fragments.
 For two runs with identical lighting and no collapse, compare
