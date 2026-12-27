@@ -183,19 +183,15 @@ impl VoxelFrame {
             for y in 0..ny {
                 let col = x + y * nx;
                 let run = self.column_colors(col);
-                let occ = &self.occupancy[col * owpc..(col + 1) * owpc];
+                let occ = self.column_occ(col, owpc);
                 let before = voxels.len();
-                let mut ci = 0usize;
-                for z in 0..dims[2] {
-                    if (occ[(z >> 5) as usize] >> (z & 31)) & 1 != 0 {
-                        voxels.push(Voxel {
-                            col: run[ci],
-                            z: z as u16,
-                            vis: 63,
-                            dir: 0,
-                        });
-                        ci += 1;
-                    }
+                for (ci, z) in occupied_z(occ, dims[2]).enumerate() {
+                    voxels.push(Voxel {
+                        col: run[ci],
+                        z: z as u16,
+                        vis: 63,
+                        dir: 0,
+                    });
                 }
                 let c = (voxels.len() - before) as u16;
                 col_counts.push(c);
@@ -254,17 +250,13 @@ impl VoxelFrame {
         {
             return Err(FrameError::OffsetsBounds);
         }
-        for col in 0..cols {
-            let lo = self.color_offsets[col];
-            let hi = self.color_offsets[col + 1];
-            if hi < lo {
-                return Err(FrameError::OffsetsMonotonic);
-            }
-            let run = (hi - lo) as usize;
-            let mut popcount = 0usize;
-            for w in 0..owpc {
-                popcount += self.occupancy[col * owpc + w].count_ones() as usize;
-            }
+        for (col, &[lo, hi]) in self.color_offsets.array_windows().enumerate() {
+            let run = hi.checked_sub(lo).ok_or(FrameError::OffsetsMonotonic)? as usize;
+            let popcount: usize = self
+                .column_occ(col, owpc)
+                .iter()
+                .map(|w| w.count_ones() as usize)
+                .sum();
             if popcount != run {
                 return Err(FrameError::OccupancyColorMismatch(col));
             }
@@ -281,6 +273,23 @@ impl VoxelFrame {
     fn column_occ(&self, col: usize, owpc: usize) -> &[u32] {
         &self.occupancy[col * owpc..(col + 1) * owpc]
     }
+}
+
+/// Visit set bits in colour-run order, ignoring padding in the last word.
+fn occupied_z(words: &[u32], depth: u32) -> impl Iterator<Item = u32> + '_ {
+    words
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &word)| {
+            let base = i as u32 * u32::BITS;
+            let mut bits = word;
+            (0..word.count_ones()).map(move |_| {
+                let z = base + bits.trailing_zeros();
+                bits &= bits - 1; // clear the lowest set bit
+                z
+            })
+        })
+        .take_while(move |&z| z < depth)
 }
 
 /// A per-column overwrite in a delta (P-) frame: the column's new
@@ -561,44 +570,33 @@ fn vol(d: [u32; 3]) -> u64 {
 #[must_use]
 pub fn pad_stats(dims: [u32; 3], frames: &[VoxelFrame]) -> PadStats {
     let owpc = occ_words_per_col(dims) as usize;
-    let (mx, my, mz) = (dims[0], dims[1], dims[2]);
+    let [mx, my, mz] = dims;
     let mut min = [u32::MAX; 3];
     let mut max = [0u32; 3];
     let mut solid_voxels = 0u64;
-    let mut any = false;
 
     for f in frames {
         for y in 0..my {
             for x in 0..mx {
                 let base = (x + y * mx) as usize * owpc;
-                let occ = match f.occupancy.get(base..base + owpc) {
-                    Some(o) if o.iter().any(|&w| w != 0) => o,
-                    _ => continue, // empty / malformed column
+                let Some(occ) = f.occupancy.get(base..base + owpc) else {
+                    continue; // malformed column
                 };
-                for z in 0..mz {
-                    if (occ[(z >> 5) as usize] >> (z & 31)) & 1 != 0 {
-                        any = true;
-                        solid_voxels += 1;
-                        min[0] = min[0].min(x);
-                        min[1] = min[1].min(y);
-                        min[2] = min[2].min(z);
-                        max[0] = max[0].max(x);
-                        max[1] = max[1].max(y);
-                        max[2] = max[2].max(z);
+                for z in occupied_z(occ, mz) {
+                    solid_voxels += 1;
+                    for (axis, v) in [x, y, z].into_iter().enumerate() {
+                        min[axis] = min[axis].min(v);
+                        max[axis] = max[axis].max(v);
                     }
                 }
             }
         }
     }
 
-    let content_dims = if any {
-        [
-            max[0] - min[0] + 1,
-            max[1] - min[1] + 1,
-            max[2] - min[2] + 1,
-        ]
-    } else {
+    let content_dims = if solid_voxels == 0 {
         [0; 3]
+    } else {
+        std::array::from_fn(|axis| max[axis] - min[axis] + 1)
     };
     PadStats {
         dims,
@@ -1049,9 +1047,9 @@ fn flatten(occ: &[u32], cols_colors: &[Vec<u32>], cols: usize) -> VoxelFrame {
 /// Per-voxel `dir` (surface-normal LUT index) for every voxel of `frame`,
 /// ascending-z within each column — parallel to `frame.colors`.
 fn frame_dirs(frame: &VoxelFrame, dims: [u32; 3], owpc: usize) -> Vec<u32> {
-    let (mx, my, mz) = (dims[0] as i64, dims[1] as i64, dims[2] as i64);
+    let [mx, my, mz] = dims.map(i64::from);
     let solid = |x: i64, y: i64, z: i64| -> bool {
-        if x < 0 || y < 0 || z < 0 || x >= mx || y >= my || z >= mz {
+        if !(0..mx).contains(&x) || !(0..my).contains(&y) || !(0..mz).contains(&z) {
             return false;
         }
         let col = (x + y * mx) as usize;
@@ -1062,13 +1060,9 @@ fn frame_dirs(frame: &VoxelFrame, dims: [u32; 3], owpc: usize) -> Vec<u32> {
     for y in 0..my {
         for x in 0..mx {
             let col = (x + y * mx) as usize;
-            // Walk set bits ascending z to match the colour run order.
-            for z in 0..mz {
-                let word = frame.occupancy[col * owpc + (z >> 5) as usize];
-                if (word >> (z & 31)) & 1 != 0 {
-                    let (_vis, dir) = compute_vis_dir(&solid, x, y, z);
-                    dirs.push(u32::from(dir));
-                }
+            for z in occupied_z(frame.column_occ(col, owpc), dims[2]) {
+                let (_, dir) = compute_vis_dir(&solid, x, y, i64::from(z));
+                dirs.push(u32::from(dir));
             }
         }
     }
@@ -1258,6 +1252,77 @@ mod tests {
             f.validate(dims),
             Err(FrameError::OccupancyColorMismatch(0))
         ));
+    }
+
+    #[test]
+    fn validation_reports_the_first_invalid_colour_run() {
+        let dims = [3, 1, 33];
+        let mut frame = frame_from_fn(dims, |x, _, z| {
+            (x != 1 && z == 32).then_some(VoxColor(0x8012_3456))
+        });
+        assert_eq!(frame.validate(dims), Ok(()));
+        for (offsets, expected) in [
+            (vec![0, 1, 2], FrameError::OffsetsLen),
+            (vec![1, 1, 1, 2], FrameError::OffsetsBounds),
+            (vec![0, 1, 1, 3], FrameError::OffsetsBounds),
+            (vec![0, 1, 0, 2], FrameError::OffsetsMonotonic),
+            (vec![0, 1, 2, 2], FrameError::OccupancyColorMismatch(1)),
+            (vec![0, 2, 1, 2], FrameError::OccupancyColorMismatch(0)),
+        ] {
+            frame.color_offsets = offsets;
+            assert_eq!(frame.validate(dims), Err(expected));
+        }
+    }
+
+    #[test]
+    fn sparse_directions_follow_colour_order_across_words_and_columns() {
+        let dims = [3, 2, 65];
+        // Listed in colour order. Use coordinates directly for neighbour queries.
+        let points = [
+            [0, 0, 0],
+            [0, 0, 31],
+            [0, 0, 32],
+            [0, 0, 64],
+            [1, 0, 1],
+            [1, 0, 31],
+            [1, 0, 63],
+            [2, 0, 64],
+            [0, 1, 0],
+            [0, 1, 32],
+            [2, 1, 0],
+            [2, 1, 64],
+        ];
+        let solid = |x, y, z| points.contains(&[x, y, z]);
+        let frame = frame_from_fn(dims, |x, y, z| {
+            solid(x.into(), y.into(), z.into()).then_some(VoxColor(0x8000_0000 | z))
+        });
+        let expected = points.map(|[x, y, z]| u32::from(compute_vis_dir(&solid, x, y, z).1));
+        assert_eq!(frame.dirs(dims), expected);
+        let kv = frame.to_kv6(dims, [0.0; 3]);
+        assert_eq!(kv.xlen, [6, 3, 3]);
+        assert_eq!(kv.ylen, [vec![4, 2], vec![3, 0], vec![1, 2]]);
+        assert!(kv.voxels.iter().all(|v| v.vis == 63 && v.dir == 0));
+        assert_eq!(VoxelFrame::from_kv6(&kv), frame);
+        let stats = pad_stats(dims, &[frame]);
+        assert_eq!(stats.content_dims, dims);
+        assert_eq!(stats.solid_voxels, points.len() as u64);
+    }
+
+    #[test]
+    fn column_walk_ignores_padding_bits_and_stats_skip_short_columns() {
+        let dims = [1, 1, 33];
+        let mut frame = frame_from_fn(dims, |_, _, z| (z == 32).then_some(VoxColor(0x8012_3456)));
+        let expected = frame.dirs(dims);
+        frame.occupancy[1] |= 2; // z = 33 is outside the clip
+        frame.colors.push(0x8000_0000);
+        frame.color_offsets[1] += 1;
+        assert_eq!(frame.dirs(dims), expected);
+        let kv = frame.to_kv6(dims, [0.0; 3]);
+        assert_eq!(kv.voxels.len(), 1);
+        assert_eq!(kv.voxels[0].z, 32);
+        let stats = pad_stats([2, 1, 33], &[frame]); // second column missing
+        assert_eq!(stats.solid_voxels, 1);
+        assert_eq!(stats.content_dims, [1; 3]);
     }
 
     #[test]
@@ -1765,6 +1830,19 @@ mod tests {
         assert_eq!(s.solid_voxels, 2);
         assert!((s.pad_ratio() - 1.0).abs() < 1e-6);
         assert!(!s.is_wasteful());
+    }
+
+    #[test]
+    fn pad_stats_unions_offset_bounds_across_frames() {
+        let dims = [7, 5, 65];
+        let frames = [[5, 2, 64], [3, 3, 31]].map(|point| {
+            frame_from_fn(dims, |x, y, z| {
+                ([x, y, z] == point).then_some(VoxColor(0x8012_3456))
+            })
+        });
+        let stats = pad_stats(dims, &frames);
+        assert_eq!(stats.content_dims, [3, 2, 34]);
+        assert_eq!(stats.solid_voxels, 2);
     }
 
     #[test]
