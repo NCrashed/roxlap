@@ -1,6 +1,9 @@
 //! Keep the power-of-two address space for cheap shader lookups and
 //! empty-block skips. Only the large voxel payloads need physical slots.
-use super::{ChunkUpload, GridUpload, SLOT_EMPTY_SENTINEL, colors_stride_for, modular_slot_idx};
+use super::layout::COLORS_HEADROOM_DIV;
+use super::{SLOT_EMPTY_SENTINEL, colors_stride_for, modular_slot_idx};
+use crate::decompress::ChunkUpload;
+use crate::grid::GridUpload;
 
 /// Space to reserve for edits and future chunk installs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +31,31 @@ pub enum GridAllocation {
     },
 }
 
+/// Colour words to reserve for each payload of a grid with `logical` slots.
+pub(super) fn capacities(
+    grid: &GridUpload,
+    logical: usize,
+    allocation: GridAllocation,
+) -> impl Iterator<Item = usize> {
+    let uploaded = grid.chunks.len();
+    let (chunks, minimum, spare) = match allocation {
+        GridAllocation::Full => (0, 0, logical),
+        GridAllocation::Streamed { .. } => (uploaded, 1024, 0),
+        GridAllocation::Compact { spare } => {
+            (uploaded, 4096, spare.min(logical.saturating_sub(uploaded)))
+        }
+    };
+    let largest = grid.chunks.iter().map(|(_, c)| words(c)).max();
+    let stride = colors_stride_for(largest.unwrap_or_default());
+    // Keep a quarter of headroom for carving. Even a bare surface can gain a
+    // small patch of colour in place.
+    let with_headroom = move |used: usize| (used + used / COLORS_HEADROOM_DIV).max(minimum);
+    grid.chunks[..chunks]
+        .iter()
+        .map(move |(_, chunk)| with_headroom(words(chunk)))
+        .chain(std::iter::repeat_n(stride, spare))
+}
+
 pub(super) fn words(chunk: &ChunkUpload) -> usize {
     chunk.mips.iter().map(|m| m.colors.len()).sum()
 }
@@ -48,43 +76,26 @@ impl Storage {
     ) -> (Self, Vec<[i32; 4]>) {
         let [x, y, z] = SLOT_EMPTY_SENTINEL;
         let mut slots = vec![[x, y, z, -1]; logical];
-        let largest = grid
-            .chunks
-            .iter()
-            .map(|(_, c)| words(c))
-            .max()
-            .unwrap_or_default();
-        let stride = colors_stride_for(largest);
         let mut storage = Self {
             offsets: vec![0],
             free: None,
         };
-        let (spare, minimum) = match allocation {
-            GridAllocation::Full => {
-                for (id, slot) in slots.iter_mut().enumerate() {
-                    slot[3] = id as i32;
-                    storage.push(stride);
-                }
-                return (storage, slots);
+        for capacity in capacities(grid, logical, allocation) {
+            storage.push(capacity);
+        }
+        if allocation == GridAllocation::Full {
+            for (id, slot) in slots.iter_mut().enumerate() {
+                slot[3] = id as i32;
             }
-            GridAllocation::Streamed { .. } => (0, 1024),
-            GridAllocation::Compact { spare } => (spare, 4096),
-        };
-        for (id, (at, chunk)) in grid.chunks.iter().enumerate() {
+            return (storage, slots);
+        }
+        for (id, (at, _)) in grid.chunks.iter().enumerate() {
             let slot = &mut slots[modular_slot_idx(*at, grid.pool_dims)];
             assert_eq!(slot[3], -1, "compact grid has a modular collision");
             slot[3] = id as i32;
-            // Keep a quarter of headroom for carving. Even a bare
-            // surface can gain a small patch of colour in place.
-            let used = words(chunk);
-            storage.push((used + used / super::COLORS_HEADROOM_DIV).max(minimum));
         }
-        let start = grid.chunks.len();
-        let end = start.saturating_add(spare).min(logical);
-        for _ in start..end {
-            storage.push(stride);
-        }
-        storage.free = Some((start..end).rev().collect());
+        let spare = grid.chunks.len()..storage.bases().len();
+        storage.free = Some(spare.rev().collect());
         (storage, slots)
     }
 

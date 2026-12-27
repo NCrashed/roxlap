@@ -42,6 +42,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dynamically lit CPU sprites light each visible voxel face once instead of
   once per pixel, and light bakes skip lights that can't reach a column.
 - CPU terrain renders about 1.4x faster.
+- **Breaking** (`roxlap-gpu`, only for hosts that use it directly):
+  - `GpuRenderer::render_scene` takes a `SceneView` and an optional
+    `SpriteFog`. `SpriteRegistryResident::cull_bin_upload` takes a
+    `SpriteView` and returns `VisibleSprites`. `pack_fog_mask` takes a
+    `FogMask`, and `refresh_chunk_partial` one `[x0, y0, x1, y1]` rect.
+  - `GpuRenderer::upload_image` returns `None` for an image it can't use.
+    It returned 0, which is also the id of the first image.
+  - `ChunkUpload` no longer repeats its finest level in `occupancy`,
+    `color_offsets` and `colors`. Use `mips[0]`.
+  - `chunk_occ_pyramid_shadow()[i]` is now `chunk_occ_pyramid(i)`.
+  - `GpuRenderer::scene_dda_generation` is gone, because the fog mask now
+    survives a resize.
+  - Removed, as nothing used them: `GpuRenderer::render`, which only cleared
+    the window, `GridRuntimeTransform`, `BEDROCK_RGB`,
+    `GRID_CHUNK_Z`, `ceil_pow2`, `occ_words_per_chunk`,
+    `GridUpload::total_chunks` and `GridUpload::meta_idx_of`.
+- Uploading a scene to the GPU needs less memory, and decoding its chunks
+  takes about half the time. Building sprite models and their mips is about
+  3x faster.
 
 ### Fixed
 
@@ -68,6 +87,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `stream_radius` turns streaming off for that grid. A grid whose chunks are
   spread too far apart to fit one table (`chunks::MAX_BACKING_CHUNKS`) is not
   drawn.
+- GPU terrain no longer ends before the scan distance on fine-scaled grids
+  and along diagonal rays. Shadow rays through such grids reach further too.
+- The GPU renderer no longer runs out of memory on a grid whose chunks are
+  spread far apart. A streaming grid that spans too many chunks, or any grid
+  that needs larger buffers than the GPU allows, is not drawn until enough of
+  its chunks are gone. `roxlap_gpu::scene::SceneBudget` checks this for hosts
+  that upload directly.
+- On the GPU, KV6 voxels above the model's height are ignored, and the last of
+  several voxels in one place wins, as on the CPU.
+- On the GPU, fog of war from the previous scene no longer hides voxels in the
+  next one.
+- The GPU renderer no longer freezes if the host skips `present` for a few
+  frames, and `read_frame_pixels` returns the right frame after posterize or
+  tint is switched on or off.
+- GPU sprites respect `MAX_SHADOW_CASTERS` like terrain does. Extra lights
+  still light them, but without shadows.
 - `billboard_blit_into` no longer overflows on very large impostors, and
   visits only the pixels on screen.
 - The CPU renderer no longer drops grids near the screen edges that are still

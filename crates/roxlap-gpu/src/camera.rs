@@ -32,14 +32,19 @@ pub struct Camera {
     pub fov_y_rad: f32,
 }
 
+impl Camera {
+    /// At the origin, looking along +y.
+    pub(crate) const LEVEL: Self = Self {
+        position: [0.0; 3],
+        right: [1.0, 0.0, 0.0],
+        down: [0.0, 0.0, 1.0],
+        forward: [0.0, 1.0, 0.0],
+        fov_y_rad: std::f32::consts::FRAC_PI_3,
+    };
+}
+
 impl Default for Camera {
     fn default() -> Self {
-        Self {
-            position: [0.0, 0.0, 0.0],
-            right: [1.0, 0.0, 0.0],
-            down: [0.0, 0.0, 1.0],
-            forward: [0.0, 1.0, 0.0],
-            fov_y_rad: std::f32::consts::FRAC_PI_3,
-        }
+        Self::LEVEL
     }
 }

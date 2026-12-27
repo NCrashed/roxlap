@@ -49,11 +49,7 @@ impl EditedChunk {
         for (level, mip) in self.upload.mips.iter_mut().enumerate() {
             base = patch_mip(mip, &self.source, level as u32, rect, base);
         }
-        let first = &self.upload.mips[0];
-        self.upload.source_z = solid_z_extent(first);
-        self.upload.occupancy.clone_from(&first.occupancy);
-        self.upload.colors.clone_from(&first.colors);
-        self.upload.color_offsets.clone_from(&first.color_offsets);
+        self.upload.source_z = solid_z_extent(&self.upload.mips[0]);
     }
 }
 
@@ -157,9 +153,6 @@ mod tests {
                     add.then_some(0x8012_3456)
                 );
                 assert_eq!(actual.source_z, reference.source_z);
-                assert_eq!(actual.occupancy, reference.occupancy);
-                assert_eq!(actual.colors, reference.colors);
-                assert_eq!(actual.color_offsets, reference.color_offsets);
                 assert_eq!(actual.mips.len(), reference.mips.len());
                 for (a, b) in actual.mips.iter().zip(&reference.mips) {
                     assert_eq!(a.colors, b.colors);

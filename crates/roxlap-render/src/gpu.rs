@@ -37,9 +37,10 @@ use roxlap_core::kfa_draw::solve_kfa_limbs;
 
 use roxlap_formats::voxel_clip::{DecodedClip, VoxelFrame};
 use roxlap_gpu::{
-    GpuInitError, GpuRenderer, GpuSceneResident, SpriteInstance, SpriteInstanceTransform,
-    SpriteModelRegistry, build_sprite_model, build_sprite_model_with_materials,
-    sprite_model_from_clip_frame_with_materials, sprite_model_from_voxel_frame_with_materials,
+    GpuInitError, GpuRenderer, GpuSceneResident, SceneView, SpriteFog, SpriteInstance,
+    SpriteInstanceTransform, SpriteModelRegistry, build_sprite_model,
+    build_sprite_model_with_materials, sprite_model_from_clip_frame_with_materials,
+    sprite_model_from_voxel_frame_with_materials,
 };
 use roxlap_scene::{GridId, Scene};
 
@@ -56,6 +57,7 @@ pub(super) fn unpack_rgb(packed: u32) -> [u8; 3] {
 pub(crate) struct GpuBackend {
     gpu: GpuRenderer,
     /// Whole-scene residency; `None` until the first non-empty render.
+    /// Has no grids if none of the scene's grids can be drawn.
     resident: Option<GpuSceneResident>,
     /// Lazily-built `grid_count == 0` resident used for the sprite-only
     /// path (a scene with no grids but with sprites — e.g. an asset
@@ -67,11 +69,11 @@ pub(crate) struct GpuBackend {
     empty_resident: Option<GpuSceneResident>,
     /// Grid ids in upload order — index = per-grid camera slot.
     grid_ids: Vec<GridId>,
-    /// FW.3 — `(fog grid, mask version, resident slot, scene_dda gen)`
+    /// FW.3 — `(fog grid, mask version, resident slot)`
     /// last uploaded, so the mask is re-packed + re-uploaded only when
     /// one of those changes (and cleared when `FrameParams::fow` goes
     /// away / the grid isn't resident). `None` = no fog mask resident.
-    last_fog: Option<(GridId, u64, usize, u64)>,
+    last_fog: Option<(GridId, u64, usize)>,
     /// Sorted raw grid ids of the scene the [`resident`](Self::resident)
     /// was last built for. A scene switch swaps the whole grid set; when
     /// this no longer matches the incoming scene the resident is stale and
@@ -89,6 +91,7 @@ pub(crate) struct GpuBackend {
     /// two parallel vectors whose update rules lived only in comments).
     /// Parallel to [`grid_ids`](Self::grid_ids).
     sync: Vec<GridSync>,
+    skipped: upload::Skipped,
     detail: detail::Cache,
     /// Instanced sprite registry + the uploaded instance list; `None`
     /// until [`set_sprites`](Self::set_sprites).
@@ -248,6 +251,7 @@ impl GpuBackend {
             resident_scene_grids: Vec::new(),
             resident_scene: None,
             sync: Vec::new(),
+            skipped: upload::Skipped::default(),
             detail: detail::Cache::default(),
             sprite_registry: None,
             sprite_instances: Vec::new(),
@@ -1046,14 +1050,11 @@ impl GpuBackend {
 
     /// FW.3 — pack + upload the fog-of-war mask for the twin grid named
     /// by `FrameParams::fow` (or clear it), version-gated. The gate key is
-    /// `(grid, mask_version, slot_index, scene_dda_generation)` — every
+    /// `(grid, mask_version, slot_index)` — every
     /// input the packed bytes depend on:
     /// - `mask_version` — the mask contents (fades bump it);
     /// - `slot_index` — the twin's per-grid camera slot (baked into
-    ///   `FOG_GRID`; shifts on a scene switch / grid add-remove);
-    /// - `scene_dda_generation` — a resize/SSAA rebuilds the pipeline and
-    ///   resets the mask buffer to the disabled dummy, so a stale key
-    ///   would leave the fog silently off.
+    ///   `FOG_GRID`; shifts on a scene switch / grid add-remove).
     ///
     /// Falls back to a DISABLED mask (LIVE — every cell shown) rather
     /// than an all-Hidden one when the twin has no residency hint or is
@@ -1076,12 +1077,7 @@ impl GpuBackend {
             self.clear_fog_mask();
             return;
         };
-        let key = (
-            gid,
-            fow.mask_version(),
-            slot,
-            self.gpu.scene_dda_generation(),
-        );
+        let key = (gid, fow.mask_version(), slot);
         if self.last_fog == Some(key) {
             return;
         }
@@ -1091,19 +1087,19 @@ impl GpuBackend {
             dims[1] * roxlap_scene::CHUNK_SIZE_XY,
         );
         let mask = fow.gpu_mask(origin_cell, w, h);
-        let words = roxlap_gpu::fow::pack_fog_mask(
-            u32::try_from(slot).unwrap_or(0),
-            mask.origin_cell,
-            mask.width,
-            mask.height,
-            mask.cell_span,
-            &mask.decks,
-            mask.active_deck,
-            mask.memory_dim,
-            mask.memory_desaturate,
-            mask.unseen_occludes,
-            &mask.cells,
-        );
+        let words = roxlap_gpu::fow::pack_fog_mask(&roxlap_gpu::fow::FogMask {
+            grid_index: u32::try_from(slot).unwrap_or(0),
+            origin_cell: mask.origin_cell,
+            width: mask.width,
+            height: mask.height,
+            cell_span: mask.cell_span,
+            decks: &mask.decks,
+            active_deck: mask.active_deck,
+            memory_dim: mask.memory_dim,
+            memory_desaturate: mask.memory_desaturate,
+            unseen_occludes: mask.unseen_occludes,
+            cells: &mask.cells,
+        });
         self.gpu.set_fog_mask(&words);
         self.last_fog = Some(key);
     }
@@ -1232,7 +1228,7 @@ impl GpuBackend {
             self.resident = None;
         }
 
-        if self.resident.is_some() && !self.refresh_dirty(scene) {
+        if self.resident.is_some() && (self.skipped.may_fit(scene) || !self.refresh_dirty(scene)) {
             // Repack with the new chunk bounds and colour capacities.
             self.resident = None;
         }
@@ -1312,19 +1308,20 @@ impl GpuBackend {
         let fog_closure = fow_cull
             .as_ref()
             .map(|c| move |center: [f32; 3]| c.hides(center));
-        let fog_dyn: Option<&dyn Fn([f32; 3]) -> bool> =
-            fog_closure.as_ref().map(|f| f as &dyn Fn([f32; 3]) -> bool);
+        let sprite_fog = fog_closure.as_ref().map(|hidden| SpriteFog {
+            hidden,
+            version: fog_version,
+        });
+        let view = |scene| SceneView {
+            scene,
+            cameras: &cameras,
+            grid_world: &grid_world,
+            world_camera: &sprite_camera,
+            fov_y_rad: fov_y,
+            max_outer_steps: outer_steps,
+        };
         if let Some(resident) = &self.resident {
-            self.gpu.render_scene(
-                resident,
-                &cameras,
-                &grid_world,
-                &sprite_camera,
-                fov_y,
-                outer_steps,
-                fog_dyn,
-                fog_version,
-            );
+            self.gpu.render_scene(&view(resident), sprite_fog);
         } else if !self.sprite_instances.is_empty() {
             // Sprite-only scene (no voxel grids — e.g. an asset/model
             // viewer). Render through a zero-grid resident so the scene
@@ -1332,14 +1329,17 @@ impl GpuBackend {
             // pass composites the models over it (CPU/GPU parity). The
             // sky comes from the 1×1 auto-sky (= `frame.sky_color.0`), so
             // the background matches the CPU backend.
-            if self.empty_resident.is_none() {
+            let empty = self.empty_resident.get_or_insert_with(|| {
                 let info = roxlap_gpu::SceneUpload { grids: Vec::new() };
-                self.empty_resident = Some(GpuSceneResident::upload(self.gpu.device(), &info));
-            }
-            let empty = self.empty_resident.as_ref().expect("just built");
+                GpuSceneResident::upload(self.gpu.device(), &info)
+            });
+            let view = SceneView {
+                cameras: &[],
+                grid_world: &[],
+                ..view(empty)
+            };
             // A sprite-only scene has no voxel fog grid → no fog test.
-            self.gpu
-                .render_scene(empty, &[], &[], &sprite_camera, fov_y, outer_steps, None, 0);
+            self.gpu.render_scene(&view, None);
         } else {
             // Truly empty (no grids, no sprites) — clear to colour
             // (deferred, so a HUD can still be painted over it).
@@ -1405,13 +1405,13 @@ impl GpuBackend {
     /// texture isn't read back).
     /// Returns the SLOT the image landed in; the facade owns the
     /// generational handle. Input is facade-validated.
-    pub(crate) fn upload_image(&mut self, rgba: &[u8], width: u32, height: u32) -> usize {
-        let id = self.gpu.upload_image(rgba, width, height);
+    pub(crate) fn upload_image(&mut self, rgba: &[u8], width: u32, height: u32) -> Option<usize> {
+        let id = self.gpu.upload_image(rgba, width, height)?;
         if id >= self.image_pixels.len() {
             self.image_pixels.resize_with(id + 1, || None);
         }
         self.image_pixels[id] = Some((rgba.to_vec(), width, height));
-        id
+        Some(id)
     }
 
     /// Release a previously uploaded image-sprite texture.
@@ -1567,8 +1567,10 @@ impl GpuBackend {
         self.resident = prepared.resident;
         self.grid_ids = prepared.grid_ids;
         self.sync = prepared.sync;
+        self.skipped = prepared.skipped;
         self.detail = prepared.detail;
-        self.last_fog = None;
+        // The mask names a grid by its slot, which may now be another grid.
+        self.clear_fog_mask();
     }
 
     /// Recycle stale payloads and upload changes within the frame budget.

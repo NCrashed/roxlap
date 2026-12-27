@@ -1,6 +1,12 @@
 //! Exercise the actual swapchain and capture path on an X11 display (Xvfb works).
 use super::*;
-use roxlap_formats::kv6::Kv6;
+use crate::bindings::mapped_words;
+use crate::headless_scene::tests::{CAMERA, floor};
+use crate::{
+    GpuLight, GpuSceneResident, SceneUpload, SpriteInstance, SpriteInstanceTransform,
+    SpriteModelRegistry, build_sprite_model,
+};
+use roxlap_formats::{VoxColor, kv6::Kv6};
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
@@ -73,18 +79,40 @@ fn check_surface_pixel(gpu: &GpuRenderer) {
         },
     );
     gpu.queue.submit([encoder.finish()]);
-    let pixel = readback::read_pixels(&gpu.device, &buffer, u32::from_le_bytes).unwrap()[0];
+    buffer
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    let pixel = mapped_words(&buffer).unwrap()[0];
     assert_ne!(pixel & 0x00ff_ffff, 0, "blit left the surface clear");
 }
 
+fn view<'a>(scene: &'a GpuSceneResident, cameras: &'a [crate::Camera]) -> SceneView<'a> {
+    SceneView {
+        scene,
+        cameras,
+        grid_world: &[],
+        world_camera: &CAMERA,
+        fov_y_rad: CAMERA.fov_y_rad,
+        max_outer_steps: 64,
+    }
+}
+
+/// Whether the last frame went through the resolve pass.
+fn resolved(gpu: &GpuRenderer) -> bool {
+    let targets = gpu.targets.as_ref().unwrap();
+    targets.frame_pixels() != &targets.march.color
+}
+
 fn draw(gpu: &mut GpuRenderer, scene: &GpuSceneResident) -> Vec<u32> {
-    let count = gpu.frame_count;
+    let first = gpu.targets.is_none();
     let cameras = vec![CAMERA; scene.grid_count as usize];
-    gpu.render_scene(scene, &cameras, &[], &CAMERA, CAMERA.fov_y_rad, 64, None, 0);
-    assert_eq!(gpu.frame_count, count + 1);
-    assert!(gpu.dirty.scene_depth_valid);
+    gpu.render_scene(&view(scene, &cameras), None);
+    assert!(gpu.scene_depth_valid);
     assert!(gpu.pending_frame.is_some());
-    if count == 0 {
+    if first {
         check_surface_pixel(gpu);
     }
     let (frame, w, h) = gpu.read_frame_pixels().unwrap();
@@ -96,18 +124,16 @@ fn draw(gpu: &mut GpuRenderer, scene: &GpuSceneResident) -> Vec<u32> {
 fn exercise_frame(gpu: &mut GpuRenderer) {
     gpu.surface_config.usage |= wgpu::TextureUsages::COPY_SRC;
     gpu.surface.configure(&gpu.device, &gpu.surface_config);
-    let scene = floor(gpu.device());
+    let scene = floor(gpu.device(), 1);
     assert!(gpu.read_frame_pixels().is_none());
     let plain = draw(gpu, &scene);
     let center = (SIZE.1 / 2 * SIZE.0 + SIZE.0 / 2) as usize;
     assert_eq!(plain[center], 0xb0_50_18);
-    assert!(!gpu.scene_dda.as_ref().unwrap().resolved);
-    assert_eq!(gpu.scene_dda_generation(), 1);
+    assert!(!resolved(gpu));
     assert!((gpu.read_depth_pixel(24, 16).unwrap() - 16.).abs() < 0.02);
     gpu.set_tint(Some((0x12_34_56, 255)));
     let tinted = draw(gpu, &scene);
     assert!(tinted.iter().all(|&pixel| pixel == 0x12_34_56));
-    assert_eq!(gpu.scene_dda_generation(), 1);
     gpu.set_tint(None);
     assert_eq!(
         gpu.read_frame_pixels().unwrap().0[center],
@@ -124,17 +150,14 @@ fn exercise_frame(gpu: &mut GpuRenderer) {
     gpu.set_posterize(None);
     gpu.set_ssaa(2);
     let ssaa = draw(gpu, &scene);
-    assert!(gpu.scene_dda.as_ref().unwrap().resolved);
+    assert!(resolved(gpu));
     assert_eq!(ssaa[center], plain[center]);
-    assert_eq!(gpu.scene_dda_generation(), 2);
     gpu.set_render_resolution(RenderResolution::Fixed { w: 24, h: 16 });
     assert_eq!(draw(gpu, &scene).len(), 24 * 16);
-    assert_eq!(gpu.scene_dda_generation(), 3);
     // Same march size, new logical image. Both dimensions key the targets.
     gpu.set_ssaa(1);
     gpu.set_render_resolution(RenderResolution::Fixed { w: 48, h: 32 });
     assert_eq!(draw(gpu, &scene), plain);
-    assert_eq!(gpu.scene_dda_generation(), 4);
     let point = GpuLight {
         position: [14., 16., 6.],
         radius: 32.,
@@ -162,8 +185,12 @@ fn exercise_frame(gpu: &mut GpuRenderer) {
     let lit = draw(gpu, &scene);
     assert_ne!(lit, plain);
     assert_eq!(draw(gpu, &scene), lit);
-    assert!(!gpu.dirty.scene_lights);
-    assert!(gpu.dirty.sprite_lights);
+    assert!(gpu.scene_light_counts.is_some());
+    assert!(gpu.sprite_light_counts.is_none(), "no sprite pass ran yet");
+    // The same rig needs a row per grid once more grids are visible.
+    draw(gpu, &floor(gpu.device(), 3));
+    assert_eq!(gpu.scene_light_counts.unwrap().0, 3);
+    assert_eq!(draw(gpu, &scene), lit);
 
     let empty = GpuSceneResident::upload(gpu.device(), &SceneUpload { grids: vec![] });
     let sky = draw(gpu, &empty);
@@ -181,35 +208,19 @@ fn exercise_frame(gpu: &mut GpuRenderer) {
     );
     // A registry with models and no instances is legal before the first append.
     gpu.add_sprite_models(&models);
-    gpu.render_scene(&empty, &[], &[], &CAMERA, CAMERA.fov_y_rad, 64, None, 0);
+    gpu.render_scene(&view(&empty, &[]), None);
     assert_eq!(gpu.read_frame_pixels().unwrap().0, sky);
     gpu.present();
     gpu.append_sprite_instances(&models, &[sprite]);
-    // A visible sprite needs a caster tree only for shadowed passes.
-    let view = SceneView {
-        camera: &CAMERA,
-        size: gpu.render_dims(),
-        fov_y_rad: CAMERA.fov_y_rad,
-        max_outer_steps: 64,
-    };
-    let unlit = gpu.visible_sprites(&view, &[], None, 0, false).unwrap();
-    assert!(unlit.casters.is_none());
-    let lit_pass = gpu.visible_sprites(&view, &[], None, 0, true).unwrap();
-    assert_eq!(lit_pass.casters.is_some(), gpu.sprite_shadows_capable());
     let with_sprite = draw(gpu, &empty);
     assert_ne!(with_sprite, sky);
-    assert!(!gpu.dirty.sprite_lights);
+    assert!(gpu.sprite_light_counts.is_some());
     assert_eq!(draw(gpu, &empty), with_sprite);
-    gpu.render_scene(
-        &empty,
-        &[],
-        &[],
-        &CAMERA,
-        CAMERA.fov_y_rad,
-        64,
-        Some(&|_| true),
-        1,
-    );
+    let hide = SpriteFog {
+        hidden: &|_| true,
+        version: 1,
+    };
+    gpu.render_scene(&view(&empty, &[]), Some(hide));
     assert_eq!(gpu.read_frame_pixels().unwrap().0, sky);
     gpu.present();
     gpu.set_volumetric_light(Some(VolumetricLight {
@@ -224,6 +235,6 @@ fn exercise_frame(gpu: &mut GpuRenderer) {
     gpu.set_sprite_instances(&models, &[]);
     assert_eq!(draw(gpu, &empty), sky);
     gpu.render_clear_deferred();
-    assert!(!gpu.dirty.scene_depth_valid);
+    assert!(!gpu.scene_depth_valid);
     gpu.present();
 }

@@ -211,7 +211,8 @@ fn shadow_occluded(g: u32, origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> boo
     var t_max_chunk = shield_parallel((next_boundary_chunk - origin) / dir, dir);
     var t_enter: f32 = t_ff;
     var steps: u32 = 0u;
-    for (var oc: u32 = 0u; oc < u.max_outer_steps; oc = oc + 1u) {
+    let max_chunks = chunk_steps(u.max_outer_steps, dir, vws);
+    for (var oc: u32 = 0u; oc < max_chunks; oc = oc + 1u) {
         if (t_enter > t_cap) { return false; }
         if (aabb_passed(aabb_mn, aabb_mx, p_chunk, step_chunk)) { return false; }
         let logical = slot_idx_of(pool_dims, p_chunk);

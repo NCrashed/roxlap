@@ -1,8 +1,12 @@
 //! Exercise the real sprite compute pass without a window or a terrain draw.
+use super::{SpriteModelUniform, SpritePass};
+use crate::bindings::{bind_group, dispatch_pixels, read_words};
+use crate::lights::GpuPointLight;
+use crate::materials::Palette;
+use crate::sprite_model::{SpriteView, ViewFrustum};
 use crate::{
-    HeadlessGpu, SpriteInstance, SpriteInstanceTransform, SpriteModelRegistry, SpriteModelUniform,
-    SpriteRegistryResident, build_sprite_model_with_materials, frame::SpriteBindings,
-    lights::GpuPointLight, material_palette, sprite_model::ViewFrustum,
+    HeadlessGpu, SpriteInstance, SpriteInstanceTransform, SpriteModelRegistry,
+    SpriteRegistryResident, build_sprite_model_with_materials,
 };
 use bytemuck::Zeroable;
 use roxlap_formats::{
@@ -19,19 +23,19 @@ const GLASS: VoxColor = VoxColor(0x8000_ff00);
 
 fn sample(
     gpu: &HeadlessGpu,
-    pipeline: &wgpu::ComputePipeline,
+    pass: &SpritePass,
     objects: &[&Sprite],
     terrain: f32,
     air: Option<crate::AerialFog>,
 ) -> [u8; 4] {
-    sample_lit(gpu, pipeline, objects, terrain, air, None, |_| ())
+    sample_lit(gpu, pass, objects, terrain, air, None, |_| ())
 }
 
 /// [`sample`] with one point light, and `lights` to fill in the lighting
 /// fields of the uniform.
 fn sample_lit(
     gpu: &HeadlessGpu,
-    pipeline: &wgpu::ComputePipeline,
+    pass: &SpritePass,
     objects: &[&Sprite],
     terrain: f32,
     air: Option<crate::AerialFog>,
@@ -60,25 +64,32 @@ fn sample_lit(
         half_h: 1.,
         far: 100.,
     };
-    let (visible, tiles_x, _) = reg.cull_bin_upload(device, queue, &f, 1, 1, 16, 0., &[], None, 0);
-    assert_eq!(visible as usize, objects.len());
+    let view = SpriteView {
+        frustum: f,
+        screen: (1, 1),
+        lod_px: 0.,
+        clips: &[],
+        fog: None,
+    };
+    let visible = reg.cull_bin_upload(device, queue, &view);
+    assert_eq!(visible.count as usize, objects.len());
     let mut palette = MaterialTable::default();
     palette.set(1, Material::alpha_blend(128));
-    let (materials, translucent, _) = material_palette(&palette);
+    let palette = Palette::from(&palette);
     let mut uni = SpriteModelUniform {
         cam_right: f.right,
         cam_down: f.down,
         cam_forward: f.forward,
         screen_size: [1, 1],
         tile_size: 16,
-        tiles_x,
-        instance_count: visible,
+        tiles_x: visible.tiles_x,
+        instance_count: visible.count,
         fov_y_rad: 1.,
         fog_color: [0., 0., 0., 0.],
         fog_far: if air.is_some() { 8. } else { 1e30 },
         aerial: crate::AerialFog::packed(air),
         volume_distance: 100.,
-        has_translucent: u32::from(translucent),
+        has_translucent: u32::from(palette.translucent),
         ..SpriteModelUniform::zeroed()
     };
     uni.point_light_count = u32::from(point.is_some());
@@ -93,34 +104,42 @@ fn sample_lit(
     };
     let storage = BufferUsages::STORAGE;
     let output = buf(&[0, 0, 0, 255], storage | BufferUsages::COPY_SRC);
-    let mut slot = crate::frame::BindGroupCache::default();
-    let bg = SpriteBindings {
-        uniform: &buf(bytemuck::bytes_of(&uni), BufferUsages::UNIFORM),
-        registry: &reg,
-        depth: &buf(&terrain.to_ne_bytes(), storage),
-        color: &output,
-        materials: &buf(bytemuck::cast_slice(materials.as_slice()), storage),
-        points: &buf(bytemuck::bytes_of(&point), storage),
-    }
-    .bind(&mut slot, device, &pipeline.get_bind_group_layout(0), None);
-    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    {
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, bg, &[]);
-        pass.dispatch_workgroups(1, 1, 1);
-    }
-    queue.submit([enc.finish()]);
-    let (tx, rx) = std::sync::mpsc::channel();
-    wgpu::util::DownloadBuffer::read_buffer(device, queue, &output.slice(..), move |r| {
-        tx.send(r.unwrap()[..].try_into().unwrap()).unwrap();
-    });
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    rx.recv().unwrap()
+    let buffers = vec![
+        (0, buf(bytemuck::bytes_of(&uni), BufferUsages::UNIFORM)),
+        (1, reg.occupancy),
+        (2, reg.colors),
+        (3, reg.color_offsets),
+        (4, reg.model_meta),
+        (5, reg.instances),
+        (6, buf(&terrain.to_ne_bytes(), storage)),
+        (7, output.clone()),
+        (8, reg.tile_ranges),
+        (9, reg.tile_instances),
+        (10, reg.dirs),
+        (11, reg.colmul),
+        (
+            12,
+            buf(bytemuck::cast_slice(palette.rows.as_slice()), storage),
+        ),
+        (13, reg.materials_vox),
+        (15, buf(bytemuck::bytes_of(&point), storage)),
+    ];
+    let bindings: Vec<_> = buffers.iter().map(|(b, buf)| (*b, buf.into())).collect();
+    let group = bind_group(device, "depth test", &pass.pipelines.bgl, &bindings);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    dispatch_pixels(
+        &mut encoder,
+        "depth test",
+        pass.pipelines.select(device, false, false),
+        &group,
+        (1, 1),
+    );
+    queue.submit([encoder.finish()]);
+    read_words(device, queue, &output, 0, 1).unwrap()[0].to_le_bytes()
 }
 
 /// The device and the sprite pass, or `None` if this machine can't run it.
-fn sprite_pass() -> Option<(HeadlessGpu, wgpu::ComputePipeline)> {
+fn sprite_pass() -> Option<(HeadlessGpu, SpritePass)> {
     let Ok(gpu) = HeadlessGpu::new_blocking(crate::GpuRendererSettings::default()) else {
         eprintln!("[skip] no GPU adapter reachable");
         return None;
@@ -130,31 +149,16 @@ fn sprite_pass() -> Option<(HeadlessGpu, wgpu::ComputePipeline)> {
         return None;
     }
     eprintln!("sprite pass test on {}", gpu.adapter_info);
-    let shader = gpu
-        .device
-        .create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: None,
-            source: wgpu::ShaderSource::Wgsl(super::sprite_shader_source(false).into()),
-        });
-    let pipeline = gpu
-        .device
-        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: None,
-            layout: None,
-            module: &shader,
-            entry_point: Some("march"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
-    Some((gpu, pipeline))
+    let pass = SpritePass::new(&gpu.device, &Palette::default(), false);
+    Some((gpu, pass))
 }
 
 #[test]
 fn material_mapped_sprites_obey_opaque_depth() {
-    let Some((gpu, pipeline)) = sprite_pass() else {
+    let Some((gpu, pass)) = sprite_pass() else {
         return;
     };
-    let draw = |objects: &[&Sprite]| sample(&gpu, &pipeline, objects, 100., None);
+    let draw = |objects: &[&Sprite]| sample(&gpu, &pass, objects, 100., None);
     let mapped = |kv6, y| {
         let mut sprite = Sprite::axis_aligned(kv6, [0., y, 0.]);
         sprite.material_map.push((GLASS.rgb_part(), 1));
@@ -181,7 +185,7 @@ fn material_mapped_sprites_obey_opaque_depth() {
     assert_eq!(draw(&[&chip, &ram]), near);
     assert_eq!(draw(&[&ram, &chip]), near);
     assert_eq!(
-        sample(&gpu, &pipeline, &[&ram, &chip], 5., None),
+        sample(&gpu, &pass, &[&ram, &chip], 5., None),
         [0, 0, 0, 255]
     );
 
@@ -202,7 +206,7 @@ fn material_mapped_sprites_obey_opaque_depth() {
         glow: 0.,
     };
     assert_eq!(
-        sample(&gpu, &pipeline, &[&ram], 100., Some(air)),
+        sample(&gpu, &pass, &[&ram], 100., Some(air)),
         [0, 255, 0, near[3]]
     );
 
@@ -233,7 +237,7 @@ fn material_mapped_sprites_obey_opaque_depth() {
 /// Scaling a sprite must not change how brightly it is lit.
 #[test]
 fn sprite_light_does_not_depend_on_scale() {
-    let Some((gpu, pipeline)) = sprite_pass() else {
+    let Some((gpu, pass)) = sprite_pass() else {
         return;
     };
     let near = |got: u8, want: f32| (f32::from(got) - want).abs() <= 2.0;
@@ -252,7 +256,7 @@ fn sprite_light_does_not_depend_on_scale() {
         cube.f[2] = scale[2];
 
         // Front face normal (0, -1, 0), so N.L = 0.6 at half intensity.
-        let sunlit = sample_lit(&gpu, &pipeline, &[&cube], 100., None, None, |u| {
+        let sunlit = sample_lit(&gpu, &pass, &[&cube], 100., None, None, |u| {
             u.sun_flags = 1 | 4;
             u.sun_dir = [0.8, -0.6, 0., 0.];
             u.sun_color = [1., 1., 1., 0.5];
@@ -270,7 +274,7 @@ fn sprite_light_does_not_depend_on_scale() {
             cos_inner: -1.,
             ..GpuPointLight::zeroed()
         };
-        let lamplit = sample_lit(&gpu, &pipeline, &[&cube], 100., None, Some(light), |u| {
+        let lamplit = sample_lit(&gpu, &pass, &[&cube], 100., None, Some(light), |u| {
             u.sun_flags = 4;
             u.style_bands = 250;
         });

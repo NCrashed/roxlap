@@ -90,13 +90,9 @@ pub fn decode(bytes: &[u8], side: u32) -> Option<ChunkUpload> {
         _ => return None,
     };
     let mips = levels(input, side)?;
-    let first = &mips[0];
     Some(ChunkUpload {
         vsid: side,
         source_z,
-        occupancy: first.occupancy.clone(),
-        colors: first.colors.clone(),
-        color_offsets: first.color_offsets.clone(),
         mips,
     })
 }

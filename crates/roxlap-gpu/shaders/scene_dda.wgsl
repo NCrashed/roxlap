@@ -720,7 +720,8 @@ fn shadow_occluded(g: u32, origin: vec3<f32>, dir: vec3<f32>, max_t: f32, t_base
     var t_enter: f32 = t_ff;
     var steps: u32 = 0u;
 
-    for (var oc: u32 = 0u; oc < u.max_outer_steps; oc = oc + 1u) {
+    let max_chunks = chunk_steps(u.max_outer_steps, dir, vws);
+    for (var oc: u32 = 0u; oc < max_chunks; oc = oc + 1u) {
         if (t_enter > t_cap) { return false; }
         // Left the occupied chunk-AABB along the ray ⇒ nothing ahead.
         if (aabb_passed(aabb_mn, aabb_mx, p_chunk, step_chunk)) { return false; }
@@ -1389,7 +1390,8 @@ fn march_grid(
     var prev_solid = false;
     var prev_mat = 0u;
 
-    for (var step: u32 = 0u; step < u.max_outer_steps; step = step + 1u) {
+    let max_chunks = chunk_steps(u.max_outer_steps, ray_dir, vws);
+    for (var step: u32 = 0u; step < max_chunks; step = step + 1u) {
         if (t_enter > best_t || t_enter > t_gone) {
             return finalize_sky_grid(touched, accum, trans, ray_dir);
         }

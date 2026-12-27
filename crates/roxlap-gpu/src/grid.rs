@@ -1,41 +1,9 @@
-//! GPU.4 — grid-of-chunks upload + storage layout.
-//!
-//! Concatenates every chunk of one `roxlap-scene::Grid` into a few
-//! flat storage buffers so a single compute dispatch can outer-DDA
-//! through chunk-space + inner-DDA into any chunk it hits.
-//!
-#![allow(
-    clippy::cast_sign_loss,
-    clippy::cast_lossless,
-    clippy::doc_markdown,
-    clippy::field_reassign_with_default
-)]
-
-//! Memory layout (post-bedrock-strip):
-//!
-//! * `occupancy[meta_idx]` — one chunk's 128 KiB occupancy slice
-//!   starts at `meta_idx * vsid² * OCC_WORDS_PER_COLUMN` u32 words.
-//!   Uniform per chunk (all chunks are vsid² × CHUNK_Z voxels).
-//! * `color_offsets[meta_idx]` — one chunk's `vsid² + 1` u32
-//!   offsets start at `meta_idx * (vsid² + 1)` u32 words. Uniform
-//!   per chunk.
-//! * `colors` — variable per chunk. Per-chunk base index lives in
-//!   `chunk_colors_base[meta_idx]`.
-//! * `chunk_occupancy` — 1 bit per chunk position. Bit at
-//!   `meta_idx` set iff that chunk has any textured voxels. The
-//!   outer DDA uses this to skip empty chunks in one step.
-//!
-//! The `meta_idx` for a chunk at `(chx, chy, chz)` is its row-major
-//! offset within the grid's `chunks_dims` bounding box:
-//!
-//! ```text
-//! rel = chunk_idx - origin_chunk
-//! meta_idx = rel.x + rel.y * chunks_dims.x + rel.z * chunks_dims.x * chunks_dims.y
-//! ```
+//! One grid's decompressed chunks, ready for
+//! [`GpuSceneResident::upload`](crate::GpuSceneResident::upload).
 
 use glam::IVec3;
 
-use crate::decompress::{CHUNK_Z, ChunkUpload, OCC_WORDS_PER_COLUMN};
+use crate::decompress::ChunkUpload;
 
 /// CPU-side aggregation of a grid's chunks ready to upload. Host
 /// (e.g. `roxlap-scene-demo`) builds this by iterating its
@@ -51,7 +19,7 @@ pub struct GridUpload {
     pub origin_chunk: [i32; 3],
     /// Chunk-count along each axis = `max - min + 1`.
     pub chunks_dims: [u32; 3],
-    /// GPU.7 slot-pool dimensions for modular chunk indexing.
+    /// Slot-pool dimensions for modular chunk indexing.
     /// Every component MUST be a power of 2. A chunk at index
     /// `(chx, chy, chz)` maps to slot
     /// `(chx & (pool_dims.x - 1), chy & (pool_dims.y - 1),
@@ -70,63 +38,13 @@ pub struct GridUpload {
 }
 
 impl GridUpload {
-    /// Capacity of the grid's bounding box in chunks
-    /// (`chunks_dims.x · y · z`) — an upper bound on `chunks.len()`,
-    /// which may be smaller when interior chunks are absent.
-    #[must_use]
-    pub fn total_chunks(&self) -> u32 {
-        self.chunks_dims[0] * self.chunks_dims[1] * self.chunks_dims[2]
-    }
-
-    /// Default GPU.7 [`Self::pool_dims`] derived from
-    /// `chunks_dims` — each axis rounded up to the next power of 2.
-    /// Use this when the grid is static + slots map 1:1 to bbox
-    /// positions; for streaming grids, callers should pick a
-    /// larger pool that covers `2 × r_active_chunks + 1` along
-    /// each axis.
+    /// The smallest [`Self::pool_dims`] that holds `chunks_dims` without
+    /// collisions. Streamed grids need a pool of `2 * radius + 1` chunks
+    /// per axis instead.
     #[must_use]
     pub fn default_pool_dims(chunks_dims: [u32; 3]) -> [u32; 3] {
-        [
-            ceil_pow2(chunks_dims[0]),
-            ceil_pow2(chunks_dims[1]),
-            ceil_pow2(chunks_dims[2]),
-        ]
+        chunks_dims.map(u32::next_power_of_two)
     }
-
-    /// Linear chunk index `(meta_idx)` for `(chx, chy, chz)` in the
-    /// grid's row-major bounding-box order. `None` if the index is
-    /// outside the grid.
-    #[must_use]
-    pub fn meta_idx_of(&self, chunk_idx: [i32; 3]) -> Option<u32> {
-        let dx = chunk_idx[0] - self.origin_chunk[0];
-        let dy = chunk_idx[1] - self.origin_chunk[1];
-        let dz = chunk_idx[2] - self.origin_chunk[2];
-        if dx < 0
-            || dy < 0
-            || dz < 0
-            || (dx as u32) >= self.chunks_dims[0]
-            || (dy as u32) >= self.chunks_dims[1]
-            || (dz as u32) >= self.chunks_dims[2]
-        {
-            return None;
-        }
-        Some(
-            (dx as u32)
-                + (dy as u32) * self.chunks_dims[0]
-                + (dz as u32) * self.chunks_dims[0] * self.chunks_dims[1],
-        )
-    }
-}
-
-/// Round `n` up to the nearest power of 2. `0` and `1` both return
-/// `1`. Used to derive a GPU.7 [`GridUpload::pool_dims`] from a
-/// non-pow2 `chunks_dims`.
-#[must_use]
-pub fn ceil_pow2(n: u32) -> u32 {
-    if n <= 1 {
-        return 1;
-    }
-    1u32 << (32 - (n - 1).leading_zeros())
 }
 
 /// Compute the smallest bounding box that contains every
@@ -134,31 +52,8 @@ pub fn ceil_pow2(n: u32) -> u32 {
 /// empty.
 #[must_use]
 pub fn bounding_box_of(chunks: impl IntoIterator<Item = [i32; 3]>) -> Option<([i32; 3], [u32; 3])> {
-    let mut min = IVec3::MAX;
-    let mut max = IVec3::MIN;
-    let mut any = false;
-    for idx in chunks {
-        let idx = IVec3::from_array(idx);
-        min = min.min(idx);
-        max = max.max(idx);
-        any = true;
-    }
-    if !any {
-        return None;
-    }
-    #[allow(clippy::cast_sign_loss)]
-    let dims = (max - min + 1).as_uvec3().to_array();
-    Some((min.to_array(), dims))
+    let mut chunks = chunks.into_iter().map(IVec3::from);
+    let first = chunks.next()?;
+    let (min, max) = chunks.fold((first, first), |(min, max), at| (min.min(at), max.max(at)));
+    Some((min.to_array(), (max - min + 1).as_uvec3().to_array()))
 }
-
-/// Number of u32 words a single chunk's per-chunk occupancy slice
-/// occupies in the concatenated grid occupancy buffer. Useful for
-/// host-side memory budgeting.
-#[must_use]
-pub fn occ_words_per_chunk(vsid: u32) -> u32 {
-    vsid * vsid * OCC_WORDS_PER_COLUMN
-}
-
-/// Z-extent of every chunk — re-export of the `CHUNK_Z` constant
-/// so hosts can budget without pulling `crate::decompress` in.
-pub const GRID_CHUNK_Z: u32 = CHUNK_Z;

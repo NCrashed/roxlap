@@ -490,19 +490,19 @@ fn scene_dda_side_shades_darken_floor() {
 fn fog_mask_uniform(vsid: u32, state: u8, intensity: u8, memory_dim: f32) -> Vec<u32> {
     let byte = (state << 6) | (intensity & 63);
     let cells = vec![byte; (vsid * vsid) as usize];
-    roxlap_gpu::fow::pack_fog_mask(
-        0,
-        [0, 0],
-        vsid,
-        vsid,
-        1,
-        &[[0, 255]],
-        0,
+    roxlap_gpu::fow::pack_fog_mask(&roxlap_gpu::fow::FogMask {
+        grid_index: 0,
+        origin_cell: [0, 0],
+        width: vsid,
+        height: vsid,
+        cell_span: 1,
+        decks: &[[0, 255]],
+        active_deck: 0,
         memory_dim,
-        0.0,
-        false,
-        &cells,
-    )
+        memory_desaturate: 0.0,
+        unseen_occludes: false,
+        cells: &cells,
+    })
 }
 
 /// FW.3 — the GPU fog mask hides Unseen cells (renders sky) and shows
@@ -615,19 +615,19 @@ fn scene_dda_fog_mask_spans_blocks_of_columns() {
     let span = 4u32;
     let cells_wide = vsid / span;
     let mask = |cells: &[u8]| {
-        roxlap_gpu::fow::pack_fog_mask(
-            0,
-            [0, 0],
-            cells_wide,
-            cells_wide,
-            span,
-            &[[0, 255]],
-            0,
-            1.0,
-            0.0,
-            false,
+        roxlap_gpu::fow::pack_fog_mask(&roxlap_gpu::fow::FogMask {
+            grid_index: 0,
+            origin_cell: [0, 0],
+            width: cells_wide,
+            height: cells_wide,
+            cell_span: span,
+            decks: &[[0, 255]],
+            active_deck: 0,
+            memory_dim: 1.0,
+            memory_desaturate: 0.0,
+            unseen_occludes: false,
             cells,
-        )
+        })
     };
 
     let visible = vec![2u8 << 6 | 63; (cells_wide * cells_wide) as usize];
@@ -1984,7 +1984,8 @@ fn hierarchical_skip_hits_far_chunk_and_tracks_evict() {
     scene.evict_chunk(&gpu.queue, 0, [0, 7, 0]);
     // The maintenance path re-ORed the ancestors down to all-empty.
     assert!(
-        scene.chunk_occ_pyramid_shadow()[0]
+        scene
+            .chunk_occ_pyramid(0)
             .iter()
             .all(|lvl| lvl.iter().all(|&w| w == 0)),
         "evicting the only chunk empties every pyramid level"
@@ -3279,4 +3280,59 @@ fn scene_dda_flat_ground_never_shadows_itself() {
             );
         }
     }
+}
+
+/// A slot table smaller than the grid's bounding box draws the same
+/// picture as long as no two chunks share a slot.
+#[test]
+fn small_slot_table_draws_far_apart_chunks() {
+    use roxlap_gpu::scene::GridAllocation;
+    let Some((gpu, _lock)) = try_init() else {
+        return;
+    };
+    let vsid = 32;
+    let renderer = HeadlessSceneRenderer::new(&gpu.device, &gpu.queue, 64, 64);
+    let cam = Camera {
+        position: [16.0, 0.0, 16.0],
+        right: [1.0, 0.0, 0.0],
+        down: [0.0, 0.0, 1.0],
+        forward: [0.0, 1.0, 0.0],
+        fov_y_rad: 60f32.to_radians(),
+    };
+    let render = |pool_dims| {
+        let near = block_chunk_bgra(vsid, 24, 31, [0x00, 0x00, 0xff, 0x80]);
+        let far = block_chunk_bgra(vsid, 0, 31, [0xff, 0x00, 0x00, 0x80]);
+        let grid = GridUpload {
+            vsid,
+            origin_chunk: [0, 2, 0],
+            chunks_dims: [1, 20, 1],
+            pool_dims,
+            chunks: vec![
+                ([0, 2, 0], decompress_chunk(&near)),
+                ([0, 21, 0], decompress_chunk(&far)),
+            ],
+        };
+        let scene = GpuSceneResident::upload_with_allocation(
+            &gpu.device,
+            &SceneUpload { grids: vec![grid] },
+            |_| GridAllocation::Compact { spare: 0 },
+            |_| {},
+        );
+        renderer.render(
+            &gpu.device,
+            &gpu.queue,
+            &scene,
+            &[cam],
+            cam.fov_y_rad,
+            64,
+            0.0,
+        )
+    };
+    let full = render([1, 32, 1]);
+    let has = |shift: u32| {
+        full.iter()
+            .any(|p| (p >> shift) & 0xff > 0x40 && (p >> (16 - shift)) & 0xff == 0)
+    };
+    assert!(has(0) && has(16), "both chunks are in view");
+    assert_eq!(full, render([1, 2, 1]));
 }

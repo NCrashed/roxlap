@@ -123,7 +123,7 @@ fn partial_matches_full_and_refuses_reflow() {
     let outcome = full_res.refresh_chunk(&gpu.queue, 0, [0, 0, 0], &up);
     assert_eq!(outcome, roxlap_gpu::RefreshOutcome::Ok);
     assert!(
-        part_res.refresh_chunk_partial(&gpu.queue, 0, [0, 0, 0], &vxl, 29, 19, 36, 25),
+        part_res.refresh_chunk_partial(&gpu.queue, 0, [0, 0, 0], &vxl, [29, 19, 36, 25]),
         "count-stable recolour must take the partial path",
     );
 
@@ -154,7 +154,7 @@ fn partial_matches_full_and_refuses_reflow() {
     set_spans(&mut vxl, &carve, None);
     vxl.remip_bbox(10, 10, 10, 10, 6);
     assert!(
-        !part_res.refresh_chunk_partial(&gpu.queue, 0, [0, 0, 0], &vxl, 9, 9, 11, 11),
+        !part_res.refresh_chunk_partial(&gpu.queue, 0, [0, 0, 0], &vxl, [9, 9, 11, 11]),
         "count change must refuse the partial path",
     );
     let after = snapshot(&gpu, &part_res);
@@ -201,7 +201,7 @@ fn sparse_grid_allocates_payloads_only_for_live_chunks_and_recycles_them() {
     assert_eq!(put(&mut scene, [1; 3]), Installed);
     assert!(scene.evict_chunk(&gpu.queue, 0, at));
     assert_eq!(put(&mut scene, at), ChunkOutOfBbox);
-    assert!(scene.refresh_chunk_partial(&gpu.queue, 0, [1; 3], &vxl, 0, 0, 10, 10));
+    assert!(scene.refresh_chunk_partial(&gpu.queue, 0, [1; 3], &vxl, [0, 0, 10, 10]));
     assert_eq!(scene.resident_bytes(), bytes);
 }
 

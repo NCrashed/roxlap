@@ -1,4 +1,4 @@
-//! PW.1 — the platform-neutral half of async (one-frame-latency)
+//! The platform-neutral half of async (one-frame-latency)
 //! depth picking for the wasm GPU path.
 //!
 //! WebGPU has no blocking buffer readback: `map_async` resolves on
@@ -55,6 +55,7 @@ impl PendingPick {
     }
 
     /// True while a readback is mapping.
+    #[cfg(test)]
     pub(crate) fn is_in_flight(&self) -> bool {
         self.in_flight.is_some()
     }

@@ -1,6 +1,8 @@
 //! Each visible coordinate has a permanent backdrop and optionally a mip-zero
 //! page. Pack both addresses into the existing identity word so all three
 //! marchers observe the same transition without another shader binding.
+use super::budget::binding_words;
+use super::resident::Array;
 use super::{
     GpuSceneResident, GridAllocation, GridStaticMeta, GridUpload, MAX_OCC_PAGES, MipLayout,
     modular_slot_idx,
@@ -15,27 +17,6 @@ pub(super) fn coarse_id(word: i32) -> i32 {
         word
     } else {
         word & ((1 << SHIFT) - 1)
-    }
-}
-
-impl MipLayout {
-    pub(super) fn resident(side: u32, streamed: bool) -> Self {
-        let mut layout = Self::for_vsid(side);
-        if streamed {
-            layout.mip_count -= 1;
-            for (relative, stride) in [
-                (&mut layout.mip_occ_rel, &mut layout.occ_words_per_slot),
-                (&mut layout.mip_coff_rel, &mut layout.offsets_words_per_slot),
-            ] {
-                let first = relative[1];
-                *stride -= first;
-                relative.rotate_left(1);
-                for offset in relative.iter_mut().take(layout.mip_count as usize) {
-                    *offset -= first;
-                }
-            }
-        }
-        layout
     }
 }
 
@@ -73,66 +54,42 @@ impl DetailPlan {
 
     // Mip zero uses absolute offsets into the shared tails. The other
     // five levels retain their original per-grid addressing.
+    // `used` counts the words of the masks, offsets and colours so far.
     pub(super) fn reserve(
         &self,
         device: &wgpu::Device,
         meta: &mut [GridStaticMeta],
-        masks: &mut Vec<u32>,
-        offsets: &mut Vec<u32>,
-        colors: &mut Vec<u32>,
+        used: [&mut usize; 3],
     ) -> usize {
         if self.side == 0 {
             return 0;
         }
-        let limits = device.limits();
-        let limit = (limits
-            .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size)
-            / 4) as usize;
+        let limit = binding_words(&device.limits()) as usize;
         let align = meta
             .iter()
             .map(|m| MipLayout::for_vsid(m.vsid).occ_words_per_slot as usize)
             .max()
             .unwrap_or(1);
-        let capacity = self.capacity(limit, align, [masks.len(), offsets.len(), colors.len()]);
+        let [masks, offsets, colors] = used;
+        let capacity = self.capacity(limit, align, [*masks, *offsets, *colors]);
         for m in meta.iter_mut().filter(|m| m.detail_stride != 0) {
             m.mip_count += 1;
             m.mip_occ_rel.rotate_right(1);
             m.mip_coff_rel.rotate_right(1);
-            m.mip_occ_rel[0] = masks.len() as u32;
-            m.mip_coff_rel[0] = offsets.len() as u32;
-            m.detail_colors = colors.len() as u32;
+            m.mip_occ_rel[0] = *masks as u32;
+            m.mip_coff_rel[0] = *offsets as u32;
+            m.detail_colors = *colors as u32;
             m.detail_stride = self.colors as u32;
         }
         let cols = (self.side * self.side) as usize;
-        masks.resize(masks.len() + capacity * cols * 16, 0);
-        offsets.resize(offsets.len() + capacity * (cols + 1), 0);
-        colors.resize(colors.len() + capacity * self.colors, 0);
+        *masks += capacity * cols * 16;
+        *offsets += capacity * (cols + 1);
+        *colors += capacity * self.colors;
         capacity
     }
 }
 
 impl GpuSceneResident {
-    pub(super) fn write_words(&self, queue: &wgpu::Queue, mut at: usize, mut words: &[u32]) {
-        let stride = self.occupancy_page_words as usize;
-        while !words.is_empty() {
-            let local = at % stride;
-            let n = words.len().min(stride - local);
-            queue.write_buffer(
-                &self.occupancy_pages[at / stride],
-                (local * 4) as u64,
-                bytemuck::cast_slice(&words[..n]),
-            );
-            words = &words[n..];
-            at += n;
-        }
-    }
-
-    pub(super) fn write_masks(&self, queue: &wgpu::Queue, at: usize, mip: &MipUpload) {
-        self.write_words(queue, at, &mip.occupancy);
-        self.write_words(queue, at + mip.occupancy.len(), &mip.solid_occupancy);
-    }
-
     /// Maximum number of simultaneous mip-zero pages across all streamed grids.
     #[must_use]
     pub fn detail_capacity(&self) -> usize {
@@ -144,10 +101,9 @@ impl GpuSceneResident {
         let Some((g, i)) = self.detail_owners.get_mut(page).and_then(Option::take) else {
             return;
         };
-        let [x, y, z, word] = self.slot_chunk_idx_shadow[g][i];
+        let [x, y, z, word] = self.grids[g].slots[i];
         if word >> SHIFT == (page + 1) as i32 {
-            let meta = self.static_meta[g];
-            self.set_slot_chunk_idx(queue, g, &meta, i, [x, y, z], coarse_id(word));
+            self.set_slot(queue, g, i, [x, y, z], coarse_id(word));
         }
     }
 
@@ -162,33 +118,26 @@ impl GpuSceneResident {
         at: [i32; 3],
         mip: &MipUpload,
     ) -> bool {
-        let Some(meta) = self.static_meta.get(g).copied() else {
+        let Some(grid) = self.grids.get(g) else {
             return false;
         };
+        let meta = self.static_meta[g];
         let idx = modular_slot_idx(at, meta.pool_dims);
-        let held = self.slot_chunk_idx_shadow[g][idx];
+        let held = grid.slots[idx];
         if page >= self.detail_capacity() || held[..3] != at || held[3] < 0 || !meta.accepts(mip) {
             return false;
         }
         self.release_detail(queue, page);
         let cols = (meta.vsid * meta.vsid) as usize;
-        self.write_masks(queue, meta.mip_occ_rel[0] as usize + page * cols * 16, mip);
+        let masks = meta.mip_occ_rel[0] as usize + page * cols * 16;
         let offsets = meta.mip_coff_rel[0] as usize + page * (cols + 1);
         let colors = meta.detail_colors as usize + page * meta.detail_stride as usize;
-        queue.write_buffer(
-            &self.all_color_offsets,
-            (offsets * 4) as u64,
-            bytemuck::cast_slice(&mip.color_offsets),
-        );
-        if !mip.colors.is_empty() {
-            queue.write_buffer(
-                &self.all_colors,
-                (colors * 4) as u64,
-                bytemuck::cast_slice(&mip.colors),
-            );
-        }
+        self.write(queue, Array::Masks, masks, &mip.occupancy);
+        self.write(queue, Array::Masks, masks + cols * 8, &mip.solid_occupancy);
+        self.write(queue, Array::Offsets, offsets, &mip.color_offsets);
+        self.write(queue, Array::Colors, colors, &mip.colors);
         let word = coarse_id(held[3]) | (((page + 1) << SHIFT) as i32);
-        self.set_slot_chunk_idx(queue, g, &meta, idx, at, word);
+        self.set_slot(queue, g, idx, at, word);
         self.detail_owners[page] = Some((g, idx));
         true
     }

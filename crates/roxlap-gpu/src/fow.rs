@@ -1,8 +1,5 @@
-//! FW.3 — the fog-of-war `fog_mask` storage-buffer packer, owned here
-//! (the crate that owns the WGSL `FOG_*` constants) so the header layout
-//! has ONE source. `roxlap-render` and the headless tests both call
-//! [`pack_fog_mask`] instead of hand-rolling the header — a layout
-//! change lands in one place, not three.
+//! The fog-of-war mask as the shaders read it. [`pack_fog_mask`] is the
+//! only writer of the header layout, for the renderer and for tests.
 //!
 //! Buffer layout (mirrors `scene_dda.wgsl`'s `FOG_*` consts):
 //! word 0 `FOG_FLAGS` (0 = off; bit 0 on, bit 1
@@ -44,93 +41,82 @@ pub const FOG_MAX_DECKS: usize = 4;
 /// just past the [`FOG_MAX_DECKS`] band pairs (`9 + 2*4`).
 pub const FOG_ACTIVE_DECK: usize = 17;
 
-/// FW.3 — pack a fog mask into `fog_mask` storage-buffer words.
-///
-/// - `grid_index` — the per-grid camera slot the shader gates on
-///   (`FOG_GRID`).
-/// - `origin_cell` — grid-local MASK cell of the buffer's `(0, 0)`.
-/// - `width` / `height` — buffer size in mask cells.
-/// - `cell_span` — grid columns one mask cell covers per axis; rounded
-///   DOWN to a power of two and packed as its `log2` (`FOG_SPAN_SHIFT`),
-///   since the shader shifts rather than divides. `1` is a cell per
-///   column.
-/// - `decks` — `(z_top, z_bottom)` inclusive bands. **Truncated to
-///   [`FOG_MAX_DECKS`]** (with a `debug_assert` + one-time warn): the
-///   shader only scans that many, so a taller deck stack would silently
-///   drop its top floors — the truncation is now loud.
-/// - `active_deck` — the observer's deck; every rendered voxel is
-///   classified against this layer regardless of its own z (so stairs
-///   and sub-floor seen through a hole read on the deck you stand on).
-///   Clamped to the deck count.
-/// - `cells` — deck-major, row-major mask bytes (`d*w*h + y*w + x`).
-///
-/// Returns `FOG_HEADER_WORDS + ceil(cells.len()/4)` words.
+/// One grid's fog, for [`pack_fog_mask`].
+#[derive(Clone, Copy, Debug)]
+pub struct FogMask<'a> {
+    /// Index of the grid in the scene upload.
+    pub grid_index: u32,
+    /// Mask cell of the first entry of `cells`, in grid space.
+    pub origin_cell: [i32; 2],
+    /// Mask size in cells.
+    pub width: u32,
+    /// See [`Self::width`].
+    pub height: u32,
+    /// Grid columns per cell and axis, rounded down to a power of two.
+    pub cell_span: u32,
+    /// Inclusive `[z_top, z_bottom]` bands. The shader only knows the first
+    /// [`FOG_MAX_DECKS`]; more are dropped with a warning.
+    pub decks: &'a [[i32; 2]],
+    /// The observer's deck. It classifies every voxel, whatever its own z,
+    /// so stairs seen through a hole read as part of the deck you stand
+    /// on. Clamped to the last deck.
+    pub active_deck: usize,
+    /// Brightness of remembered ground, from 0 to 1.
+    pub memory_dim: f32,
+    /// How grey remembered ground looks, from 0 to 1.
+    pub memory_desaturate: f32,
+    /// Draw ground of the observer's deck that was never seen as black
+    /// instead of leaving it out.
+    pub unseen_occludes: bool,
+    /// One byte per cell: decks first, then rows.
+    pub cells: &'a [u8],
+}
+
+/// Pack a fog mask for `set_fog_mask`.
 #[must_use]
-pub fn pack_fog_mask(
-    grid_index: u32,
-    origin_cell: [i32; 2],
-    width: u32,
-    height: u32,
-    cell_span: u32,
-    decks: &[[i32; 2]],
-    active_deck: usize,
-    memory_dim: f32,
-    memory_desaturate: f32,
-    unseen_occludes: bool,
-    cells: &[u8],
-) -> Vec<u32> {
-    if decks.len() > FOG_MAX_DECKS {
-        // Loud (not a silent drop): the shader scans only FOG_MAX_DECKS,
-        // so a taller stack would lose its top floors on GPU with no log.
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static WARNED: AtomicBool = AtomicBool::new(false);
-        if !WARNED.swap(true, Ordering::Relaxed) {
+pub fn pack_fog_mask(mask: &FogMask) -> Vec<u32> {
+    if mask.decks.len() > FOG_MAX_DECKS {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
             log::warn!(
                 "fog-of-war mask has {} decks; the GPU shader scans only {FOG_MAX_DECKS} — \
                  decks {FOG_MAX_DECKS}+ render Hidden on GPU (split the ship or raise \
                  FOG_MAX_DECKS)",
-                decks.len(),
+                mask.decks.len(),
             );
-        }
+        });
     }
-    let deck_count = decks.len().min(FOG_MAX_DECKS);
-    let cell_words = cells.len().div_ceil(4);
-    let mut w = vec![0u32; FOG_HEADER_WORDS + cell_words];
-    w[0] = FOG_FLAG_ON
-        | if unseen_occludes {
-            FOG_FLAG_UNSEEN_OCCLUDES
-        } else {
-            0
-        }
-        // A span that is not a power of two is a caller bug; round it
-        // down rather than shift by a fraction, which the shader cannot.
-        | (cell_span.max(1).ilog2() << FOG_SPAN_SHIFT);
-    w[1] = grid_index; // FOG_GRID
-    w[2] = deck_count as u32; // FOG_DECKS_N
-    w[3] = origin_cell[0] as u32; // FOG_ORIGIN_X (bitcast i32)
-    w[4] = origin_cell[1] as u32; // FOG_ORIGIN_Y
-    w[5] = width; // FOG_WIDTH
-    w[6] = height; // FOG_HEIGHT
-    w[7] = memory_dim.to_bits(); // FOG_MEM_DIM
-    w[8] = memory_desaturate.to_bits(); // FOG_MEM_DESAT
-    for (d, band) in decks.iter().take(FOG_MAX_DECKS).enumerate() {
-        w[9 + d * 2] = band[0] as u32; // z_top
-        w[9 + d * 2 + 1] = band[1] as u32; // z_bottom
+    let deck_count = mask.decks.len().min(FOG_MAX_DECKS);
+    let mut words = vec![0; FOG_HEADER_WORDS];
+    words[0] = FOG_FLAG_ON | (mask.cell_span.max(1).ilog2() << FOG_SPAN_SHIFT);
+    if mask.unseen_occludes {
+        words[0] |= FOG_FLAG_UNSEEN_OCCLUDES;
     }
-    // Clamp the active deck to a valid layer so the shader index is
-    // always in-bounds even if a caller passes a stale deck.
-    w[FOG_ACTIVE_DECK] = active_deck.min(deck_count.saturating_sub(1)) as u32;
-    for (i, chunk) in cells.chunks(4).enumerate() {
-        let mut word = 0u32;
-        for (j, &b) in chunk.iter().enumerate() {
-            word |= u32::from(b) << (j * 8);
-        }
-        w[FOG_HEADER_WORDS + i] = word;
+    words[1] = mask.grid_index;
+    words[2] = deck_count as u32;
+    words[3] = mask.origin_cell[0] as u32;
+    words[4] = mask.origin_cell[1] as u32;
+    words[5] = mask.width;
+    words[6] = mask.height;
+    words[7] = mask.memory_dim.to_bits();
+    words[8] = mask.memory_desaturate.to_bits();
+    let decks = mask.decks[..deck_count].as_flattened();
+    for (word, &z) in words[9..FOG_ACTIVE_DECK].iter_mut().zip(decks) {
+        *word = z as u32;
     }
-    w
+    // In range even for a stale deck, as the shader indexes with it.
+    words[FOG_ACTIVE_DECK] = mask.active_deck.min(deck_count.saturating_sub(1)) as u32;
+    let (cells, rest) = mask.cells.as_chunks::<4>();
+    words.extend(cells.iter().map(|&c| u32::from_le_bytes(c)));
+    if !rest.is_empty() {
+        let mut last = [0; 4];
+        last[..rest.len()].copy_from_slice(rest);
+        words.push(u32::from_le_bytes(last));
+    }
+    words
 }
 
-/// FW.3 — the disabled fog buffer (`FOG_ENABLED == 0`): the shader reads
+/// The disabled fog buffer (`FOG_ENABLED == 0`): the shader reads
 /// one word and skips, so a scene with no fog is byte-identical. Bound as
 /// the dummy at build and written when `FrameParams::fow` clears.
 #[must_use]
@@ -144,19 +130,19 @@ mod tests {
 
     #[test]
     fn header_layout() {
-        let w = pack_fog_mask(
-            3,
-            [-128, 256],
-            2,
-            1,
-            1,
-            &[[10, 20], [30, 40]],
-            1,
-            0.5,
-            0.25,
-            false,
-            &[0xC1, 0x02, 0x83, 0x00],
-        );
+        let w = pack_fog_mask(&FogMask {
+            grid_index: 3,
+            origin_cell: [-128, 256],
+            width: 2,
+            height: 1,
+            cell_span: 1,
+            decks: &[[10, 20], [30, 40]],
+            active_deck: 1,
+            memory_dim: 0.5,
+            memory_desaturate: 0.25,
+            unseen_occludes: false,
+            cells: &[0xC1, 0x02, 0x83, 0x00],
+        });
         assert_eq!(w[0], FOG_FLAG_ON);
         assert_eq!(w[1], 3);
         assert_eq!(w[2], 2);
@@ -176,7 +162,19 @@ mod tests {
     #[test]
     fn truncates_excess_decks() {
         let decks = [[0, 1], [2, 3], [4, 5], [6, 7], [8, 9]]; // 5 > MAX 4
-        let w = pack_fog_mask(0, [0, 0], 1, 1, 1, &decks, 0, 1.0, 0.0, false, &[0]);
+        let w = pack_fog_mask(&FogMask {
+            grid_index: 0,
+            origin_cell: [0, 0],
+            width: 1,
+            height: 1,
+            cell_span: 1,
+            decks: &decks,
+            active_deck: 0,
+            memory_dim: 1.0,
+            memory_desaturate: 0.0,
+            unseen_occludes: false,
+            cells: &[0],
+        });
         assert_eq!(w[2], FOG_MAX_DECKS as u32, "deck count clamps to MAX");
     }
 
@@ -187,7 +185,21 @@ mod tests {
     /// spans existed, which is what keeps every hull mask byte-stable.
     #[test]
     fn the_cell_span_rides_word_zero_as_a_shift() {
-        let pack = |span| pack_fog_mask(0, [0, 0], 1, 1, span, &[[0, 1]], 0, 1.0, 0.0, false, &[0]);
+        let pack = |span| {
+            pack_fog_mask(&FogMask {
+                grid_index: 0,
+                origin_cell: [0, 0],
+                width: 1,
+                height: 1,
+                cell_span: span,
+                decks: &[[0, 1]],
+                active_deck: 0,
+                memory_dim: 1.0,
+                memory_desaturate: 0.0,
+                unseen_occludes: false,
+                cells: &[0],
+            })
+        };
         assert_eq!(pack(1)[0], FOG_FLAG_ON, "span 1 is shift 0");
         assert_eq!(pack(16)[0] >> FOG_SPAN_SHIFT, 4);
         assert_eq!(pack(0)[0] >> FOG_SPAN_SHIFT, 0, "no span is one column");
@@ -201,11 +213,35 @@ mod tests {
     /// shrouded map as fog-off. Both bits, checked together.
     #[test]
     fn unseen_occludes_is_a_flag_beside_the_on_bit() {
-        let plain = pack_fog_mask(0, [0, 0], 1, 1, 1, &[[0, 1]], 0, 1.0, 0.0, false, &[0]);
+        let plain = pack_fog_mask(&FogMask {
+            grid_index: 0,
+            origin_cell: [0, 0],
+            width: 1,
+            height: 1,
+            cell_span: 1,
+            decks: &[[0, 1]],
+            active_deck: 0,
+            memory_dim: 1.0,
+            memory_desaturate: 0.0,
+            unseen_occludes: false,
+            cells: &[0],
+        });
         assert_eq!(plain[0], FOG_FLAG_ON);
         assert_eq!(plain[0] & FOG_FLAG_UNSEEN_OCCLUDES, 0);
 
-        let shrouded = pack_fog_mask(0, [0, 0], 1, 1, 1, &[[0, 1]], 0, 1.0, 0.0, true, &[0]);
+        let shrouded = pack_fog_mask(&FogMask {
+            grid_index: 0,
+            origin_cell: [0, 0],
+            width: 1,
+            height: 1,
+            cell_span: 1,
+            decks: &[[0, 1]],
+            active_deck: 0,
+            memory_dim: 1.0,
+            memory_desaturate: 0.0,
+            unseen_occludes: true,
+            cells: &[0],
+        });
         assert_eq!(shrouded[0] & FOG_FLAG_ON, FOG_FLAG_ON, "still on");
         assert_eq!(
             shrouded[0] & FOG_FLAG_UNSEEN_OCCLUDES,
@@ -217,19 +253,19 @@ mod tests {
     #[test]
     fn active_deck_clamps_to_deck_count() {
         // A stale/over-range active deck must not index past the layers.
-        let w = pack_fog_mask(
-            0,
-            [0, 0],
-            1,
-            1,
-            1,
-            &[[0, 1], [2, 3]],
-            9,
-            1.0,
-            0.0,
-            false,
-            &[0],
-        );
+        let w = pack_fog_mask(&FogMask {
+            grid_index: 0,
+            origin_cell: [0, 0],
+            width: 1,
+            height: 1,
+            cell_span: 1,
+            decks: &[[0, 1], [2, 3]],
+            active_deck: 9,
+            memory_dim: 1.0,
+            memory_desaturate: 0.0,
+            unseen_occludes: false,
+            cells: &[0],
+        });
         assert_eq!(w[FOG_ACTIVE_DECK], 1, "clamped to last valid deck");
     }
 }
