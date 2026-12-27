@@ -139,7 +139,16 @@ fn next_image(reader: &mut Reader<'_>) -> Result<Image, PngImportError> {
             info.bit_depth
         )));
     }
-    // The decoder sizes its buffer for the full canvas, even for a subframe.
+    // png 0.18 expands Adam7 passes with the canvas stride. Pack narrow
+    // subframes in place before discarding the unused part of the buffer.
+    let canvas = reader.info();
+    if canvas.interlaced && info.width < canvas.width {
+        let stride = size / canvas.height as usize;
+        for row in 1..info.height as usize {
+            let start = row * stride;
+            buf.copy_within(start..start + info.line_size, row * info.line_size);
+        }
+    }
     buf.truncate(info.buffer_size());
     Ok(Image {
         size: [info.width, info.height],
@@ -528,6 +537,35 @@ mod tests {
             .frames;
         assert_eq!(frames[0].colors, [0x80ff_0000]);
         assert_eq!(frames[1].colors, [0x8085_6a40, 0x80fe_0000]);
+    }
+
+    #[test]
+    fn narrow_apng_frames_keep_every_row_with_and_without_interlacing() {
+        // The png encoder writes sequential rows. The Adam7 fixture encodes
+        // the same red canvas and the same green-over-blue right column.
+        let adam7 = include_bytes!("../tests/fixtures/adam7-subframe.png");
+        let mut sequential = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut sequential, 2, 2);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_animated(2, 0).unwrap();
+            let mut writer = enc.write_header().unwrap();
+            writer
+                .write_image_data(&[255, 0, 0, 255].repeat(4))
+                .unwrap();
+            writer.set_frame_dimension(1, 2).unwrap();
+            writer.set_frame_position(1, 0).unwrap();
+            writer
+                .write_image_data(&[0, 255, 0, 255, 0, 0, 255, 255])
+                .unwrap();
+        }
+        for bytes in [adam7.as_slice(), &sequential] {
+            let clip = voxel_clip_from_apng(bytes, &PngImportOpts::default()).unwrap();
+            let frames = clip.decode().unwrap().frames;
+            let red = 0x80ff_0000;
+            assert_eq!(frames[0].colors, [red; 4]);
+            assert_eq!(frames[1].colors, [red, red, 0x8000_00ff, 0x8000_ff00]);
+        }
     }
 
     #[test]
