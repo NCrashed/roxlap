@@ -23,13 +23,14 @@ use glam::{DVec3, IVec3, Mat3, Vec3};
 use rayon::prelude::*;
 use roxlap_formats::Rgb;
 use roxlap_formats::kv6::Kv6;
-use roxlap_formats::material::{MaterialTable, material_for_color};
+use roxlap_formats::material::{Material, MaterialTable, material_for_color};
 use roxlap_formats::sprite::{
     SPRITE_FLAG_INVISIBLE, SPRITE_FLAG_LIGHT_AMBIENT_ONLY, SPRITE_FLAG_LIGHT_WORLD_UP,
     SPRITE_FLAG_NO_Z, Sprite,
 };
 use roxlap_formats::voxel_clip::{DecodedClip, VoxelFrame};
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::camera_math::CameraState;
@@ -611,12 +612,149 @@ impl VoxelShader<'_> {
     }
 }
 
+/// Only a uniform opaque material can stop unconditionally at the first hit.
+/// Its emissive strength is constant for the whole draw.
+enum Surface<'a> {
+    Opaque(u8),
+    Layered(&'a SpriteShade<'a>),
+}
+
+impl<'a> Surface<'a> {
+    fn new(dense: &SpriteDense, ctx: Option<&'a SpriteShade<'a>>) -> Self {
+        let Some(ctx) = ctx else {
+            return Self::Opaque(Material::OPAQUE.emissive);
+        };
+        let material = ctx.materials.get(ctx.material);
+        if dense.mat.is_empty() && material.is_opaque() {
+            Self::Opaque(material.emissive)
+        } else {
+            Self::Layered(ctx)
+        }
+    }
+}
+
+/// Shared by all rows. Each worker owns its face cache and output slices.
+struct SpriteDraw<'a> {
+    cam: &'a CameraState,
+    settings: &'a OpticastSettings,
+    origin: [f32; 3],
+    shader: VoxelShader<'a>,
+    surface: Surface<'a>,
+    no_z: bool,
+}
+
+impl SpriteDraw<'_> {
+    fn draw_row(
+        &self,
+        faces: &mut SpriteFaces,
+        packets: Option<&Packets>,
+        xs: Range<u32>,
+        py: u32,
+        fb: &mut [u32],
+        zb: &mut [f32],
+    ) -> u32 {
+        let direction = |px| Vec3::from(pixel_ray(self.cam, self.settings, px, py).1);
+        let mut written = 0;
+        let mut draw = |px: u32, walk, dir| {
+            let x = px as usize;
+            written += u32::from(self.draw_hit(faces, walk, dir, &mut fb[x], &mut zb[x]));
+        };
+        if let Some(packets) = packets {
+            let end = xs.end;
+            for start in xs.step_by(LANES) {
+                let Some(hits) = packets.cast8(start, py) else {
+                    continue;
+                };
+                // The last packet may extend past the clipped rectangle.
+                for (lane, px) in (start..end).take(LANES).enumerate() {
+                    if let Some(walk) = hits.get(lane) {
+                        draw(px, walk, direction(px));
+                    }
+                }
+            }
+        } else {
+            for px in xs {
+                let dir = direction(px);
+                let local = self.shader.minv * dir;
+                if let Some(walk) = first_solid(self.shader.dense, self.origin, local.to_array()) {
+                    draw(px, walk, dir);
+                }
+            }
+        }
+        written
+    }
+
+    #[inline]
+    fn draw_hit(
+        &self,
+        faces: &mut SpriteFaces,
+        walk: GridWalk,
+        dir: Vec3,
+        pixel: &mut u32,
+        z: &mut f32,
+    ) -> bool {
+        // Rays are unnormalised. Terrain stores perpendicular depth.
+        let fwd_dot = dir.dot(self.cam.forward.into());
+        match self.surface {
+            Surface::Opaque(emissive) => {
+                let depth = walk.t * fwd_dot;
+                if depth < NEAR_Z {
+                    return false;
+                }
+                self.write_opaque(pixel, z, depth, || {
+                    let voxel = self.shader.dense.idx_of(walk.cell);
+                    self.shader.color(faces, &walk, voxel, emissive)
+                })
+            }
+            Surface::Layered(ctx) => {
+                let limit = if self.no_z { f32::INFINITY } else { *z };
+                // Skip the local ray transform and layer setup for a hidden first hit.
+                // The walk still clips subsequent voxels against the same limit.
+                if fwd_dot <= 1e-6 || walk.t * fwd_dot >= limit {
+                    return false;
+                }
+                let len = (self.shader.minv * dir).length();
+                let Some((layers, opaque)) =
+                    cast_layers(&self.shader, ctx, faces, walk, len, fwd_dot, limit)
+                else {
+                    return false;
+                };
+                // Only an opaque voxel behind the layers replaces terrain depth.
+                if let Some((color, depth)) = opaque {
+                    self.write_opaque(pixel, z, depth, || layers.over(color))
+                } else {
+                    *pixel = layers.over(*pixel);
+                    true
+                }
+            }
+        }
+    }
+
+    /// Defer lighting and shadow queries until the surface passes the depth test.
+    #[inline]
+    fn write_opaque(
+        &self,
+        pixel: &mut u32,
+        z: &mut f32,
+        depth: f32,
+        color: impl FnOnce() -> u32,
+    ) -> bool {
+        if self.no_z || depth < *z {
+            *pixel = color();
+            *z = depth;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Follow a ray from its first solid voxel, adding up translucent voxels
 /// front to back until an opaque voxel, full opacity, or `max_depth` (the
 /// terrain depth: everything past it is hidden).
 ///
 /// Returns the layers and, if the ray ended on an opaque voxel, its colour
-/// and ray parameter. Without one the background is what the framebuffer
+/// and perpendicular depth. Without one the background is what the framebuffer
 /// already holds. `None` if nothing was added.
 ///
 /// `fwd_dot = dir · camera forward` converts the ray parameter to
@@ -645,7 +783,7 @@ fn cast_layers(
             let m = ctx.materials.get(mat_id);
             if m.is_opaque() {
                 let color = shader.color(faces, &walk, idx, m.emissive);
-                return Some((layers, Some((color, walk.t))));
+                return Some((layers, Some((color, depth))));
             }
             let alpha = f32::from(m.alpha) / 255.0 * alpha_mul;
             // Only the part of the voxel in front of the terrain counts.
@@ -684,9 +822,6 @@ pub fn draw_sprite_dda(
     settings: &OpticastSettings,
     sprite: &Sprite,
 ) -> u32 {
-    if sprite.flags & SPRITE_FLAG_INVISIBLE != 0 {
-        return 0;
-    }
     draw_sprite_dda_shaded(
         fb,
         zb,
@@ -831,112 +966,34 @@ pub fn draw_sprite_dense_shaded(
     let pos = Vec3::from(pos);
 
     // Screen bounding box from the 8 corners of the local voxel box.
-    let Some(rect) = project_screen_rect(dense, pos, basis, cam, settings, width, height) else {
+    let Some((xs, ys)) = project_screen_rect(dense, pos, basis, cam, settings, width, height)
+    else {
         return 0;
     };
 
-    // Set only if some voxel may be translucent. Otherwise each ray stops at
-    // its first solid voxel.
-    let layers =
-        shade_ctx.filter(|s| !dense.mat.is_empty() || !s.materials.get(s.material).is_opaque());
-
-    // The camera position is the origin of every ray.
-    let origin_local = minv * (Vec3::from(cam.pos) - pos) + Vec3::from(dense.pivot);
-    let packets = Packets::new(dense, cam, settings, minv, origin_local);
-    let origin_local = origin_local.to_array();
-
-    let shader = VoxelShader {
-        dense,
-        basis,
-        minv,
-        pos,
-        light_mode: SpriteLightMode::from_flags(flags),
-        ctx: shade_ctx.as_ref(),
+    let origin = minv * (Vec3::from(cam.pos) - pos) + Vec3::from(dense.pivot);
+    let packets = Packets::new(dense, cam, settings, minv, origin);
+    let draw = SpriteDraw {
+        cam,
+        settings,
+        origin: origin.to_array(),
+        shader: VoxelShader {
+            dense,
+            basis,
+            minv,
+            pos,
+            light_mode: SpriteLightMode::from_flags(flags),
+            ctx: shade_ctx.as_ref(),
+        },
+        surface: Surface::new(dense, shade_ctx.as_ref()),
+        no_z: flags & SPRITE_FLAG_NO_Z != 0,
     };
-    let cam_forward = Vec3::from(cam.forward);
-    let no_z = flags & SPRITE_FLAG_NO_Z != 0;
-
     debug_assert_eq!(fb.len(), zb.len());
-    // PF.8 — draws one row of the sprite's screen rect; rows are separate
-    // slices, so they can be drawn in parallel.
     let draw_row = |faces: &mut SpriteFaces, (py, (fb, zb)): (usize, (&mut [u32], &mut [f32]))| {
-        let py = py as u32;
-        let mut written = 0u32;
-        let mut hits = None;
-        for px in rect.0..rect.2 {
-            let world_dir = || Vec3::from(pixel_ray(cam, settings, px, py).1);
-            // World ray → sprite-local voxel space.
-            let local_dir = || minv * world_dir();
-
-            let first = if let Some(packets) = &packets {
-                let ray = (px - rect.0) as usize % LANES;
-                if ray == 0 {
-                    hits = packets.cast8(px, py);
-                }
-                hits.as_ref().and_then(|h| h.get(ray))
-            } else {
-                first_solid(dense, origin_local, local_dir().to_array())
-            };
-            let Some(walk) = first else {
-                continue;
-            };
-            let (pixel, pixel_z) = (&mut fb[px as usize], &mut zb[px as usize]);
-
-            if let Some(ctx) = &layers {
-                // ---- translucent: accumulate front-to-back ----
-                let fwd_dot = world_dir().dot(cam_forward);
-                if fwd_dot <= 1e-6 {
-                    continue;
-                }
-                // Terrain/opaque depth cutoff (perpendicular distance, NOT a
-                // ray parameter, since the CPU `dir` is unnormalised).
-                let max_depth = if no_z { f32::INFINITY } else { *pixel_z };
-                let dir_len = local_dir().length();
-                let Some((acc, opaque)) =
-                    cast_layers(&shader, ctx, faces, walk, dir_len, fwd_dot, max_depth)
-                else {
-                    continue;
-                };
-                if let Some((bg_color, t)) = opaque {
-                    // Opaque model surface behind the translucent layers:
-                    // composite over it, write surface depth.
-                    let depth = t * fwd_dot;
-                    if no_z || depth < *pixel_z {
-                        *pixel = acc.over(bg_color);
-                        *pixel_z = depth;
-                        written += 1;
-                    }
-                } else {
-                    // Ray exited (or fully attenuated) with no opaque model
-                    // voxel: composite over the framebuffer (terrain/sky).
-                    // Translucent layers do not occlude, so the z-buffer is
-                    // left untouched.
-                    *pixel = acc.over(*pixel);
-                    written += 1;
-                }
-            } else {
-                // ---- opaque: first-hit path ----
-                let depth = walk.t * world_dir().dot(cam_forward);
-                if depth < NEAR_Z {
-                    continue;
-                }
-                let voxel = dense.idx_of(walk.cell);
-                let emissive = shader.ctx.map_or(0, |ctx| {
-                    let mat_id = shader.material_id(ctx, voxel);
-                    ctx.materials.get(mat_id).emissive
-                });
-                let lit = shader.color(faces, &walk, voxel, emissive);
-                if no_z || depth < *pixel_z {
-                    *pixel = lit;
-                    *pixel_z = depth;
-                    written += 1;
-                }
-            }
-        }
-        written
+        draw.draw_row(faces, packets.as_ref(), xs.clone(), py as u32, fb, zb)
     };
-    let rows = rect.3.saturating_sub(rect.1) as usize;
-    let cols = rect.2.saturating_sub(rect.0) as usize;
+    let rows = ys.len();
+    let cols = xs.len();
     // Lit colours only repeat when a voxel covers a few pixels: compare the
     // screen rect with the sprite's largest side.
     let [dx, dy, dz] = dense.dims.map(|d| d as usize);
@@ -953,7 +1010,7 @@ pub fn draw_sprite_dense_shaded(
         fb.par_chunks_mut(pitch_pixels)
             .zip(zb.par_chunks_mut(pitch_pixels))
             .enumerate()
-            .skip(rect.1 as usize)
+            .skip(ys.start as usize)
             .take(rows)
             .map_init(new_cache, draw_row)
             .sum()
@@ -962,16 +1019,16 @@ pub fn draw_sprite_dense_shaded(
         fb.chunks_mut(pitch_pixels)
             .zip(zb.chunks_mut(pitch_pixels))
             .enumerate()
-            .skip(rect.1 as usize)
+            .skip(ys.start as usize)
             .take(rows)
             .map(|row| draw_row(&mut faces, row))
             .sum()
     }
 }
 
-/// Project the sprite's local voxel AABB to a clamped screen rectangle
-/// `(x0, y0, x1, y1)` (half-open). `None` if it can't appear; falls back
-/// to the full viewport when the box straddles the near plane (rare).
+/// Project the sprite's local voxel AABB to clipped column and row ranges.
+/// Returns `None` if it can't appear and the full viewport if it straddles
+/// the near plane.
 fn project_screen_rect(
     dense: &SpriteDense,
     pos: Vec3,
@@ -980,7 +1037,7 @@ fn project_screen_rect(
     settings: &OpticastSettings,
     width: u32,
     height: u32,
-) -> Option<(u32, u32, u32, u32)> {
+) -> Option<(Range<u32>, Range<u32>)> {
     if dense.occupied.max == [0; 3] {
         return None;
     }
@@ -1030,7 +1087,7 @@ fn project_screen_rect(
     if rx0 >= rx1 || ry0 >= ry1 {
         return None;
     }
-    Some((rx0 as u32, ry0 as u32, rx1.ceil() as u32, ry1.ceil() as u32))
+    Some((rx0 as u32..rx1.ceil() as u32, ry0 as u32..ry1.ceil() as u32))
 }
 
 /// CPU-side decoded animated voxel clip: every frame's [`SpriteDense`]
@@ -1207,7 +1264,6 @@ mod tests {
     use crate::dda::CpuPointLight;
     use roxlap_formats::VoxColor;
     use roxlap_formats::kv6::Kv6;
-    use roxlap_formats::material::Material;
     use roxlap_formats::sprite::Sprite;
     use roxlap_formats::voxel_clip::{LoopMode, VoxelClip, VoxelFrame};
 
@@ -1398,6 +1454,29 @@ mod tests {
             assert_eq!(frame.draw_sprite(sprite), 0);
             assert_eq!(frame, Frame::new(GREY, f32::INFINITY));
         }
+
+        let [s, h, f] = IDENTITY;
+        let dense = cube(8, COPPER);
+        let mut frame = Frame::new(GREY, f32::INFINITY);
+        for (x, flags) in [(0.0, SPRITE_FLAG_INVISIBLE), (100.0, 0)] {
+            let written = draw_sprite_dense(
+                &mut frame.fb,
+                &mut frame.zb,
+                SIZE as usize,
+                SIZE,
+                SIZE,
+                &cam_looking_y(),
+                &settings(),
+                &dense,
+                [x, 40.0, 0.0],
+                s,
+                h,
+                f,
+                flags,
+            );
+            assert_eq!(written, 0);
+        }
+        assert_eq!(frame, Frame::new(GREY, f32::INFINITY));
     }
 
     #[test]
@@ -1427,7 +1506,7 @@ mod tests {
             )
         };
         let precise = rect(&small, [0., 40., 0.]);
-        assert_eq!(precise, Some((30, 30, 34, 34)));
+        assert_eq!(precise, Some((30..34, 30..34)));
         // A single voxel at the model origin must still cover its far edges.
         assert_eq!(rect(&cube(1, COPPER), [0., 40., 0.]), precise);
         for dense in [&padded, &clip] {
@@ -1504,6 +1583,118 @@ mod tests {
     }
 
     // ---------- depth ----------
+
+    #[test]
+    fn terrain_rejects_opaque_hits_before_shadow_queries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Queries(AtomicUsize);
+        impl WorldOccluder for Queries {
+            fn occluded_world(&self, _: DVec3, _: Vec3, _: f32) -> bool {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+
+        let queries = Queries(AtomicUsize::new(0));
+        let table = MaterialTable::new();
+        let shade = SpriteShade {
+            lights: sun([0.0, -1.0, 0.0]),
+            shadow: Some(&queries),
+            ..shade_with(&table, 0)
+        };
+        let dense = cube(8, COPPER);
+        let mut frame = Frame::new(GREY, 10.0);
+        assert_eq!(frame.draw(&dense, 40.0, shade), 0);
+        assert_eq!(queries.0.load(Ordering::Relaxed), 0);
+
+        let written = frame.draw_posed(&dense, 40.0, IDENTITY, SPRITE_FLAG_NO_Z, Some(shade));
+        assert!(written > 0);
+        assert!(queries.0.load(Ordering::Relaxed) > 0);
+        assert_eq!(frame.zb[CENTRE], 36.0);
+    }
+
+    #[test]
+    fn a_surface_at_the_near_plane_draws_once_and_loses_depth_ties() {
+        // A single voxel also exercises the scalar path on AVX2 hosts.
+        let dense = cube(1, COPPER);
+        let mut frame = Frame::new(GREY, f32::INFINITY);
+        assert_eq!(frame.draw_posed(&dense, 1.25, IDENTITY, 0, None), 0);
+        // The ray enters the glass before the near plane and exits without
+        // reaching a visible layer. It must not count as a written pixel.
+        let glass = palette(Material::alpha_blend(128));
+        assert_eq!(frame.draw(&dense, 1.25, shade_with(&glass, 1)), 0);
+        assert_eq!(frame, Frame::new(GREY, f32::INFINITY));
+        let written = frame.draw_posed(&dense, 1.5, IDENTITY, 0, None);
+        assert_eq!(frame.zb[CENTRE], 1.0);
+        assert_eq!(
+            written as usize,
+            frame.zb.iter().filter(|z| z.is_finite()).count()
+        );
+        assert_eq!(frame.draw_posed(&dense, 1.5, IDENTITY, 0, None), 0);
+    }
+
+    #[test]
+    fn glass_needs_a_forward_ray_to_measure_visible_depth() {
+        let glass = palette(Material::volumetric(128));
+        let dense = cube(1, COPPER);
+        let [s, h, f] = IDENTITY;
+        let mut frame = Frame::new(GREY, 50.0);
+        // Only the centre ray intersects at these focal lengths.
+        for (hz, expected) in [(1e-6, 0), (2e-6, 1)] {
+            let projection = OpticastSettings { hz, ..settings() };
+            let written = draw_sprite_dense_shaded(
+                &mut frame.fb,
+                &mut frame.zb,
+                SIZE as usize,
+                SIZE,
+                SIZE,
+                &cam_looking_y(),
+                &projection,
+                &dense,
+                [0.0, 4.0, 0.0],
+                s,
+                h,
+                f,
+                0,
+                Some(shade_with(&glass, 1)),
+            );
+            assert_eq!(written, expected);
+        }
+    }
+
+    #[test]
+    fn clipped_glass_counts_only_visible_pixels_and_preserves_row_padding() {
+        let (width, height, pitch) = (29, 17, 35usize);
+        let projection = OpticastSettings::for_oracle_framebuffer(width, height);
+        let glass = palette(Material::alpha_blend(128));
+        let [s, h, f] = IDENTITY;
+        let mut fb = vec![GREY; pitch * height as usize];
+        let mut zb = vec![50.0; fb.len()];
+        let written = draw_sprite_dense_shaded(
+            &mut fb,
+            &mut zb,
+            pitch,
+            width,
+            height,
+            &cam_looking_y(),
+            &projection,
+            &pane(COPPER),
+            [0.0, 5.0, 0.0],
+            s,
+            h,
+            f,
+            0,
+            Some(shade_with(&glass, 1)),
+        );
+        assert_eq!(written, width * height);
+        for row in fb.chunks_exact(pitch) {
+            let (image, padding) = row.split_at(width as usize);
+            assert!(image.iter().all(|&p| p != GREY));
+            assert!(padding.iter().all(|&p| p == GREY));
+        }
+        assert!(zb.iter().all(|&z| z == 50.0));
+    }
 
     #[test]
     fn sprite_respects_the_zbuffer_unless_told_not_to() {
