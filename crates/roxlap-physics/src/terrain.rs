@@ -127,7 +127,19 @@ fn requests(
     for &anchor in anchors {
         request_region(&mut result, scene, anchor, false)?;
     }
-    for &id in active {
+    for region in sweeps(sim, active) {
+        request_region(&mut result, scene, region, true)?;
+    }
+    Ok(result)
+}
+
+// Disk-backed rubble needs the same next-step guard as terrain, including
+// attached bodies and high velocities beyond the last player anchor.
+pub(crate) fn sweeps<'a>(
+    sim: &'a rp::PhysicsWorld,
+    active: &'a crate::joint::Active,
+) -> impl Iterator<Item = Anchor> + 'a {
+    active.iter().map(|&id| {
         let b = &sim.bodies[id];
         let center = vec(b.center_of_mass());
         // A sphere around the centre of mass covers arbitrary rotations. Include travel for this tick
@@ -143,9 +155,8 @@ fn requests(
         let radius = extent
             + DT * (b.linvel().length() + sim.gravity.length() * DT)
             + sim.integration_parameters.length_unit * 0.01;
-        request_region(&mut result, scene, Anchor { center, radius }, true)?;
-    }
-    Ok(result)
+        Anchor { center, radius }
+    })
 }
 
 enum Source {

@@ -2,6 +2,7 @@
 //! to the buildings that support them. The layer retains only voxel data
 //! and the original downward contacts needed to reverse a deposit.
 mod projection;
+mod streaming;
 use super::{
     FractureAction, TerrainFragments, TerrainMaterials, TerrainVoxel, changed_pages, plan,
 };
@@ -14,28 +15,76 @@ use std::{collections::HashMap, io};
 
 // VXL keeps only exposed colours. Remember hidden colours and physical
 // materials as well, even after a neighbour covers the original surface.
+type Colours = HashMap<IVec3, (VoxColor, u8)>;
+
+#[derive(Clone)]
 pub(super) struct Paint {
     scene: SceneInstance,
-    cells: HashMap<IVec3, (VoxColor, u8)>,
+    chunks: HashMap<IVec3, Colours>,
 }
 
 impl Paint {
     pub(super) fn voxel(&self, at: IVec3) -> Option<TerrainVoxel> {
-        let &(color, material) = self.cells.get(&at)?;
+        let &(color, material) = self.chunks.get(&voxel_split(at).0)?.get(&at)?;
         Some(TerrainVoxel {
             at,
             color,
             material,
         })
     }
+
+    fn insert(&mut self, v: TerrainVoxel) {
+        self.chunks
+            .entry(voxel_split(v.at).0)
+            .or_default()
+            .insert(v.at, (v.color, v.material));
+    }
 }
 
+fn column(v: TerrainVoxel) -> ColumnSpan {
+    let p = v.at;
+    ColumnSpan {
+        x: p.x,
+        y: p.y,
+        z0: p.z,
+        z1: p.z,
+        color: v.color,
+    }
+}
+
+#[derive(Clone)]
 struct Stone {
     cells: Vec<IVec3>,
     feet: Vec<IVec3>,
+    // Streaming works on stone bounds and chunk keys, never all cells each tick.
+    chunks: Vec<IVec3>,
+    lo: IVec3,
+    hi: IVec3,
 }
 
 impl Stone {
+    fn new(cells: Vec<IVec3>, feet: Vec<IVec3>) -> Self {
+        let (mut lo, mut hi) = (IVec3::MAX, IVec3::MIN);
+        let mut chunks = Vec::new();
+        for &p in &cells {
+            lo = lo.min(p);
+            hi = hi.max(p);
+            let at = voxel_split(p).0;
+            if chunks.last() != Some(&at) {
+                chunks.push(at);
+            }
+        }
+        chunks.sort_unstable_by_key(IVec3::to_array);
+        chunks.dedup();
+        Self {
+            cells,
+            feet,
+            chunks,
+            lo,
+            hi,
+        }
+    }
+
     fn fit(
         base: &Grid,
         layer: &Grid,
@@ -61,7 +110,7 @@ impl Stone {
         if feet.is_empty() || !connected(&cells) {
             return None;
         }
-        Some(Self { cells, feet })
+        Some(Self::new(cells, feet))
     }
 
     fn vacant(base: &Grid, layer: &Grid, voxel: &TerrainVoxel, policy: Solidity) -> bool {
@@ -94,9 +143,18 @@ fn connected(cells: &[IVec3]) -> bool {
     unseen.is_empty()
 }
 
+// Keep a monotonic version across eviction and reload. An old collider
+// job or queued contact at this address must never match a replacement.
+fn layer_remove(layer: &mut Grid, at: IVec3) {
+    layer.chunks.remove(&at);
+    layer.bump_chunk_version(at);
+}
+
 impl PhysicsWorld {
-    fn can_merge(&self, id: crate::BodyId) -> bool {
-        self.sim.bodies[id.0].is_dynamic()
+    fn can_merge(&self, id: crate::BodyId, pose: crate::BodyState) -> bool {
+        pose.sleeping
+            && !pose.suspended
+            && self.sim.bodies[id.0].is_dynamic()
             && !self.attached(id)
             && self
                 .fractures
@@ -115,6 +173,7 @@ pub struct RubbleLayer {
     grid: GridId,
     stones: Vec<Stone>,
     revisions: (u64, u64),
+    stream: Option<Box<streaming::Stream>>,
 }
 
 impl RubbleLayer {
@@ -134,6 +193,7 @@ impl RubbleLayer {
             grid,
             stones: Vec::new(),
             revisions: (revision, 0),
+            stream: None,
         })
     }
 
@@ -143,13 +203,13 @@ impl RubbleLayer {
         self.grid
     }
 
-    /// Number of original bodies currently represented by static terrain.
+    /// Number of original bodies in resident terrain, excluding [archived](Self::archived) stones.
     #[must_use]
     pub fn len(&self) -> usize {
         self.stones.len()
     }
 
-    /// Whether this layer holds no stones.
+    /// Whether this layer has no resident stones.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.stones.is_empty()
@@ -187,8 +247,8 @@ impl RubbleLayer {
     /// editable volume. A refusal leaves the source intact. Moving, pinned,
     /// suspended or fracturing pieces never qualify. Projection requires
     /// matching voxel sizes, only blocking colours, a connected result,
-    /// at most 5% volume change
-    /// and a sampling box of at most 65,536 cells.
+    /// at most 5% volume change and a sampling box of at most 65,536 cells.
+    /// Cold chunks remain reserved until their last deposit is loaded.
     ///
     /// # Errors
     /// Rejects inconsistent geometry, expired handles or a different scene.
@@ -205,7 +265,7 @@ impl RubbleLayer {
         let pose = world
             .body(id)
             .ok_or_else(|| invalid("expired rubble body"))?;
-        if !pose.sleeping || pose.suspended || !world.can_merge(id) {
+        if !world.can_merge(id, pose) {
             return Ok(false);
         }
         let (base, layer) = self.grids(scene, materials)?;
@@ -219,6 +279,13 @@ impl RubbleLayer {
         let Some(stone) = Stone::fit(base, layer, &voxels, world.terrain.policy, support) else {
             return Ok(false);
         };
+        if self
+            .stream
+            .as_ref()
+            .is_some_and(|stream| stream.reserved(&stone))
+        {
+            return Ok(false);
+        }
         self.revisions.0 = base.mutation_counter();
         world.remove(id);
         self.install(world, scene, materials, stone, voxels);
@@ -237,20 +304,15 @@ impl RubbleLayer {
         let changes = changed_pages(layer, &stone.cells, world.terrain.policy.passable.is_some());
         let map = materials.rubble.entry(self.grid).or_insert_with(|| Paint {
             scene: self.scene,
-            cells: HashMap::new(),
+            chunks: HashMap::new(),
         });
-        let mut spans = Vec::with_capacity(voxels.len());
-        for v in voxels {
-            let p = v.at;
-            map.cells.insert(p, (v.color, v.material));
-            spans.push(ColumnSpan {
-                x: p.x,
-                y: p.y,
-                z0: p.z,
-                z1: p.z,
-                color: v.color,
-            });
-        }
+        let spans: Vec<_> = voxels
+            .into_iter()
+            .map(|v| {
+                map.insert(v);
+                column(v)
+            })
+            .collect();
         layer.set_columns(&spans);
         self.revisions.1 = layer.mutation_counter();
         world
@@ -348,8 +410,15 @@ impl RubbleLayer {
             VoxColor::BEDROCK_FALLBACK,
         );
         let map = materials.rubble.get_mut(&self.grid).unwrap();
-        for p in self.stones.remove(index).cells {
-            map.cells.remove(&p);
+        let removed = self.stones.remove(index);
+        for p in removed.cells {
+            map.chunks.get_mut(&voxel_split(p).0).unwrap().remove(&p);
+        }
+        for at in removed.chunks {
+            if map.chunks[&at].is_empty() {
+                map.chunks.remove(&at);
+                layer_remove(scene.grid_mut(self.grid).unwrap(), at);
+            }
         }
         // Leave the revision pending to propagate lost contacts up the pile.
         cut

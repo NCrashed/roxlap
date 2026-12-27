@@ -397,3 +397,5 @@ fn passable_colours_cannot_replace_a_solid_or_hold_it_up() {
     replace(&mut c, GOLD);
     assert_eq!(c.wake().unwrap().pieces[0].cells.len(), 3);
 }
+
+mod streaming;
