@@ -43,7 +43,7 @@
 use core::fmt;
 
 use crate::bytes::{Cursor, OutOfBounds};
-use crate::kfa::{Hinge, Kfa, KfaSprite, Point3, Seq};
+use crate::kfa::{self, Hinge, Kfa, KfaSprite, Seq};
 use crate::kv6::{self, Kv6};
 use crate::sprite::Sprite;
 use crate::voxel_clip::{self, VoxelClip};
@@ -62,8 +62,6 @@ const TAG_BONS: [u8; 4] = *b"BONS";
 const TAG_CLPS: [u8; 4] = *b"CLPS";
 /// Embedded animated voxel clips (VCL.5), referenced by [`MeshRef::Clip`].
 const TAG_VCLP: [u8; 4] = *b"VCLP";
-
-const HINGE_SIZE: usize = 64;
 
 /// `mesh_kind` discriminant for a static KV6 mesh (index into `MSHS`).
 const MESH_KIND_STATIC: u16 = 0;
@@ -353,6 +351,23 @@ impl From<OutOfBounds> for ParseError {
 /// rotation), so non-zero values load but won't animate.
 pub fn parse(bytes: &[u8]) -> Result<Character, ParseError> {
     let mut cur = Cursor::new(bytes);
+    read_header(&mut cur)?;
+    let mut chunks = CharacterChunks::default();
+    while cur.remaining() > 0 {
+        let tag = cur.read_bytes(4)?;
+        let len = cur.read_u32()? as usize;
+        chunks.insert([tag[0], tag[1], tag[2], tag[3]], cur.read_bytes(len)?);
+    }
+    let character = chunks.decode()?;
+    validate_bones(
+        &character.bones,
+        character.meshes.len(),
+        character.voxel_clips.len(),
+    )?;
+    Ok(character)
+}
+
+fn read_header(cur: &mut Cursor<'_>) -> Result<(), ParseError> {
     let magic = cur.read_bytes(4)?;
     if magic != MAGIC {
         return Err(ParseError::BadMagic {
@@ -363,96 +378,89 @@ pub fn parse(bytes: &[u8]) -> Result<Character, ParseError> {
     if version != VERSION {
         return Err(ParseError::UnsupportedVersion(version));
     }
+    Ok(())
+}
 
-    // Pass 1: split the chunk list. Keep the raw payload of each known
-    // chunk and stash unknown chunks for verbatim re-emit. Last
-    // occurrence of a known tag wins (the canonical writer emits each
-    // once).
-    let mut meta: Option<&[u8]> = None;
-    let mut mshs: Option<&[u8]> = None;
-    let mut bons: Option<&[u8]> = None;
-    let mut clps: Option<&[u8]> = None;
-    let mut vclp: Option<&[u8]> = None;
-    let mut extra_chunks = Vec::new();
-    while cur.remaining() > 0 {
-        let tag_buf = cur.read_bytes(4)?;
-        let tag = [tag_buf[0], tag_buf[1], tag_buf[2], tag_buf[3]];
-        let len = cur.read_u32()? as usize;
-        let payload = cur.read_bytes(len)?;
+/// Chunks can arrive in any order. Keep the last copy of each known tag
+/// and preserve unknown chunks in file order for re-serialization.
+#[derive(Default)]
+struct CharacterChunks<'a> {
+    meta: Option<&'a [u8]>,
+    mshs: Option<&'a [u8]>,
+    bons: Option<&'a [u8]>,
+    clps: Option<&'a [u8]>,
+    vclp: Option<&'a [u8]>,
+    extra: Vec<([u8; 4], Vec<u8>)>,
+}
+
+impl<'a> CharacterChunks<'a> {
+    fn insert(&mut self, tag: [u8; 4], payload: &'a [u8]) {
         match tag {
-            TAG_META => meta = Some(payload),
-            TAG_MSHS => mshs = Some(payload),
-            TAG_BONS => bons = Some(payload),
-            TAG_CLPS => clps = Some(payload),
-            TAG_VCLP => vclp = Some(payload),
-            _ => extra_chunks.push((tag, payload.to_vec())),
+            TAG_META => self.meta = Some(payload),
+            TAG_MSHS => self.mshs = Some(payload),
+            TAG_BONS => self.bons = Some(payload),
+            TAG_CLPS => self.clps = Some(payload),
+            TAG_VCLP => self.vclp = Some(payload),
+            _ => self.extra.push((tag, payload.to_vec())),
         }
     }
 
-    let meta = meta.ok_or(ParseError::MissingChunk(TAG_META))?;
-    let mshs = mshs.ok_or(ParseError::MissingChunk(TAG_MSHS))?;
-    let bons = bons.ok_or(ParseError::MissingChunk(TAG_BONS))?;
+    fn decode(self) -> Result<Character, ParseError> {
+        let meta = self.meta.ok_or(ParseError::MissingChunk(TAG_META))?;
+        let mshs = self.mshs.ok_or(ParseError::MissingChunk(TAG_MSHS))?;
+        let bons = self.bons.ok_or(ParseError::MissingChunk(TAG_BONS))?;
 
-    let (name, root) = parse_meta(meta)?;
-    let meshes = parse_mshs(mshs)?;
-    let bones = parse_bons(bons)?;
-    let clips = match clps {
-        Some(p) => parse_clps(p, bones.len())?,
-        None => Vec::new(),
-    };
-    let voxel_clips = match vclp {
-        Some(p) => parse_vclp(p)?,
-        None => Vec::new(),
-    };
+        let (name, root) = parse_meta(meta)?;
+        let meshes = read_blobs(mshs, kv6::parse, ParseError::BadMesh)?;
+        let bones = parse_bons(bons)?;
+        let clips = self
+            .clps
+            .map(|p| parse_clps(p, bones.len()))
+            .transpose()?
+            .unwrap_or_default();
+        let voxel_clips = self
+            .vclp
+            .map(|p| read_blobs(p, VoxelClip::parse, ParseError::BadClip))
+            .transpose()?
+            .unwrap_or_default();
 
-    // QE.6b - cross-reference validation, so the doc contract
-    // "`Character` values from `parse` keep indices in range" is
-    // actually true (pre-QE.6 it was claimed but never checked:
-    // `to_kfa_sprite` / the attachment runtime panicked instead).
-    for (bi, bone) in bones.iter().enumerate() {
+        Ok(Character {
+            name,
+            root,
+            meshes,
+            bones,
+            clips,
+            voxel_clips,
+            extra_chunks: self.extra,
+        })
+    }
+}
+
+// Check each attachment before the parent of the same bone, preserving
+// which error is reported if a file contains several bad references.
+fn validate_bones(bones: &[Bone], meshes: usize, clips: usize) -> Result<(), ParseError> {
+    for (i, bone) in bones.iter().enumerate() {
         for att in &bone.attachments {
             let (index, table_len) = match att.target {
-                MeshRef::Static(i) => (i, meshes.len()),
-                MeshRef::Clip(i) => (i, voxel_clips.len()),
+                MeshRef::Static(i) => (i, meshes),
+                MeshRef::Clip(i) => (i, clips),
             };
             if index >= table_len {
                 return Err(ParseError::BadAttachmentIndex {
-                    bone: bi,
+                    bone: i,
                     index,
                     table_len,
                 });
             }
         }
-        // Parent range; cycles checked below over the whole set.
-        if bone.hinge.parent != -1
-            && usize::try_from(bone.hinge.parent).map_or(true, |p| p >= bones.len())
-        {
-            return Err(ParseError::BadSkeleton { bone: bi });
+        if !bone.hinge.has_valid_parent(bones.len()) {
+            return Err(ParseError::BadSkeleton { bone: i });
         }
     }
-    for start in 0..bones.len() {
-        let mut cur_parent = bones[start].hinge.parent;
-        let mut hops = 0usize;
-        while cur_parent != -1 {
-            hops += 1;
-            if hops > bones.len() {
-                return Err(ParseError::BadSkeleton { bone: start });
-            }
-            cur_parent = bones[usize::try_from(cur_parent).expect("validated non-negative")]
-                .hinge
-                .parent;
-        }
+    if let Some(bone) = kfa::first_hinge_cycle(bones.len(), |i| bones[i].hinge.parent) {
+        return Err(ParseError::BadSkeleton { bone });
     }
-
-    Ok(Character {
-        name,
-        root,
-        meshes,
-        bones,
-        clips,
-        voxel_clips,
-        extra_chunks,
-    })
+    Ok(())
 }
 
 /// Serialise a [`Character`] back to bytes. Round-trips byte-equally
@@ -472,10 +480,14 @@ pub fn serialize(c: &Character) -> Vec<u8> {
     out.extend_from_slice(&VERSION.to_le_bytes());
 
     write_chunk(&mut out, TAG_META, |b| write_meta(b, c));
-    write_chunk(&mut out, TAG_MSHS, |b| write_mshs(b, c));
+    write_chunk(&mut out, TAG_MSHS, |b| {
+        write_blobs(b, &c.meshes, kv6::serialize);
+    });
     write_chunk(&mut out, TAG_BONS, |b| write_bons(b, c));
     write_chunk(&mut out, TAG_CLPS, |b| write_clps(b, c));
-    write_chunk(&mut out, TAG_VCLP, |b| write_vclp(b, c));
+    write_chunk(&mut out, TAG_VCLP, |b| {
+        write_blobs(b, &c.voxel_clips, VoxelClip::serialize);
+    });
 
     for (tag, payload) in &c.extra_chunks {
         write_chunk(&mut out, *tag, |b| b.extend_from_slice(payload));
@@ -599,25 +611,27 @@ fn parse_meta(payload: &[u8]) -> Result<(String, [f32; 3]), ParseError> {
     Ok((name, root))
 }
 
-fn parse_mshs(payload: &[u8]) -> Result<Vec<Kv6>, ParseError> {
+/// MSHS and VCLP both contain a count followed by length-prefixed files.
+fn read_blobs<T, E>(
+    payload: &[u8],
+    parse_blob: impl Fn(&[u8]) -> Result<T, E>,
+    error: impl Fn(E) -> ParseError,
+) -> Result<Vec<T>, ParseError> {
     let mut cur = Cursor::new(payload);
     let count = cur.read_u32()? as usize;
-    // QE.6b - capacity clamped by remaining bytes (>= 4 B length per
-    // mesh blob); a lying count fails as Truncated, not an alloc bomb.
-    let mut meshes = Vec::with_capacity(cur.clamped_capacity(count, 4));
+    let mut items = Vec::with_capacity(cur.clamped_capacity(count, 4));
     for _ in 0..count {
-        let blob_len = cur.read_u32()? as usize;
-        let blob = cur.read_bytes(blob_len)?;
-        meshes.push(kv6::parse(blob).map_err(ParseError::BadMesh)?);
+        let len = cur.read_u32()? as usize;
+        items.push(parse_blob(cur.read_bytes(len)?).map_err(&error)?);
     }
-    Ok(meshes)
+    Ok(items)
 }
 
 fn parse_bons(payload: &[u8]) -> Result<Vec<Bone>, ParseError> {
     let mut cur = Cursor::new(payload);
     let count = cur.read_u32()? as usize;
     // QE.6b - >= 70 B per bone (name len + attach count + 64 B hinge).
-    let mut bones = Vec::with_capacity(cur.clamped_capacity(count, 70));
+    let mut bones = Vec::with_capacity(cur.clamped_capacity(count, 6 + kfa::HINGE_SIZE));
     for _ in 0..count {
         let name_len = cur.read_u16()? as usize;
         let name = String::from_utf8_lossy(cur.read_bytes(name_len)?).into_owned();
@@ -627,7 +641,7 @@ fn parse_bons(payload: &[u8]) -> Result<Vec<Bone>, ParseError> {
         for _ in 0..attach_count {
             attachments.push(read_attachment(&mut cur)?);
         }
-        let hinge = read_hinge(&mut cur)?;
+        let hinge = kfa::read_hinge(&mut cur)?;
         bones.push(Bone {
             name,
             attachments,
@@ -658,19 +672,6 @@ fn read_attachment(cur: &mut Cursor<'_>) -> Result<Attachment, ParseError> {
             start_phase_ms,
         },
     })
-}
-
-fn parse_vclp(payload: &[u8]) -> Result<Vec<VoxelClip>, ParseError> {
-    let mut cur = Cursor::new(payload);
-    let count = cur.read_u32()? as usize;
-    // QE.6b - >= 4 B length prefix per clip blob.
-    let mut clips = Vec::with_capacity(cur.clamped_capacity(count, 4));
-    for _ in 0..count {
-        let blob_len = cur.read_u32()? as usize;
-        let blob = cur.read_bytes(blob_len)?;
-        clips.push(VoxelClip::parse(blob).map_err(ParseError::BadClip)?);
-    }
-    Ok(clips)
 }
 
 fn parse_clps(payload: &[u8], numbone: usize) -> Result<Vec<Clip>, ParseError> {
@@ -713,45 +714,8 @@ fn parse_skeletal(body: &[u8], numbone: usize) -> Result<ClipData, ParseError> {
         }
         frmval.push(row);
     }
-    let seqcount = cur.read_u32()? as usize;
-    let mut seq = Vec::with_capacity(cur.clamped_capacity(seqcount, 8));
-    for _ in 0..seqcount {
-        let tim = cur.read_i32()?;
-        let frm = cur.read_i32()?;
-        seq.push(Seq { tim, frm });
-    }
+    let seq = kfa::read_sequence(&mut cur)?;
     Ok(ClipData::Skeletal { frmval, seq })
-}
-
-fn read_hinge(cur: &mut Cursor<'_>) -> Result<Hinge, OutOfBounds> {
-    let parent = cur.read_i32()?;
-    let p0 = read_point3(cur)?;
-    let p1 = read_point3(cur)?;
-    let v0 = read_point3(cur)?;
-    let v1 = read_point3(cur)?;
-    let vmin = cur.read_i16()?;
-    let vmax = cur.read_i16()?;
-    let htype = cur.read_u8()?;
-    let filler_buf = cur.read_bytes(7)?;
-    let mut filler = [0u8; 7];
-    filler.copy_from_slice(filler_buf);
-    Ok(Hinge {
-        parent,
-        p: [p0, p1],
-        v: [v0, v1],
-        vmin,
-        vmax,
-        htype,
-        filler,
-    })
-}
-
-fn read_point3(cur: &mut Cursor<'_>) -> Result<Point3, OutOfBounds> {
-    Ok(Point3 {
-        x: cur.read_f32()?,
-        y: cur.read_f32()?,
-        z: cur.read_f32()?,
-    })
 }
 
 /// One per-bone keyframe transform: translation (3), rotation quaternion
@@ -800,12 +764,7 @@ fn write_bonexform(out: &mut Vec<u8>, x: &BoneXform) {
 /// Emit `tag` + a `u32` length + the payload produced by `body`.
 fn write_chunk(out: &mut Vec<u8>, tag: [u8; 4], body: impl FnOnce(&mut Vec<u8>)) {
     out.extend_from_slice(&tag);
-    let len_pos = out.len();
-    out.extend_from_slice(&0u32.to_le_bytes()); // placeholder
-    let start = out.len();
-    body(out);
-    let len = u32::try_from(out.len() - start).expect("chunk payload length must fit in u32");
-    out[len_pos..len_pos + 4].copy_from_slice(&len.to_le_bytes());
+    write_chunk_body(out, body);
 }
 
 fn write_meta(out: &mut Vec<u8>, c: &Character) {
@@ -818,13 +777,13 @@ fn write_meta(out: &mut Vec<u8>, c: &Character) {
     }
 }
 
-fn write_mshs(out: &mut Vec<u8>, c: &Character) {
-    let count = u32::try_from(c.meshes.len()).expect("mesh count must fit in u32");
+fn write_blobs<T>(out: &mut Vec<u8>, items: &[T], encode: impl Fn(&T) -> Vec<u8>) {
+    let count = u32::try_from(items.len()).expect("item count must fit in u32");
     out.extend_from_slice(&count.to_le_bytes());
-    for mesh in &c.meshes {
-        let blob = kv6::serialize(mesh);
-        let blob_len = u32::try_from(blob.len()).expect("kv6 blob length must fit in u32");
-        out.extend_from_slice(&blob_len.to_le_bytes());
+    for item in items {
+        let blob = encode(item);
+        let len = u32::try_from(blob.len()).expect("blob length must fit in u32");
+        out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&blob);
     }
 }
@@ -843,7 +802,7 @@ fn write_bons(out: &mut Vec<u8>, c: &Character) {
         for a in &bone.attachments {
             write_attachment(out, a);
         }
-        write_hinge(out, &bone.hinge);
+        kfa::write_hinge(out, &bone.hinge);
     }
 }
 
@@ -858,17 +817,6 @@ fn write_attachment(out: &mut Vec<u8>, a: &Attachment) {
     write_bonexform(out, &a.local_offset);
     out.extend_from_slice(&a.playback.speed_q8.to_le_bytes());
     out.extend_from_slice(&a.playback.start_phase_ms.to_le_bytes());
-}
-
-fn write_vclp(out: &mut Vec<u8>, c: &Character) {
-    let count = u32::try_from(c.voxel_clips.len()).expect("voxel clip count must fit in u32");
-    out.extend_from_slice(&count.to_le_bytes());
-    for clip in &c.voxel_clips {
-        let blob = clip.serialize();
-        let blob_len = u32::try_from(blob.len()).expect("voxel clip blob length must fit in u32");
-        out.extend_from_slice(&blob_len.to_le_bytes());
-        out.extend_from_slice(&blob);
-    }
 }
 
 fn write_clps(out: &mut Vec<u8>, c: &Character) {
@@ -892,15 +840,13 @@ fn write_clps(out: &mut Vec<u8>, c: &Character) {
     }
 }
 
-/// Emit a `u32` length + the payload produced by `body` (the clip
-/// `payload_len` + `payload` pair). Shares the back-patch trick with
-/// [`write_chunk`] but without a leading tag.
+/// Reserve the length and fill it in once the chunk or clip has been written.
 fn write_chunk_body(out: &mut Vec<u8>, body: impl FnOnce(&mut Vec<u8>)) {
     let len_pos = out.len();
     out.extend_from_slice(&0u32.to_le_bytes());
     let start = out.len();
     body(out);
-    let len = u32::try_from(out.len() - start).expect("clip payload length must fit in u32");
+    let len = u32::try_from(out.len() - start).expect("payload length must fit in u32");
     out[len_pos..len_pos + 4].copy_from_slice(&len.to_le_bytes());
 }
 
@@ -922,42 +868,15 @@ fn write_skeletal(out: &mut Vec<u8>, frmval: &[Vec<BoneXform>], seq: &[Seq]) {
             write_bonexform(out, v);
         }
     }
-    let seqcount = u32::try_from(seq.len()).expect("seqcount must fit in u32");
-    out.extend_from_slice(&seqcount.to_le_bytes());
-    for s in seq {
-        out.extend_from_slice(&s.tim.to_le_bytes());
-        out.extend_from_slice(&s.frm.to_le_bytes());
-    }
+    kfa::write_sequence(out, seq);
 }
-
-fn write_hinge(out: &mut Vec<u8>, h: &Hinge) {
-    out.extend_from_slice(&h.parent.to_le_bytes());
-    for p in h.p {
-        write_point3(out, p);
-    }
-    for v in h.v {
-        write_point3(out, v);
-    }
-    out.extend_from_slice(&h.vmin.to_le_bytes());
-    out.extend_from_slice(&h.vmax.to_le_bytes());
-    out.push(h.htype);
-    out.extend_from_slice(&h.filler);
-}
-
-fn write_point3(out: &mut Vec<u8>, p: Point3) {
-    out.extend_from_slice(&p.x.to_le_bytes());
-    out.extend_from_slice(&p.y.to_le_bytes());
-    out.extend_from_slice(&p.z.to_le_bytes());
-}
-
-// Keep the on-disk hinge width pinned to the shared 64-byte layout.
-const _: () = assert!(HINGE_SIZE == 64);
 
 // --- tests --------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kfa::Point3;
 
     fn unit_kv6(fill: u32) -> Kv6 {
         // A 1×1×1 model with a single voxel — enough to round-trip.
@@ -1046,6 +965,33 @@ mod tests {
             voxel_clips: Vec::new(),
             extra_chunks: Vec::new(),
         }
+    }
+
+    #[test]
+    fn character_and_kfa_preserve_the_same_packed_hinge() {
+        let mut bytes = serialize(&synthetic_character());
+        // The last bone ends just before CLPS in the canonical character.
+        let end = find_tag(&bytes, TAG_CLPS);
+        let packed = &mut bytes[end - 64..end];
+        packed[20..24].copy_from_slice(&(-3.5_f32).to_le_bytes()); // p[1].y
+        packed[40..44].copy_from_slice(&0.5_f32.to_le_bytes()); // v[1].x
+        packed[52..54].copy_from_slice(&(-123_i16).to_le_bytes());
+        packed[54..56].copy_from_slice(&456_i16.to_le_bytes());
+        packed[56..].copy_from_slice(&[7, 1, 2, 3, 4, 5, 6, 7]);
+
+        let c = parse(&bytes).unwrap();
+        assert_eq!(serialize(&c), bytes);
+        let kfa = c.to_kfa(Some(0), b"arm.kv6".to_vec());
+        let encoded = crate::kfa::serialize(&kfa);
+        let start = 12 + kfa.kv6_name.len() + 64; // header and first hinge
+        assert_eq!(&encoded[start..start + 64], &bytes[end - 64..end]);
+        let decoded = crate::kfa::parse(&encoded).unwrap();
+        let h = decoded.hinges[1];
+        assert_eq!(h.p[1].y, -3.5);
+        assert_eq!(h.v[1].x, 0.5);
+        assert_eq!((h.vmin, h.vmax, h.htype), (-123, 456, 7));
+        assert_eq!(h.filler, [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(decoded.seq, kfa.seq);
     }
 
     #[test]
@@ -1208,6 +1154,18 @@ mod tests {
     }
 
     #[test]
+    fn empty_skeletal_clip_roundtrips_without_bones() {
+        let mut c = synthetic_character();
+        c.bones.clear();
+        c.clips[0].data = ClipData::Skeletal {
+            frmval: Vec::new(),
+            seq: Vec::new(),
+        };
+        let parsed = parse(&serialize(&c)).unwrap();
+        assert_eq!(parsed.clips[0].data, c.clips[0].data);
+    }
+
+    #[test]
     fn unknown_top_level_chunk_is_skipped_and_preserved() {
         let mut bytes = serialize(&synthetic_character());
         // Append a ZZZZ chunk with a 3-byte payload.
@@ -1253,8 +1211,8 @@ mod tests {
     #[test]
     fn bad_magic_errors() {
         let mut bytes = serialize(&synthetic_character());
-        bytes[0] ^= 0xff;
-        assert!(matches!(parse(&bytes), Err(ParseError::BadMagic { .. })));
+        bytes[..4].copy_from_slice(b"BAD!");
+        assert!(matches!(parse(&bytes), Err(ParseError::BadMagic { got }) if got == *b"BAD!"));
     }
 
     #[test]
@@ -1271,11 +1229,29 @@ mod tests {
 
     #[test]
     fn truncated_errors() {
-        let bytes = serialize(&synthetic_character());
+        let mut bytes = serialize(&synthetic_character());
         assert!(matches!(
             parse(&bytes[..bytes.len() - 4]),
             Err(ParseError::Truncated { .. })
         ));
+        let at = bytes.len();
+        bytes.push(b'X');
+        assert!(matches!(
+            parse(&bytes),
+            Err(ParseError::Truncated { at: pos, need: 4 }) if pos == at
+        ));
+    }
+
+    #[test]
+    fn last_clip_table_wins_and_reports_clip_errors() {
+        let mut bytes = serialize(&synthetic_character());
+        // Replace the empty VCLP with one complete but invalid file.
+        write_chunk(&mut bytes, TAG_VCLP, |out| {
+            out.extend_from_slice(&1_u32.to_le_bytes());
+            out.extend_from_slice(&4_u32.to_le_bytes());
+            out.extend_from_slice(b"BAD!");
+        });
+        assert!(matches!(parse(&bytes), Err(ParseError::BadClip(_))));
     }
 
     #[test]
@@ -1360,33 +1336,36 @@ mod tests {
         // Pre-QE.6b: parse accepted this and to_kfa_sprite / the
         // attachment runtime panicked out-of-bounds later.
         let mut c = synthetic_character();
-        c.bones[1].attachments = vec![Attachment::static_mesh(99)];
-        let bytes = serialize(&c);
-        assert!(matches!(
-            parse(&bytes),
-            Err(ParseError::BadAttachmentIndex {
-                bone: 1,
-                index: 99,
-                table_len: 2,
-            })
-        ));
+        for index in [2, 99] {
+            c.bones[1].attachments = vec![Attachment::static_mesh(index)];
+            assert!(matches!(
+                parse(&serialize(&c)),
+                Err(ParseError::BadAttachmentIndex {
+                    bone: 1,
+                    index: bad,
+                    table_len: 2,
+                }) if bad == index
+            ));
+        }
     }
 
     #[test]
     fn parse_rejects_bad_or_cyclic_bone_skeleton() {
         // Out-of-range parent (pre-QE.6b: OOB panic in the solve).
         let mut c = synthetic_character();
-        c.bones[1].hinge.parent = 42;
-        assert!(matches!(
-            parse(&serialize(&c)),
-            Err(ParseError::BadSkeleton { bone: 1 })
-        ));
+        for parent in [-2, 2, 42] {
+            c.bones[1].hinge.parent = parent;
+            assert!(matches!(
+                parse(&serialize(&c)),
+                Err(ParseError::BadSkeleton { bone: 1 })
+            ));
+        }
         // Cyclic parents (pre-QE.6b: the loader hung forever).
         let mut c = synthetic_character();
         c.bones[0].hinge.parent = 1;
         assert!(matches!(
             parse(&serialize(&c)),
-            Err(ParseError::BadSkeleton { .. })
+            Err(ParseError::BadSkeleton { bone: 0 })
         ));
     }
 

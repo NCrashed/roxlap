@@ -43,7 +43,7 @@ use crate::bytes::{Cursor, OutOfBounds};
 use crate::xform::BoneXform;
 
 const MAGIC: u32 = 0x6b6c_774b; // "Kwlk" little-endian
-const HINGE_SIZE: usize = 64;
+pub(crate) const HINGE_SIZE: usize = 64;
 const SEQ_SIZE: usize = 8;
 
 /// 3D point (`point3d` in voxlaptest), 12 bytes packed.
@@ -205,39 +205,9 @@ pub fn parse(bytes: &[u8]) -> Result<Kfa, ParseError> {
     let name_len = cur.read_u32()? as usize;
     let kv6_name = cur.read_bytes(name_len)?.to_vec();
 
-    // QE.6b — capacities clamped by the remaining bytes (hinge record
-    // = 64 B, frmval row = 2 B/hinge, seq entry = 8 B) so a crafted
-    // count can't allocation-bomb before the reads fail as Truncated.
-    let numhin = cur.read_u32()? as usize;
-    let mut hinges = Vec::with_capacity(cur.clamped_capacity(numhin, 64));
-    for _ in 0..numhin {
-        hinges.push(read_hinge(&mut cur)?);
-    }
-    validate_hinge_topology(&hinges)?;
-
-    let numfrm = cur.read_u32()? as usize;
-    // A zero-hinge frame row consumes zero bytes, so `numfrm` would be
-    // the only bound on the loop below — reject the degenerate shape.
-    if numhin == 0 && numfrm != 0 {
-        return Err(ParseError::FramesWithoutHinges { numfrm });
-    }
-    let mut frmval = Vec::with_capacity(cur.clamped_capacity(numfrm, numhin.saturating_mul(2)));
-    for _ in 0..numfrm {
-        let mut row = Vec::with_capacity(cur.clamped_capacity(numhin, 2));
-        for _ in 0..numhin {
-            row.push(cur.read_i16()?);
-        }
-        frmval.push(row);
-    }
-
-    let seqnum = cur.read_u32()? as usize;
-    let mut seq = Vec::with_capacity(cur.clamped_capacity(seqnum, 8));
-    for _ in 0..seqnum {
-        let tim = cur.read_i32()?;
-        let frm = cur.read_i32()?;
-        seq.push(Seq { tim, frm });
-    }
-
+    let hinges = read_hinges(&mut cur)?;
+    let frmval = read_frames(&mut cur, hinges.len())?;
+    let seq = read_sequence(&mut cur)?;
     Ok(Kfa {
         kv6_name,
         hinges,
@@ -271,7 +241,6 @@ pub fn serialize(kfa: &Kfa) -> Vec<u8> {
     let name_len = u32::try_from(kfa.kv6_name.len()).expect("kv6_name length must fit in u32");
     let numhin_u32 = u32::try_from(numhin).expect("numhin must fit in u32");
     let numfrm_u32 = u32::try_from(kfa.frmval.len()).expect("numfrm must fit in u32");
-    let seqnum_u32 = u32::try_from(kfa.seq.len()).expect("seqnum must fit in u32");
 
     let total = 4
         + 4
@@ -300,16 +269,62 @@ pub fn serialize(kfa: &Kfa) -> Vec<u8> {
         }
     }
 
-    out.extend_from_slice(&seqnum_u32.to_le_bytes());
-    for s in &kfa.seq {
-        out.extend_from_slice(&s.tim.to_le_bytes());
-        out.extend_from_slice(&s.frm.to_le_bytes());
-    }
-
+    write_sequence(&mut out, &kfa.seq);
     out
 }
 
 // --- internal helpers ---------------------------------------------------
+
+fn read_hinges(cur: &mut Cursor<'_>) -> Result<Vec<Hinge>, ParseError> {
+    let count = cur.read_u32()? as usize;
+    let mut hinges = Vec::with_capacity(cur.clamped_capacity(count, HINGE_SIZE));
+    for _ in 0..count {
+        hinges.push(read_hinge(cur)?);
+    }
+    validate_hinge_topology(&hinges)?;
+    Ok(hinges)
+}
+
+fn read_frames(cur: &mut Cursor<'_>, numhin: usize) -> Result<Vec<Vec<i16>>, ParseError> {
+    let numfrm = cur.read_u32()? as usize;
+    // A zero-hinge frame row consumes zero bytes, so `numfrm` would be
+    // the only bound on the loop below — reject the degenerate shape.
+    if numhin == 0 && numfrm != 0 {
+        return Err(ParseError::FramesWithoutHinges { numfrm });
+    }
+    let mut frmval = Vec::with_capacity(cur.clamped_capacity(numfrm, numhin.saturating_mul(2)));
+    for _ in 0..numfrm {
+        let mut row = Vec::with_capacity(cur.clamped_capacity(numhin, 2));
+        for _ in 0..numhin {
+            row.push(cur.read_i16()?);
+        }
+        frmval.push(row);
+    }
+    Ok(frmval)
+}
+
+// KFA and the character container share the packed hinge and sequence
+// records. The frame payloads differ (angles vs. full transforms).
+pub(crate) fn read_sequence(cur: &mut Cursor<'_>) -> Result<Vec<Seq>, OutOfBounds> {
+    let count = cur.read_u32()? as usize;
+    let mut seq = Vec::with_capacity(cur.clamped_capacity(count, SEQ_SIZE));
+    for _ in 0..count {
+        seq.push(Seq {
+            tim: cur.read_i32()?,
+            frm: cur.read_i32()?,
+        });
+    }
+    Ok(seq)
+}
+
+pub(crate) fn write_sequence(out: &mut Vec<u8>, seq: &[Seq]) {
+    let count = u32::try_from(seq.len()).expect("sequence length must fit in u32");
+    out.extend_from_slice(&count.to_le_bytes());
+    for entry in seq {
+        out.extend_from_slice(&entry.tim.to_le_bytes());
+        out.extend_from_slice(&entry.frm.to_le_bytes());
+    }
+}
 
 fn read_point3(cur: &mut Cursor<'_>) -> Result<Point3, OutOfBounds> {
     let x = cur.read_f32()?;
@@ -332,35 +347,48 @@ fn write_point3(out: &mut Vec<u8>, p: Point3) {
 fn validate_hinge_topology(hinges: &[Hinge]) -> Result<(), ParseError> {
     let n = hinges.len();
     for (i, h) in hinges.iter().enumerate() {
-        if h.parent != -1 && usize::try_from(h.parent).map_or(true, |p| p >= n) {
+        if !h.has_valid_parent(n) {
             return Err(ParseError::BadHingeParent {
                 hinge: i,
                 parent: h.parent,
             });
         }
     }
-    // Walk each parent chain; more than `n` hops means a cycle.
-    for start in 0..n {
-        let mut cur = hinges[start].parent;
-        let mut hops = 0usize;
-        while cur != -1 {
-            hops += 1;
-            if hops > n {
-                return Err(ParseError::HingeCycle { hinge: start });
-            }
-            // In-range per the loop above.
-            cur = hinges[usize::try_from(cur).expect("validated non-negative")].parent;
-        }
+    if let Some(hinge) = first_hinge_cycle(n, |i| hinges[i].parent) {
+        return Err(ParseError::HingeCycle { hinge });
     }
     Ok(())
 }
 
-fn read_hinge(cur: &mut Cursor<'_>) -> Result<Hinge, OutOfBounds> {
+impl Hinge {
+    pub(crate) fn has_valid_parent(&self, count: usize) -> bool {
+        self.parent == -1 || usize::try_from(self.parent).is_ok_and(|i| i < count)
+    }
+}
+
+/// Return the first chain that cannot reach a root in `count` hops.
+/// Both parsers validate the parent indices before following them.
+pub(crate) fn first_hinge_cycle(count: usize, parent: impl Fn(usize) -> i32) -> Option<usize> {
+    (0..count).find(|&start| {
+        let mut next = parent(start);
+        for _ in 0..count {
+            if next == -1 {
+                return false;
+            }
+            next = parent(usize::try_from(next).expect("validated parent index"));
+        }
+        true
+    })
+}
+
+fn read_point_pair(cur: &mut Cursor<'_>) -> Result<[Point3; 2], OutOfBounds> {
+    Ok([read_point3(cur)?, read_point3(cur)?])
+}
+
+pub(crate) fn read_hinge(cur: &mut Cursor<'_>) -> Result<Hinge, OutOfBounds> {
     let parent = cur.read_i32()?;
-    let p0 = read_point3(cur)?;
-    let p1 = read_point3(cur)?;
-    let v0 = read_point3(cur)?;
-    let v1 = read_point3(cur)?;
+    let p = read_point_pair(cur)?;
+    let v = read_point_pair(cur)?;
     let vmin = cur.read_i16()?;
     let vmax = cur.read_i16()?;
     let htype = cur.read_u8()?;
@@ -369,8 +397,8 @@ fn read_hinge(cur: &mut Cursor<'_>) -> Result<Hinge, OutOfBounds> {
     filler.copy_from_slice(filler_buf);
     Ok(Hinge {
         parent,
-        p: [p0, p1],
-        v: [v0, v1],
+        p,
+        v,
         vmin,
         vmax,
         htype,
@@ -378,7 +406,7 @@ fn read_hinge(cur: &mut Cursor<'_>) -> Result<Hinge, OutOfBounds> {
     })
 }
 
-fn write_hinge(out: &mut Vec<u8>, h: &Hinge) {
+pub(crate) fn write_hinge(out: &mut Vec<u8>, h: &Hinge) {
     out.extend_from_slice(&h.parent.to_le_bytes());
     write_point3(out, h.p[0]);
     write_point3(out, h.p[1]);
@@ -1112,6 +1140,19 @@ mod tests {
             frmval: Vec::new(),
             seq: Vec::new(),
         })
+    }
+
+    #[test]
+    fn an_empty_rig_accepts_only_an_empty_frame_table() {
+        let mut bytes = kfa_with_hinges(Vec::new());
+        assert!(parse(&bytes).unwrap().frmval.is_empty());
+        // The last two fields of this file are the frame and sequence counts.
+        let frame_count = bytes.len() - 8;
+        bytes[frame_count..frame_count + 4].copy_from_slice(&1_u32.to_le_bytes());
+        assert!(matches!(
+            parse(&bytes),
+            Err(ParseError::FramesWithoutHinges { numfrm: 1 })
+        ));
     }
 
     #[test]
