@@ -327,14 +327,7 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-impl From<OutOfBounds> for ParseError {
-    fn from(e: OutOfBounds) -> Self {
-        Self::Truncated {
-            at: e.at,
-            need: e.need,
-        }
-    }
-}
+crate::bytes::impl_truncated!(ParseError);
 
 /// Parse an `.rkc` file's bytes into a [`Character`].
 ///
@@ -354,9 +347,9 @@ pub fn parse(bytes: &[u8]) -> Result<Character, ParseError> {
     read_header(&mut cur)?;
     let mut chunks = CharacterChunks::default();
     while cur.remaining() > 0 {
-        let tag = cur.read_bytes(4)?;
+        let tag = cur.read_array()?;
         let len = cur.read_u32()? as usize;
-        chunks.insert([tag[0], tag[1], tag[2], tag[3]], cur.read_bytes(len)?);
+        chunks.insert(tag, cur.read_bytes(len)?);
     }
     let character = chunks.decode()?;
     validate_bones(
@@ -368,11 +361,9 @@ pub fn parse(bytes: &[u8]) -> Result<Character, ParseError> {
 }
 
 fn read_header(cur: &mut Cursor<'_>) -> Result<(), ParseError> {
-    let magic = cur.read_bytes(4)?;
+    let magic = cur.read_array()?;
     if magic != MAGIC {
-        return Err(ParseError::BadMagic {
-            got: [magic[0], magic[1], magic[2], magic[3]],
-        });
+        return Err(ParseError::BadMagic { got: magic });
     }
     let version = cur.read_u16()?;
     if version != VERSION {
@@ -605,9 +596,8 @@ impl Character {
 
 fn parse_meta(payload: &[u8]) -> Result<(String, [f32; 3]), ParseError> {
     let mut cur = Cursor::new(payload);
-    let name_len = cur.read_u16()? as usize;
-    let name = String::from_utf8_lossy(cur.read_bytes(name_len)?).into_owned();
-    let root = [cur.read_f32()?, cur.read_f32()?, cur.read_f32()?];
+    let name = read_name(&mut cur)?;
+    let root = cur.read_f32x3()?;
     Ok((name, root))
 }
 
@@ -619,36 +609,26 @@ fn read_blobs<T, E>(
 ) -> Result<Vec<T>, ParseError> {
     let mut cur = Cursor::new(payload);
     let count = cur.read_u32()? as usize;
-    let mut items = Vec::with_capacity(cur.clamped_capacity(count, 4));
-    for _ in 0..count {
+    cur.read_vec(count, 4, |cur| {
         let len = cur.read_u32()? as usize;
-        items.push(parse_blob(cur.read_bytes(len)?).map_err(&error)?);
-    }
-    Ok(items)
+        parse_blob(cur.read_bytes(len)?).map_err(&error)
+    })
 }
 
 fn parse_bons(payload: &[u8]) -> Result<Vec<Bone>, ParseError> {
     let mut cur = Cursor::new(payload);
     let count = cur.read_u32()? as usize;
-    // QE.6b - >= 70 B per bone (name len + attach count + 64 B hinge).
-    let mut bones = Vec::with_capacity(cur.clamped_capacity(count, 6 + kfa::HINGE_SIZE));
-    for _ in 0..count {
-        let name_len = cur.read_u16()? as usize;
-        let name = String::from_utf8_lossy(cur.read_bytes(name_len)?).into_owned();
+    cur.read_vec(count, 6 + kfa::HINGE_SIZE, |cur| {
+        let name = read_name(cur)?;
         let attach_count = cur.read_u32()? as usize;
-        // QE.6b - an attachment record is 54 bytes.
-        let mut attachments = Vec::with_capacity(cur.clamped_capacity(attach_count, 54));
-        for _ in 0..attach_count {
-            attachments.push(read_attachment(&mut cur)?);
-        }
-        let hinge = kfa::read_hinge(&mut cur)?;
-        bones.push(Bone {
+        let attachments = cur.read_vec(attach_count, 54, read_attachment)?;
+        let hinge = kfa::read_hinge(cur)?;
+        Ok(Bone {
             name,
             attachments,
             hinge,
-        });
-    }
-    Ok(bones)
+        })
+    })
 }
 
 /// One attachment: `mesh_kind u16`, `index u32`, `local_offset` (40-byte
@@ -674,14 +654,16 @@ fn read_attachment(cur: &mut Cursor<'_>) -> Result<Attachment, ParseError> {
     })
 }
 
+fn read_name(cur: &mut Cursor<'_>) -> Result<String, OutOfBounds> {
+    let len = usize::from(cur.read_u16()?);
+    Ok(String::from_utf8_lossy(cur.read_bytes(len)?).into_owned())
+}
+
 fn parse_clps(payload: &[u8], numbone: usize) -> Result<Vec<Clip>, ParseError> {
     let mut cur = Cursor::new(payload);
     let count = cur.read_u32()? as usize;
-    // QE.6b - >= 8 B per named clip record.
-    let mut clips = Vec::with_capacity(cur.clamped_capacity(count, 8));
-    for _ in 0..count {
-        let name_len = cur.read_u16()? as usize;
-        let name = String::from_utf8_lossy(cur.read_bytes(name_len)?).into_owned();
+    cur.read_vec(count, 8, |cur| {
+        let name = read_name(cur)?;
         let kind = cur.read_u16()?;
         let payload_len = cur.read_u32()? as usize;
         let body = cur.read_bytes(payload_len)?;
@@ -693,9 +675,8 @@ fn parse_clps(payload: &[u8], numbone: usize) -> Result<Vec<Clip>, ParseError> {
                 bytes: body.to_vec(),
             }
         };
-        clips.push(Clip { name, data });
-    }
-    Ok(clips)
+        Ok(Clip { name, data })
+    })
 }
 
 fn parse_skeletal(body: &[u8], numbone: usize) -> Result<ClipData, ParseError> {
@@ -721,14 +702,14 @@ fn parse_skeletal(body: &[u8], numbone: usize) -> Result<ClipData, ParseError> {
 /// One per-bone keyframe transform: translation (3), rotation quaternion
 /// (x, y, z, w), scale (3) — ten little-endian `f32`s, 40 bytes.
 fn read_bonexform(cur: &mut Cursor<'_>) -> Result<BoneXform, OutOfBounds> {
-    let t = [cur.read_f32()?, cur.read_f32()?, cur.read_f32()?];
+    let t = cur.read_f32x3()?;
     let r = unit_or_identity(Quat::from_xyzw(
         cur.read_f32()?,
         cur.read_f32()?,
         cur.read_f32()?,
         cur.read_f32()?,
     ));
-    let s = [cur.read_f32()?, cur.read_f32()?, cur.read_f32()?];
+    let s = cur.read_f32x3()?;
     Ok(BoneXform { t, r, s })
 }
 

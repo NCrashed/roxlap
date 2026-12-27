@@ -30,7 +30,7 @@
 use core::fmt;
 
 use crate::Rgb6;
-use crate::bytes::{Cursor, OutOfBounds};
+use crate::bytes::Cursor;
 use crate::kv::{self, PALETTE_LEN};
 
 /// One run of consecutive voxels at a fixed (x, y) column.
@@ -139,14 +139,7 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-impl From<OutOfBounds> for ParseError {
-    fn from(e: OutOfBounds) -> Self {
-        Self::Truncated {
-            at: e.at,
-            need: e.need,
-        }
-    }
-}
+crate::bytes::impl_truncated!(ParseError);
 
 const HEADER_LEN: usize = 28;
 

@@ -1018,14 +1018,7 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-impl From<OutOfBounds> for ParseError {
-    fn from(e: OutOfBounds) -> Self {
-        Self::Truncated {
-            at: e.at,
-            need: e.need,
-        }
-    }
-}
+crate::bytes::impl_truncated!(ParseError);
 
 /// Parse a `.vxl` file's bytes into a [`Vxl`].
 ///

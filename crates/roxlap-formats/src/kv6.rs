@@ -508,14 +508,7 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-impl From<OutOfBounds> for ParseError {
-    fn from(e: OutOfBounds) -> Self {
-        Self::Truncated {
-            at: e.at,
-            need: e.need,
-        }
-    }
-}
+crate::bytes::impl_truncated!(ParseError);
 
 const HEADER_LEN: usize = 32;
 const VOXEL_BYTES: usize = 8;

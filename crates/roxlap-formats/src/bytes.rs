@@ -9,6 +9,22 @@ pub(crate) struct OutOfBounds {
     pub need: usize,
 }
 
+// Keep each public error enum independent while translating the cursor's
+// failed read into the same pair of fields in every participating format.
+macro_rules! impl_truncated {
+    ($error:ty) => {
+        impl From<$crate::bytes::OutOfBounds> for $error {
+            fn from(e: $crate::bytes::OutOfBounds) -> Self {
+                Self::Truncated {
+                    at: e.at,
+                    need: e.need,
+                }
+            }
+        }
+    };
+}
+pub(crate) use impl_truncated;
+
 pub(crate) struct Cursor<'a> {
     bytes: &'a [u8],
     pub(crate) pos: usize,
@@ -77,12 +93,12 @@ impl<'a> Cursor<'a> {
 
     /// Keep the allocation bounded by the input, but still read each field
     /// so a short record reports the exact offset and size of the failed read.
-    pub(crate) fn read_vec<T>(
+    pub(crate) fn read_vec<T, E>(
         &mut self,
         count: usize,
         record_bytes: usize,
-        mut read: impl FnMut(&mut Self) -> Result<T, OutOfBounds>,
-    ) -> Result<Vec<T>, OutOfBounds> {
+        mut read: impl FnMut(&mut Self) -> Result<T, E>,
+    ) -> Result<Vec<T>, E> {
         let mut items = Vec::with_capacity(self.clamped_capacity(count, record_bytes));
         for _ in 0..count {
             items.push(read(self)?);

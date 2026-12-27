@@ -180,14 +180,7 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-impl From<OutOfBounds> for ParseError {
-    fn from(e: OutOfBounds) -> Self {
-        Self::Truncated {
-            at: e.at,
-            need: e.need,
-        }
-    }
-}
+crate::bytes::impl_truncated!(ParseError);
 
 /// Parse a `.kfa` file's bytes into a [`Kfa`].
 ///
@@ -277,10 +270,7 @@ pub fn serialize(kfa: &Kfa) -> Vec<u8> {
 
 fn read_hinges(cur: &mut Cursor<'_>) -> Result<Vec<Hinge>, ParseError> {
     let count = cur.read_u32()? as usize;
-    let mut hinges = Vec::with_capacity(cur.clamped_capacity(count, HINGE_SIZE));
-    for _ in 0..count {
-        hinges.push(read_hinge(cur)?);
-    }
+    let hinges = cur.read_vec(count, HINGE_SIZE, read_hinge)?;
     validate_hinge_topology(&hinges)?;
     Ok(hinges)
 }
@@ -292,29 +282,19 @@ fn read_frames(cur: &mut Cursor<'_>, numhin: usize) -> Result<Vec<Vec<i16>>, Par
     if numhin == 0 && numfrm != 0 {
         return Err(ParseError::FramesWithoutHinges { numfrm });
     }
-    let mut frmval = Vec::with_capacity(cur.clamped_capacity(numfrm, numhin.saturating_mul(2)));
-    for _ in 0..numfrm {
-        let mut row = Vec::with_capacity(cur.clamped_capacity(numhin, 2));
-        for _ in 0..numhin {
-            row.push(cur.read_i16()?);
-        }
-        frmval.push(row);
-    }
-    Ok(frmval)
+    Ok(cur.read_rows(numfrm, numhin, 2, Cursor::read_i16)?)
 }
 
 // KFA and the character container share the packed hinge and sequence
 // records. The frame payloads differ (angles vs. full transforms).
 pub(crate) fn read_sequence(cur: &mut Cursor<'_>) -> Result<Vec<Seq>, OutOfBounds> {
     let count = cur.read_u32()? as usize;
-    let mut seq = Vec::with_capacity(cur.clamped_capacity(count, SEQ_SIZE));
-    for _ in 0..count {
-        seq.push(Seq {
+    cur.read_vec(count, SEQ_SIZE, |cur| {
+        Ok(Seq {
             tim: cur.read_i32()?,
             frm: cur.read_i32()?,
-        });
-    }
-    Ok(seq)
+        })
+    })
 }
 
 pub(crate) fn write_sequence(out: &mut Vec<u8>, seq: &[Seq]) {
@@ -327,9 +307,7 @@ pub(crate) fn write_sequence(out: &mut Vec<u8>, seq: &[Seq]) {
 }
 
 fn read_point3(cur: &mut Cursor<'_>) -> Result<Point3, OutOfBounds> {
-    let x = cur.read_f32()?;
-    let y = cur.read_f32()?;
-    let z = cur.read_f32()?;
+    let [x, y, z] = cur.read_f32x3()?;
     Ok(Point3 { x, y, z })
 }
 
