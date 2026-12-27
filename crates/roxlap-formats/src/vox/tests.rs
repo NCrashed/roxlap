@@ -474,3 +474,24 @@ fn quantisation_can_merge_256_colours_into_fewer_than_255_slots() {
         assert_eq!(usize::from(slot), i / 4 + 1);
     }
 }
+
+#[test]
+fn nearest_palette_slot_weights_green_and_blue_equally() {
+    // All buckets occur once. White falls just outside the palette.
+    // The two nearest entries differ by four in green or blue, so
+    // the lower RGB (green reduced) wins.
+    let kv6 = Kv6::from_fn(256, 1, 1, |x, _, _| {
+        Some(match x {
+            253 => VoxColor::rgb(252, 248, 252),
+            254 => VoxColor::rgb(252, 252, 248),
+            255 => VoxColor::rgb(252, 252, 252),
+            _ => VoxColor::rgb(0, (x / 64 * 4) as u8, (x % 64 * 4) as u8),
+        })
+    });
+    let file = VoxFile::from_kv6(&kv6);
+    let slot = file.models[0].voxels[255].3;
+    assert_eq!(
+        file.palette[usize::from(slot)].to_le_bytes(),
+        [252, 248, 252, 255]
+    );
+}
