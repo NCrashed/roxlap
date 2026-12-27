@@ -1,7 +1,7 @@
 use super::*;
 
 fn frame(g: &Grid) -> Masonry {
-    Masonry::solve(snapshot(g), foundation).unwrap()
+    Masonry::solve(Snapshot::capture(g).expand(), foundation).unwrap()
 }
 
 fn shaft(m: &Masonry, x: i32, y: i32, z: i32) -> Option<&Bearing> {
@@ -57,7 +57,8 @@ fn colonnade_transmits_a_live_load_from_crossing_to_ground() {
 fn colonnade_releases_whole_bays_bottom_first_and_removes_hanging_vines() {
     let scene = courtyard::build();
     let g = scene.grids().next().unwrap().1;
-    let loose: Vec<_> = snapshot(g)
+    let loose: Vec<_> = Snapshot::capture(g)
+        .expand()
         .into_iter()
         .map(|(p, _)| p)
         .filter(|p| p.y >= 60)
@@ -113,5 +114,25 @@ fn colonnade_crown_and_banners_leave_with_their_anchors() {
                 .flatten()
                 .any(|&(q, a)| q == p && matches!(a, FractureAction::Crush))
         );
+    }
+}
+
+#[test]
+#[ignore = "timing probe for the intact temple"]
+fn benchmark_moving_loads_on_the_colonnade() {
+    let scene = courtyard::build();
+    let mut m = frame(scene.grids().next().unwrap().1);
+    // Compare a moving contact on a shaft and a load carried through the crossing.
+    for p in [IVec3::new(-82, 73, 135), IVec3::new(-40, 0, 48)] {
+        let start = std::time::Instant::now();
+        for step in 0..600 {
+            let at = p.with_y(p.y + step % 3 - 1);
+            let force = f64::from(100 + step);
+            m.set_loads([(at, force)]).unwrap();
+            assert_eq!(m.live_load_n(), force);
+            std::hint::black_box(m.bearings());
+        }
+        eprintln!("600 moving loads near {p:?} took {:?}", start.elapsed());
+        m.set_loads([]).unwrap();
     }
 }

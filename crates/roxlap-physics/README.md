@@ -547,12 +547,13 @@ The stairs, rear sanctuary and decorative relief have no part in the load
 calculation. Gaps between bays are expansion joints. Each bay can transfer
 weight across the remaining contact faces of a shared capital.
 
-After an edit the host passes copies of the participating chunks to
-`Masonry::prepare_with`. Sampling and the new structural solve happen on
-the demolition worker. A later edit invalidates stale work. Between edits,
-moving loads reuse the contact geometry. A large release is published in
-batches of whole members, starting at the bottom. The batch size is a
-target, so a single long beam can exceed it.
+The temple records vertical runs of solid voxels inside the structural
+regions. After an edit it refreshes only changed chunks and shares the
+other runs with the demolition worker. The worker expands the runs and
+solves the new structure. A later edit invalidates stale work.
+The demo groups large releases into batches of whole members, starting
+at the bottom. The batch size is a target, so a single long beam can
+exceed it.
 
 The [temple host](../roxlap-scene-demo/examples/foundry/props/cascade/temple.rs)
 allows a debris body to chip marked terrain if it still has at least 96
@@ -566,6 +567,13 @@ Replace `--temple` with `--colonnade` in either command to run the column
 cut instead. `--colonnade --bench` measures rendered frames for ten seconds.
 For two runs with identical lighting and no collapse, compare
 `--colonnade --bench --intact --fixed-resolution` with `--colonnade --bench --intact`.
+
+To compare moving loads without timing the renderer or random debris contacts,
+run the same two 600-step paths in the intact temple.
+
+```sh
+cargo test --release -p roxlap-scene-demo --example foundry benchmark_moving_loads_on_the_colonnade -- --ignored --nocapture
+```
 
 ### Applying live loads
 
@@ -588,8 +596,11 @@ fn load_floor(model: &mut Masonry, grid: GridId, impacts: &Impacts)
 ```
 
 The solver replaces the previous loads, including on an empty tick.
-It reuses the courses and contact geometry until the next edit. Forces
-add at the centres of their grid cells and contribute to bending moments.
+It follows the previous and current load paths down to the foundations.
+Only those courses are solved again. A shared pier still receives reactions
+from unchanged beams in the original summation order. Independent joints
+retain their pressure fields and contact rankings. Forces add at the centres
+of their grid cells and contribute to bending moments.
 `live_load_n()` sums the accepted external forces, excluding self-weight,
 foundations, loose pieces and cells outside the snapshot. For a new
 snapshot apply the current loads before calling `resume`.

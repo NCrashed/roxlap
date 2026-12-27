@@ -112,10 +112,12 @@ fn spall<'a>(
     })
 }
 
-#[derive(Clone, Copy)]
 enum Site {
     Aqueduct(Sandstone),
-    Temple { request: Option<temple::Cut> },
+    Temple {
+        request: Option<temple::Cut>,
+        snapshot: temple::Snapshot,
+    },
 }
 
 type CutMask = Vec<(IVec3, FractureAction)>;
@@ -253,9 +255,9 @@ impl Arcade {
             self.job = None;
             self.remaining.clear();
             self.revision = g.mutation_counter();
-            self.analysis = Some(match self.site {
-                Site::Temple { .. } => temple::prepare(g),
-                Site::Aqueduct(stone) => Masonry::prepare(snapshot(g, stone), foundation),
+            self.analysis = Some(match &mut self.site {
+                Site::Temple { snapshot, .. } => snapshot.prepare(g),
+                Site::Aqueduct(stone) => Masonry::prepare(snapshot(g, *stone), foundation),
             });
         }
         let forces = loads
@@ -283,7 +285,7 @@ impl Arcade {
         let grid = scene.grid(self.grid).unwrap();
         let mask = if let Some(next) = self.remaining.pop_front() {
             next
-        } else if let Site::Temple { request } = &mut self.site
+        } else if let Site::Temple { request, .. } = &mut self.site
             && let Some(cut) = request.take()
         {
             temple::notch(grid, cut)
@@ -322,7 +324,7 @@ impl Arcade {
             match &mut self.site {
                 Site::Aqueduct(_) => notch(scene.grid_mut(self.grid).unwrap()),
                 // Retain a press while an earlier edit is being analysed.
-                Site::Temple { request } => *request = Some(temple::Cut::Brackets),
+                Site::Temple { request, .. } => *request = Some(temple::Cut::Brackets),
             }
         }
         if !self.update(world, scene.grid(self.grid).unwrap(), loads)? {

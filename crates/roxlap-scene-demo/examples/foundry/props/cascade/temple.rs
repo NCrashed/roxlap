@@ -4,6 +4,8 @@ mod batches;
 pub(super) use batches::batches;
 mod courtyard;
 mod frame;
+mod snapshot;
+pub(super) use snapshot::Snapshot;
 
 use super::{
     Arcade, Bearing, FractureAction, GRANITE, GRANITE_BLOCK, Grid, Masonry, MasonryMaterial,
@@ -49,9 +51,6 @@ fn regions(mut visit: impl FnMut(IVec3, IVec3, u8)) {
 pub(super) fn foundation(p: IVec3) -> bool {
     p.z == 159
 }
-
-pub(super) use frame::prepare;
-use frame::snapshot;
 
 fn deck(p: IVec3) -> bool {
     (LEFT..=RIGHT).contains(&p.x)
@@ -271,7 +270,7 @@ impl Arcade {
     }
 
     pub fn cut_column(&mut self) {
-        if let super::Site::Temple { request } = &mut self.site {
+        if let super::Site::Temple { request, .. } = &mut self.site {
             *request = Some(Cut::Column);
         }
     }
@@ -286,11 +285,16 @@ impl Arcade {
         chips.materials.set_interior(GRANITE, paint(0x84_b1_ad));
         chips.materials.set_interior(SANDSTONE, paint(0xd2_81_47));
         frame::parts(|lo, hi, id, _| chips.materials.paint(grid, lo, hi, id));
+        let snapshot = Snapshot::capture(g);
+        let model = Masonry::solve(snapshot.expand(), foundation)?;
         let arcade = Self {
-            site: super::Site::Temple { request: None },
+            site: super::Site::Temple {
+                request: None,
+                snapshot,
+            },
             grid,
             crushing: super::Crushing::default(),
-            model: Masonry::solve(snapshot(g), foundation)?,
+            model,
             revision: g.mutation_counter(),
             remaining: std::collections::VecDeque::new(),
             analysis: None,

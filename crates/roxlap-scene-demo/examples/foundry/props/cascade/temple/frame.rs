@@ -1,8 +1,5 @@
 //! Stone spans meet at expansion joints centred on the capitals.
-use super::{
-    GRANITE, GRANITE_BLOCK, Grid, IVec3, LEVELS, MasonryMaterial, SANDSTONE, STONE, regions,
-};
-use roxlap_scene::voxel_split;
+use super::{GRANITE, GRANITE_BLOCK, IVec3, LEVELS, MasonryMaterial, SANDSTONE, STONE, regions};
 
 pub(super) const COLUMNS: [i32; 6] = [-154, -118, -82, -46, -10, 16];
 pub(super) const AXIS: i32 = 73;
@@ -110,44 +107,4 @@ fn storey(side: i32, z: i32, mut visit: impl FnMut(IVec3, IVec3, u8)) {
             );
         }
     }
-}
-
-pub(super) fn snapshot(g: &Grid) -> Vec<(IVec3, MasonryMaterial)> {
-    let mut cells = Vec::with_capacity(470_000);
-    parts(|lo, hi, _, stone| {
-        for x in lo.x..=hi.x {
-            for y in lo.y..=hi.y {
-                let (at, mut local) = voxel_split(IVec3::new(x, y, lo.z));
-                let Some(chunk) = g.chunk(at) else { continue };
-                for z in lo.z..=hi.z {
-                    if !(z <= 16 && x <= -48 && y.abs() <= 21)
-                        && Grid::chunk_voxel_solid(chunk, local)
-                    {
-                        cells.push((IVec3::new(x, y, z), stone));
-                    }
-                    local.z += 1;
-                }
-            }
-        }
-    });
-    cells
-}
-
-// Only the participating chunks cross the thread boundary. Sample the
-// actual profiles on the worker, including edits made with the brush.
-pub(in super::super) fn prepare(g: &Grid) -> roxlap_physics::AsyncMasonry {
-    let mut copy = Grid::new(g.transform);
-    parts(|lo, hi, _, _| {
-        let a = voxel_split(lo).0;
-        let b = voxel_split(hi).0;
-        for x in a.x..=b.x {
-            for y in a.y..=b.y {
-                let at = IVec3::new(x, y, a.z);
-                if let Some(chunk) = g.chunk(at) {
-                    copy.chunks.entry(at).or_insert_with(|| chunk.clone());
-                }
-            }
-        }
-    });
-    super::Masonry::prepare_with(move || super::Masonry::solve(snapshot(&copy), super::foundation))
 }
