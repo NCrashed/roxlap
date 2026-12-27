@@ -19,7 +19,8 @@ use glam::{DVec3, IVec3};
 use roxlap_physics::Body;
 use std::io;
 
-pub(super) const PAVING: [IVec3; 2] = [IVec3::new(-203, -119, 160), IVec3::new(54, 119, 167)];
+pub(in super::super) const PAVING: [IVec3; 2] =
+    [IVec3::new(-203, -119, 160), IVec3::new(54, 119, 167)];
 pub(crate) const BRAZIERS: [IVec3; 4] = [
     IVec3::new(-101, -42, 143),
     IVec3::new(-101, 42, 143),
@@ -337,7 +338,7 @@ impl Arcade {
     pub fn build_temple(
         world: &mut PhysicsWorld,
     ) -> io::Result<(Scene, TerrainChipping, Works, Self)> {
-        let (scene, ornaments) = courtyard::build();
+        let (mut scene, ornaments) = courtyard::build();
         let (grid, g) = scene.grids().next().unwrap();
         let mut chips = TerrainChipping::default();
         chips.limits.loose = 0;
@@ -357,6 +358,9 @@ impl Arcade {
             secondary: Some(0),
             ..Works::default()
         };
+        if !std::env::args().any(|arg| arg == "--no-rubble") {
+            works.enable_rubble(&mut scene, grid)?;
+        }
         // A short drop transfers weight gently, below the impact threshold.
         let centre = DVec3::new(-40., 0., f64::from(LEVELS[0]) - 9.12);
         let id = works.prop(

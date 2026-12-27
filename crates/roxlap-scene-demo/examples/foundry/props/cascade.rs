@@ -5,6 +5,7 @@ mod dispatch;
 mod masonry;
 mod sandstone;
 mod temple;
+pub(super) use temple::PAVING;
 pub(crate) use temple::{BRAZIERS, Cut};
 
 use super::{

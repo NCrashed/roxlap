@@ -30,7 +30,7 @@ impl Prop {
         }
     }
 
-    fn debris(&mut self) -> Debris<'_, Kind> {
+    pub(super) fn debris(&mut self) -> Debris<'_, Kind> {
         Debris {
             body: self.id,
             volume: &mut self.volume.grid,
@@ -60,12 +60,13 @@ impl Works {
 
     pub fn debris_summary(&self, cold: usize) -> String {
         let live = self.fragments();
-        if live + cold == 0 {
+        let merged = self.rubble_count();
+        if live + cold + merged == 0 {
             return String::new();
         }
         format!(
-            "   |   Debris   {} live   {} static   {cold} cached",
-            live - self.fixed,
+            "   |   Debris   {} live   {} static   {cold} cached   {merged} merged",
+            live.saturating_sub(self.fixed),
             self.fixed
         )
     }

@@ -374,6 +374,9 @@ impl Playground {
             }
             Some(Selection::Ground(id, hit, _)) if !add => {
                 let grid = self.scene.grid_mut(id).unwrap();
+                if self.works.is_rubble(id) {
+                    return Ok(!crate::quarry::cut(grid, hit, self.brush).is_empty());
+                }
                 // Only marked temple stone is detached by the course solver.
                 // Other terrain keeps the ordinary island search.
                 if self.location == Location::Temple && self.chips.materials.at(id, hit.cell) != 0 {
@@ -412,15 +415,37 @@ impl Playground {
         self.strike.take()
     }
 
+    // Looking at the pile is read-only. Only a deliberate grab or push
+    // restores the selected stone, using the same point as the terrain hit.
+    fn interact(&mut self) -> io::Result<Option<(BodyId, DVec3)>> {
+        if let Some((id, hit)) = self.target() {
+            return Ok(Some((id, hit.point)));
+        }
+        if self.works.rubble_count() == 0 {
+            return Ok(None);
+        }
+        let cam = self.camera();
+        let Some(hit) = self
+            .scene
+            .raycast(cam.pos.into(), cam.forward.into(), REACH)
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .works
+            .lift_rubble(&mut self.world, &mut self.scene, &mut self.chips, hit)?
+            .map(|id| (id, hit.world)))
+    }
+
     pub fn begin_drag(&mut self) -> io::Result<()> {
         self.end_drag();
-        let Some((id, hit)) = self.target() else {
+        let Some((id, point)) = self.interact()? else {
             return Ok(());
         };
         let body = self.world.body(id).unwrap();
-        let local = body.rotation.conjugate() * (hit.point - body.position);
+        let local = body.rotation.conjugate() * (point - body.position);
         let joint = self.world.connect(
-            Attachment::World(hit.point),
+            Attachment::World(point),
             Attachment::Local(id, local),
             Joint::PointSpring {
                 stiffness: 400.,
@@ -428,7 +453,7 @@ impl Playground {
                 max_force: 650. * SCALE,
             },
         )?;
-        let depth = hit.point.distance(self.camera().pos.into());
+        let depth = point.distance(self.camera().pos.into());
         self.drag = Some(Drag { joint, depth });
         Ok(())
     }
@@ -516,12 +541,15 @@ impl Playground {
         if change.length_squared() > 1e-8 {
             self.world.apply_impulse(self.walker, change * MASS)?;
         }
-        let push = std::mem::take(&mut input.push);
+        self.push(std::mem::take(&mut input.push))
+    }
+
+    fn push(&mut self, push: f64) -> io::Result<()> {
         if push != 0.
-            && let Some((id, hit)) = self.target()
+            && let Some((id, point)) = self.interact()?
         {
             let impulse = DVec3::from_array(self.camera().forward) * push * 78. * SCALE;
-            self.world.apply_impulse_at(id, impulse, hit.point)?;
+            self.world.apply_impulse_at(id, impulse, point)?;
         }
         Ok(())
     }
@@ -545,14 +573,17 @@ impl Playground {
             self.walker,
         )?;
         if let Some(arcade) = &mut self.arcade {
-            return arcade.step(
+            arcade.step(
                 &mut self.world,
                 &mut self.scene,
                 &mut self.works,
                 &self.chips,
                 self.impacts.terrain_loads(),
                 demolish,
-            );
+            )?;
+            return self
+                .works
+                .update_rubble(&mut self.world, &mut self.scene, &mut self.chips);
         }
         self.works
             .demolish(&mut self.world, &mut self.scene, &self.chips, demolish)
@@ -1234,6 +1265,34 @@ mod tests {
         let late = swing(120);
         assert!((6.5..8.5).contains(&radius));
         assert!(early > 8. && late < early * 0.08);
+    }
+
+    #[test]
+    fn merged_rubble_can_be_grabbed_dropped_and_pushed_again() {
+        let mut p = Playground::open(Location::Temple).unwrap();
+        p.world.remove(p.walker);
+        p.walker = walker(&mut p.world, DVec3::new(-119., 0., 146.)).unwrap();
+        p.works.drop_test_stone(&mut p.world, [-93, 0, 152].into());
+        let mut input = Controls::default();
+        p.pitch = (23f64).atan2(26.);
+        court_steps(&mut p, &mut input, 450, |_, w| w.rubble_count() == 1);
+        assert_eq!(p.works.rubble_count(), 1);
+        let cam = p.camera();
+        let hit = p
+            .scene
+            .raycast(cam.pos.into(), cam.forward.into(), REACH)
+            .unwrap();
+        assert!(p.works.is_rubble(hit.grid));
+        p.begin_drag().unwrap();
+        assert!(p.drag_point().unwrap().distance(hit.world) < 1e-6);
+        assert_eq!(p.works.rubble_count(), 0);
+        p.end_drag();
+        court_steps(&mut p, &mut input, 450, |_, w| w.rubble_count() == 1);
+        assert_eq!(p.works.rubble_count(), 1);
+        input.push = 1.;
+        run(&mut p, &mut input, 1);
+        assert_eq!(p.works.rubble_count(), 0);
+        assert_eq!(p.works.fragments(), 1);
     }
 
     #[test]

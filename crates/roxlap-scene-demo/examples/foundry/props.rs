@@ -14,6 +14,7 @@ pub(crate) mod cascade;
 mod demolition;
 mod presentation;
 pub use presentation::{Drawing, Models};
+mod rubble;
 mod shards;
 pub(crate) mod stonework;
 mod streaming;
@@ -65,6 +66,7 @@ enum OnCut {
 #[derive(Default)]
 pub struct Works {
     secondary: Option<usize>,
+    rubble: Option<rubble::Pile>,
     props: Vec<Prop>,
     demolition: Option<roxlap_physics::AsyncDemolition<stonework::PreparedChips>>,
     budget: streaming::Budget,

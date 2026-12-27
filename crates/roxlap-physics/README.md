@@ -651,7 +651,8 @@ rendered frames.
 Use `--collapse --bench` for a 20-second run of **X** or
 `--collapse --bench-demolition` for 1,200 physics ticks without rendering.
 The latter reports the surviving columns, galleries and gate piers, the
-secondary hit count and the peak and final number of resident fragments.
+secondary hit count, the peak and final number of resident fragments and
+the number of stones merged into the terrain.
 Record the same scenario with `--collapse --tour collapse-frames`. The
 camera stays on the steps for 600 frames, with one second before the cut.
 
@@ -677,6 +678,69 @@ run the same two 600-step paths in the intact temple.
 ```sh
 cargo test --release -p roxlap-scene-demo --example foundry benchmark_moving_loads_on_the_colonnade -- --ignored --nocapture
 ```
+
+### Settled rubble
+
+After **X**, wait for the fallen masonry to stop moving. The `merged`
+counter in the title counts stones that now share the courtyard's static
+collision pages. Grab one with **LMB**, push it with **Q/E**, shoot it or
+carve the paving underneath. The selected stone becomes a body again.
+If a cut splits a stone, each surviving island gets its own body. Removing
+a lower stone wakes those that rested on it over subsequent ticks.
+
+The temple tries one prop per completed physics tick. Only sleeping,
+unattached sandstone and granite fragments up to 8,192 cells resting on
+the paving or earlier deposits qualify. A stone on a suspended gallery
+stays dynamic so its weight still reaches the gallery. The pile has a
+separate editable grid aligned to the paving. It cannot repair a broken
+column or become a new support in the temple's masonry graph.
+
+To give the pile 40 seconds of simulated time, run
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --collapse --bench-demolition --settle
+```
+
+Append `--no-rubble` to disable deposits. Compare the number of merged
+stones, resident fragments and surviving supports. Worker timing can
+change the sequence of impacts between runs.
+
+#### Integrating a pile
+
+1. Create [`RubbleLayer::new(&mut scene, ground)`](src/chips/rubble.rs)
+   before creating the render mirror. Use a resident foundation, a single
+   scene and the same `TerrainChipping::materials` throughout. The grid
+   returned by `layer.grid()` accepts ordinary terrain cuts. Let the layer
+   handle all additions. Set `chips.limits.loose = 0` for the layer so the
+   ordinary island search does not detach a whole pile.
+2. After edits and impacts, call `layer.release(&mut world, &mut scene,
+   &mut chips.materials)` each tick. Spawn the returned pieces with the
+   layer transform and your material densities. It processes one disturbed
+   stone per call, including stones that were completely destroyed.
+3. When release returns `None`, offer a disposable `Debris` to
+   `layer.try_settle`. Its predicate selects fixed foundation cells in
+   grid-local coordinates, with +Z pointing down. On `Ok(true)` the body
+   is gone. Retire the corresponding prop and render instance. On
+   `Ok(false)` keep the body and its usual streaming policy.
+4. To interact with an intact deposit, raycast against the scene and pass
+   the hit voxel to `layer.lift` only if the grid matches. The
+   [Foundry integration](../roxlap-scene-demo/examples/foundry/props/rubble.rs)
+   shows how to respawn it before applying a spring or impulse.
+
+A resting body's pose is resampled at the centres of terrain voxels.
+This can shift an oblique edge slightly. The layer rejects scale mismatches,
+overlaps, passable colours, disconnected projections, more than 5% volume
+change and sampling boxes above 65,536 cells. The sampled colours and
+material IDs survive later cuts, including buried cells. Deposits keep
+this data and their support contacts in memory. They do not enter the disk cache for free
+bodies. Only the terrain colliders stream with the physics anchors.
+
+Collision baking merges adjacent boxes with identical shared faces.
+For irregular pages it tries both horizontal orders and keeps the smaller
+cover, preserving openings and the original order on ties. The same
+routine applies to moving voxel parts and static pages. With
+`PhysicsWorld::with_paged_terrain`, a deposit patches affected 16³ pages
+in installed chunks. New chunks use the usual asynchronous load path.
 
 ### Applying live loads
 
