@@ -65,7 +65,11 @@
 //! that the test workload favours a flat byte representation, and the
 //! engine port (R4) walks the bytes directly anyway.
 
+mod mip;
+
 use core::fmt;
+
+use mip::build_mip_level;
 
 use crate::bytes::{Cursor, OutOfBounds};
 // `Vxl::empty` / `Vxl::from_dense` build a world by seeding voxlap's
@@ -856,16 +860,7 @@ fn vbit_is_set(vbit: &[u32], dword_idx: u32) -> bool {
     (vbit[word] >> bit) & 1 != 0
 }
 
-// ---------- multi-mip generation -----------------------------------------
-//
-// `build_mip_level` and friends below are a dense, cast-heavy port of
-//. The pedantic-cast lints fire on every line
-// that mirrors a C `int32_t`/`char *` interaction; they're allowed
-// scoped to each function rather than module-wide so the parser
-// keeps its full lint coverage.
-
-/// Maximum z-extent of a column — voxlap's `MAXZDIM` from
-/// ``. Each mip level halves this bound.
+/// Maximum source column height. Each mip level halves this bound.
 const MAXZDIM: i32 = 256;
 
 /// Default per-column edit-pool headroom reserved by [`Vxl::empty`] /
@@ -874,69 +869,6 @@ const MAXZDIM: i32 = 256;
 /// [`Vxl::reserve_edit_capacity`] more.
 const DEFAULT_EDIT_HEADROOM_PER_COLUMN: usize = 256;
 
-/// Number of z-buckets in the per-cell colour-mixing accumulator.
-/// Mip-N+1's z range is `MAXZDIM >> (N+1)`, so the largest first-
-/// transition (mip-0 → mip-1) needs `MAXZDIM/2 = 128` buckets.
-/// Sized once; later mips use a prefix.
-const MIXC_BUCKETS: usize = (MAXZDIM as usize) >> 1;
-
-/// Up to 8 source colours per bucket: 4 source columns × 2 source
-/// z values per `(z >> 1)` bucket = 8.
-const MIXC_LANES: usize = 8;
-
-/// Voxlap5.c:4703-4707 (`qmulmip`). Multiplier table for averaging
-/// `n` colour bytes after `*2 + 1`, then `>> 16`. Originally a
-/// 4-lane packed `int64` (e.g. `0x7fff7fff7fff7fff`); we only need
-/// the low 16 bits because the scalar fallback at
-/// `` reads the bottom u16 and broadcasts it.
-const QMULMIP: [u32; 8] = [
-    0x7fff, 0x4000, 0x2aaa, 0x2000, 0x1999, 0x1555, 0x1249, 0x1000,
-];
-
-/// Average up to 8 packed BGRA colours ( scalar
-/// translation). `n` is `1..=8`; `lanes[..n]` are the source
-/// `int32_t` BGRA records.
-#[allow(clippy::cast_sign_loss, clippy::cast_possible_wrap)]
-fn average_packed_colours(lanes: &[i32], n: usize) -> i32 {
-    debug_assert!((1..=MIXC_LANES).contains(&n));
-    let mul = QMULMIP[n - 1];
-    let mut sum = [0u32; 4];
-    for &c in &lanes[..n] {
-        let c = c as u32;
-        sum[0] += c & 0xff;
-        sum[1] += (c >> 8) & 0xff;
-        sum[2] += (c >> 16) & 0xff;
-        sum[3] += (c >> 24) & 0xff;
-    }
-    let mut out = 0u32;
-    // Voxlap rounds via `(sum*2 + 1) * mul >> 16` then saturates to
-    // `0..=255`. The unsigned arithmetic can't go negative, so only
-    // the upper clamp is reachable.
-    for (b, &s) in sum.iter().enumerate() {
-        let v = s.wrapping_mul(2).wrapping_add(1).wrapping_mul(mul) >> 16;
-        let v = v.min(255);
-        out |= v << (b * 8);
-    }
-    out as i32
-}
-
-/// Build mip-N+1 column data + offsets from mip-N source. `data` is
-/// the global byte buffer (mip-0..mip-N concatenated). `src_offsets`
-/// is mip-N's per-column offset sub-table (length `src_vsid² + 1`).
-///
-/// Returns `(new_segment_bytes, new_offsets)`. `new_offsets` is sized
-/// `dst_vsid² + 1` and gives ABSOLUTE byte offsets into the post-
-/// extension data buffer (i.e. starts at `data.len()` and grows from
-/// there).
-#[allow(
-    clippy::cast_sign_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::similar_names,
-    clippy::too_many_lines,
-    clippy::unnecessary_cast,
-    clippy::needless_range_loop
-)]
 /// PF.12 — one old mip level snapshotted for [`Vxl::remip_bbox`]'s
 /// clean-column reuse: the level's (absolute, tight, sentinel-terminated)
 /// offsets plus its data bytes copied out before the rebuild reset them.
@@ -953,373 +885,6 @@ struct MipReuse<'a> {
     offsets: &'a [u32],
     data: &'a [u8],
     dirty: [i32; 4],
-}
-
-fn build_mip_level(
-    data: &[u8],
-    src_offsets: &[u32],
-    src_vsid: u32,
-    dst_vsid: u32,
-    reuse: Option<&MipReuse<'_>>,
-) -> (Vec<u8>, Vec<u32>) {
-    let src_vsid_us = src_vsid as usize;
-    let dst_vsid_us = dst_vsid as usize;
-    debug_assert_eq!(src_offsets.len(), src_vsid_us * src_vsid_us + 1);
-
-    let dst_n_cols = dst_vsid_us * dst_vsid_us;
-    let mut new_data: Vec<u8> = Vec::with_capacity(dst_n_cols * 8);
-    let mut new_offsets: Vec<u32> = Vec::with_capacity(dst_n_cols + 1);
-    let data_base = u32::try_from(data.len()).expect("data offset within u32");
-
-    // Per-cell scratch reused across all (x, y) at this mip level.
-    let mut mixc: Vec<i32> = vec![0; MIXC_BUCKETS * MIXC_LANES];
-    let mut mixn: Vec<u8> = vec![0; MIXC_BUCKETS];
-    // tbuf: per-column slab byte stream. Voxlap caps at MAXCSIZ=1028;
-    // we grow as needed.
-    let mut tbuf: Vec<u8> = Vec::with_capacity(1028);
-
-    for y in 0..dst_vsid_us {
-        for x in 0..dst_vsid_us {
-            // PF.12 — clean column under an incremental re-mip: its 2×2
-            // source columns are untouched, so its old bytes are exactly
-            // what the downsampler would recompute — memcpy them.
-            if let Some(r) = reuse {
-                #[allow(clippy::cast_possible_wrap)]
-                let (xi, yi) = (x as i32, y as i32);
-                if xi < r.dirty[0] || xi > r.dirty[2] || yi < r.dirty[1] || yi > r.dirty[3] {
-                    let i = y * dst_vsid_us + x;
-                    let s = (r.offsets[i] - r.offsets[0]) as usize;
-                    let e = (r.offsets[i + 1] - r.offsets[0]) as usize;
-                    let col_start =
-                        data_base + u32::try_from(new_data.len()).expect("mip data fits in u32");
-                    new_offsets.push(col_start);
-                    new_data.extend_from_slice(&r.data[s..e]);
-                    continue;
-                }
-            }
-            // Reset per-cell scratch.
-            mixn.fill(0);
-            tbuf.clear();
-            tbuf.resize(4, 0); // header placeholder (: tbuf[3] = 0; n = 4)
-
-            // 4 source-column byte offsets at (2x, 2y), (2x+1, 2y),
-            // (2x, 2y+1), (2x+1, 2y+1). Voxlap's `oysiz`/`oxsiz` are
-            // equal at every mip (square world).
-            let src_idx = [
-                (2 * y) * src_vsid_us + (2 * x),
-                (2 * y) * src_vsid_us + (2 * x + 1),
-                (2 * y + 1) * src_vsid_us + (2 * x),
-                (2 * y + 1) * src_vsid_us + (2 * x + 1),
-            ];
-            let mut v_offset = [0usize; 4]; // current slab offset per source col
-            for k in 0..4 {
-                v_offset[k] = src_offsets[src_idx[k]] as usize;
-            }
-
-            // ---- Phase 1: flatten each source column's voxels into
-            // `mixc`/`mixn` keyed on `z >> 1`. Voxlap5.c:4754-4778.
-            let mut curz = [0i32; 4];
-            let mut curzn = [[0i32; 4]; 4];
-            // CT.2 — does source `i` end bedrock-anchored (its terminal
-            // slab implies solid to the bottom) or in AIR (the
-            // air-terminal / empty sentinel)? Drives the dest tail.
-            let mut anchored = [true; 4];
-            for i in 0..4 {
-                let mut tv = v_offset[i];
-                // CT.2 — empty-sentinel source: no voxels, no events.
-                // Exhaust it before the merge (curz >= MAXZDIM) and
-                // skip the flatten entirely.
-                if slab_is_empty_column(&data[tv..tv + 4]) {
-                    curz[i] = MAXZDIM;
-                    curzn[i] = [MAXZDIM; 4];
-                    anchored[i] = false;
-                    continue;
-                }
-                // Initial state: top of floor and end-of-floor + 1.
-                curz[i] = i32::from(data[tv + 1]);
-                curzn[i][0] = curz[i];
-                curzn[i][1] = i32::from(data[tv + 2]) + 1;
-
-                loop {
-                    let oz = i32::from(data[tv + 1]);
-                    let z1c = i32::from(data[tv + 2]);
-                    // Floor records at z = oz..=z1c.
-                    let mut z = oz;
-                    while z <= z1c {
-                        let nz = (z >> 1) as usize;
-                        let rec_off = tv + (((z - oz) << 2) + 4) as usize;
-                        let rec = i32::from_le_bytes([
-                            data[rec_off],
-                            data[rec_off + 1],
-                            data[rec_off + 2],
-                            data[rec_off + 3],
-                        ]);
-                        let n_lane = mixn[nz] as usize;
-                        mixc[nz * MIXC_LANES + n_lane] = rec;
-                        mixn[nz] += 1;
-                        z += 1;
-                    }
-                    // Carry-over for the post-advance ceiling loop.
-                    let nextptr = i32::from(data[tv]);
-                    let mut z_carry = (z - oz) - (nextptr - 1);
-                    if nextptr == 0 {
-                        // CT.2 — bedrock-anchored unless the terminal
-                        // is the air form (`z1c + 1 < z1`).
-                        anchored[i] = i32::from(data[tv + 2]) + 1 >= i32::from(data[tv + 1]);
-                        break;
-                    }
-                    tv += (nextptr as usize) << 2;
-                    let oz_new = i32::from(data[tv + 3]);
-                    while z_carry < 0 {
-                        let nz = ((z_carry + oz_new) >> 1) as usize;
-                        // Read backwards: tv[z_carry * 4] sits inside
-                        // the previous slab's tail, where voxlap
-                        // stores the new slab's ceiling records.
-                        let signed_off = (z_carry << 2) as isize;
-                        let rec_off = (tv as isize + signed_off) as usize;
-                        let rec = i32::from_le_bytes([
-                            data[rec_off],
-                            data[rec_off + 1],
-                            data[rec_off + 2],
-                            data[rec_off + 3],
-                        ]);
-                        let n_lane = mixn[nz] as usize;
-                        mixc[nz * MIXC_LANES + n_lane] = rec;
-                        mixn[nz] += 1;
-                        z_carry += 1;
-                    }
-                    v_offset[i] = tv;
-                }
-                // After the flatten, restore v_offset[i] to the
-                // FIRST slab — phase 2 walks v[besti] from the top
-                // independently of phase 1's tv cursor.
-                v_offset[i] = src_offsets[src_idx[i]] as usize;
-            }
-
-            // ---- Phase 2: 4-way z-merge → emit mip-N+1 slab bytes
-            // into `tbuf`. Voxlap5.c:4779-4918.
-            let mut cstat: i32 = 0;
-            let mut oldn: usize = 0;
-            let mut n: usize = 4;
-            let mut z: i32 = i32::MIN; // 0x80000000 sentinel
-            let mut cz: i32 = -1;
-            // CT.2 — did any slab open at all? All-empty sources never
-            // enter the merge; the dest is then the empty sentinel.
-            let mut opened = false;
-
-            loop {
-                let oz = z;
-
-                // Min of curz[0..4] using voxlap's branchless dance
-                // (line 4785-4787).
-                let mut besti = (((curz[1].wrapping_sub(curz[0])) as u32) >> 31) as i32;
-                let i_alt =
-                    ((((curz[3].wrapping_sub(curz[2])) as u32) >> 31) as i32).wrapping_add(2);
-                let delta = curz[i_alt as usize].wrapping_sub(curz[besti as usize]);
-                besti = besti.wrapping_add((delta >> 31) & (i_alt - besti));
-                z = curz[besti as usize];
-                if z >= MAXZDIM {
-                    // CT.2 — final flush. Voxlap's bedrock placeholder
-                    // gave every column a below-content event (z=255)
-                    // that pulled the last pending records out of the
-                    // catch-up loops; empty-sentinel sources are
-                    // event-less, so a bedrock-anchored cell must run
-                    // the catch-up once at the bottom before closing.
-                    // Air-tailed cells flushed at their off-events —
-                    // a synthetic bottom event would pad them with
-                    // phantom records.
-                    if !(anchored.iter().any(|&a| a) && opened && cstat & 0x1111 != 0) {
-                        break;
-                    }
-                }
-
-                // Maybe begin a new slab in tbuf.
-                if z < MAXZDIM && cstat == 0 && (z >> 1) >= ((oz + 1) >> 1) {
-                    if oz >= 0 {
-                        tbuf[oldn] = ((n - oldn) >> 2) as u8;
-                        tbuf[oldn + 2] = tbuf[oldn + 2].wrapping_sub(1);
-                        // tbuf[n+3] = (oz + 1) >> 1 — z0 of the slab
-                        // we're ABOUT to write next.
-                        ensure_capacity(&mut tbuf, n + 4);
-                        tbuf[n + 3] = (((oz + 1) >> 1) & 0xff) as u8;
-                        oldn = n;
-                        n += 4;
-                    }
-                    ensure_capacity(&mut tbuf, oldn + 4);
-                    tbuf[oldn] = 0;
-                    let initial = ((z >> 1) & 0xff) as u8;
-                    tbuf[oldn + 1] = initial;
-                    tbuf[oldn + 2] = initial;
-                    cz = -1;
-                    opened = true;
-                }
-
-                if cstat & 0x1111 != 0 {
-                    let tbuf_z1c = i32::from(tbuf[oldn + 2]);
-                    if (tbuf_z1c << 1) + 1 >= oz && cz < 0 {
-                        // Continue the floor list: emit averaged
-                        // colours per zz until we catch up.
-                        while (i32::from(tbuf[oldn + 2]) << 1) < z {
-                            let zz = i32::from(tbuf[oldn + 2]) as usize;
-                            let n_vox = mixn[zz] as usize;
-                            // Voxlap requires n_vox >= 1 here. If it
-                            // somehow lands at 0, write zero — keeps
-                            // the slab walker invariants intact.
-                            let avg = if n_vox == 0 {
-                                0
-                            } else {
-                                let lo = zz * MIXC_LANES;
-                                average_packed_colours(&mixc[lo..lo + n_vox], n_vox)
-                            };
-                            mixn[zz] = 0;
-                            ensure_capacity(&mut tbuf, n + 4);
-                            tbuf[n..n + 4].copy_from_slice(&avg.to_le_bytes());
-                            tbuf[oldn + 2] = tbuf[oldn + 2].wrapping_add(1);
-                            n += 4;
-                        }
-                    } else {
-                        if cz < 0 {
-                            cz = oz >> 1;
-                        } else if (cz << 1) + 1 < oz {
-                            // Insert fake (single-voxel?) slab boundary.
-                            tbuf[oldn] = ((n - oldn) >> 2) as u8;
-                            tbuf[oldn + 2] = tbuf[oldn + 2].wrapping_sub(1);
-                            ensure_capacity(&mut tbuf, n + 4);
-                            tbuf[n] = 0;
-                            let cz_byte = (cz & 0xff) as u8;
-                            tbuf[n + 1] = cz_byte;
-                            tbuf[n + 2] = cz_byte;
-                            tbuf[n + 3] = cz_byte;
-                            oldn = n;
-                            n += 4;
-                            cz = oz >> 1;
-                        }
-                        while (cz << 1) < z {
-                            let zz = cz as usize;
-                            let n_vox = mixn[zz] as usize;
-                            let avg = if n_vox == 0 {
-                                0
-                            } else {
-                                let lo = zz * MIXC_LANES;
-                                average_packed_colours(&mixc[lo..lo + n_vox], n_vox)
-                            };
-                            mixn[zz] = 0;
-                            ensure_capacity(&mut tbuf, n + 4);
-                            tbuf[n..n + 4].copy_from_slice(&avg.to_le_bytes());
-                            cz += 1;
-                            n += 4;
-                        }
-                    }
-                }
-
-                // CT.2 — flush pass done: the records are out, close up.
-                if z >= MAXZDIM {
-                    break;
-                }
-
-                // State machine update for besti.
-                let bit_pos = besti << 2;
-                cstat = ((1i32 << bit_pos).wrapping_add(cstat)) & 0x3333;
-                let state = (cstat >> bit_pos) & 3;
-                let bi = besti as usize;
-                match state {
-                    0 => curz[bi] = curzn[bi][0],
-                    1 => curz[bi] = curzn[bi][1],
-                    2 => {
-                        let tv = v_offset[bi];
-                        if data[tv] == 0 {
-                            curz[bi] = MAXZDIM;
-                        } else {
-                            let n_floor = i32::from(data[tv + 2]) - i32::from(data[tv + 1]) + 1;
-                            let i_carry = n_floor - (i32::from(data[tv]) - 1);
-                            let new_tv = tv + ((i32::from(data[tv]) as usize) << 2);
-                            curz[bi] = i32::from(data[new_tv + 3]) + i_carry;
-                            curzn[bi][3] = i32::from(data[new_tv + 3]);
-                            curzn[bi][0] = i32::from(data[new_tv + 1]);
-                            curzn[bi][1] = i32::from(data[new_tv + 2]) + 1;
-                            // CT.2 — advancing INTO an air-terminal
-                            // (`z1c + 1 < z1`): the off-event at z0
-                            // (`curzn[3]`) still fires, but there is no
-                            // further solid — kill the phantom on-event
-                            // the sentinel's own z1 would produce.
-                            if data[new_tv] == 0
-                                && i32::from(data[new_tv + 2]) + 1 < i32::from(data[new_tv + 1])
-                            {
-                                curzn[bi][0] = MAXZDIM;
-                                curzn[bi][1] = MAXZDIM;
-                            }
-                            v_offset[bi] = new_tv;
-                        }
-                    }
-                    3 => curz[bi] = curzn[bi][3],
-                    _ => unreachable!("state is masked to 0..=3"),
-                }
-            }
-
-            // After loop: emit the final slab tail.
-            let any_bedrock = anchored.iter().any(|&a| a);
-            if opened {
-                tbuf[oldn + 2] = tbuf[oldn + 2].wrapping_sub(1);
-                if cz >= 0 {
-                    tbuf[oldn] = ((n - oldn) >> 2) as u8;
-                    ensure_capacity(&mut tbuf, n + 4);
-                    tbuf[n] = 0;
-                    if any_bedrock {
-                        let cz_byte = (cz & 0xff) as u8;
-                        tbuf[n + 1] = cz_byte;
-                        tbuf[n + 2] = (cz - 1) as u8;
-                        tbuf[n + 3] = cz_byte;
-                    } else {
-                        // CT.2 — no source reaches the bottom: the
-                        // same ceiling list (z0 = cz), but the
-                        // AIR-TERMINAL header so walkers read air
-                        // below instead of phantom bedrock.
-                        tbuf[n + 1] = 255;
-                        tbuf[n + 2] = 253;
-                        tbuf[n + 3] = (cz & 0xff) as u8;
-                    }
-                    n += 4;
-                } else if !any_bedrock {
-                    // CT.2 — content ends inside the last slab's floor
-                    // list and no source is bedrock-anchored: append
-                    // the air-terminal with an empty ceiling list
-                    // (`z0 = z1c + 1` makes `ceil_z_start == ze`).
-                    let z1c = tbuf[oldn + 2];
-                    tbuf[oldn] = ((n - oldn) >> 2) as u8;
-                    ensure_capacity(&mut tbuf, n + 4);
-                    tbuf[n] = 0;
-                    tbuf[n + 1] = 255;
-                    tbuf[n + 2] = 253;
-                    tbuf[n + 3] = z1c.wrapping_add(1);
-                    n += 4;
-                }
-            } else {
-                // CT.2 — all four sources empty: the dest column is
-                // the empty sentinel (pre-CT this was unreachable —
-                // every column carried at least the z=255 placeholder).
-                tbuf[..4].copy_from_slice(&EMPTY_COLUMN_SLAB);
-                n = 4;
-            }
-
-            // Commit this column's slab bytes to new_data.
-            let col_start = data_base
-                + u32::try_from(new_data.len()).expect("mip data fits in u32 byte addressing");
-            new_offsets.push(col_start);
-            new_data.extend_from_slice(&tbuf[..n]);
-        }
-    }
-    new_offsets.push(
-        data_base + u32::try_from(new_data.len()).expect("mip data fits in u32 byte addressing"),
-    );
-
-    (new_data, new_offsets)
-}
-
-/// Grow `tbuf` so that index `len_inclusive - 1` is a valid write.
-fn ensure_capacity(tbuf: &mut Vec<u8>, len_inclusive: usize) {
-    if tbuf.len() < len_inclusive {
-        tbuf.resize(len_inclusive, 0);
-    }
 }
 
 /// Errors returned by [`parse`].
@@ -1857,6 +1422,111 @@ mod tests {
         // The last ceiling colour precedes the air-terminal header.
         let end = usize::from(column[0]) * 4;
         assert_eq!(&column[end - 4..end], paint.0.to_le_bytes());
+    }
+
+    #[test]
+    fn generate_mips_separates_disjoint_colours_above_bedrock() {
+        // Four solid columns with isolated surface colours at different
+        // heights. The first is a floor, the rest need separate ceilings.
+        let mut vxl = build_synthetic_2x2([1, 2, 3, 4]);
+        for (column, top) in vxl
+            .data
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip([10, 20, 30, 40])
+        {
+            column[1..3].fill(top);
+        }
+        vxl.generate_mips(2);
+        let words = vxl.column_data_for_mip(1, 0).as_chunks::<4>().0;
+        assert_eq!(
+            words,
+            &[
+                [3, 5, 5, 0],
+                [1, 0, 0, 0],
+                [2, 0, 0, 0],
+                [2, 11, 10, 11],
+                [3, 0, 0, 0],
+                [2, 16, 15, 16],
+                [4, 0, 0, 0],
+                [0, 21, 20, 21],
+            ]
+        );
+    }
+
+    #[test]
+    fn generate_mips_buried_floor_at_odd_height_is_untextured() {
+        // An exactly empty floor is still solid to bedrock. Rounding
+        // [11, 11) outwards leaves one mip voxel with no source colours.
+        let mut vxl = build_synthetic_2x2([0; 4]);
+        vxl.data = [0, 11, 10, 0].repeat(4).into_boxed_slice();
+        vxl.column_offset = Box::new([0, 4, 8, 12, 16]);
+        vxl.generate_mips(2);
+        assert_eq!(vxl.column_data_for_mip(1, 0), &[0, 5, 5, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn remip_reuses_clean_columns_in_the_dirty_row_and_column() {
+        // Use distinct cached bytes so a redundant rebuild is observable.
+        let old = build_synthetic_2x2([1, 2, 3, 4]);
+        let reuse = MipReuse {
+            offsets: &old.column_offset,
+            data: &old.data,
+            dirty: [0, 0, 0, 0],
+        };
+        let source = Vxl::empty(4);
+        let (bytes, _) = build_mip_level(&source.data, &source.column_offset, 4, 2, Some(&reuse));
+        assert_eq!(&bytes[..4], &EMPTY_COLUMN_SLAB);
+        assert_eq!(&bytes[4..], &old.data[8..]);
+    }
+
+    #[test]
+    fn remip_bbox_preserves_neighbouring_colours_and_rebases_offsets() {
+        use crate::edit::set_rect;
+
+        let mut vxl = Vxl::from_dense(8, |x, y, z| {
+            (10..=20)
+                .contains(&z)
+                .then_some(VoxColor(0x8010_0000 | (y << 8) | x))
+        });
+        vxl.generate_mips(4);
+        vxl.reserve_edit_capacity(4096);
+        set_rect(&mut vxl, [2, 3, 10], [3, 4, 20], None);
+        let mut full = vxl.clone();
+        full.generate_mips(4);
+        vxl.remip_bbox(2, 3, 3, 4, 4);
+        assert_eq!(vxl.mip_base_offsets, full.mip_base_offsets);
+        assert_eq!(vxl.column_offset, full.column_offset);
+        assert_eq!(vxl.data, full.data);
+    }
+
+    #[test]
+    fn generate_mips_breaks_ties_in_source_order() {
+        use crate::edit::set_rect;
+
+        // The earlier column closes at the height where the next opens.
+        // An even boundary separates two mip voxels. An odd boundary
+        // puts both contributions in one voxel instead.
+        let paint = VoxColor(0x8012_3456);
+        for ([x, y], [u, v]) in [([0, 0], [1, 0]), ([0, 1], [1, 1]), ([0, 0], [0, 1])] {
+            for boundary in [11, 12] {
+                let mut vxl = Vxl::empty(2);
+                set_rect(&mut vxl, [x, y, 10], [x, y, boundary - 1], Some(paint));
+                set_rect(&mut vxl, [u, v, boundary], [u, v, boundary], Some(paint));
+                vxl.generate_mips(2);
+                let words = vxl.column_data_for_mip(1, 0).as_chunks::<4>().0;
+                let colour = paint.0.to_le_bytes();
+                if boundary == 11 {
+                    assert_eq!(words, &[[2, 5, 5, 0], colour, [0, 255, 253, 6]]);
+                } else {
+                    assert_eq!(
+                        words,
+                        &[[2, 5, 5, 0], colour, [2, 6, 6, 6], colour, [0, 255, 253, 7]]
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -2436,10 +2106,10 @@ mod tests {
         // The mip-1 content column ends in the air-terminal (plate
         // z 100..=140 → mip z 50..=70; nothing below).
         let col = vxl.column_data_for_mip(1, 2);
-        assert!(
-            slab_is_empty_column(&col[col.len() - 4..]),
-            "mip-1 content column must end with the air-terminal: {col:?}"
-        );
+        // A colour can also match slab_is_empty_column. Follow the
+        // link and check the exact terminal, including the end height.
+        let tail = usize::from(col[0]) * 4;
+        assert_eq!(&col[tail..], &[0, 255, 253, 71]);
     }
 
     /// CT — a tall fully-exposed run over an air tail splits into
