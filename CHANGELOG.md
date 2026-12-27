@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- GPU sprites are lit the same at any scale. Small particles and debris
+  were too bright and enlarged sprites too dark.
+- On the GPU, distant ground no longer shadows itself under a low sun in
+  stylized lighting.
 - The CPU renderer now draws terrain from mounted archives alongside
   editable voxels. Read-only chunks keep their original ownership.
 
