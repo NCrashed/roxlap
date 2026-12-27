@@ -440,7 +440,7 @@ impl SpriteOccluder {
 }
 
 impl WorldOccluder for SpriteOccluder {
-    fn occluded_world(&self, origin: [f64; 3], dir: [f32; 3], max_t: f32) -> bool {
+    fn occluded_world(&self, origin: DVec3, dir: Vec3, max_t: f32) -> bool {
         self.entries
             .iter()
             .any(|e| sprite_entry_occluded(e, origin, dir, max_t))
@@ -449,14 +449,14 @@ impl WorldOccluder for SpriteOccluder {
 
 /// March one sprite entry's dense occupancy along a world-space ray; `true` if
 /// a solid voxel blocks it within `max_t` world units.
-fn sprite_entry_occluded(e: &SpriteOccEntry, ow: [f64; 3], dw: [f32; 3], max_t: f32) -> bool {
+fn sprite_entry_occluded(e: &SpriteOccEntry, ow: DVec3, dw: Vec3, max_t: f32) -> bool {
     // World → sprite-local voxel space (same transform as the draw). SC.2 —
     // the origin subtraction runs in f64 (both are large world coords, so this
     // avoids catastrophic cancellation) then narrows to f32 for the local
     // basis apply; the sprite frame's coords are small.
-    let rel = (DVec3::from(ow) - e.pos.as_dvec3()).as_vec3();
+    let rel = (ow - e.pos.as_dvec3()).as_vec3();
     let origin = (e.minv * rel + e.pivot).to_array();
-    let dir = (e.minv * Vec3::from(dw)).to_array();
+    let dir = (e.minv * dw).to_array();
 
     let hi = e.dense.dims.map(|d| d as f32);
     let Some((t0, t1)) = intersect_aabb(origin, dir, [0.0; 3], hi) else {
@@ -1532,7 +1532,7 @@ mod tests {
             occ.push(Arc::new(dense.clone()), [0.0, 40.0, 0.0], s, h, f);
             // 6 units to the side: outside the unit cube (half size 4) but
             // inside the doubled one.
-            occ.occluded_world([6.0, 0.0, 0.0], [0.0, 1.0, 0.0], 100.0)
+            occ.occluded_world(DVec3::X * 6.0, Vec3::Y, 100.0)
         };
         assert!(occludes(&scaled, 1.0) && occludes(&unit, 2.0));
         assert!(!occludes(&unit, 1.0));
@@ -1843,7 +1843,7 @@ mod tests {
         // Spans -4..4 on every axis.
         occ.push(Arc::new(cube(8, COPPER)), [0.0; 3], s, h, f);
         assert!(!occ.is_empty());
-        let blocked = |x, max_t| occ.occluded_world([x, 0.0, -50.0], [0.0, 0.0, 1.0], max_t);
+        let blocked = |x, max_t| occ.occluded_world(DVec3::new(x, 0.0, -50.0), Vec3::Z, max_t);
         assert!(blocked(0.0, 100.0), "through the cube");
         assert!(!blocked(50.0, 100.0), "past its side");
         assert!(!blocked(0.0, 10.0), "ends before the cube");
