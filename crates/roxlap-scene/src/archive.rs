@@ -423,7 +423,8 @@ mod tests {
         grid.set_voxel(IVec3::new(1, 2, 7), stone);
         let occupied = |g: &Grid, at: IVec3| {
             g.dda_brick_cache
-                .brick_occupied_at(at.to_array(), 0, [1, 2, 7])
+                .current(at, 0, g.chunk_version(at))
+                .map(|map| map.empty_box(IVec3::new(1, 2, 7)).is_none())
         };
         assert_eq!(grid.ensure_dda_bricks(1), 0);
         assert_eq!(occupied(&grid, IVec3::ZERO), Some(true));

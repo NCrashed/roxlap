@@ -15,7 +15,7 @@
 // apart with longer names just hurts readability.
 #![allow(clippy::similar_names)]
 
-use glam::{BVec3, DVec2, DVec3, UVec2};
+use glam::{BVec3, DMat3, DVec2, DVec3, UVec2};
 use roxlap_core::dda::{
     CpuCutout, CpuLights, CpuPointLight, DdaEnv, FowStyler, render_dda_parallel,
 };
@@ -203,14 +203,11 @@ fn world_shadow_ctx<'a>(
     occluder: &'a dyn WorldOccluder,
     transform: &GridTransform,
 ) -> WorldShadowCtx<'a> {
-    // World image of a grid-local axis.
-    let col = |axis: DVec3| (transform.rotation * axis).as_vec3().to_array();
-    #[allow(clippy::cast_possible_truncation)]
     WorldShadowCtx {
         occluder,
         // SC.2 — the origin stays at full f64 precision.
-        origin: transform.origin.to_array(),
-        cols: [col(DVec3::X), col(DVec3::Y), col(DVec3::Z)],
+        origin: transform.origin,
+        rotation: DMat3::from_quat(transform.rotation).as_mat3(),
         voxel_world_size: transform.voxel_world_size as f32,
     }
 }

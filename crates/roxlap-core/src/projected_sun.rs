@@ -161,7 +161,7 @@ mod tests {
         assert_eq!(sun.shade(white, Vec3::X * 12.), white);
         sun.blend = 0.5;
         let half = sun.shade(white, Vec3::ZERO);
-        assert_eq!(((half >> 16) & 255), (200 + ((dark >> 16) & 255)) / 2);
+        assert_eq!(((half >> 16) & 255), u32::midpoint(200, (dark >> 16) & 255));
         sun.blend = 1.;
         assert_eq!(sun.shade(white, Vec3::ZERO), white);
         sun.blend = 0.;
