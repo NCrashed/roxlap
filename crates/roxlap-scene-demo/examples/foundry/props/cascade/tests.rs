@@ -28,12 +28,18 @@ fn the_first_structural_pieces_start_at_rest() {
 #[test]
 fn the_notch_grows_from_the_stressed_edge_and_keeps_the_stump() {
     let (mut scene, _, arcade) = Arcade::build().unwrap();
-    let Site::Aqueduct(stone) = arcade.site else {
+    let Site::Aqueduct(stone) = arcade.patches[0].site else {
         unreachable!()
     };
     let g = scene.grid_mut(arcade.grid).unwrap();
-    assert!(arcade.model.loose().is_empty());
-    assert!(arcade.model.bearings().iter().all(|b| b.utilization < 1.));
+    assert!(arcade.patches[0].model.loose().is_empty());
+    assert!(
+        arcade.patches[0]
+            .model
+            .bearings()
+            .iter()
+            .all(|b| b.utilization < 1.)
+    );
     g.set_rect(IVec3::new(X - 3, -3, 133), IVec3::new(X - 3, 3, 137), None);
     let shallow = Masonry::solve(snapshot(g, stone), foundation).unwrap();
     assert!(shallow.bearings().iter().all(|b| b.utilization < 1.));
@@ -68,7 +74,7 @@ fn the_notch_grows_from_the_stressed_edge_and_keeps_the_stump() {
 #[test]
 fn an_off_centre_cut_loads_its_neighbours_and_a_cut_base_interrupts_the_path() {
     let (mut scene, _, mut arcade) = Arcade::build().unwrap();
-    let Site::Aqueduct(stone) = arcade.site else {
+    let Site::Aqueduct(stone) = arcade.patches[0].site else {
         unreachable!()
     };
     let g = scene.grid_mut(arcade.grid).unwrap();
@@ -78,19 +84,19 @@ fn an_off_centre_cut_loads_its_neighbours_and_a_cut_base_interrupts_the_path() {
         IVec3::new(X + 5, y + 5, 156),
         None,
     );
-    arcade.model = Masonry::solve(snapshot(g, stone), foundation).unwrap();
+    arcade.patches[0].model = Masonry::solve(snapshot(g, stone), foundation).unwrap();
     assert!(arcade.gauge(1).is_none());
     assert!(arcade.gauge(0).unwrap().utilization > 1.);
     assert!(arcade.gauge(2).unwrap().utilization > 1.);
     assert!(arcade.gauge(3).unwrap().utilization < 1.);
     assert!(
-        arcade
+        arcade.patches[0]
             .model
             .loose()
             .iter()
             .all(|p| p.z < 156 && (p.y - y).abs() <= 5)
     );
-    assert!(!arcade.model.loose().is_empty());
+    assert!(!arcade.patches[0].model.loose().is_empty());
 }
 
 #[test]
@@ -108,7 +114,7 @@ fn a_repair_cancels_both_stale_measurements_and_uncommitted_cuts() {
     };
     for cancel_during_analysis in [true, false] {
         tick(&mut arcade, &mut scene, true);
-        assert!(arcade.analysis.is_some());
+        assert!(arcade.patches[0].analysis.is_some());
         if !cancel_during_analysis {
             let start = std::time::Instant::now();
             while arcade.job.is_none() {

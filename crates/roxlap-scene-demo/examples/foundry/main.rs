@@ -2,6 +2,7 @@
 //! cargo run --release -p roxlap-scene-demo --example foundry
 mod architecture;
 mod edit;
+mod live;
 mod play;
 mod props;
 mod quality;
@@ -10,9 +11,9 @@ mod sound;
 mod tiles;
 mod view;
 
+use live::{Action, Live};
 use play::{Controls, Playground};
 use quality::Quality;
-use roxlap_physics::DT;
 use roxlap_render::{BackendPreference, RenderOptions, SceneRenderer};
 use std::{
     collections::HashSet,
@@ -39,7 +40,7 @@ impl Meter {
         renderer: &SceneRenderer,
         shadows: bool,
         automatic: bool,
-        play: &Playground,
+        summary: &str,
     ) {
         self.frames += 1;
         let elapsed = self.since.elapsed().as_secs_f64();
@@ -48,7 +49,7 @@ impl Meter {
             let fps = f64::from(self.frames) / elapsed;
             let sun = if shadows { "on" } else { "off" };
             let mode = if automatic { "Auto" } else { "Fixed" };
-            window.set_title(&format!("The Sun Foundry   |   {:?}   {fps:.0} FPS   |   {w} × {h} {mode}  [− / + / 0]    Shadows {sun}  [L]{}",renderer.backend(), play.debris_summary()));
+            window.set_title(&format!("The Sun Foundry   |   {:?}   {fps:.0} FPS   |   {w} × {h} {mode}  [− / + / 0]    Shadows {sun}  [L]{}",renderer.backend(), summary));
             self.frames = 0;
             self.since = Instant::now();
         }
@@ -69,6 +70,25 @@ impl Controls {
     }
 }
 
+fn court_cut(key: KeyCode) -> Option<props::cascade::Cut> {
+    use props::cascade::Cut;
+    match key {
+        KeyCode::KeyC => Some(Cut::Column),
+        KeyCode::KeyG => Some(Cut::Gate),
+        KeyCode::KeyX => Some(Cut::Collapse),
+        _ => None,
+    }
+}
+
+fn benchmark_key(experiment: play::Experiment, blast: bool) -> KeyCode {
+    match experiment {
+        play::Experiment::Colonnade if !blast => KeyCode::KeyC,
+        play::Experiment::Gate => KeyCode::KeyG,
+        play::Experiment::Collapse => KeyCode::KeyX,
+        _ => KeyCode::KeyB,
+    }
+}
+
 fn destination(key: KeyCode, current: play::Location) -> play::Location {
     use play::Location;
     match (key, current) {
@@ -79,11 +99,16 @@ fn destination(key: KeyCode, current: play::Location) -> play::Location {
     }
 }
 
-struct Viewer {
+struct Viewer<S = Playground> {
+    play: S,
+    screen: Screen,
+}
+
+struct Screen {
+    models: props::Models,
     renderer: SceneRenderer,
     sky: roxlap_core::sky::Sky,
     window: Arc<Window>,
-    play: Playground,
     gui: egui::Context,
     controls: Controls,
     keys: HashSet<KeyCode>,
@@ -93,7 +118,6 @@ struct Viewer {
     playback: Option<sound::Playback>,
     hud: bool,
     last: Instant,
-    budget: f64,
     quality: Quality,
     shadows: bool,
     meter: Meter,
@@ -148,7 +172,7 @@ impl Viewer {
         );
         let sky = view::setup(&mut renderer);
         let mut play = or_exit(Playground::new());
-        play.works.register(&mut renderer);
+        let models = play.works.register(&mut renderer);
         let cpu = renderer.backend() == roxlap_render::Backend::Cpu;
         let quality = Quality::new(
             renderer.is_low_power(),
@@ -156,230 +180,86 @@ impl Viewer {
             cpu || std::env::args().any(|a| a == "--fixed-resolution"),
         );
         Self {
-            quality,
-            shadows: !cpu && !std::env::args().any(|a| a == "--no-shadows"),
-            meter: Meter {
-                since: Instant::now(),
-                frames: 0,
-            },
-            window,
-            renderer,
-            sky,
             play,
-            gui: egui::Context::default(),
-            controls: Controls::default(),
-            keys: HashSet::new(),
-            mouse: false,
-            painting: None,
-            #[cfg(feature = "foundry-audio")]
-            playback: audible.then(sound::Playback::open).flatten(),
-            hud: true,
-            last: Instant::now(),
-            budget: DT,
+            screen: Screen {
+                models,
+                quality,
+                shadows: !cpu && !std::env::args().any(|a| a == "--no-shadows"),
+                meter: Meter {
+                    since: Instant::now(),
+                    frames: 0,
+                },
+                window,
+                renderer,
+                sky,
+                gui: egui::Context::default(),
+                controls: Controls::default(),
+                keys: HashSet::new(),
+                mouse: false,
+                painting: None,
+                #[cfg(feature = "foundry-audio")]
+                playback: audible.then(sound::Playback::open).flatten(),
+                hud: true,
+                last: Instant::now(),
+            },
         }
     }
-    fn grab(&mut self, grab: bool) {
-        self.mouse = if grab {
-            self.window
-                .set_cursor_grab(CursorGrabMode::Locked)
-                .or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined))
-                .is_ok()
-        } else {
-            self.painting = None;
-            self.play.end_drag();
-            let _ = self.window.set_cursor_grab(CursorGrabMode::None);
-            false
-        };
-        self.window.set_cursor_visible(!self.mouse);
-    }
-    fn look(&mut self, dx: f64, dy: f64) {
-        self.play.yaw += dx;
-        self.play.pitch = (self.play.pitch + dy).clamp(-1.45, 1.45);
-    }
-    fn keyboard(&mut self, events: &ActiveEventLoop, event: &winit::event::KeyEvent) {
-        let PhysicalKey::Code(key) = event.physical_key else {
-            return;
-        };
-        if !event.state.is_pressed() {
-            self.keys.remove(&key);
-        } else if key == KeyCode::Escape {
-            events.exit();
-        } else if self.keys.insert(key) {
-            self.press(key);
+    fn start(mut self) -> Viewer<Live> {
+        let play = or_exit(Live::start(
+            self.play,
+            &mut self.screen.models,
+            &mut self.screen.renderer,
+        ));
+        self.screen.last = Instant::now();
+        Viewer {
+            play,
+            screen: self.screen,
         }
     }
 
-    fn press(&mut self, key: KeyCode) {
-        if self.controls.action(key) {
-            return;
-        }
-        match key {
-            KeyCode::KeyC => {
-                if let Some(arcade) = &mut self.play.arcade {
-                    arcade.cut_column();
-                }
-            }
-            KeyCode::KeyV => {
-                self.play.end_drag();
-                self.painting = None;
-                self.play.editing = !self.play.editing;
-            }
-            KeyCode::KeyR | KeyCode::F2 | KeyCode::F3 => {
-                self.painting = None;
-                let location = destination(key, self.play.location);
-                self.play = or_exit(Playground::open(location));
-                self.renderer.clear_sprites();
-                self.play.works.register(&mut self.renderer);
-                self.controls = Controls::default();
-                self.budget = DT;
-                self.quality.reset_timing();
-                self.last = Instant::now();
-            }
-            _ => self.view_key(key),
-        }
+    fn sync(&mut self) {
+        self.screen
+            .models
+            .accept(self.play.drawing(), &mut self.screen.renderer);
+        self.screen.models.pose(1., &mut self.screen.renderer);
     }
 
-    fn view_key(&mut self, key: KeyCode) {
-        match key {
-            KeyCode::Minus | KeyCode::NumpadSubtract => self.quality.manual(-1),
-            KeyCode::Equal | KeyCode::NumpadAdd => self.quality.manual(1),
-            KeyCode::Digit0 | KeyCode::Numpad0 => self.quality.resume(),
-            KeyCode::KeyL => {
-                self.shadows = !self.shadows;
-                self.quality.reset_timing();
-            }
-            KeyCode::KeyH => self.hud = !self.hud,
-            KeyCode::Tab => self.grab(!self.mouse),
-            _ => {}
-        }
-    }
-
-    fn brush_button(&mut self, button: MouseButton, pressed: bool) {
-        if pressed && matches!(button, MouseButton::Left | MouseButton::Right) {
-            self.play
-                .edit(button == MouseButton::Right)
-                .expect("edit prop");
-            self.painting = Some((button, Instant::now() + Duration::from_millis(330)));
-        } else if self.painting.is_some_and(|(active, _)| active == button) {
-            self.painting = None;
-        }
-    }
-
-    fn wheel(&mut self, delta: MouseScrollDelta) {
-        if self.mouse {
-            let lines = match delta {
-                MouseScrollDelta::LineDelta(_, y) => f64::from(y),
-                MouseScrollDelta::PixelDelta(point) => point.y / 40.,
-            };
-            self.play.scroll(lines);
-        }
-    }
-
-    fn button(&mut self, button: MouseButton, down: bool) {
-        if down && !self.mouse {
-            self.grab(true);
-        }
-        let pressed = down && self.mouse;
-        if self.play.editing {
-            return self.brush_button(button, pressed);
-        }
-        match (button, pressed) {
-            (MouseButton::Right, true) => {
-                let heavy = [KeyCode::ShiftLeft, KeyCode::ShiftRight]
-                    .iter()
-                    .any(|key| self.keys.contains(key));
-                self.play.fire(heavy).expect("fire iron shot");
-            }
-            (MouseButton::Left, true) => self.play.begin_drag().expect("attach spring"),
-            (MouseButton::Left, false) => self.play.end_drag(),
-            _ => {}
-        }
-    }
-
-    fn draw(&mut self) -> u32 {
-        let now = Instant::now();
-        self.quality.observe(now - self.last);
-        let elapsed = (now - self.last).as_secs_f64().min(0.1);
-        self.last = now;
-        let axis = |a, b| f64::from(self.keys.contains(&a)) - f64::from(self.keys.contains(&b));
-        self.controls.forward = axis(KeyCode::KeyW, KeyCode::KeyS);
-        self.controls.right = axis(KeyCode::KeyD, KeyCode::KeyA);
-        self.look(
-            axis(KeyCode::ArrowRight, KeyCode::ArrowLeft) * elapsed * 1.8,
-            axis(KeyCode::ArrowDown, KeyCode::ArrowUp) * elapsed * 1.4,
+    fn render(&mut self) {
+        let camera = self.play.camera();
+        view::render(
+            &mut self.screen.renderer,
+            &self.screen.sky,
+            &mut self.play.scene,
+            self.play.location,
+            &camera,
+            self.screen.shadows,
         );
-        if let Some((button, next)) = &mut self.painting
-            && now >= *next
-        {
-            self.play
-                .edit(*button == MouseButton::Right)
-                .expect("edit prop");
-            *next = now + Duration::from_millis(115);
-        }
-        let mut ticks = 0;
-        self.budget = (self.budget + elapsed).min(6. * DT);
-        while self.budget >= DT {
-            if !self.play.tick(&mut self.controls).expect("advance physics") {
-                break;
-            }
-            self.budget -= DT;
-            ticks += 1;
-        }
-        #[cfg(feature = "foundry-audio")]
-        if let Some(playback) = &mut self.playback {
-            let strike = self.play.take_strike();
-            playback.update(&self.play, strike);
-        }
-        self.play.sync(&mut self.renderer);
-        let size = self.window.inner_size();
-        let scale = (self.quality.height() as f32 / size.height.max(1) as f32).min(1.);
-        self.renderer
-            .set_render_resolution(roxlap_render::RenderResolution::Scale(scale));
-        view::render(&mut self.renderer, &self.sky, &mut self.play, self.shadows);
-        self.meter.update(
-            &self.window,
-            &self.renderer,
-            self.shadows,
-            self.quality.automatic(),
-            &self.play,
-        );
-        if self.hud {
-            view::overlay(
-                &self.gui,
-                &mut self.renderer,
-                &self.play,
-                self.mouse,
-                [size.width, size.height],
-            );
-        } else {
-            self.renderer.present();
-        }
-        ticks
     }
 
     // Keep rendering and device waits outside the host publication timer.
     fn fragment_frame(&mut self) {
-        view::render(&mut self.renderer, &self.sky, &mut self.play, self.shadows);
-        self.renderer.present();
-        self.renderer.wait_idle();
+        self.render();
+        self.screen.renderer.present();
+        self.screen.renderer.wait_idle();
     }
 
     fn bench_fragments(&mut self) {
         self.advance(180);
-        self.play.sync(&mut self.renderer);
-        self.renderer
+        self.sync();
+        self.screen
+            .renderer
             .set_render_resolution(roxlap_render::RenderResolution::Scale(0.35));
         for _ in 0..3 {
             self.fragment_frame();
         }
-        self.play.trigger_demo(&mut self.controls);
+        self.play.trigger_demo(&mut self.screen.controls);
         let deadline = Instant::now() + Duration::from_secs(30);
         let (count, step, first) = loop {
             let start = Instant::now();
             self.advance(1);
             let step = start.elapsed();
             let start = Instant::now();
-            self.play.sync(&mut self.renderer);
+            self.sync();
             let sync = start.elapsed();
             let count = self.play.works.fragments();
             if count > 0 {
@@ -396,7 +276,7 @@ impl Viewer {
         for _ in 0..24 {
             self.advance(1);
             let start = Instant::now();
-            self.play.sync(&mut self.renderer);
+            self.sync();
             peak = peak.max(start.elapsed());
             self.fragment_frame();
         }
@@ -405,75 +285,17 @@ impl Viewer {
         );
     }
 
-    // Use the ordinary elapsed-time accumulator, including physics catch-up,
-    // uploads, the HUD and presentation. A single tick is not a window frame.
-    fn warm_up_window(&mut self) {
-        for _ in 0..5 {
-            self.draw();
-        }
-        if self.quality.automatic() {
-            // Let the two initial timing windows settle before triggering the cut.
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_millis(1300) {
-                self.draw();
-            }
-        }
-        self.renderer.wait_idle();
-    }
-
-    fn bench_cascade(&mut self) {
-        self.warm_up_window();
-        self.budget = 0.;
-        self.last = Instant::now();
-        let intact = std::env::args().any(|a| a == "--intact");
-        if !intact {
-            self.play.trigger_demo(&mut self.controls);
-        }
-        eprintln!(
-            "Foundry cascade {:?}, shadows={}, intact={intact}",
-            self.renderer.logical_dims(),
-            self.shadows
-        );
-        let mut frames = Vec::new();
-        for second in 1..=10 {
-            let start = Instant::now();
-            let mut peak = 0;
-            let mut particles = 0;
-            let mut ticks = 0;
-            frames.clear();
-            loop {
-                let t = Instant::now();
-                ticks += self.draw();
-                frames.push(t.elapsed());
-                peak = peak.max(self.play.works.fragments());
-                particles = particles.max(self.play.works.particles());
-                if start.elapsed() >= Duration::from_secs(1) {
-                    break;
-                }
-            }
-            self.renderer.wait_idle();
-            let duration = start.elapsed().as_secs_f64();
-            let fps = frames.len() as f64 / duration;
-            let hz = f64::from(ticks) / duration;
-            let (w, h) = self.renderer.logical_dims();
-            frames.sort_unstable();
-            let p95 = frames[(frames.len() * 95).div_ceil(100) - 1];
-            eprintln!(
-                "sample {second:2}, {fps:.1} fps, p95 {p95:?}, peak {peak} fragments, {particles} particles, {w}×{h}, {hz:.1} ticks/s"
-            );
-        }
-    }
-
-    fn bench(&mut self) {
+    fn bench(mut self) {
         self.advance(180);
         if self.play.arcade.is_some() {
-            self.bench_cascade();
+            let experiment = self.play.experiment;
+            self.start().bench_cascade(experiment);
             return;
         }
         let mut times = Vec::new();
         // Keep the bell swinging instead of timing a fully sleeping scene.
         self.play.yaw = -0.61;
-        self.controls.push = 1.;
+        self.screen.controls.push = 1.;
         self.advance(1);
         self.play.yaw = 0.;
         for _ in 0..300 {
@@ -483,25 +305,13 @@ impl Viewer {
         }
         times.sort_unstable();
         eprintln!("physics median {:?}, p95 {:?}", times[149], times[284]);
-        self.warm_up_window();
-        let start = Instant::now();
-        for _ in 0..24 {
-            self.draw();
-        }
-        self.renderer.wait_idle();
-        let seconds = start.elapsed().as_secs_f64();
-        eprintln!(
-            "window {:?} {:.1} fps, {:.2} ms/frame",
-            self.renderer.logical_dims(),
-            24. / seconds,
-            seconds * 1000. / 24.
-        );
+        self.start().bench_window();
     }
 
     fn advance(&mut self, ticks: usize) {
         let start = Instant::now();
         for _ in 0..ticks {
-            while !self.play.tick(&mut self.controls).unwrap() {
+            while !self.play.tick(&mut self.screen.controls).unwrap() {
                 assert!(start.elapsed() < Duration::from_secs(30));
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -509,9 +319,9 @@ impl Viewer {
     }
 
     // Walk into the court and follow the falling storeys down to the rubble.
-    fn follow_galleries(&mut self, index: i32) {
+    fn follow_galleries(&mut self, index: usize) {
         let [x, _, eye] = self.play.camera().pos;
-        self.controls.forward = if index > 53 && x < -103. { 0.58 } else { 0. };
+        self.screen.controls.forward = if index > 53 && x < -103. { 0.58 } else { 0. };
         let height = match self.play.arcade.as_ref().unwrap().standing() {
             3 => return,
             2 => 78.,
@@ -524,16 +334,20 @@ impl Viewer {
 
     fn cascade_tour(&mut self, dir: &std::path::Path) {
         let mut settled = 0;
-        for index in 0..300 {
-            if self.play.location == play::Location::Temple && !self.play.colonnade() {
+        for index in 0..self.play.experiment.seconds() * 30 {
+            if self.play.location == play::Location::Temple
+                && self.play.experiment == play::Experiment::Default
+            {
                 self.follow_galleries(index);
             }
             if index == 30 {
-                self.play.trigger_demo(&mut self.controls);
+                self.play.trigger_demo(&mut self.screen.controls);
             }
             self.advance(2);
             self.capture(&dir.join(format!("{index:04}.png")));
-            if self.play.arcade.as_ref().unwrap().standing() == 0 {
+            if self.play.experiment != play::Experiment::Collapse
+                && self.play.arcade.as_ref().unwrap().standing() == 0
+            {
                 settled += 1;
                 if settled == 120 {
                     return;
@@ -556,14 +370,14 @@ impl Viewer {
 
     fn tour_action(&mut self, index: i32) {
         match index {
-            44 => self.controls.push = -1.,
+            44 => self.screen.controls.push = -1.,
             118 | 122 | 126 | 130 | 134 | 146 | 150 | 154 | 158 => {
                 self.play.brush = 2;
                 self.play.edit(index < 140).unwrap();
             }
             174 => self.play.begin_drag().unwrap(),
             198 => self.play.end_drag(),
-            343 => self.controls.push = 1.,
+            343 => self.screen.controls.push = 1.,
             _ => {}
         }
     }
@@ -585,9 +399,9 @@ impl Viewer {
                 + 0.29 * (ease(178., 28.) - ease(218., 31.))
                 - 0.045 * ease(300., 19.);
             self.tour_action(index);
-            self.controls.forward =
+            self.screen.controls.forward =
                 f64::from((166..280).contains(&frame) || (301..336).contains(&frame));
-            self.controls.release = frame == 355;
+            self.screen.controls.release = frame == 355;
             for step in 0..2 {
                 self.advance(1);
                 if let Some(hit) = self.play.take_strike() {
@@ -600,11 +414,11 @@ impl Viewer {
     }
 
     fn capture(&mut self, path: &std::path::Path) {
-        self.play.sync(&mut self.renderer);
-        self.renderer.request_capture();
-        view::render(&mut self.renderer, &self.sky, &mut self.play, self.shadows);
-        self.renderer.present();
-        let (pixels, w, h) = self.renderer.take_capture().expect("native capture");
+        self.sync();
+        self.screen.renderer.request_capture();
+        self.render();
+        self.screen.renderer.present();
+        let (pixels, w, h) = self.screen.renderer.take_capture().expect("native capture");
         let out = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
         let mut encoder = png::Encoder::new(out, w, h);
         encoder.set_color(png::ColorType::Rgb);
@@ -623,8 +437,278 @@ impl Viewer {
     }
 }
 
+impl Viewer<Live> {
+    fn grab(&mut self, grab: bool) {
+        self.screen.mouse = if grab {
+            self.screen
+                .window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| self.screen.window.set_cursor_grab(CursorGrabMode::Confined))
+                .is_ok()
+        } else {
+            self.screen.painting = None;
+            self.play.command(Action::Drop);
+            let _ = self.screen.window.set_cursor_grab(CursorGrabMode::None);
+            false
+        };
+        self.screen.window.set_cursor_visible(!self.screen.mouse);
+    }
+    fn look(&mut self, dx: f64, dy: f64) {
+        self.play.look(dx, dy);
+    }
+    fn keyboard(&mut self, events: &ActiveEventLoop, event: &winit::event::KeyEvent) {
+        let PhysicalKey::Code(key) = event.physical_key else {
+            return;
+        };
+        if !event.state.is_pressed() {
+            self.screen.keys.remove(&key);
+        } else if key == KeyCode::Escape {
+            events.exit();
+        } else if self.screen.keys.insert(key) {
+            self.press(key);
+        }
+    }
+
+    fn press(&mut self, key: KeyCode) {
+        if self.screen.controls.action(key) {
+            return;
+        }
+        if let Some(cut) = court_cut(key) {
+            self.play.command(Action::Cut(cut));
+            return;
+        }
+        match key {
+            KeyCode::KeyV => {
+                self.screen.painting = None;
+                self.play.editing = !self.play.editing;
+                self.play.command(Action::Editing(self.play.editing));
+            }
+            KeyCode::KeyR | KeyCode::F2 | KeyCode::F3 => {
+                self.reset(destination(key, self.play.location));
+            }
+            _ => self.view_key(key),
+        }
+    }
+
+    fn reset(&mut self, location: play::Location) {
+        self.screen.painting = None;
+        let mut next = or_exit(Playground::open(location));
+        self.screen.renderer.clear_sprites();
+        self.screen.models = next.works.register(&mut self.screen.renderer);
+        self.play = or_exit(Live::start(
+            next,
+            &mut self.screen.models,
+            &mut self.screen.renderer,
+        ));
+        self.screen.controls = Controls::default();
+        self.screen.quality.reset_timing();
+        self.screen.last = Instant::now();
+    }
+
+    fn view_key(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::Minus | KeyCode::NumpadSubtract => self.screen.quality.manual(-1),
+            KeyCode::Equal | KeyCode::NumpadAdd => self.screen.quality.manual(1),
+            KeyCode::Digit0 | KeyCode::Numpad0 => self.screen.quality.resume(),
+            KeyCode::KeyL => {
+                self.screen.shadows = !self.screen.shadows;
+                self.screen.quality.reset_timing();
+            }
+            KeyCode::KeyH => self.screen.hud = !self.screen.hud,
+            KeyCode::Tab => self.grab(!self.screen.mouse),
+            _ => {}
+        }
+    }
+
+    fn brush_button(&mut self, button: MouseButton, pressed: bool) {
+        if pressed && matches!(button, MouseButton::Left | MouseButton::Right) {
+            self.play
+                .command(Action::Edit(button == MouseButton::Right));
+            self.screen.painting = Some((button, Instant::now() + Duration::from_millis(330)));
+        } else if self
+            .screen
+            .painting
+            .is_some_and(|(active, _)| active == button)
+        {
+            self.screen.painting = None;
+        }
+    }
+
+    fn wheel(&mut self, delta: MouseScrollDelta) {
+        if self.screen.mouse {
+            let lines = match delta {
+                MouseScrollDelta::LineDelta(_, y) => f64::from(y),
+                MouseScrollDelta::PixelDelta(point) => point.y / 40.,
+            };
+            self.play.command(Action::Scroll(lines));
+        }
+    }
+
+    fn button(&mut self, button: MouseButton, down: bool) {
+        if down && !self.screen.mouse {
+            self.grab(true);
+        }
+        let pressed = down && self.screen.mouse;
+        if self.play.editing {
+            return self.brush_button(button, pressed);
+        }
+        match (button, pressed) {
+            (MouseButton::Right, true) => {
+                let heavy = [KeyCode::ShiftLeft, KeyCode::ShiftRight]
+                    .iter()
+                    .any(|key| self.screen.keys.contains(key));
+                self.play.command(Action::Fire(heavy));
+            }
+            (MouseButton::Left, true) => self.play.command(Action::Grab),
+            (MouseButton::Left, false) => self.play.command(Action::Drop),
+            _ => {}
+        }
+    }
+
+    fn draw(&mut self) {
+        let now = Instant::now();
+        self.screen.quality.observe(now - self.screen.last);
+        let elapsed = (now - self.screen.last).as_secs_f64().min(0.1);
+        self.screen.last = now;
+        let axis = |a, b| {
+            f64::from(self.screen.keys.contains(&a)) - f64::from(self.screen.keys.contains(&b))
+        };
+        self.screen.controls.forward = axis(KeyCode::KeyW, KeyCode::KeyS);
+        self.screen.controls.right = axis(KeyCode::KeyD, KeyCode::KeyA);
+        self.look(
+            axis(KeyCode::ArrowRight, KeyCode::ArrowLeft) * elapsed * 1.8,
+            axis(KeyCode::ArrowDown, KeyCode::ArrowUp) * elapsed * 1.4,
+        );
+        if let Some((button, next)) = &mut self.screen.painting
+            && now >= *next
+        {
+            self.play
+                .command(Action::Edit(*button == MouseButton::Right));
+            *next = now + Duration::from_millis(115);
+        }
+        let strike = or_exit(self.play.draw(
+            std::mem::take(&mut self.screen.controls),
+            &mut self.screen.models,
+            &mut self.screen.renderer,
+        ));
+        #[cfg(feature = "foundry-audio")]
+        if let Some(playback) = &mut self.screen.playback {
+            playback.update(&self.play.scene, &self.play.hud.camera, strike);
+        }
+        #[cfg(not(feature = "foundry-audio"))]
+        let _ = strike;
+        let size = self.screen.window.inner_size();
+        let scale = (self.screen.quality.height() as f32 / size.height.max(1) as f32).min(1.);
+        self.screen
+            .renderer
+            .set_render_resolution(roxlap_render::RenderResolution::Scale(scale));
+        view::render(
+            &mut self.screen.renderer,
+            &self.screen.sky,
+            &mut self.play.scene,
+            self.play.location,
+            &self.play.hud.camera,
+            self.screen.shadows,
+        );
+        self.screen.meter.update(
+            &self.screen.window,
+            &self.screen.renderer,
+            self.screen.shadows,
+            self.screen.quality.automatic(),
+            &self.play.summary,
+        );
+        if self.screen.hud {
+            view::overlay(
+                &self.screen.gui,
+                &mut self.screen.renderer,
+                &self.play.hud,
+                self.screen.mouse,
+                [size.width, size.height],
+            );
+        } else {
+            self.screen.renderer.present();
+        }
+    }
+
+    fn warm_up_window(&mut self) {
+        for _ in 0..5 {
+            self.draw();
+        }
+        if self.screen.quality.automatic() {
+            // Let the two initial timing windows settle before triggering the cut.
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(1300) {
+                self.draw();
+            }
+        }
+        self.screen.renderer.wait_idle();
+    }
+
+    fn bench_cascade(&mut self, experiment: play::Experiment) {
+        self.warm_up_window();
+        self.screen.last = Instant::now();
+        let intact = std::env::args().any(|a| a == "--intact");
+        let blast = experiment == play::Experiment::Colonnade
+            && std::env::args().any(|a| a == "--bench-blast");
+        if !intact {
+            self.press(benchmark_key(experiment, blast));
+        }
+        eprintln!(
+            "Foundry cascade {:?}, shadows={}, intact={intact}, blast={blast}",
+            self.screen.renderer.logical_dims(),
+            self.screen.shadows
+        );
+        let mut frames = Vec::new();
+        // The bracket failure can take over ten seconds to reach the lower gallery.
+        let seconds = if blast { 20 } else { experiment.seconds() };
+        for second in 1..=seconds {
+            let start = Instant::now();
+            let mut peak = 0;
+            let mut particles = 0;
+            let first_tick = self.play.completed_steps();
+            frames.clear();
+            loop {
+                let t = Instant::now();
+                self.draw();
+                frames.push(t.elapsed());
+                peak = peak.max(self.play.fragments);
+                particles = particles.max(self.play.particles);
+                if start.elapsed() >= Duration::from_secs(1) {
+                    break;
+                }
+            }
+            self.screen.renderer.wait_idle();
+            let duration = start.elapsed().as_secs_f64();
+            let fps = frames.len() as f64 / duration;
+            let hz = (self.play.completed_steps() - first_tick) as f64 / duration;
+            let (w, h) = self.screen.renderer.logical_dims();
+            frames.sort_unstable();
+            let p95 = frames[(frames.len() * 95).div_ceil(100) - 1];
+            eprintln!(
+                "sample {second:2}, {fps:.1} fps, p95 {p95:?}, peak {peak} fragments, {particles} particles, {w}×{h}, {hz:.1} ticks/s"
+            );
+        }
+    }
+
+    fn bench_window(&mut self) {
+        self.warm_up_window();
+        let start = Instant::now();
+        for _ in 0..24 {
+            self.draw();
+        }
+        self.screen.renderer.wait_idle();
+        let seconds = start.elapsed().as_secs_f64();
+        eprintln!(
+            "window {:?} {:.1} fps, {:.2} ms/frame",
+            self.screen.renderer.logical_dims(),
+            24. / seconds,
+            seconds * 1000. / 24.
+        );
+    }
+}
+
 #[derive(Default)]
-struct App(Option<Viewer>);
+struct App(Option<Viewer<Live>>);
 impl ApplicationHandler for App {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if self.0.is_some() {
@@ -646,12 +730,13 @@ impl ApplicationHandler for App {
             v.advance(180);
             v.capture(std::path::Path::new("foundry.png"));
             events.exit();
+        } else {
+            self.0 = Some(v.start());
         }
-        self.0 = Some(v);
     }
     fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
         if let Some(v) = &mut self.0
-            && v.mouse
+            && v.screen.mouse
             && let DeviceEvent::MouseMotion { delta: (x, y) } = event
         {
             v.look(x * 0.0025, y * 0.0025);
@@ -664,14 +749,17 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => events.exit(),
             WindowEvent::Resized(size) => {
-                v.quality.reset_timing();
-                v.renderer.resize(size.width.max(1), size.height.max(1));
+                v.screen.quality.reset_timing();
+                v.screen
+                    .renderer
+                    .resize(size.width.max(1), size.height.max(1));
             }
             WindowEvent::Focused(false) => {
-                v.quality.reset_timing();
+                v.screen.quality.reset_timing();
                 v.grab(false);
-                v.keys.clear();
-                v.controls = Controls::default();
+                v.screen.keys.clear();
+                v.screen.controls = Controls::default();
+                v.play.command(Action::Blur);
             }
             WindowEvent::MouseInput { button, state, .. } => {
                 v.button(button, state.is_pressed());
@@ -682,14 +770,14 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => {
                 v.draw();
-                v.window.request_redraw();
+                v.screen.window.request_redraw();
             }
             _ => {}
         }
     }
     fn exiting(&mut self, _: &ActiveEventLoop) {
         if let Some(v) = &mut self.0 {
-            v.renderer.wait_idle();
+            v.screen.renderer.wait_idle();
         }
     }
 }
@@ -747,4 +835,22 @@ fn reset_keeps_the_court_and_the_scene_keys_toggle_independently() {
     assert!(destination(KeyCode::F3, Aqueduct) == Temple);
     assert!(destination(KeyCode::F3, Temple) == Foundry);
     assert!(destination(KeyCode::F2, Aqueduct) == Foundry);
+}
+
+#[test]
+fn the_window_bench_uses_the_selected_demolition_key() {
+    use play::Experiment::{Colonnade, Default, Gate};
+    use props::cascade::Cut;
+    assert!(matches!(court_cut(KeyCode::KeyX), Some(Cut::Collapse)));
+    assert!(matches!(court_cut(KeyCode::KeyG), Some(Cut::Gate)));
+    assert!(matches!(court_cut(KeyCode::KeyC), Some(Cut::Column)));
+    assert!(court_cut(KeyCode::KeyB).is_none());
+    assert_eq!(
+        benchmark_key(play::Experiment::Collapse, false),
+        KeyCode::KeyX
+    );
+    assert_eq!(benchmark_key(Gate, false), KeyCode::KeyG);
+    assert_eq!(benchmark_key(Default, false), KeyCode::KeyB);
+    assert_eq!(benchmark_key(Colonnade, false), KeyCode::KeyC);
+    assert_eq!(benchmark_key(Colonnade, true), KeyCode::KeyB);
 }

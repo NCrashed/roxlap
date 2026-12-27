@@ -238,3 +238,101 @@ fn view<'a>(
         max_outer_steps,
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::{GpuRendererSettings, GridUpload, HeadlessGpu, SceneUpload, decompress_chunk};
+    use roxlap_formats::{VoxColor, vxl::Vxl};
+
+    pub(crate) const CAMERA: Camera = Camera {
+        position: [16., 16., 4.],
+        right: [1., 0., 0.],
+        down: [0., 1., 0.],
+        forward: [0., 0., 1.],
+        fov_y_rad: 1.0,
+    };
+
+    /// `grids` copies of a floor at z = 20.
+    pub(crate) fn floor(device: &wgpu::Device, grids: usize) -> GpuSceneResident {
+        let vxl = Vxl::from_dense(32, |_, _, z| (z >= 20).then_some(VoxColor(0x80_b0_50_18)));
+        let grid = || GridUpload {
+            vsid: 32,
+            origin_chunk: [0; 3],
+            chunks_dims: [1; 3],
+            pool_dims: [1; 3],
+            chunks: vec![([0; 3], decompress_chunk(&vxl))],
+        };
+        let grids = (0..grids).map(|_| grid()).collect();
+        GpuSceneResident::upload(device, &SceneUpload { grids })
+    }
+
+    #[test]
+    fn headless_frame_reads_color_and_depth_at_odd_sizes() {
+        let Ok(gpu) = HeadlessGpu::new_blocking(GpuRendererSettings::default()) else {
+            eprintln!("[skip] no GPU adapter reachable");
+            return;
+        };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let scene = floor(device, 1);
+        let new = || HeadlessSceneRenderer::new(device, queue, 17, 13);
+        let render = |renderer: &HeadlessSceneRenderer, camera: Camera| {
+            renderer.render(device, queue, &scene, &[camera], CAMERA.fov_y_rad, 64, 0.)
+        };
+        let mut renderer = new();
+        let plain = render(&renderer, CAMERA);
+        let center = 6 * 17 + 8;
+        assert_eq!(plain.len(), 17 * 13);
+        assert_eq!(plain[center] & 0x00ff_ffff, 0x18_50_b0);
+        let depth = renderer.render_depth_with_transforms(
+            device,
+            queue,
+            &scene,
+            &[CAMERA],
+            &[GridWorldTransform::default()],
+            CAMERA.fov_y_rad,
+            64,
+            0.,
+        );
+        assert_eq!(depth.len(), plain.len());
+        assert!((depth[center] - 16.).abs() < 0.01, "{}", depth[center]);
+
+        renderer.set_side_shades([0, 32, 0, 0, 0, 0]);
+        assert_ne!(render(&renderer, CAMERA)[center], plain[center]);
+        let light = |renderer: &mut HeadlessSceneRenderer| {
+            renderer.set_side_shades([0, 32, 0, 0, 0, 0]);
+            renderer.set_scene_lights(SceneLights {
+                enabled: true,
+                grid_sun_dirs: vec![[0., 0., -1.]],
+                sun_color: [1.; 3],
+                sun_intensity: 0.6,
+                sun_casts_shadow: true,
+                shadow_max_dist: 100.,
+                shadow_max_steps: 64,
+                ..Default::default()
+            });
+        };
+        let scatter = |renderer: &mut HeadlessSceneRenderer| {
+            renderer.set_volumetric_light(Some(VolumetricLight {
+                steps: 1,
+                density: 0.1,
+                max_distance: 32.,
+            }));
+        };
+        light(&mut renderer);
+        let near = Camera {
+            position: [16., 16., 12.],
+            ..CAMERA
+        };
+        let lit = render(&renderer, near);
+        // Scattering must use this frame's depth, not an earlier one's.
+        render(&renderer, CAMERA);
+        scatter(&mut renderer);
+        let scattered = render(&renderer, near);
+        let mut fresh = new();
+        light(&mut fresh);
+        scatter(&mut fresh);
+        assert_ne!(scattered, lit);
+        assert_eq!(scattered, render(&fresh, near));
+    }
+}

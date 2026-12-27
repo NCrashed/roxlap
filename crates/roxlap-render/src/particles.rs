@@ -299,6 +299,15 @@ pub struct Particle {
     pub(crate) tint_start: Rgb,
 }
 
+impl Particle {
+    /// World transform used by [`ParticleSystem::sync`]. Hosts presenting
+    /// snapshots on another thread can copy this pose without an instance ID.
+    #[must_use]
+    pub fn transform(&self) -> DynSpriteTransform {
+        particle_xf(self)
+    }
+}
+
 /// Per-emitter live state.
 struct EmitterState {
     def: ParticleEmitterDef,

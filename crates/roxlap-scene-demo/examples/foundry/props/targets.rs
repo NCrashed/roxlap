@@ -1,9 +1,6 @@
 //! Two materials on the firing range. The shot is an ordinary rigid body.
 use super::stonework::{GRANITE, SANDSTONE, TIMBER};
-use super::{
-    Body, DVec3, GOLD, Grid, IRON, IVec3, Kind, PhysicsWorld, SceneRenderer, SpanOp, Works, io,
-    paint, pose,
-};
+use super::{Body, DVec3, Grid, IVec3, Kind, PhysicsWorld, SpanOp, Works, io, paint};
 use super::{BodyId, Volume};
 use crate::architecture::{GLASS_RGB, GLASS_X, STONE_X};
 use roxlap_physics::{FractureMaterial, Impact, patterns};
@@ -120,10 +117,7 @@ impl Works {
             Poll::Ready(Some(cut)) => {
                 let mut pieces = cut.pieces.into_iter();
                 let (_, main) = pieces.next().unwrap();
-                let old = std::mem::replace(&mut prop.volume, main);
-                if old.tiles.is_registered() {
-                    self.retired.push(old.tiles);
-                }
+                prop.volume = main;
                 prop.fragment |= pieces.len() > 0;
                 let kind = prop.kind;
                 self.add_shards(world, kind, pieces);
@@ -150,7 +144,7 @@ impl Works {
         if hits.is_empty() && self.fracture_load().1 == 0 {
             return Ok(());
         }
-        let targets = self.fracture_targets();
+        let mut targets = self.fracture_targets();
         let busy = self
             .splitting
             .as_ref()
@@ -178,8 +172,29 @@ impl Works {
         };
         self.finish_split(world, &targets)?;
         self.attempts = batch.len();
+        self.apply_fractures(world, &mut targets, batch)
+    }
+
+    fn apply_fractures(
+        &mut self,
+        world: &mut PhysicsWorld,
+        targets: &mut HashMap<BodyId, usize>,
+        batch: Vec<Impact>,
+    ) -> io::Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let limit = self.remnant_limit();
         for hit in batch {
-            self.fracture_one(world, hit, targets[&hit.body])?;
+            let index = targets[&hit.body];
+            if self.crumble(world, index, limit) {
+                // A swap-remove can move a later target in this very batch.
+                if let Some(moved) = self.props.get(index) {
+                    targets.insert(moved.id, index);
+                }
+            } else {
+                self.fracture_one(world, hit, index)?;
+            }
         }
         Ok(())
     }
@@ -190,11 +205,11 @@ impl Works {
         hit: Impact,
         index: usize,
     ) -> io::Result<()> {
+        let min = self.shard_limit();
         let p = &mut self.props[index];
         let v = &mut p.volume;
         if v.shape.count() as usize > self.fracture_budget.cells {
             let (scale, density, backend) = (v.scale, v.kg_per_cell, self.backend);
-            let min = self.budget.min_shard_cells;
             let kind = p.kind;
             self.splitting = Some(world.fracture_async(
                 hit,
@@ -242,22 +257,6 @@ impl Works {
             world.remove(old);
         }
         Ok(())
-    }
-
-    pub(super) fn sync_shot(&mut self, world: &PhysicsWorld, r: &mut SceneRenderer) {
-        let Some(body) = self.shot.and_then(|id| world.body(id)) else {
-            return;
-        };
-        let xf = pose(body.position, body.rotation, 1.);
-        if let Some(id) = self.shot_sprite {
-            r.set_sprite_instance_transform(id, xf);
-        } else {
-            let model = r.add_sprite_model(&roxlap_render::Kv6::from_fn(6, 6, 6, |x, y, z| {
-                let v = DVec3::new(x as f64, y as f64, z as f64) - DVec3::splat(2.5);
-                (v.length_squared() <= 9.).then(|| paint(if z == 2 { GOLD } else { IRON }))
-            }));
-            self.shot_sprite = r.add_sprite_instance_posed(model, xf);
-        }
     }
 }
 

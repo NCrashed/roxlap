@@ -22,54 +22,17 @@
 //! [`Vxl::reserve_edit_capacity`]: roxlap_formats::vxl::Vxl::reserve_edit_capacity
 
 use glam::IVec3;
-use roxlap_formats::vxl::{self, ParseError, Vxl};
+use roxlap_formats::vxl::{self, ParseError};
 use serde::{Deserialize, Serialize};
 
 use crate::{CHUNK_SIZE_XY, Grid, GridId, GridTransform, LodThresholds, Scene, StreamRadius};
-
-/// Copy a [`Vxl`]'s mip-0 columns into a contiguous one whose
-/// [`vxl::serialize`] bytes round-trip through [`vxl::parse`].
-///
-/// [`vxl::serialize`] writes the live `vxl.data` array verbatim,
-/// which breaks the round-trip after edits: post-`voxalloc`
-/// scatter, columns may live in the edit pool past the
-/// originally-contiguous prefix, and `vxl::parse` walks columns
-/// linearly from offset 0. Here the columns are in index order,
-/// a layout `vxl::parse` accepts even after arbitrary `set_voxel` / `set_rect` / `set_sphere` edits.
-///
-/// Mip-1+ data isn't preserved (the renderer rebuilds it on
-/// demand). Snapshots are pre-mip; the receiver calls
-/// [`Vxl::generate_mips`] if it wants them.
-fn compact_chunk(vxl: &Vxl) -> Vxl {
-    let n_cols = (vxl.vsid as usize) * (vxl.vsid as usize);
-    let mut data: Vec<u8> = Vec::new();
-    let mut column_offset: Vec<u32> = Vec::with_capacity(n_cols + 1);
-    for i in 0..n_cols {
-        column_offset.push(u32::try_from(data.len()).expect("offset fits in u32"));
-        data.extend_from_slice(vxl.column_data(i));
-    }
-    column_offset.push(u32::try_from(data.len()).expect("offset fits in u32"));
-
-    Vxl {
-        vsid: vxl.vsid,
-        ipo: vxl.ipo,
-        ist: vxl.ist,
-        ihe: vxl.ihe,
-        ifo: vxl.ifo,
-        data: data.into_boxed_slice(),
-        column_offset: column_offset.into_boxed_slice(),
-        mip_base_offsets: Box::new([0, n_cols + 1]),
-        vbit: Box::new([]),
-        vbiti: 0,
-    }
-}
 
 impl Grid {
     /// Release edit arenas after building static geometry. Like a snapshot
     /// round trip, this drops derived mips. Call before the first render.
     pub fn compact_chunks(&mut self) {
         for vxl in self.chunks.values_mut().filter(|v| !v.vbit.is_empty()) {
-            *vxl = compact_chunk(vxl);
+            *vxl = vxl.packed_base();
         }
     }
 }
@@ -353,7 +316,7 @@ impl Scene {
         for (id, grid) in self.query_grids() {
             let chunks = sorted_by_chunk(grid.chunk_indices().map(|&idx| {
                 let vxl = grid.chunk(idx).expect("indexed chunk");
-                (idx, vxl::serialize(&compact_chunk(vxl)))
+                (idx, vxl::serialize(&vxl.packed_base()))
             }));
             // Zero is what a missing entry reads as.
             let versions = grid.chunk_versions.iter().filter(|(_, v)| **v != 0);
@@ -1066,7 +1029,7 @@ mod tests {
     #[test]
     fn wrong_chunk_size_is_rejected() {
         let mut snap = one_voxel_snapshot();
-        snap.grids[0].1.chunks[0].1 = vxl::serialize(&Vxl::empty(8));
+        snap.grids[0].1.chunks[0].1 = vxl::serialize(&vxl::Vxl::empty(8));
         assert!(matches!(
             Scene::from_snapshot(&snap),
             Err(FromSnapshotError::ChunkSize { vsid: 8, .. })

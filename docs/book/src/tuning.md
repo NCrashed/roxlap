@@ -53,6 +53,22 @@ The headless probe includes readback. It checks colour and depth equality
 on the same floor using an unused translucent mapping to force the layered
 pipeline. It also checks a visible glass surface and a switch back to opaque.
 
+### Repeated cuts in editable terrain
+
+In a resident GPU grid with only mip zero on the CPU, the first local edit
+packs the live columns without copying the edit arena. The renderer retains
+up to four recently edited chunks per resident. It skips caching chunks
+wider than 128 columns or with more than 1 MiB of packed slab data including
+mips. Each retained entry also holds decoded masks, offsets and colours.
+
+Subsequent cuts regenerate the affected mip columns and rebase the packed
+colour offsets. The complete result is uploaded because one newly exposed
+wall can shift the colours of all later columns. Chunk replacement, eviction
+and other writes to the same slot invalidate the entry. Streamed detail
+continues to use its own page cache. When calling `refresh_chunk_edit`
+directly, include neighbouring columns whose faces changed in the rectangle.
+Use `refresh_chunk` for full replacements.
+
 ### Why the position of lighting matters
 
 Neighbouring pixels often reach a column on different iterations of the

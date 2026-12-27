@@ -30,6 +30,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CharacterBody` can end up somewhere else for the same inputs on scaled,
   rotated or fractionally placed grids, because of the collision fix below.
   Recorded movement replays on such grids can diverge.
+- **Breaking:** `WorldOccluder::occluded_world` takes `glam` vectors.
+  `WorldShadowCtx::origin` is a `DVec3`, and `rotation: Mat3` replaces `cols`.
+  `BrickCache::current` with `BrickMap::empty_box` replaces
+  `brick_occupied_at` and `super_occupied_at`.
+- `roxlap_core::shadow_ray_blocked` walks a shadow ray through any voxel grid.
+- CPU shadow rays between grids are about 2x faster, and shadowed terrain
+  lights each visible voxel face once instead of once per pixel.
 - Opaque CPU sprites are cast 8 pixels at a time on x86-64 CPUs with AVX2,
   detected at run time. Light bakes read voxel neighbourhoods as bitmasks.
 - Dynamically lit CPU sprites light each visible voxel face once instead of
@@ -57,6 +64,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- CPU shadow rays that only touch the outside of a grid are no longer blocked,
+  and a shadow at a voxel edge no longer changes with outdated brick maps.
 - GPU sprites are lit the same at any scale. Small particles and debris
   were too bright and enlarged sprites too dark.
 - On the GPU, distant ground no longer shadows itself under a low sun in
@@ -117,6 +126,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `detect_islands` counts mounted archive terrain as support, and the fog
   twin sizes its GPU pool to include it. `Grid::mount_archive` rejects
   positions outside `i32` voxel space.
+- On the CPU, voxels added while a grid is drawn at a coarser mip now cast
+  shadows.
 
 ## [0.33.0] — 2026-12-10
 

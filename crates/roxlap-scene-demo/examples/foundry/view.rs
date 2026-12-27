@@ -4,7 +4,7 @@ use crate::{
     play::Playground,
 };
 use egui::{Align2, Color32, FontId, Pos2, Rect, Stroke, Vec2};
-use roxlap_core::{opticast::OpticastSettings, sky::Sky};
+use roxlap_core::{Camera, opticast::OpticastSettings, sky::Sky};
 use roxlap_render::{
     DirectionalLight, FrameParams, LightRig, Material, PointLight, Rgb, SceneRenderer,
 };
@@ -72,30 +72,35 @@ fn lamp(position: [f32; 3], color: [f32; 3], radius: f32, intensity: f32) -> Poi
     }
 }
 
-pub fn render(renderer: &mut SceneRenderer, sky: &Sky, p: &mut Playground, shadows: bool) {
-    let (w, h) = renderer.logical_dims();
-    let settings = OpticastSettings::for_oracle_framebuffer(w, h).with_fov_y(64_f32.to_radians());
-    let mut frame = FrameParams::new(&settings);
-    frame.sky = Some(sky);
-    frame.sky_color = Rgb(0xfc_ba_8a);
-    frame.treat_z_max_as_air = true;
+pub(crate) fn point_lights<'a>(
+    scene: &roxlap_scene::Scene,
+    temple: bool,
+    out: &'a mut [PointLight; 11],
+) -> &'a [PointLight] {
     let amber = [1., 0.43, 0.12];
     let aqua = [0.1, 0.95, 0.89];
-    let temple = p.location == crate::play::Location::Temple;
-    let lights = if temple {
-        [
+    if temple {
+        let ambient = [
             lamp([-61., -33., 59.], amber, 45., 2.3),
             lamp([-61., 33., 59.], amber, 45., 2.3),
             lamp([-45., 0., 30.], amber, 43., 2.),
             lamp([-46., 0., 109.], aqua, 41., 1.7),
             lamp([-60., 0., 147.], amber, 46., 1.8),
-            lamp([-101., -42., 143.], amber, 46., 2.6),
-            lamp([-101., 42., 143.], amber, 46., 2.6),
             lamp([6., -53., 101.], aqua, 69., 1.7),
             lamp([6., 53., 101.], aqua, 69., 1.7),
-        ]
+        ];
+        let g = scene.grids().next().unwrap().1;
+        let mut count = ambient.len();
+        out[..count].copy_from_slice(&ambient);
+        for bowl in crate::props::cascade::BRAZIERS {
+            if g.voxel_solid(bowl) && g.voxel_solid(bowl - glam::IVec3::Z) {
+                out[count] = lamp(bowl.as_vec3().to_array(), amber, 46., 2.6);
+                count += 1;
+            }
+        }
+        &out[..count]
     } else {
-        [
+        out[..9].copy_from_slice(&[
             lamp([-61., -22., 114.], amber, 43., 2.),
             lamp([-61., 22., 114.], amber, 43., 2.),
             lamp([50., -22., 114.], amber, 43., 2.),
@@ -105,8 +110,27 @@ pub fn render(renderer: &mut SceneRenderer, sky: &Sky, p: &mut Playground, shado
             lamp([-99., -39., 135.], aqua, 47., 1.8),
             lamp([-105., 39., 126.], amber, 54., 1.14),
             lamp([140., 0., 120.], amber, 54., 1.4),
-        ]
-    };
+        ]);
+        &out[..9]
+    }
+}
+
+pub fn render(
+    renderer: &mut SceneRenderer,
+    sky: &Sky,
+    scene: &mut roxlap_scene::Scene,
+    location: crate::play::Location,
+    camera: &Camera,
+    shadows: bool,
+) {
+    let (w, h) = renderer.logical_dims();
+    let settings = OpticastSettings::for_oracle_framebuffer(w, h).with_fov_y(64_f32.to_radians());
+    let mut frame = FrameParams::new(&settings);
+    frame.sky = Some(sky);
+    frame.sky_color = Rgb(0xfc_ba_8a);
+    frame.treat_z_max_as_air = true;
+    let temple = location == crate::play::Location::Temple;
+    let mut lights = [PointLight::default(); 11];
     frame.lights = Some(LightRig {
         sun: Some(DirectionalLight {
             direction: if temple {
@@ -119,24 +143,75 @@ pub fn render(renderer: &mut SceneRenderer, sky: &Sky, p: &mut Playground, shado
             casts_shadow: shadows,
         }),
         ambient: [0.51, 0.50, 0.64],
-        points: &lights,
+        points: point_lights(scene, temple, &mut lights),
         shadow_strength: 0.94,
         ..Default::default()
     });
-    let camera = p.camera();
-    renderer.render(&mut p.scene, &camera, &frame);
+    renderer.render(scene, camera, &frame);
+}
+
+/// World-space UI data from the same step as the rendered poses.
+pub struct Hud {
+    pub camera: Camera,
+    location: crate::play::Location,
+    editing: bool,
+    brush: i32,
+    release: bool,
+    target: Option<crate::quarry::Selection>,
+    held: Option<glam::DVec3>,
+    aimed: Option<crate::props::Kind>,
+    title: Option<String>,
+    gauges: Vec<(glam::DVec3, f64, f64)>,
+}
+
+impl Hud {
+    pub fn read(p: &Playground) -> Self {
+        let target = p.editing.then(|| p.selection()).flatten();
+        let held = p.drag_point();
+        let aimed = (!p.editing && held.is_none()).then(|| p.aimed()).flatten();
+        let mut gauges = Vec::new();
+        let title = p.arcade.as_ref().map(|arcade| {
+            let posts = arcade.columns().filter(|(at, b)| {
+                b.utilization >= 1. || b.damage() > 0. || (p.colonnade() && at.y > 60.)
+            });
+            gauges.extend(
+                arcade
+                    .piers()
+                    .chain(posts)
+                    .chain(arcade.gate_piers().filter(|(_, b)| {
+                        p.experiment == crate::play::Experiment::Gate
+                            || b.utilization >= 1.
+                            || b.damage() > 0.
+                    }))
+                    .map(|(at, b)| (at, b.utilization, b.damage())),
+            );
+            structure_title(p, arcade)
+        });
+        Self {
+            camera: p.camera(),
+            location: p.location,
+            editing: p.editing,
+            brush: p.brush,
+            release: p.can_release(),
+            target,
+            held,
+            aimed,
+            title,
+            gauges,
+        }
+    }
 }
 
 fn outline(
     renderer: &SceneRenderer,
-    p: &Playground,
+    p: &Hud,
     target: crate::quarry::Selection,
     pen: &egui::Painter,
     mint: Color32,
 ) {
     let corners = target.corners().map(|at| {
         renderer
-            .project_point(&p.camera(), at.as_vec3().to_array())
+            .project_point(&p.camera, at.as_vec3().to_array())
             .map(|(x, y)| Pos2::new(x, y))
     });
     if let [Some(a), Some(b), Some(c), Some(d)] = corners {
@@ -149,13 +224,13 @@ fn outline(
 
 fn drag_line(
     renderer: &SceneRenderer,
-    p: &Playground,
+    p: &Hud,
     pen: &egui::Painter,
     point: glam::DVec3,
     center: Pos2,
     mint: Color32,
 ) {
-    if let Some((x, y)) = renderer.project_point(&p.camera(), point.as_vec3().to_array()) {
+    if let Some((x, y)) = renderer.project_point(&p.camera, point.as_vec3().to_array()) {
         let at = Pos2::new(x, y);
         pen.line_segment([center, at], Stroke::new(1.5, mint));
         pen.circle_filled(at, 3., mint);
@@ -171,21 +246,10 @@ fn aqueduct_title(count: usize) -> String {
     }
 }
 
-fn pier_gauges(
-    pen: &egui::Painter,
-    renderer: &SceneRenderer,
-    p: &Playground,
-    arcade: &crate::props::cascade::Arcade,
-    mint: Color32,
-) {
+fn pier_gauges(pen: &egui::Painter, renderer: &SceneRenderer, p: &Hud, mint: Color32) {
     let mut previous: Option<Pos2> = None;
-    let posts = arcade
-        .columns()
-        .filter(|(at, b)| b.utilization >= 1. || b.damage() > 0. || (p.colonnade() && at.y > 60.));
-    for (point, state) in arcade.piers().chain(posts) {
-        let utilization = state.utilization;
-        let damage = state.damage();
-        let Some((x, y)) = renderer.project_point(&p.camera(), point.as_vec3().to_array()) else {
+    for &(point, utilization, damage) in &p.gauges {
+        let Some((x, y)) = renderer.project_point(&p.camera, point.as_vec3().to_array()) else {
             continue;
         };
         let at = Pos2::new(x, y);
@@ -234,7 +298,7 @@ fn structure_title(p: &Playground, arcade: &crate::props::cascade::Arcade) -> St
 pub fn overlay(
     ctx: &egui::Context,
     renderer: &mut SceneRenderer,
-    p: &Playground,
+    p: &Hud,
     mouse: bool,
     size: [u32; 2],
 ) {
@@ -247,9 +311,9 @@ pub fn overlay(
     let ivory = Color32::from_rgb(255, 244, 215);
     let mint = Color32::from_rgb(117, 255, 215);
     let center = area.center();
-    let target = p.editing.then(|| p.selection()).flatten();
-    let held = p.drag_point();
-    let aimed = (!p.editing && held.is_none()).then(|| p.aimed()).flatten();
+    let target = p.target;
+    let held = p.held;
+    let aimed = p.aimed;
     let label = |at: Pos2, text: &str, color| {
         let galley = pen.layout_no_wrap(text.to_owned(), FontId::proportional(15.), color);
         let rect = Align2::CENTER_CENTER.anchor_size(at, galley.size());
@@ -260,11 +324,10 @@ pub fn overlay(
         );
         pen.galley(rect.min, galley, color);
     };
-    if let Some(arcade) = &p.arcade {
-        pier_gauges(&pen, renderer, p, arcade, mint);
-        let title = structure_title(p, arcade);
-        label(Pos2::new(center.x, area.top() + 30.), &title, ivory);
-    } else if p.can_release() {
+    if let Some(title) = &p.title {
+        pier_gauges(&pen, renderer, p, mint);
+        label(Pos2::new(center.x, area.top() + 30.), title, ivory);
+    } else if p.release {
         label(
             Pos2::new(center.x, area.top() + 33.),
             "F    Release counterweight",
@@ -313,14 +376,14 @@ fn actions(kind: crate::props::Kind) -> &'static str {
 
 fn temple_hint(hanging: bool) -> &'static str {
     if hanging {
-        "B  Cut brackets     C  Cut column     F  Release weight     V  Edit     R  Reset     F3  Foundry"
+        "X  Collapse     B  Brackets     C  Column     G  Gate     F  Release weight     V  Edit     R  Reset     F3  Foundry"
     } else {
-        "B  Cut brackets     C  Cut column     V  Edit     R  Reset     F3  Foundry"
+        "X  Collapse     B  Brackets     C  Column     G  Gate     V  Edit     R  Reset     F3  Foundry"
     }
 }
 
 fn hint(
-    p: &Playground,
+    p: &Hud,
     target: Option<crate::quarry::Selection>,
     mouse: bool,
     width: f32,
@@ -337,13 +400,13 @@ fn hint(
             true,
         );
     }
-    if p.drag_point().is_some() {
+    if p.held.is_some() {
         return ("Wheel  Distance      Release LMB  Drop".into(), true);
     }
     if p.location == crate::play::Location::Temple {
-        return (temple_hint(p.can_release()).into(), false);
+        return (temple_hint(p.release).into(), false);
     }
-    if p.arcade.is_some() {
+    if p.title.is_some() {
         let text = if width <= 700. {
             "B  Notch     V  Cut     RMB  Shoot     R  Reset     F2  Foundry"
         } else {
@@ -377,7 +440,7 @@ mod tests {
                 && title.contains("0 N")
         );
         assert!(
-            super::hint(&p, None, false, 1088.)
+            super::hint(&super::Hud::read(&p), None, false, 1088.)
                 .0
                 .contains("Release weight")
         );

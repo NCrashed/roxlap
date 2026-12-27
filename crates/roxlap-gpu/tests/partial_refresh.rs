@@ -204,3 +204,56 @@ fn sparse_grid_allocates_payloads_only_for_live_chunks_and_recycles_them() {
     assert!(scene.refresh_chunk_partial(&gpu.queue, 0, [1; 3], &vxl, [0, 0, 10, 10]));
     assert_eq!(scene.resident_bytes(), bytes);
 }
+
+#[test]
+fn repeated_raw_carves_and_full_replacement_match_fresh_uploads() {
+    use roxlap_gpu::RefreshOutcome::Ok as Installed;
+    let Ok(gpu) = HeadlessGpu::new_blocking(GpuRendererSettings::default()) else {
+        eprintln!("[skip] no GPU adapter reachable");
+        return;
+    };
+    let floor = floor_chunk(64);
+    let mut v = floor.packed_base();
+    v.reserve_edit_capacity(128 * 1024);
+    let mut full = upload_scene(&gpu, &v);
+    let mut edited = upload_scene(&gpu, &v);
+    for (i, x) in [1, 26, 27, 35, 44, 63].into_iter().enumerate() {
+        if i == 5 {
+            // Eviction invalidates the previous edit even if the same slot
+            // and world coordinates are reused without a full refresh.
+            assert!(edited.evict_chunk(&gpu.queue, 0, [0; 3]));
+            v = floor.packed_base();
+            v.reserve_edit_capacity(128 * 1024);
+        }
+        if i == 3 {
+            v = floor.packed_base();
+            v.reserve_edit_capacity(128 * 1024);
+            let fresh = decompress_chunk(&v);
+            assert_eq!(
+                edited.refresh_chunk(&gpu.queue, 0, [0; 3], &fresh),
+                Installed
+            );
+            assert_eq!(full.refresh_chunk(&gpu.queue, 0, [0; 3], &fresh), Installed);
+        }
+        set_spans(
+            &mut v,
+            &[Vspan {
+                x,
+                y: 7,
+                z0: 0,
+                z1: 255,
+            }],
+            None,
+        );
+        let x = x as i32;
+        assert_eq!(
+            edited.refresh_chunk_edit(&gpu.queue, 0, [0; 3], &v, [x - 1, 6, x + 1, 8]),
+            Installed
+        );
+        assert_eq!(
+            full.refresh_chunk(&gpu.queue, 0, [0; 3], &decompress_chunk(&v)),
+            Installed
+        );
+        assert_eq!(snapshot(&gpu, &edited), snapshot(&gpu, &full), "edit {i}");
+    }
+}

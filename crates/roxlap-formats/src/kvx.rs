@@ -30,7 +30,8 @@
 use core::fmt;
 
 use crate::Rgb6;
-use crate::bytes::{Cursor, OutOfBounds};
+use crate::bytes::Cursor;
+use crate::kv::{self, PALETTE_LEN};
 
 /// One run of consecutive voxels at a fixed (x, y) column.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,17 +139,9 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-impl From<OutOfBounds> for ParseError {
-    fn from(e: OutOfBounds) -> Self {
-        Self::Truncated {
-            at: e.at,
-            need: e.need,
-        }
-    }
-}
+crate::bytes::impl_truncated!(ParseError);
 
 const HEADER_LEN: usize = 28;
-const PALETTE_LEN: usize = 768;
 
 /// Parse a `.kvx` file's bytes into a [`Kvx`].
 ///
@@ -159,106 +152,27 @@ const PALETTE_LEN: usize = 768;
 /// list's recorded `xyoffset` differences are non-monotonic or imply a
 /// declared zleng that overruns the column's byte budget.
 pub fn parse(bytes: &[u8]) -> Result<Kvx, ParseError> {
-    if bytes.len() < HEADER_LEN + PALETTE_LEN {
+    let Some((body, palette)) = bytes
+        .split_last_chunk::<PALETTE_LEN>()
+        .filter(|(body, _)| body.len() >= HEADER_LEN)
+    else {
         return Err(ParseError::TooSmall { got: bytes.len() });
-    }
-
-    let mut cur = Cursor::new(bytes);
+    };
+    // Exclude the palette from all sequential reads, including the last slab.
+    let mut cur = Cursor::new(body);
     let _numbytes = cur.read_u32()?;
-    let xsiz = cur.read_u32()?;
-    let ysiz = cur.read_u32()?;
-    let zsiz = cur.read_u32()?;
-    let xpivot = cur.read_u32()?;
-    let ypivot = cur.read_u32()?;
-    let zpivot = cur.read_u32()?;
+    let [xsiz, ysiz, zsiz] = cur.read_u32x3()?;
+    let [xpivot, ypivot, zpivot] = cur.read_u32x3()?;
 
-    // Fuzz hardening: `xsiz`/`ysiz` come straight from the header, so
-    // bound every table allocation by the bytes actually present BEFORE
-    // allocating — a hostile header otherwise buys a multi-GiB
-    // `with_capacity` from a hand-sized input (found by the CI
-    // smoke-fuzz job). The offset tables alone need
-    // `(xsiz+1)·4 + xsiz·(ysiz+1)·2` bytes between header and palette.
-    // Compute in u128: `xsiz·ysiz·2` with both at `u32::MAX` overflows
-    // u64 (≈3.7e19 > 1.8e19) — the fuzzer's second find, an overflow in
-    // this very guard.
-    let body = (bytes.len() - HEADER_LEN - PALETTE_LEN) as u128;
-    let table_bytes = (u128::from(xsiz) + 1) * 4 + u128::from(xsiz) * (u128::from(ysiz) + 1) * 2;
-    if table_bytes > body {
-        return Err(ParseError::Truncated {
-            at: HEADER_LEN,
-            need: usize::try_from(table_bytes).unwrap_or(usize::MAX),
-        });
-    }
-
-    let xoff_len = xsiz as usize + 1;
-    let mut xoffset = Vec::with_capacity(xoff_len);
-    for _ in 0..xoff_len {
-        xoffset.push(cur.read_u32()?);
-    }
-
-    let yoff_len = ysiz as usize + 1;
-    let mut xyoffset = Vec::with_capacity(xsiz as usize);
-    for _ in 0..xsiz {
-        let mut row = Vec::with_capacity(yoff_len);
-        for _ in 0..yoff_len {
-            row.push(cur.read_u16()?);
-        }
-        xyoffset.push(row);
-    }
-
-    // Slab data spans from `cur.pos` to `bytes.len() - PALETTE_LEN`.
-    let slab_region_start = cur.pos;
-    let slab_region_end = bytes
-        .len()
-        .checked_sub(PALETTE_LEN)
-        .ok_or(ParseError::TooSmall { got: bytes.len() })?;
-
-    let mut columns = Vec::with_capacity(xsiz as usize);
-    let mut slabs_cur = Cursor::new(&bytes[..slab_region_end]);
-    slabs_cur.pos = slab_region_start;
-
-    for x in 0..xsiz {
-        let mut col = Vec::with_capacity(ysiz as usize);
-        for y in 0..ysiz {
-            let lo = u32::from(xyoffset[x as usize][y as usize]);
-            let hi = u32::from(xyoffset[x as usize][y as usize + 1]);
-            if hi < lo {
-                return Err(ParseError::NonMonotonicOffsets { x, y });
-            }
-            let nbytes = (hi - lo) as usize;
-            let mut budget = nbytes;
-            let mut slabs = Vec::new();
-            while budget > 0 {
-                if budget < 3 {
-                    return Err(ParseError::SlabOverrun { x, y });
-                }
-                let ztop = slabs_cur.read_u8()?;
-                let zleng = slabs_cur.read_u8()? as usize;
-                let vis = slabs_cur.read_u8()?;
-                budget -= 3;
-                if zleng > budget {
-                    return Err(ParseError::SlabOverrun { x, y });
-                }
-                let mut colors = vec![0u8; zleng];
-                for c in &mut colors {
-                    *c = slabs_cur.read_u8()?;
-                }
-                budget -= zleng;
-                slabs.push(Slab { ztop, vis, colors });
-            }
-            col.push(slabs);
-        }
-        columns.push(col);
-    }
-
-    // Palette is the last 768 bytes.
-    let mut palette = [Rgb6 { r: 0, g: 0, b: 0 }; 256];
-    let pal = &bytes[bytes.len() - PALETTE_LEN..];
-    for (i, e) in palette.iter_mut().enumerate() {
-        e.r = pal[i * 3];
-        e.g = pal[i * 3 + 1];
-        e.b = pal[i * 3 + 2];
-    }
+    check_table_budget(xsiz, ysiz, cur.remaining())?;
+    let xoffset = cur.read_vec(xsiz as usize + 1, 4, Cursor::read_u32)?;
+    let xyoffset = cur.read_rows(
+        xsiz as usize,
+        (ysiz as usize).saturating_add(1),
+        2,
+        Cursor::read_u16,
+    )?;
+    let columns = read_columns(&mut cur, &xyoffset)?;
 
     Ok(Kvx {
         xsiz,
@@ -270,8 +184,62 @@ pub fn parse(bytes: &[u8]) -> Result<Kvx, ParseError> {
         xoffset,
         xyoffset,
         columns,
-        palette,
+        palette: kv::palette(palette),
     })
+}
+
+/// Validate both offset tables before allocating either. Two u32 dimensions
+/// times two bytes can exceed even u64. Each axis has a trailing offset.
+fn check_table_budget(xsiz: u32, ysiz: u32, available: usize) -> Result<(), ParseError> {
+    let (x, y) = (u128::from(xsiz), u128::from(ysiz));
+    let bytes = (x + 1) * 4 + x * (y + 1) * 2;
+    if bytes > available as u128 {
+        return Err(ParseError::Truncated {
+            at: HEADER_LEN,
+            need: usize::try_from(bytes).unwrap_or(usize::MAX),
+        });
+    }
+    Ok(())
+}
+
+fn read_columns(
+    cur: &mut Cursor<'_>,
+    offsets: &[Vec<u16>],
+) -> Result<Vec<Vec<Vec<Slab>>>, ParseError> {
+    let mut columns = Vec::with_capacity(offsets.len());
+    for (x, row) in offsets.iter().enumerate() {
+        let pairs = row.array_windows();
+        let mut slice = Vec::with_capacity(pairs.len());
+        for (y, &[lo, hi]) in pairs.enumerate() {
+            let (x, y) = (x as u32, y as u32);
+            let budget = hi
+                .checked_sub(lo)
+                .ok_or(ParseError::NonMonotonicOffsets { x, y })?;
+            slice.push(read_column(cur, usize::from(budget), x, y)?);
+        }
+        columns.push(slice);
+    }
+    Ok(columns)
+}
+
+fn read_column(
+    cur: &mut Cursor<'_>,
+    mut budget: usize,
+    x: u32,
+    y: u32,
+) -> Result<Vec<Slab>, ParseError> {
+    let overrun = || ParseError::SlabOverrun { x, y };
+    let mut slabs = Vec::new();
+    while budget > 0 {
+        budget = budget.checked_sub(3).ok_or_else(overrun)?;
+        let ztop = cur.read_u8()?;
+        let len = usize::from(cur.read_u8()?);
+        let vis = cur.read_u8()?;
+        budget = budget.checked_sub(len).ok_or_else(overrun)?;
+        let colors = cur.read_vec(len, 1, Cursor::read_u8)?;
+        slabs.push(Slab { ztop, vis, colors });
+    }
+    Ok(slabs)
 }
 
 /// Serialise a [`Kvx`] back to bytes. The output round-trips byte-
@@ -295,13 +263,12 @@ pub fn serialize(kvx: &Kvx) -> Vec<u8> {
         .map(|s| 3 + s.colors.len())
         .sum();
 
-    let offset_table_bytes =
-        kvx.xoffset.len() * 4 + kvx.xyoffset.iter().map(|row| row.len() * 2).sum::<usize>();
+    let offset_table_bytes = kv::table_bytes(&kvx.xoffset, &kvx.xyoffset);
     let numbytes = HEADER_LEN - 4 + offset_table_bytes + slab_bytes_total;
     let numbytes_u32 = u32::try_from(numbytes).expect("kvx file >= 4 GiB is not representable");
 
-    let mut out =
-        Vec::with_capacity(HEADER_LEN + offset_table_bytes + slab_bytes_total + PALETTE_LEN);
+    let file_len = 4 + numbytes + PALETTE_LEN;
+    let mut out = Vec::with_capacity(file_len);
 
     out.extend_from_slice(&numbytes_u32.to_le_bytes());
     out.extend_from_slice(&kvx.xsiz.to_le_bytes());
@@ -310,14 +277,7 @@ pub fn serialize(kvx: &Kvx) -> Vec<u8> {
     out.extend_from_slice(&kvx.xpivot.to_le_bytes());
     out.extend_from_slice(&kvx.ypivot.to_le_bytes());
     out.extend_from_slice(&kvx.zpivot.to_le_bytes());
-    for v in &kvx.xoffset {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    for row in &kvx.xyoffset {
-        for v in row {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-    }
+    kv::write_tables(&mut out, &kvx.xoffset, &kvx.xyoffset);
     for col in &kvx.columns {
         for slabs in col {
             for s in slabs {
@@ -333,12 +293,8 @@ pub fn serialize(kvx: &Kvx) -> Vec<u8> {
             }
         }
     }
-    for e in &kvx.palette {
-        out.push(e.r);
-        out.push(e.g);
-        out.push(e.b);
-    }
-
+    kv::write_palette(&mut out, &kvx.palette);
+    debug_assert_eq!(out.len(), file_len);
     out
 }
 
@@ -385,10 +341,77 @@ mod tests {
         assert_eq!(out.as_slice(), COCO_KVX, "byte content differs");
     }
 
+    // Only (1, 1) has a slab budget. The second row's offsets start above zero.
+    fn last_column(end: u16, slabs: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0; 28];
+        bytes[4..8].copy_from_slice(&2u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+        for offset in [24u32, 24, 24 + slabs.len() as u32] {
+            bytes.extend_from_slice(&offset.to_le_bytes());
+        }
+        for offset in [0, 0, 0, 7, 7, end] {
+            bytes.extend_from_slice(&offset.to_le_bytes());
+        }
+        bytes.extend_from_slice(slabs);
+        let numbytes = (bytes.len() - 4) as u32;
+        bytes[..4].copy_from_slice(&numbytes.to_le_bytes());
+        bytes.extend([0xab; 768]);
+        bytes
+    }
+
+    #[test]
+    fn slab_budgets_are_local_to_each_column() {
+        let bytes = last_column(15, &[2, 0, 1, 8, 2, 3, 5, 6]);
+        let model = parse(&bytes).unwrap();
+        assert_eq!(model.columns[1][1].len(), 2);
+        assert_eq!(model.columns[1][1][1].colors, [5, 6]);
+        assert_eq!(serialize(&model), bytes);
+        assert_eq!(
+            parse(&last_column(6, &[])).unwrap_err(),
+            ParseError::NonMonotonicOffsets { x: 1, y: 1 }
+        );
+        for end in [8, 9, 10, 11] {
+            assert_eq!(
+                parse(&last_column(end, &[2, 2, 1, 4, 5])).unwrap_err(),
+                ParseError::SlabOverrun { x: 1, y: 1 }
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_slabs_cannot_consume_palette_bytes() {
+        let slab = [2, 2, 1, 4, 5];
+        for n in 0..slab.len() {
+            assert_eq!(
+                parse(&last_column(12, &slab[..n])).unwrap_err(),
+                ParseError::Truncated {
+                    at: 52 + n,
+                    need: 1
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn no_rows_need_only_the_final_x_offset() {
+        let mut bytes = vec![0; 28 + 4 + 768];
+        bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse(&bytes).unwrap().columns.is_empty());
+        bytes.pop();
+        assert_eq!(
+            parse(&bytes).unwrap_err(),
+            ParseError::Truncated { at: 28, need: 4 }
+        );
+    }
+
     #[test]
     fn parse_truncated_fails() {
         let r = parse(&[0u8; 16]);
         assert!(matches!(r, Err(ParseError::TooSmall { .. })));
+        assert_eq!(
+            parse(&[0; 28 + 768]).unwrap_err(),
+            ParseError::Truncated { at: 28, need: 4 }
+        );
     }
 
     /// Regression for the CI smoke-fuzz OOM: a hand-sized input whose
@@ -422,10 +445,9 @@ mod tests {
         let mut small = vec![0u8; HEADER_LEN + PALETTE_LEN + 4];
         small[4..8].copy_from_slice(&2u32.to_le_bytes()); // xsiz = 2
         small[8..12].copy_from_slice(&2u32.to_le_bytes()); // ysiz = 2
-        let r = parse(&small);
-        assert!(
-            matches!(r, Err(ParseError::Truncated { .. })),
-            "undersized table region must be rejected: {r:?}"
+        assert_eq!(
+            parse(&small).unwrap_err(),
+            ParseError::Truncated { at: 28, need: 24 }
         );
     }
 }

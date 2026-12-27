@@ -15,6 +15,7 @@ use super::{
     GridAllocation, GridStaticMeta, MAX_OCC_PAGES, MipLayout, RefreshOutcome, SLOT_EMPTY_SENTINEL,
     SceneUpload, SceneUploadProgress, modular_slot_idx,
 };
+use crate::decompress::edits::EditCache;
 use crate::decompress::{CHUNK_Z, ChunkUpload};
 use crate::grid::GridUpload;
 
@@ -280,6 +281,8 @@ pub struct GpuSceneResident {
     pub static_meta: Vec<GridStaticMeta>,
     /// What the buffers hold, one per grid.
     pub(super) grids: Vec<GridState>,
+    /// Recently edited chunks. Any other write to a slot drops its entry.
+    pub(super) edits: EditCache,
 }
 
 impl GpuSceneResident {
@@ -428,6 +431,7 @@ impl GpuSceneResident {
             total_bytes,
             static_meta,
             grids,
+            edits: EditCache::default(),
         };
         report(small_bytes);
         resident
@@ -467,6 +471,7 @@ impl GpuSceneResident {
             return RefreshOutcome::ChunkOutOfBbox;
         };
         grid.track(slot, chunk, meta.detail_stride != 0);
+        self.edits.take((scene_idx, slot));
 
         let grid = &self.grids[scene_idx];
         let place = grid.place(meta, payload);
@@ -514,6 +519,7 @@ impl GpuSceneResident {
         let payload = grid.storage.release(coarse_id(word));
         grid.offsets.remove(&slot);
         grid.solid_z[slot] = NO_VOXELS;
+        self.edits.take((scene_idx, slot));
         self.set_occupied(queue, scene_idx, slot, false);
         self.set_slot(queue, scene_idx, slot, SLOT_EMPTY_SENTINEL, payload);
         self.sync_bounds(queue, scene_idx);

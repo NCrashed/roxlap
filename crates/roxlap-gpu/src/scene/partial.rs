@@ -4,6 +4,8 @@ use roxlap_formats::vxl::Vxl;
 
 use super::resident::{Array, NO_VOXELS, union};
 use super::{GpuSceneResident, MipLayout};
+use crate::RefreshOutcome;
+use crate::decompress::edits::EditedChunk;
 use crate::decompress::{CHUNK_Z, decompress_column, occ_words_per_column_for_mip};
 
 /// Part of one row of columns, with offsets into the chunk's slot.
@@ -125,6 +127,7 @@ impl GpuSceneResident {
             let colors = place.colors.start + run.colors_at;
             self.write(queue, Array::Colors, colors, &run.colors);
         }
+        self.edits.take((scene_idx, slot));
         // Columns outside the rect are unknown here, so the range can only
         // grow. The next full refresh tightens it.
         let held = &mut self.grids[scene_idx].solid_z[slot];
@@ -134,5 +137,40 @@ impl GpuSceneResident {
             self.sync_bounds(queue, scene_idx);
         }
         true
+    }
+
+    /// Update a non-streamed chunk from editable mip-zero data. The inclusive
+    /// local XY rectangle must cover all changed columns, including neighbours
+    /// with newly exposed faces. Use [`Self::refresh_chunk`] for replacements.
+    /// On a cache hit only the changed columns are decoded. The GPU receives
+    /// the complete packed result, so even colour count changes are supported.
+    pub fn refresh_chunk_edit(
+        &mut self,
+        queue: &wgpu::Queue,
+        scene_idx: usize,
+        chunk_idx: [i32; 3],
+        vxl: &Vxl,
+        rect: [i32; 4],
+    ) -> RefreshOutcome {
+        let Some(meta) = self.static_meta.get(scene_idx) else {
+            return RefreshOutcome::SceneIdxOob;
+        };
+        if meta.detail_stride != 0 || meta.vsid != vxl.vsid {
+            return RefreshOutcome::ChunkOutOfBbox;
+        }
+        let slot = super::modular_slot_idx(chunk_idx, meta.pool_dims);
+        let key = (scene_idx, slot);
+        let edit = match self.edits.take(key) {
+            Some(mut cached) if self.grids[scene_idx].slots[slot][..3] == chunk_idx => {
+                cached.patch(vxl, rect);
+                cached
+            }
+            _ => EditedChunk::new(vxl),
+        };
+        let outcome = self.refresh_chunk(queue, scene_idx, chunk_idx, &edit.upload);
+        if outcome == RefreshOutcome::Ok {
+            self.edits.remember(key, edit);
+        }
+        outcome
     }
 }

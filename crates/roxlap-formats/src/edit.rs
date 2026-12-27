@@ -23,194 +23,30 @@
 //!
 //! The buffer is owned by the caller; the helpers run in place and
 //! assume it was sized with enough tail capacity for the worst-case
-//! growth (one extra run pair per [`delslab`] split; [`insslab`] only
-//! ever collapses). The [`ScumCtx`] driver sizes its row cache at
-//! `SPAN_STRIDE * 3` ints per column to honour that.
+//! growth. Either a split or an insertion into air can add one pair.
+//! [`ScumCtx`] reserves space for 128 runs and a final terminator.
 
-#![allow(dead_code)]
+mod encode;
+mod spans;
+
+use encode::compilerle;
+
+pub use spans::{delslab, insslab};
+
+#[cfg(test)]
+mod encode_tests;
+#[cfg(test)]
+mod span_tests;
 
 /// World z is one byte → at most 256 voxels tall.
 pub const MAXZDIM: i32 = 256;
-
-/// Carve voxels in `[y0, y1)` to air on the span list `spans`,
-/// mutated in place.
-///
-/// - `y0 >= y1` is a no-op.
-/// - `y1 > MAXZDIM` is clamped to `MAXZDIM`.
-/// - an empty `spans` returns early.
-///
-/// CT.1 — `y1 == MAXZDIM` carves **through the world bottom**
-/// (voxlap clamped it to `MAXZDIM - 1`, which made chunk-local z=255
-/// uncarvable — the digger "invisible walls" root cause). A carve
-/// that consumes every run leaves the pure terminator
-/// `[MAXZDIM, MAXZDIM]` — the spans image of the empty-column
-/// sentinel ([`crate::vxl::EMPTY_COLUMN_SLAB`]).
-///
-/// In the worst case the carve splits one solid run in two (or
-/// truncates the last run and appends the pure terminator), growing
-/// the list by one pair; the caller must have sized `spans` to absorb
-/// it. Does not allocate.
-pub fn delslab(spans: &mut [i32], y0: i32, mut y1: i32) {
-    if y1 > MAXZDIM {
-        y1 = MAXZDIM;
-    }
-    if y0 >= y1 || spans.is_empty() {
-        return;
-    }
-    let mut z = 0usize;
-    while y0 >= spans[z + 1] {
-        z += 2;
-    }
-    // CT.1 — bottom-reaching carve: every run from y0 down goes. Run z
-    // either survives truncated to `[top, y0)` followed by a fresh
-    // pure terminator, or is consumed and becomes the terminator
-    // itself. (The historical clamp made this branch unreachable.)
-    if y1 >= MAXZDIM {
-        if y0 > spans[z] {
-            spans[z + 1] = y0;
-            spans[z + 2] = MAXZDIM;
-            spans[z + 3] = MAXZDIM;
-        } else {
-            spans[z] = MAXZDIM;
-            spans[z + 1] = MAXZDIM;
-        }
-        return;
-    }
-    if y0 > spans[z] {
-        if y1 < spans[z + 1] {
-            // Carve sits strictly inside slab z: split it in two and
-            // shift the rest of the list right by one pair to make
-            // room.
-            let mut i = z;
-            while spans[i + 1] < MAXZDIM {
-                i += 2;
-            }
-            while i > z {
-                spans[i + 3] = spans[i + 1];
-                spans[i + 2] = spans[i];
-                i -= 2;
-            }
-            spans[z + 3] = spans[z + 1];
-            spans[z + 1] = y0;
-            spans[z + 2] = y1;
-            return;
-        }
-        // y1 reaches into (or past) the bottom of slab z: shrink slab
-        // z's bot to y0, then move on to handle slabs below.
-        spans[z + 1] = y0;
-        z += 2;
-    }
-    if y1 >= spans[z + 1] {
-        // y1 spans through slab z (and possibly further). Find the
-        // slab i that y1 lands in (above its bottom), adopt it as
-        // the new slab z, and shift the tail back to close the gap.
-        let mut i = z + 2;
-        while y1 >= spans[i + 1] {
-            i += 2;
-        }
-        let delta = i - z;
-        spans[z] = spans[i];
-        spans[z + 1] = spans[i + 1];
-        while spans[i + 1] < MAXZDIM {
-            i += 2;
-            spans[i - delta] = spans[i];
-            spans[i - delta + 1] = spans[i + 1];
-        }
-    }
-    if y1 > spans[z] {
-        // y1 falls inside slab z: clamp top.
-        spans[z] = y1;
-    }
-}
-
-/// Insert solid voxels in `[y0, y1)` on the column `spans`.
-///
-/// Mirrors the shape of
-/// [`delslab`]: walks `spans` to find where `[y0, y1)` lands and either
-/// inserts a fresh slab into an air gap or merges with adjacent
-/// slabs.
-///
-/// - `y0 >= y1` is a no-op.
-/// - `spans.is_empty()` returns early (matches the C null-pointer
-///   guard).
-/// - Unlike `delslab`, `insslab` does **not** clamp `y1` against
-///   `MAXZDIM`; the algorithm relies on the caller for that. A `y1` value
-///   `>= MAXZDIM` collapses the column into a single solid slab
-///   that acts as the sentinel.
-pub fn insslab(spans: &mut [i32], y0: i32, y1: i32) {
-    if y0 >= y1 || spans.is_empty() {
-        return;
-    }
-    let mut z = 0usize;
-    while y0 > spans[z + 1] {
-        z += 2;
-    }
-    if y1 < spans[z] {
-        // [y0, y1) lives entirely in the air gap above slab z.
-        // Shift slabs [z..=last] right by one pair, then drop the
-        // new slab into slot z.
-        let mut i = z;
-        while spans[i + 1] < MAXZDIM {
-            i += 2;
-        }
-        loop {
-            spans[i + 3] = spans[i + 1];
-            spans[i + 2] = spans[i];
-            if i == z {
-                break;
-            }
-            i -= 2;
-        }
-        spans[z + 1] = y1;
-        spans[z] = y0;
-        return;
-    }
-    if y0 < spans[z] {
-        // [y0, y1) overlaps the top of slab z: extend the top up.
-        spans[z] = y0;
-    }
-    if y1 >= spans[z + 2] && spans[z + 1] < MAXZDIM {
-        // The insert reaches into slab z+2 (or further); merge slabs
-        // z..i into a single slab, where i is the last slab whose
-        // top is at or below y1.
-        let mut i = z + 2;
-        while y1 >= spans[i + 2] && spans[i + 1] < MAXZDIM {
-            i += 2;
-        }
-        let delta = i - z;
-        spans[z + 1] = spans[i + 1];
-        while spans[i + 1] < MAXZDIM {
-            i += 2;
-            spans[i - delta] = spans[i];
-            spans[i - delta + 1] = spans[i + 1];
-        }
-        // Stamp a sentinel at the now-vacated `i+2-delta` slot.
-        // The shift loop above exits with `spans[i+1] >= MAXZDIM`
-        // (slab `i` is the sentinel) WITHOUT copying it forward —
-        // so the merged slabs' old top/bot values are left in
-        // place between `spans[z+2]` and `spans[i+1]`. Walkers using
-        // `spans[i] < MAXZDIM` (top-check, e.g. `voxel_is_solid`)
-        // and the subsequent compilerle re-emit then see phantom
-        // overlapping runs that corrupt the column.
-        //
-        // Writing both top and bot ensures BOTH walker conventions
-        // (top-check and bot-check `< MAXZDIM`) terminate here.
-        spans[i + 2 - delta] = MAXZDIM;
-        spans[i + 3 - delta] = MAXZDIM;
-    }
-    if y1 > spans[z + 1] {
-        // y1 reaches past the bottom of slab z: extend the bot down.
-        spans[z + 1] = y1;
-    }
-}
 
 /// Decode a column's slab bytes into the `spans` z-range buffer.
 ///
 /// Decode a `.vxl` slab column into a per-z solid-run list. Walks the slab chain, writes
 /// `[top0, bot0, top1, bot1, ..., MAXZDIM_sentinel]` into `uind`.
 /// `uind` MUST be sized to hold every solid run plus the sentinel pair
-/// — we allocate `MAXZDIM` slots, which is the worst-case bound
-/// (one slab per z value).
+/// — at most 128 alternating solid runs and a terminator (258 slots).
 ///
 /// The `if (v[3] >= v[1]) continue` branch handles a degenerate slab
 /// where ceiling-z is at or below floor-z (no air gap above this
@@ -327,9 +163,9 @@ fn build_color_table(slab: &[u8]) -> Vec<ColorRange<'_>> {
 /// both marchers read as a hole — the CPU fall-through bug). `None`
 /// when the column has no usable record at all (e.g. the bedrock
 /// placeholder) — the caller keeps the sentinel `0` then.
-fn nearest_original_color(tbuf2: &[ColorRange<'_>], z: i32) -> Option<i32> {
+fn nearest_original_color(ranges: &[ColorRange<'_>], z: i32) -> Option<i32> {
     let mut best: Option<(i32, i32)> = None;
-    for r in tbuf2 {
+    for r in ranges {
         let n = usize::try_from((r.z_end - r.z_start).max(0)).expect("range len >= 0");
         for i in 0..n {
             let b = &r.colors[i * 4..i * 4 + 4];
@@ -345,278 +181,6 @@ fn nearest_original_color(tbuf2: &[ColorRange<'_>], z: i32) -> Option<i32> {
         }
     }
     best.map(|(_, c)| c)
-}
-
-/// Re-encode a column's `spans` z-range buffer to slab bytes.
-///
-/// Encode a column's span list back to `.vxl` slab bytes. Walks `n0` (this column's
-/// spans) voxel-by-voxel, writing one BGRA color record per exposed
-/// solid voxel into `cbuf`. Color values are pulled from the
-/// `original_column`'s slab bytes (where present) or from
-/// `colfunc(px, py, z)` for newly-exposed voxels created by edits.
-///
-/// `n1..n4` are the four neighbor columns' spans buffers (left, right,
-/// north, south, in N/E/W/S order); they drive the "exposed" flag
-/// `ia` that decides whether each voxel needs a color record.
-///
-/// Returns the number of bytes written to `cbuf`. We size
-/// `cbuf` to `MAXCSIZ = 1028` bytes — the caller must do the same.
-///
-/// # Panics
-///
-/// Panics if a `spans` z value (always in `0..=MAXZDIM`) doesn't fit in
-/// `u8` — would indicate a malformed spans buffer.
-#[allow(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    clippy::missing_panics_doc
-)]
-pub(crate) fn compilerle(
-    n0: &[i32],
-    n1: &[i32],
-    n2: &[i32],
-    n3: &[i32],
-    n4: &[i32],
-    cbuf: &mut [u8],
-    original_column: &[u8],
-    px: i32,
-    py: i32,
-    colfunc: &mut dyn FnMut(i32, i32, i32) -> i32,
-) -> usize {
-    // CT.1 — an empty column (pure terminator, no solid runs) encodes
-    // as the 4-byte sentinel; nothing else to walk. Neighbours never
-    // toggle their exposure bits against it (its breakpoint list has
-    // no crossings below MAXZDIM), which reads as "air all the way
-    // down" — exactly right.
-    if n0[0] >= MAXZDIM {
-        cbuf[..4].copy_from_slice(&crate::vxl::EMPTY_COLUMN_SLAB);
-        return 4;
-    }
-    let tbuf2 = build_color_table(original_column);
-
-    let mut p_z: i32 = n0[0];
-    // Char narrowing semantics: cbuf is byte-addressed, and
-    // `cbuf[n+1] = n0[i]` in C truncates to the low 8 bits. The
-    // sentinel run at the tail of `n0` carries MAXZDIM (=256) which
-    // wraps to 0 — that is part of the terminator slab.
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-    let to_u8 = |v: i32| (v & 0xff) as u8;
-
-    cbuf[1] = to_u8(p_z);
-    let mut ze: i32 = n0[1];
-    cbuf[2] = to_u8(ze - 1);
-    cbuf[3] = 0;
-
-    let mut i = 0usize;
-    let mut onext = 0usize;
-    let mut ic = 0usize;
-    let mut ia: i32 = 15;
-    let mut n = 4usize;
-    let mut zend = if ze == MAXZDIM { -1 } else { ze - 1 };
-
-    let mut n1_idx = 0usize;
-    let mut n2_idx = 0usize;
-    let mut n3_idx = 0usize;
-    let mut n4_idx = 0usize;
-
-    'outer: loop {
-        let mut dacnt = 0;
-        'middle: loop {
-            // do { write voxel; ... } while (ia || p_z == zend)
-            let exit_to_rlendit2 = loop {
-                // CT — split an oversized slab before the next record
-                // write: `nextptr` is a u8 dword count, and since the
-                // air-terminal made the closing slab NON-terminal, a
-                // long fully-exposed stretch (255+ records — e.g. an
-                // insert into an empty-sentinel column with exposed
-                // sides) can now overflow it. The continuation header
-                // is the degenerate-merge shape (`z0 == z1`): every
-                // walker folds it back into the same run, and the
-                // ceiling arithmetic stays exact because the previous
-                // part's records are contiguous from its z1.
-                if n - onext >= 255 * 4 {
-                    cbuf[onext] = 255;
-                    cbuf[onext + 2] = to_u8(p_z - 1);
-                    cbuf[n + 1] = to_u8(p_z);
-                    cbuf[n + 2] = to_u8(ze - 1);
-                    cbuf[n + 3] = to_u8(p_z);
-                    onext = n;
-                    n += 4;
-                }
-                while p_z >= tbuf2[ic].z_end {
-                    ic += 1;
-                }
-                let color: i32 = if p_z >= tbuf2[ic].z_start {
-                    let off =
-                        usize::try_from((p_z - tbuf2[ic].z_start) * 4).expect("color offset >= 0");
-                    let bytes = &tbuf2[ic].colors[off..off + 4];
-                    i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-                } else {
-                    // CT.6 — colour 0 from the colfunc = "engine
-                    // picks" (the plain-carve default): inherit the
-                    // nearest original record so carve-exposed
-                    // surfaces keep the material look instead of
-                    // going untextured-black. A column with no usable
-                    // record (bedrock placeholder) keeps the 0.
-                    let c = colfunc(px, py, p_z);
-                    if c & 0x00ff_ffff == 0 {
-                        nearest_original_color(&tbuf2, p_z).unwrap_or(c)
-                    } else {
-                        c
-                    }
-                };
-                cbuf[n..n + 4].copy_from_slice(&color.to_le_bytes());
-                n += 4;
-                p_z += 1;
-                if p_z >= ze {
-                    break true; // goto rlendit2
-                }
-                while p_z >= n1[n1_idx] {
-                    n1_idx += 1;
-                    ia ^= 1;
-                }
-                while p_z >= n2[n2_idx] {
-                    n2_idx += 1;
-                    ia ^= 2;
-                }
-                while p_z >= n3[n3_idx] {
-                    n3_idx += 1;
-                    ia ^= 4;
-                }
-                while p_z >= n4[n4_idx] {
-                    n4_idx += 1;
-                    ia ^= 8;
-                }
-                if !(ia != 0 || p_z == zend) {
-                    break false; // exit do-while: buried voxel
-                }
-            };
-
-            if exit_to_rlendit2 {
-                if ze >= MAXZDIM {
-                    // CT — dangling tail records. Pre-CT the bedrock
-                    // placeholder of ANY neighbour forced a burial
-                    // event at z=255 whose sub-slab took ownership of
-                    // the records written since the floor close; an
-                    // air-tailed neighbour now keeps the exposure to
-                    // the very bottom, so a bottom-reaching run can
-                    // end with records the slab's floor list does not
-                    // cover — `slng` would under-count the chain and
-                    // the allocator would leak the difference on the
-                    // next dealloc (found by the edit fuzzer). Fold
-                    // the dangle into a buried-bottom terminal: its
-                    // floor is the z=255 record, its ceilings are the
-                    // rest (walkers degenerate-merge it into the same
-                    // bottom-reaching run — semantics unchanged).
-                    let t_z1 = i32::from(cbuf[onext + 1]);
-                    let t_z1c = i32::from(cbuf[onext + 2]);
-                    let floor_bytes = 4 + usize::try_from((t_z1c - t_z1 + 1).max(0))
-                        .expect("floor count >= 0")
-                        * 4;
-                    if n - onext > floor_bytes {
-                        let mut last = [0u8; 4];
-                        last.copy_from_slice(&cbuf[n - 4..n]);
-                        cbuf[onext] = u8::try_from((n - 4 - onext) >> 2)
-                            .expect("slab dword count fits in u8");
-                        cbuf[n - 4] = 0;
-                        cbuf[n - 3] = 255;
-                        cbuf[n - 2] = 255;
-                        cbuf[n - 1] = 255;
-                        cbuf[n..n + 4].copy_from_slice(&last);
-                        onext = n - 4;
-                        n += 4;
-                    }
-                    break 'outer;
-                }
-                i += 2;
-                cbuf[onext] = u8::try_from((n - onext) >> 2).expect("slab dword count fits in u8");
-                onext = n;
-                // CT.1 — pure terminator next: the column ends in AIR
-                // below the run just written (a bottom-reaching carve
-                // left survivors above). Emit the air-terminal slab —
-                // the chain-tail form of
-                // [`crate::vxl::EMPTY_COLUMN_SLAB`]: `z1 = 255`,
-                // `z1c = 253` (over-empty floor list — `z1 - 1` would
-                // collide with voxlap's buried-bottom terminal), `z0`
-                // closing the ceiling list at the previous run's end.
-                // The final `cbuf[onext] = 0` below stamps its nextptr.
-                if n0[i] >= MAXZDIM {
-                    cbuf[n + 1] = 255;
-                    cbuf[n + 2] = 253;
-                    cbuf[n + 3] = to_u8(ze);
-                    n += 4;
-                    break 'outer;
-                }
-                p_z = n0[i];
-                cbuf[n + 1] = to_u8(p_z);
-                cbuf[n + 3] = to_u8(ze);
-                ze = n0[i + 1];
-                cbuf[n + 2] = to_u8(ze - 1);
-                n += 4;
-                zend = if ze == MAXZDIM { -1 } else { ze - 1 };
-                break 'middle; // restart 'outer with dacnt = 0
-            }
-
-            // Buried voxel: close the floor list (or open a sub-slab
-            // for the next exposed run).
-            if dacnt == 0 {
-                cbuf[onext + 2] = to_u8(p_z - 1);
-                dacnt = 1;
-            } else {
-                cbuf[onext] = u8::try_from((n - onext) >> 2).expect("slab dword count fits in u8");
-                onext = n;
-                cbuf[n + 1] = to_u8(p_z);
-                cbuf[n + 2] = to_u8(p_z - 1);
-                cbuf[n + 3] = to_u8(p_z);
-                n += 4;
-            }
-
-            // Skip forward to the smallest neighbor breakpoint.
-            let n1_v = n1[n1_idx];
-            let n2_v = n2[n2_idx];
-            let n3_v = n3[n3_idx];
-            let n4_v = n4[n4_idx];
-            if n1_v < n2_v && n1_v < n3_v && n1_v < n4_v {
-                if n1_v >= ze {
-                    p_z = ze - 1;
-                } else {
-                    p_z = n1_v;
-                    n1_idx += 1;
-                    ia ^= 1;
-                }
-            } else if n2_v < n3_v && n2_v < n4_v {
-                if n2_v >= ze {
-                    p_z = ze - 1;
-                } else {
-                    p_z = n2_v;
-                    n2_idx += 1;
-                    ia ^= 2;
-                }
-            } else if n3_v < n4_v {
-                if n3_v >= ze {
-                    p_z = ze - 1;
-                } else {
-                    p_z = n3_v;
-                    n3_idx += 1;
-                    ia ^= 4;
-                }
-            } else if n4_v >= ze {
-                p_z = ze - 1;
-            } else {
-                p_z = n4_v;
-                n4_idx += 1;
-                ia ^= 8;
-            }
-
-            if p_z == MAXZDIM - 1 {
-                break 'outer;
-            }
-            // continue 'middle: re-enter inner do-while with same dacnt
-        }
-    }
-
-    cbuf[onext] = 0;
-    n
 }
 
 // ====================================================================
@@ -654,7 +218,9 @@ use crate::vxl::Vxl;
 /// (in i32 units) inside the row_cache buffer. spans buffer for column X
 /// in a row whose base offset in row_cache is R lives at
 /// `row_cache[R + X * SPAN_STRIDE * 3 .. R + X * SPAN_STRIDE * 3 + SPAN_STRIDE]`.
-pub(crate) const SPAN_STRIDE: usize = 256;
+/// An alternating solid/air column needs one pair for every two
+/// heights plus a separate terminator when the bottom is air.
+pub(crate) const SPAN_STRIDE: usize = MAXZDIM as usize + 2;
 
 /// Maximum bytes a single
 /// column can occupy after re-encoding through [`compilerle`].
@@ -847,6 +413,15 @@ impl<'v> ScumCtx<'v> {
         true
     }
 
+    /// The public shapes use inclusive heights. Span edits take a half-open range.
+    fn edit_span(&mut self, x: i32, y: i32, z0: i32, z1: i32, op: SpanOp) {
+        let end = z1 + 1;
+        self.with_column(x, y, |spans| match op {
+            SpanOp::Insert => insslab(spans, z0, end),
+            SpanOp::Carve => delslab(spans, z0, end),
+        });
+    }
+
     /// Drain the last 2 rows and consume the context. MUST be called
     /// — Drop does not auto-finish (by contract).
     pub fn finish(mut self) {
@@ -906,9 +481,24 @@ impl<'v> ScumCtx<'v> {
         );
     }
 
+    /// Fill the missing columns without overwriting pending edits in the cache.
+    fn load_missing(
+        &mut self,
+        y: i32,
+        row_base: usize,
+        (first, last): (i32, i32),
+        (lo, hi): (i32, i32),
+    ) {
+        let load = |x| self.expand_column_into_row(x, y, row_base);
+        let (lo, hi) = (lo.max(first), hi.min(last));
+        if lo > hi {
+            (first..=last).for_each(load);
+        } else {
+            (first..lo).chain(hi + 1..=last).for_each(load);
+        }
+    }
+
     /// Flush row `scoy - 1` (the middle of the rolling 3-row window).
-    ///
-    #[allow(clippy::too_many_lines)]
     fn scum2_line(&mut self) {
         let vsid = self.vxl.vsid as i32;
 
@@ -923,74 +513,18 @@ impl<'v> ScumCtx<'v> {
         let uptr = wrap_radar(self.cur_row_base + SPAN_STRIDE);
         let mptr = wrap_radar(uptr + SPAN_STRIDE);
 
-        // Load row scoy-2 (uptr) for [x0, x1] minus [sceox0, sceox1].
-        let scoy_2 = self.scoy - 2;
-        if x1 < self.sceox0 || x0 > self.sceox1 {
-            for x in x0..=x1 {
-                self.expand_column_into_row(x, scoy_2, uptr);
-            }
-        } else {
-            for x in x0..self.sceox0 {
-                self.expand_column_into_row(x, scoy_2, uptr);
-            }
-            let mut x = x1;
-            while x > self.sceox1 {
-                self.expand_column_into_row(x, scoy_2, uptr);
-                x -= 1;
-            }
-        }
+        let target = (x0, x1);
+        self.load_missing(self.scoy - 2, uptr, target, (self.sceox0, self.sceox1));
 
-        // Load row scoy-1 (mptr) for [x0-1, x1+1].
-        let scoy_1 = self.scoy - 1;
-        if (self.scex1 | x1) >= 0 {
-            for x in (x1 + 2)..self.scex0 {
-                self.expand_column_into_row(x, scoy_1, mptr);
-            }
-            let mut x = x0 - 2;
-            while x > self.scex1 {
-                self.expand_column_into_row(x, scoy_1, mptr);
-                x -= 1;
-            }
-        }
-        if x1 + 1 < self.scex0 || x0 - 1 > self.scex1 {
-            for x in (x0 - 1)..=(x1 + 1) {
-                self.expand_column_into_row(x, scoy_1, mptr);
-            }
-        } else {
-            for x in (x0 - 1)..self.scex0 {
-                self.expand_column_into_row(x, scoy_1, mptr);
-            }
-            let mut x = x1 + 1;
-            while x > self.scex1 {
-                self.expand_column_into_row(x, scoy_1, mptr);
-                x -= 1;
-            }
-        }
-        self.sceox0 = (x0 - 1).min(self.scex0);
-        self.sceox1 = (x1 + 1).max(self.scex1);
+        // The middle row also needs the left and right neighbours. Fill
+        // any gap so the next flush can reuse one continuous cached range.
+        let middle = ((x0 - 1).min(self.scex0), (x1 + 1).max(self.scex1));
+        self.load_missing(self.scoy - 1, mptr, middle, (self.scex0, self.scex1));
+        (self.sceox0, self.sceox1) = middle;
 
-        // Load row scoy (cur_row_base) for [x0, x1] minus [scx0, scx1].
-        let scoy_0 = self.scoy;
-        let cur_row_base = self.cur_row_base;
-        if x1 < self.scx0 || x0 > self.scx1 {
-            for x in x0..=x1 {
-                self.expand_column_into_row(x, scoy_0, cur_row_base);
-            }
-        } else {
-            for x in x0..self.scx0 {
-                self.expand_column_into_row(x, scoy_0, cur_row_base);
-            }
-            let mut x = x1;
-            while x > self.scx1 {
-                self.expand_column_into_row(x, scoy_0, cur_row_base);
-                x -= 1;
-            }
-        }
-        self.scex0 = x0;
-        self.scex1 = x1;
+        self.load_missing(self.scoy, self.cur_row_base, target, (self.scx0, self.scx1));
+        (self.scex0, self.scex1) = target;
 
-        // Flush row scoy-1: re-encode each column in [x0, x1] within
-        // [0, vsid).
         let y = self.scoy - 1;
         if !(0..vsid).contains(&y) {
             return;
@@ -999,7 +533,7 @@ impl<'v> ScumCtx<'v> {
         let x1_clamped = x1.min(vsid - 1);
 
         for x in x0_clamped..=x1_clamped {
-            self.flush_column(x, y, mptr, uptr, cur_row_base);
+            self.flush_column(x, y, mptr, uptr);
         }
     }
 
@@ -1007,58 +541,35 @@ impl<'v> ScumCtx<'v> {
     /// neighbor b2s in mptr (left/right) + uptr (above) + cur_row_base
     /// (below). Commits the new bytes to the slab pool.
     #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-    fn flush_column(&mut self, x: i32, y: i32, mptr: usize, uptr: usize, cur_row_base: usize) {
+    fn flush_column(&mut self, x: i32, y: i32, mptr: usize, uptr: usize) {
         let vsid = self.vxl.vsid as usize;
-        let k = (x as usize) * SPAN_STRIDE * 3;
-        let n0_pos = mptr + k;
-        let n1_pos_signed = (mptr as isize) + (k as isize) - (SPAN_STRIDE as isize) * 3;
-        let n2_pos = mptr + k + SPAN_STRIDE * 3;
-        let n3_pos = uptr + k;
-        let n4_pos = cur_row_base + k;
-
-        // n1_pos may be at a negative offset for x = 0; we rely
-        // on row_cache prefix slack. Skip if the slot is outside our row_cache.
-        if n1_pos_signed < 0 {
-            return;
-        }
-        let n1_pos = n1_pos_signed as usize;
+        let stride = SPAN_STRIDE * 3;
+        let offset = x as usize * stride;
+        // ROW_BASE_INITIAL reserves two columns to the left of x = 0.
+        let pos = mptr + offset;
+        let neighbours = [
+            pos - stride,
+            pos + stride,
+            uptr + offset,
+            self.cur_row_base + offset,
+        ];
 
         let idx = (y as usize) * vsid + (x as usize);
 
-        // Snapshot original column bytes — compilerle reads colors
-        // from them, and we overwrite them later via voxalloc + copy.
-        let original_bytes: Vec<u8> = self.vxl.column_data(idx).to_vec();
+        // The output scratch is separate from the slab pool, so the old
+        // bytes can be borrowed until encoding finishes.
+        let column = |pos| &self.row_cache[pos..pos + SPAN_STRIDE];
+        let written = compilerle(
+            column(pos),
+            neighbours.map(column),
+            &mut self.cbuf,
+            self.vxl.column_data(idx),
+            [x, y],
+            &mut *self.colfunc,
+        );
 
-        let written = {
-            let row_cache = &self.row_cache;
-            let n0 = &row_cache[n0_pos..n0_pos + SPAN_STRIDE];
-            let n1 = &row_cache[n1_pos..n1_pos + SPAN_STRIDE];
-            let n2 = &row_cache[n2_pos..n2_pos + SPAN_STRIDE];
-            let n3 = &row_cache[n3_pos..n3_pos + SPAN_STRIDE];
-            let n4 = &row_cache[n4_pos..n4_pos + SPAN_STRIDE];
-            compilerle(
-                n0,
-                n1,
-                n2,
-                n3,
-                n4,
-                &mut self.cbuf,
-                &original_bytes,
-                x,
-                y,
-                &mut *self.colfunc,
-            )
-        };
-
-        // CT hardening — the allocator recovers a column's length via
-        // `slng` on dealloc, so the encoder's byte count and the slab
-        // chain's self-described length MUST agree or the pool leaks
-        // (the freed span would be shorter than the allocation).
-        // CT hardening — the allocator recovers a column's length via
-        // `slng` on dealloc, so the encoder's byte count and the slab
-        // chain's self-described length MUST agree or the pool leaks
-        // (the freed span would be shorter than the allocation; the
-        // dangling-tail case was found by the edit fuzzer).
+        // The allocator walks the chain on deallocation. A shorter
+        // self-described length would leak the remaining words.
         debug_assert_eq!(
             crate::vxl::slng(&self.cbuf[..written]),
             written,
@@ -1128,6 +639,14 @@ pub enum SpanOp {
     Insert,
 }
 
+fn constant_edit(color: Option<VoxColor>) -> (SpanOp, impl Fn(i32, i32, i32) -> VoxColor) {
+    let (op, fill) = match color {
+        Some(c) => (SpanOp::Insert, c),
+        None => (SpanOp::Carve, VoxColor(0)),
+    };
+    (op, move |_, _, _| fill)
+}
+
 /// Apply a list of column-aligned vertical spans with a custom colour
 /// callback — the closure can capture arbitrary state to implement
 /// flat, jittered, textured, or otherwise procedural colour patterns.
@@ -1156,21 +675,12 @@ where
     if spans.is_empty() {
         return;
     }
-    let inserting = op == SpanOp::Insert;
     let mut ctx = ScumCtx::new(world);
     ctx.set_colfunc(colfunc);
     for span in spans {
         let x = span.x as i32;
         let y = span.y as i32;
-        let z0 = i32::from(span.z0);
-        let z1 = i32::from(span.z1) + 1; // inclusive → half-open exclusive
-        ctx.with_column(x, y, |spans| {
-            if inserting {
-                insslab(spans, z0, z1);
-            } else {
-                delslab(spans, z0, z1);
-            }
-        });
+        ctx.edit_span(x, y, i32::from(span.z0), i32::from(span.z1), op);
     }
     ctx.finish();
 }
@@ -1191,14 +701,8 @@ where
 /// See [`set_spans_with_colfunc`] for the sort-order contract and
 /// panic semantics.
 pub fn set_spans(world: &mut Vxl, spans: &[Vspan], color: Option<VoxColor>) {
-    let op = if color.is_some() {
-        SpanOp::Insert
-    } else {
-        SpanOp::Carve
-    };
-    #[allow(clippy::cast_possible_wrap)]
-    let c = color.unwrap_or(VoxColor(0));
-    set_spans_with_colfunc(world, spans, op, move |_, _, _| c);
+    let (op, paint) = constant_edit(color);
+    set_spans_with_colfunc(world, spans, op, paint);
 }
 
 // ====================================================================
@@ -1221,14 +725,8 @@ pub fn set_spans(world: &mut Vxl, spans: &[Vspan], color: Option<VoxColor>) {
 /// Panics if `world.vbit` is empty — call
 /// [`Vxl::reserve_edit_capacity`] first.
 pub fn set_cube(world: &mut Vxl, x: i32, y: i32, z: i32, color: Option<VoxColor>) {
-    let op = if color.is_some() {
-        SpanOp::Insert
-    } else {
-        SpanOp::Carve
-    };
-    #[allow(clippy::cast_possible_wrap)]
-    let c = color.unwrap_or(VoxColor(0));
-    set_cube_with_colfunc(world, x, y, z, op, move |_, _, _| c);
+    let (op, paint) = constant_edit(color);
+    set_cube_with_colfunc(world, x, y, z, op, paint);
 }
 
 /// [`set_cube`] with a custom colour callback.
@@ -1267,14 +765,8 @@ where
 /// Panics if `world.vbit` is empty — call
 /// [`Vxl::reserve_edit_capacity`] first.
 pub fn set_rect(world: &mut Vxl, lo: [i32; 3], hi: [i32; 3], color: Option<VoxColor>) {
-    let op = if color.is_some() {
-        SpanOp::Insert
-    } else {
-        SpanOp::Carve
-    };
-    #[allow(clippy::cast_possible_wrap)]
-    let c = color.unwrap_or(VoxColor(0));
-    set_rect_with_colfunc(world, lo, hi, op, move |_, _, _| c);
+    let (op, paint) = constant_edit(color);
+    set_rect_with_colfunc(world, lo, hi, op, paint);
 }
 
 /// [`set_rect`] with a custom colour callback.
@@ -1297,18 +789,11 @@ where
     if xs > xe || ys > ye || zs > ze {
         return;
     }
-    let inserting = op == SpanOp::Insert;
     let mut ctx = ScumCtx::new(world);
     ctx.set_colfunc(colfunc);
     for y in ys..=ye {
         for x in xs..=xe {
-            ctx.with_column(x, y, |spans| {
-                if inserting {
-                    insslab(spans, zs, ze + 1);
-                } else {
-                    delslab(spans, zs, ze + 1);
-                }
-            });
+            ctx.edit_span(x, y, zs, ze, op);
         }
     }
     ctx.finish();
@@ -1332,14 +817,8 @@ where
 /// Panics if `world.vbit` is empty — call
 /// [`Vxl::reserve_edit_capacity`] first.
 pub fn set_sphere(world: &mut Vxl, center: [i32; 3], radius: u32, color: Option<VoxColor>) {
-    let op = if color.is_some() {
-        SpanOp::Insert
-    } else {
-        SpanOp::Carve
-    };
-    #[allow(clippy::cast_possible_wrap)]
-    let c = color.unwrap_or(VoxColor(0));
-    set_sphere_with_colfunc(world, center, radius, op, move |_, _, _| c);
+    let (op, paint) = constant_edit(color);
+    set_sphere_with_colfunc(world, center, radius, op, paint);
 }
 
 /// [`set_sphere`] with a custom colour callback.
@@ -1374,7 +853,6 @@ pub fn set_sphere_with_colfunc<F>(
         return;
     }
     let r_sq = r * r;
-    let inserting = op == SpanOp::Insert;
     let mut ctx = ScumCtx::new(world);
     ctx.set_colfunc(colfunc);
     for y in ys..=ye {
@@ -1399,13 +877,7 @@ pub fn set_sphere_with_colfunc<F>(
             if z_lo > z_hi {
                 continue;
             }
-            ctx.with_column(x, y, |spans| {
-                if inserting {
-                    insslab(spans, z_lo, z_hi + 1);
-                } else {
-                    delslab(spans, z_lo, z_hi + 1);
-                }
-            });
+            ctx.edit_span(x, y, z_lo, z_hi, op);
         }
     }
     ctx.finish();
@@ -1971,19 +1443,11 @@ mod tests {
             colfunc_called += 1;
             0
         };
-        let written = compilerle(
-            &spans,
-            &n_air,
-            &n_air,
-            &n_air,
-            &n_air,
-            &mut cbuf,
-            &slab,
-            0,
-            0,
-            &mut colfunc,
+        let written = compilerle(&spans, [&n_air; 4], &mut cbuf, &slab, [0, 0], &mut colfunc);
+        assert_eq!(
+            colfunc_called, 0,
+            "all colors should come from the original column"
         );
-        assert_eq!(colfunc_called, 0, "all colors should come from tbuf2");
 
         // Output should match the input slab byte-for-byte (it's
         // already the minimal full-floor encoding).
@@ -2018,14 +1482,10 @@ mod tests {
         let mut colfunc = |_x: i32, _y: i32, z: i32| -> i32 { z };
         let seed_len = compilerle(
             &spans,
-            &n_air,
-            &n_air,
-            &n_air,
-            &n_air,
+            [&n_air; 4],
             &mut seed,
             &dummy_full,
-            0,
-            0,
+            [0, 0],
             &mut colfunc,
         );
         seed.truncate(seed_len);
@@ -2048,18 +1508,7 @@ mod tests {
             never_called += 1;
             0
         };
-        let written = compilerle(
-            &spans,
-            &n_air,
-            &n_air,
-            &n_air,
-            &n_air,
-            &mut cbuf,
-            &seed,
-            0,
-            0,
-            &mut colfunc2,
-        );
+        let written = compilerle(&spans, [&n_air; 4], &mut cbuf, &seed, [0, 0], &mut colfunc2);
         assert_eq!(never_called, 0, "second pass needs no colfunc");
         assert_eq!(written, seed_len);
         assert_eq!(&cbuf[..written], &seed[..]);
@@ -2068,7 +1517,7 @@ mod tests {
     #[test]
     fn compilerle_buried_voxel_optimization_with_all_solid_neighbors() {
         // All 4 neighbors solid means every voxel below the top one is
-        // buried — compilerle's dacnt path closes the floor list right
+        // buried — the first buried voxel closes the floor list right
         // after writing the first exposed voxel.
 
         // Self column: solid [10, MAXZDIM). The spans convention has
@@ -2077,7 +1526,7 @@ mod tests {
         let spans = b2_from_runs(&[(10, MAXZDIM)]);
         let n_solid = b2_from_runs(&[(0, MAXZDIM)]);
         // Original column over-encoded with a full floor color list so
-        // colfunc is never needed (verifies tbuf2 lookup for buried
+        // colfunc is never needed (verifies the original column lookup for buried
         // voxels we'd otherwise skip).
         let mut slab = vec![0u8, 10, (MAXZDIM - 1) as u8, 0];
         for z in 10..MAXZDIM {
@@ -2091,17 +1540,16 @@ mod tests {
         };
         let written = compilerle(
             &spans,
-            &n_solid,
-            &n_solid,
-            &n_solid,
-            &n_solid,
+            [&n_solid; 4],
             &mut cbuf,
             &slab,
-            0,
-            0,
+            [0, 0],
             &mut colfunc,
         );
-        assert_eq!(colfunc_called, 0, "tbuf2 should cover every voxel");
+        assert_eq!(
+            colfunc_called, 0,
+            "the original column should cover every voxel"
+        );
         // Compressed output: only the top voxel exposed (z=10) →
         // 4-byte header + 1 color = 8 bytes.
         assert_eq!(written, 8);

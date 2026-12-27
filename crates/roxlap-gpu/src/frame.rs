@@ -416,4 +416,39 @@ mod tests {
             [[1, 255, 2, 128], [0, 127, 0, 0]]
         );
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn grids_without_a_transform_or_sun_get_the_identity_camera() {
+        use crate::headless_scene::tests::{CAMERA, floor};
+        let Ok(gpu) = crate::HeadlessGpu::new_blocking(crate::GpuRendererSettings::default())
+        else {
+            eprintln!("[skip] no GPU adapter reachable");
+            return;
+        };
+        let transform = GridWorldTransform {
+            origin: [4.0, 5.0, 6.0],
+            voxel_world_size: 2.0,
+            z_clip: Some(19),
+            ..Default::default()
+        };
+        let lights = SceneLights {
+            grid_sun_dirs: vec![[0.0, 0.0, -1.0]],
+            ..Default::default()
+        };
+        let view = SceneView {
+            scene: &floor(&gpu.device, 2),
+            cameras: &[CAMERA; 2],
+            grid_world: &[transform],
+            world_camera: &CAMERA,
+            fov_y_rad: CAMERA.fov_y_rad,
+            max_outer_steps: 64,
+        };
+        let rows = grid_cameras(&view, &lights);
+        assert_eq!(rows[0].world_origin, [4.0, 5.0, 6.0, 2.0]);
+        assert_eq!(rows[0].z_clip, 19);
+        assert_eq!(rows[0].sun_dir, [0.0, 0.0, -1.0, 0.0]);
+        let identity = SceneDdaPerGridCamera::from_camera(&CAMERA);
+        assert_eq!(bytemuck::bytes_of(&rows[1]), bytemuck::bytes_of(&identity));
+    }
 }

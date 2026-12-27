@@ -52,7 +52,12 @@ impl Playback {
         .ok()
     }
 
-    pub fn update(&mut self, play: &crate::play::Playground, strike: Option<Strike>) {
+    pub fn update(
+        &mut self,
+        scene: &roxlap_scene::Scene,
+        cam: &roxlap_core::Camera,
+        strike: Option<Strike>,
+    ) {
         let Some((audio, bell)) = self.output.get() else {
             return;
         };
@@ -61,13 +66,12 @@ impl Playback {
             self.output.failed(reason);
             return;
         }
-        let cam = play.camera();
         let listener = glam::DVec3::from_array(cam.pos);
         let orientation =
             listener_orientation(cam.right.into(), cam.down.into(), cam.forward.into());
         audio.set_listener(metres(listener), orientation);
         if let Some(strike) = strike {
-            let params = response(&play.scene, listener, strike);
+            let params = response(scene, listener, strike);
             if audio
                 .play(*bell, metres(strike.at), Some(&params))
                 .is_none()

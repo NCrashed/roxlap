@@ -217,6 +217,13 @@ pub(super) fn refresh(
         return true;
     }
     let stride = resident.static_meta[index].detail_stride as usize;
+    if stride == 0
+        && vxl.mip_count() == 1
+        && let Some(rect) = rect
+    {
+        return resident.refresh_chunk_edit(queue, index, at, vxl, rect)
+            == roxlap_gpu::RefreshOutcome::Ok;
+    }
     if stride > 0 && detail_words(vxl) > stride {
         // A denser edit needs a larger shared colour allocation.
         return false;

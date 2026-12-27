@@ -46,6 +46,9 @@
     clippy::verbose_bit_mask
 )]
 
+pub(crate) mod edits;
+mod floor;
+
 use roxlap_formats::vxl::Vxl;
 
 /// Z-extent of every voxlap column — matches `roxlap_formats`'
@@ -227,7 +230,8 @@ fn decode_levels(vxl: &Vxl, first: u32) -> ChunkUpload {
     let src: &Vxl = if vxl.mip_count() >= target {
         vxl
     } else {
-        let mut c = vxl.clone();
+        // Do not clone the mutable pool or append every mip to its unused tail.
+        let mut c = vxl.packed_base();
         c.generate_mips(GPU_MAX_MIPS);
         owned = c;
         &owned
@@ -324,6 +328,20 @@ fn decompress_mip(src: &Vxl, mip: u32, color_base: u32) -> MipUpload {
 /// surface above it when drawn. A black colour marks the placeholder of an
 /// empty column and counts as air.
 pub(crate) fn decompress_column(
+    slab: &[u8],
+    cz: u32,
+    textured: &mut [u32],
+    solid: &mut [u32],
+    colors: &mut Vec<u32>,
+) {
+    if slab[0] == 0 {
+        floor::decode(slab, cz, textured, solid, colors);
+    } else {
+        decode_chain(slab, cz, textured, solid, colors);
+    }
+}
+
+fn decode_chain(
     slab: &[u8],
     cz: u32,
     textured: &mut [u32],

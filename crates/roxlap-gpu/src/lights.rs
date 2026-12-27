@@ -184,14 +184,14 @@ impl LightCounts {
     }
 }
 
-/// Pack one list of lights, granting shadows in order until the sun and
-/// the lights before have used up [`MAX_SHADOW_CASTERS`].
-fn pack_row(row: &[GpuLight], sun_casts: bool) -> impl Iterator<Item = GpuPointLight> + '_ {
-    let mut slots = MAX_SHADOW_CASTERS - usize::from(sun_casts);
+/// Which lights of a list may cast shadows: the first ones that ask, until
+/// they and the sun have used up [`MAX_SHADOW_CASTERS`].
+fn shadow_slots(row: &[GpuLight], sun_casts: bool) -> impl Iterator<Item = bool> + '_ {
+    let mut free = MAX_SHADOW_CASTERS - usize::from(sun_casts);
     row.iter().take(MAX_POINT_LIGHTS).map(move |light| {
-        let casts = light.casts_shadow && slots > 0;
-        slots -= usize::from(casts);
-        GpuPointLight::new(light, casts)
+        let granted = light.casts_shadow && free > 0;
+        free -= usize::from(granted);
+        granted
     })
 }
 
@@ -224,9 +224,12 @@ pub(crate) fn pack_scene_lights(
             "{asked} shadow casters > MAX_SHADOW_CASTERS ({MAX_SHADOW_CASTERS}); the last ones cast no shadow"
         );
     }
+    // A light has the same index in every grid and takes one slot in all.
+    let slots: Vec<_> = shadow_slots(first, counts.sun_casts()).collect();
     let mut packed = Vec::with_capacity(grid_count as usize * points);
     for g in 0..grid_count as usize {
-        packed.extend(pack_row(row(g), counts.sun_casts()).take(points));
+        let lights = row(g).iter().zip(&slots);
+        packed.extend(lights.map(|(l, &slot)| GpuPointLight::new(l, l.casts_shadow && slot)));
         packed.resize((g + 1) * points, GpuPointLight::zeroed());
     }
     (packed, counts)
@@ -236,7 +239,11 @@ pub(crate) fn pack_scene_lights(
 pub(crate) fn pack_sprite_lights(lights: &SceneLights) -> (Vec<GpuPointLight>, LightCounts) {
     let sun = lights.world_sun_dir != [0.0; 3];
     let counts = LightCounts::new(lights, sun, lights.world_points.len());
-    let packed = pack_row(&lights.world_points, counts.sun_casts()).collect();
+    let slots = shadow_slots(&lights.world_points, counts.sun_casts());
+    let packed = lights.world_points.iter().zip(slots);
+    let packed = packed
+        .map(|(l, slot)| GpuPointLight::new(l, slot))
+        .collect();
     (packed, counts)
 }
 
@@ -346,5 +353,75 @@ mod tests {
         check(&rig, 0b111, &[0, 2, 3]);
         rig.sun_casts_shadow = false;
         check(&rig, 0b101, &[0, 2, 3, 4]);
+    }
+
+    fn point(casts_shadow: bool) -> GpuLight {
+        GpuLight {
+            position: [1.0, 2.0, 3.0],
+            radius: 5.0,
+            color: [0.2, 0.4, 0.6],
+            intensity: 1.0,
+            casts_shadow,
+            spot_dir: [0.0; 3],
+            cos_inner: 1.0,
+            cos_outer: -1.0,
+        }
+    }
+
+    #[test]
+    fn unlit_and_sun_only_grids_need_no_point_storage() {
+        let mut rig = SceneLights::default();
+        for sun_flags in [0, 3] {
+            let (packed, counts) = pack_scene_lights(&rig, 2);
+            assert!(packed.is_empty());
+            assert_eq!(
+                counts,
+                LightCounts {
+                    sun_flags,
+                    points: 0
+                }
+            );
+            rig.grid_sun_dirs = vec![[0.0, 0.0, -1.0]; 2];
+            rig.sun_casts_shadow = true;
+        }
+    }
+
+    #[test]
+    fn shadow_slots_follow_grid_zero_even_for_short_or_missing_rows() {
+        let mut row = vec![point(true); MAX_POINT_LIGHTS + 1];
+        row[1].casts_shadow = false;
+        let rig = SceneLights {
+            enabled: true,
+            sun_casts_shadow: true,
+            grid_sun_dirs: vec![[0.0, 0.0, -1.0]],
+            grid_point_lights: vec![row, vec![point(false), point(true)]],
+            ..Default::default()
+        };
+        let (packed, counts) = pack_scene_lights(&rig, 3);
+        assert_eq!(counts.points as usize, MAX_POINT_LIGHTS);
+        assert_eq!(packed.len(), 3 * MAX_POINT_LIGHTS);
+        let shadows =
+            |row: &[GpuPointLight]| -> Vec<u32> { row.iter().map(|p| p.casts_shadow).collect() };
+        assert_eq!(shadows(&packed[..6]), [1, 0, 1, 1, 0, 0]);
+        assert_eq!(shadows(&packed[MAX_POINT_LIGHTS..][..2]), [0, 0]);
+        assert!(
+            bytemuck::cast_slice::<_, u8>(&packed[MAX_POINT_LIGHTS + 2..])
+                .iter()
+                .all(|&b| b == 0)
+        );
+    }
+
+    #[test]
+    fn sprites_take_the_sun_from_the_world_direction() {
+        let mut rig = SceneLights {
+            enabled: true,
+            grid_sun_dirs: vec![[0.0, 0.0, -1.0]],
+            ..Default::default()
+        };
+        assert_eq!(pack_sprite_lights(&rig).1.sun_flags, 0b100);
+        rig.grid_sun_dirs.clear();
+        rig.world_sun_dir = [0.0, 1.0, 0.0];
+        rig.sun_casts_shadow = true;
+        assert_eq!(pack_sprite_lights(&rig).1.sun_flags, 0b111);
     }
 }

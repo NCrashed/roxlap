@@ -14,6 +14,8 @@ use roxlap_physics::{
 use roxlap_render::{CollisionMode, Kv6, ParticleEmitterDef, ParticleSystem};
 use roxlap_scene::{GridId, GridTransform, Scene};
 
+// Only bodies above this size participate in secondary structural impacts.
+const STRUCTURAL_CELLS: u32 = 96;
 pub(super) const SANDSTONE: u8 = 2;
 pub(super) const GRANITE: u8 = 3;
 pub(super) const TIMBER: u8 = 4;
@@ -144,7 +146,7 @@ fn rule(id: u8) -> Option<ChipMaterial<'static>> {
 
 pub(super) struct Dust {
     pub(super) pool: ParticleSystem,
-    small: ParticleEmitterDef,
+    pub(super) small: ParticleEmitterDef,
     grit: ParticleEmitterDef,
 }
 impl Dust {
@@ -222,6 +224,7 @@ pub(super) type PreparedChips = Vec<Option<PreparedChip>>;
 
 pub(super) struct ChipBatch {
     pins: Vec<IVec3>,
+    falling_min: usize,
     slots: usize,
     backend: Option<roxlap_render::Backend>,
 }
@@ -260,6 +263,11 @@ impl ChipBatch {
         structural: bool,
     ) -> io::Result<Option<PreparedChip>> {
         let pinned = piece.cells.iter().any(|v| self.pins.contains(&v.at));
+        // A rough split can leave hundreds of tiny disconnected islands.
+        // Keep the entry aligned with its particle source. Never lose a pin.
+        if structural && !pinned && piece.cells.len() < self.falling_min {
+            return Ok(None);
+        }
         let Some(speed) = launch_speed(
             piece.cells.len(),
             piece.loose || structural,
@@ -270,7 +278,15 @@ impl ChipBatch {
             return Ok(None);
         };
         self.slots = self.slots.saturating_sub(1);
-        let (origin, cells) = piece.to_volume(PIVOT);
+        let first = piece.cells[0].at;
+        let (lo, hi) = piece
+            .cells
+            .iter()
+            .fold((first, first), |(lo, hi), c| (lo.min(c.at), hi.max(c.at)));
+        let origin = crate::tiles::fragment_origin(lo, hi);
+        // to_volume places the first cell at its argument. Compensate for
+        // the shifted pivot so the world pose and mounting points stay put.
+        let (_, cells) = piece.to_volume(PIVOT + (first - origin));
         let mut volume = Volume::debris(cells, t.voxel_world_size)?;
         if let Some(backend) = self.backend {
             volume.tiles.prepare(&volume.grid, backend);
@@ -287,6 +303,11 @@ impl ChipBatch {
 impl Works {
     pub(super) fn chip_batch(&self, backend: Option<roxlap_render::Backend>) -> ChipBatch {
         ChipBatch {
+            falling_min: if self.secondary.is_some() {
+                self.shard_limit().min(STRUCTURAL_CELLS) as usize
+            } else {
+                0
+            },
             pins: self.supports.iter().map(|&(_, at, _)| at).collect(),
             slots: self.chip_slots(),
             backend,
@@ -317,15 +338,19 @@ impl Works {
         self.secondary.unwrap_or_default()
     }
 
+    pub(super) fn structural_hit(&self, h: &TerrainImpact) -> bool {
+        h.speed >= 1.5
+            && self.props.iter().find(|p| p.id == h.body).is_some_and(|p| {
+                p.kind == Kind::DEBRIS && p.volume.shape.count() >= STRUCTURAL_CELLS
+            })
+    }
+
     fn damaging_hit(&self, h: &TerrainImpact) -> bool {
         let Some(p) = self.props.iter().find(|p| p.id == h.body) else {
             return true;
         };
         p.kind != Kind::DEBRIS
-            || (self.secondary.is_some()
-                && h.speed >= 1.5
-                && h.energy() >= 10.
-                && p.volume.shape.count() >= 96)
+            || (self.secondary.is_some() && h.energy() >= 10. && self.structural_hit(h))
     }
 
     pub fn strike_terrain(
@@ -428,6 +453,67 @@ mod tests {
         assert_eq!(launch_speed(32, false, false, 0, 2.), None);
         assert_eq!(launch_speed(2, true, false, 0, 2.), Some(0.));
         assert_eq!(launch_speed(2, false, true, 0, 2.), Some(0.));
+    }
+
+    #[test]
+    fn falling_temple_grit_goes_to_particles_except_at_mounts() {
+        let mut works = Works::default();
+        works.secondary = Some(0);
+        let mut batch = works.chip_batch(None);
+        batch.pins.push(IVec3::X);
+        let pieces = [(0, 95), (1, 1), (2, 96)].map(|(x, n)| TerrainPiece {
+            cells: (0..n)
+                .map(|z| TerrainVoxel {
+                    at: IVec3::new(x, 0, z),
+                    color: paint(TEAL),
+                    material: SANDSTONE,
+                })
+                .collect(),
+            loose: false,
+        });
+        let t = GridTransform::identity();
+        let ready = batch.falling(&pieces, t).unwrap();
+        assert!(ready[0].is_none());
+        assert!(ready[1].is_some());
+        assert!(ready[2].is_some());
+        works.set_min_shard_cells(0);
+        assert!(works.chip_batch(None).falling(&pieces, t).unwrap()[0].is_some());
+        assert!(
+            Works::default()
+                .chip_batch(None)
+                .falling(&pieces, t)
+                .unwrap()[0]
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn detached_block_occupies_one_tile_regardless_of_the_first_cell() {
+        let mut piece = TerrainPiece {
+            cells: Vec::new(),
+            loose: true,
+        };
+        for x in -18..-2 {
+            for z in -2..30 {
+                piece.cells.push(TerrainVoxel {
+                    at: IVec3::new(x, 7, z),
+                    color: paint(TEAL),
+                    material: 2,
+                });
+            }
+        }
+        piece.cells.rotate_left(123);
+        let mut batch = Works::default().chip_batch(None);
+        let mut chip = batch
+            .piece(&piece, GridTransform::identity(), 0., true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(chip.volume.tiles.take_changes(), [[0; 3]]);
+        for cell in piece.cells {
+            let at = PIVOT + (cell.at - chip.origin);
+            assert_eq!(chip.volume.grid.voxel_color(at), Some(cell.color));
+            assert_eq!(chip.volume.grid.material(at), Some(cell.material));
+        }
     }
 
     #[test]

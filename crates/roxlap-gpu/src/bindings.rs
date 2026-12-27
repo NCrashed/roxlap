@@ -392,3 +392,26 @@ pub(crate) fn mapped_words(staging: &wgpu::Buffer) -> Option<Vec<u32>> {
     let (words, _) = data.as_chunks::<4>();
     Some(words.iter().map(|w| u32::from_le_bytes(*w)).collect())
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::{GpuRendererSettings, HeadlessGpu};
+
+    #[test]
+    fn grow_buffer_reuses_exact_capacity_and_replaces_outgrown_storage() {
+        let Ok(gpu) = HeadlessGpu::new_blocking(GpuRendererSettings::default()) else {
+            eprintln!("[skip] no GPU adapter reachable");
+            return;
+        };
+        let mut buffer = GrowBuffer::storage(&gpu.device, "test", 16);
+        let initial = buffer.get().clone();
+        buffer.write(&gpu.device, &gpu.queue, &[1u32; 4]);
+        assert_eq!(*buffer.get(), initial);
+        buffer.write(&gpu.device, &gpu.queue, &[1u32; 5]);
+        assert_ne!(*buffer.get(), initial);
+        let grown = buffer.get().clone();
+        buffer.write(&gpu.device, &gpu.queue, &[1u32; 1]);
+        assert_eq!(*buffer.get(), grown);
+    }
+}

@@ -376,6 +376,34 @@ impl Vxl {
         &self.data[start..end]
     }
 
+    /// Pack live mip-zero columns in index order without the edit arena or
+    /// derived levels. Post-edit column offsets need not be consecutive.
+    /// Call [`Self::reserve_edit_capacity`] before modifying the copy.
+    #[must_use]
+    pub fn packed_base(&self) -> Self {
+        let n_cols = (self.vsid as usize) * (self.vsid as usize);
+        let mut data: Vec<u8> = Vec::with_capacity(n_cols * 8);
+        let mut column_offset: Vec<u32> = Vec::with_capacity(n_cols + 1);
+        for i in 0..n_cols {
+            column_offset.push(u32::try_from(data.len()).expect("offset fits in u32"));
+            data.extend_from_slice(self.column_data(i));
+        }
+        column_offset.push(u32::try_from(data.len()).expect("offset fits in u32"));
+
+        Vxl {
+            vsid: self.vsid,
+            ipo: self.ipo,
+            ist: self.ist,
+            ihe: self.ihe,
+            ifo: self.ifo,
+            data: data.into_boxed_slice(),
+            column_offset: column_offset.into_boxed_slice(),
+            mip_base_offsets: Box::new([0, n_cols + 1]),
+            vbit: Box::new([]),
+            vbiti: 0,
+        }
+    }
+
     /// Drop any built mip-1+ data, returning the Vxl to its
     /// post-`parse` single-mip shape. Cheap when already single-mip.
     ///
@@ -448,16 +476,29 @@ impl Vxl {
     /// must still be inside the bbox the caller reports — an
     /// under-reported bbox leaves stale mip data for the missed columns.
     pub fn remip_bbox(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, max_mips: u32) {
-        let have = self.mip_count();
-        if have <= 1 {
-            self.generate_mips(max_mips);
-            return;
+        self.rebuild_mips(max_mips, &self.old_mips(), Some([x0, y0, x1, y1]));
+    }
+
+    /// Build a compact read-only snapshot after a local edit. Reuse clean
+    /// columns from the previous snapshot, leaving the live allocator alone.
+    /// The inclusive mip-zero rectangle must cover every edit since `previous`.
+    #[must_use]
+    pub fn packed_remip(&self, previous: &Self, rect: [i32; 4], max_mips: u32) -> Self {
+        let mut packed = self.packed_base();
+        if previous.vsid == self.vsid {
+            packed.rebuild_mips(max_mips, &previous.old_mips(), Some(rect));
+        } else {
+            packed.generate_mips(max_mips);
         }
+        packed
+    }
+
+    fn old_mips(&self) -> Vec<OldMipLevel> {
         // Snapshot the old levels (offsets + data segments) before the
         // rebuild resets the pool. Level offsets are tight + monotonic
         // (always built by `build_mip_level`), so a level's bytes span
         // `[offsets[0] .. offsets[last]]`.
-        let old_levels: Vec<OldMipLevel> = (1..have)
+        (1..self.mip_count())
             .map(|l| {
                 let lo = self.mip_base_offsets[l as usize];
                 let hi = self.mip_base_offsets[(l + 1) as usize];
@@ -469,8 +510,7 @@ impl Vxl {
                     data: self.data[d0..d1].to_vec(),
                 }
             })
-            .collect();
-        self.rebuild_mips(max_mips, &old_levels, Some([x0, y0, x1, y1]));
+            .collect()
     }
 
     /// Shared driver of [`Self::generate_mips`] / [`Self::remip_bbox`]:
@@ -978,14 +1018,7 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-impl From<OutOfBounds> for ParseError {
-    fn from(e: OutOfBounds) -> Self {
-        Self::Truncated {
-            at: e.at,
-            need: e.need,
-        }
-    }
-}
+crate::bytes::impl_truncated!(ParseError);
 
 /// Parse a `.vxl` file's bytes into a [`Vxl`].
 ///
@@ -1345,6 +1378,26 @@ mod tests {
         // placeholder shape) reads as air, not a black surface.
         let vxl = build_synthetic_2x2([0x8000_0000, 0x8000_0000, 0x8000_0000, 0x8000_0000]);
         assert_eq!(vxl.voxel_color(0, 0, 10), None);
+    }
+
+    #[test]
+    fn packed_base_keeps_scattered_columns_and_drops_the_edit_arena() {
+        let mut v = Vxl::empty(8);
+        crate::edit::set_cube(&mut v, 3, 5, 80, Some(crate::color::VoxColor(0x8012_3456)));
+        v.generate_mips(3);
+        v.reserve_edit_capacity(16 * 1024);
+        crate::edit::set_cube(&mut v, 0, 7, 42, Some(crate::color::VoxColor(0x80ab_cdef)));
+        let packed = v.packed_base();
+        assert_eq!(packed.mip_count(), 1);
+        assert!(packed.vbit.is_empty());
+        assert_eq!(packed.vbiti, 0);
+        assert_eq!(
+            packed.data.len(),
+            (0..64).map(|i| v.column_data(i).len()).sum::<usize>()
+        );
+        assert_eq!(packed.column_offset.len(), 65);
+        assert_eq!(packed.column_offset[64] as usize, packed.data.len());
+        assert_eq!(serialize(&packed), serialize(&v));
     }
 
     #[test]

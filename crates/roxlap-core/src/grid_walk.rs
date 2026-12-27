@@ -159,6 +159,10 @@ impl GridWalk {
 }
 
 /// Jumps a [`GridWalk`] across boxes known to be empty.
+///
+/// Where the ray crosses two boundaries at once, a jump may pass a different
+/// corner cell than single steps would. That is fine for camera rays, whose
+/// brick maps are always up to date; shadow rays use `ShadowWalk` instead.
 pub(crate) struct BoxSkip {
     origin: [f32; 3],
     /// `1 / dir`, so a jump multiplies instead of dividing.

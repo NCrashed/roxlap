@@ -148,25 +148,24 @@ impl Volume {
     ) -> Vec<(BodyId, Self)> {
         let mut pieces = pieces.into_iter();
         let main = pieces.next().unwrap();
-        if pieces.len() == 0 {
-            self.shape = main.shape;
-            self.tiles.changed(&self.grid, changes);
-            return Vec::new();
-        }
-
-        // Every piece must read the pre-split colours before replacing the source.
-        let fragments = pieces
-            .map(|part| {
-                let grid = part.to_volume(&self.grid);
-                (
-                    part.body,
-                    Self::fragment(grid, part.shape, self.scale, self.kg_per_cell),
-                )
-            })
-            .collect();
-        self.grid = main.to_volume(&self.grid);
+        // Local coordinates survive a split. Keep the largest component's
+        // live pages and remove only the disjoint pieces that left it.
         self.shape = main.shape;
-        self.tiles.rebuild(&self.grid);
+        let mut fragments = Vec::with_capacity(pieces.len());
+        let mut detached = Vec::new();
+        for part in pieces {
+            let grid = part.to_volume(&self.grid);
+            for (p, _) in grid.cells() {
+                self.grid.set_voxel(p, None);
+                detached.push(p);
+            }
+            fragments.push((
+                part.body,
+                Self::fragment(grid, part.shape, self.scale, self.kg_per_cell),
+            ));
+        }
+        self.tiles
+            .changed(&self.grid, changes.iter().copied().chain(detached));
         fragments
     }
 
@@ -179,6 +178,36 @@ impl Volume {
 mod tests {
     use super::*;
     use roxlap_physics::{Body, Config};
+
+    #[test]
+    fn splitting_a_tip_keeps_the_untouched_end_of_the_beam_resident() {
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let id = world.spawn(Body::ball(DVec3::ZERO, 1., 1.)).unwrap();
+        let at = |x| PIVOT + IVec3::X * x;
+        let mut grid = VoxelVolume::default();
+        for x in -40..=19 {
+            grid.set_voxel(at(x), Some(paint(EMBER)));
+        }
+        grid.set_material(at(19), 7);
+        let mut volume = Volume::debris(grid, 1.).unwrap();
+        assert_eq!(volume.tiles.take_changes().len(), 3);
+        volume.grid.set_voxel(at(14), None);
+        let pieces = world
+            .rebuild_volume(id, &volume.grid, PIVOT.as_dvec3(), 1., DEBRIS_KG_PER_CELL)
+            .unwrap();
+        let mut fragments = volume.accept_pieces(pieces, &[at(14)]);
+        assert_eq!(volume.tiles.take_changes(), [[0, 0, 0], [1, 0, 0]]);
+        assert_eq!(volume.grid.cells().len(), 54);
+        assert_eq!(volume.shape.count(), 54);
+        assert!(volume.grid.voxel_solid(at(-40)));
+        assert!(!volume.grid.voxel_solid(at(15)));
+        assert_eq!(fragments.len(), 1);
+        let tip = &mut fragments[0].1;
+        assert_eq!(tip.grid.material(at(19)), Some(7));
+        assert_eq!(tip.grid.voxel_color(at(15)), Some(paint(EMBER)));
+        assert_eq!(tip.grid.cells().len(), 5);
+        assert_eq!(tip.tiles.take_changes(), [[0, 0, 0], [1, 0, 0]]);
+    }
 
     #[test]
     fn brush_tracks_rotated_faces_and_retains_the_last_cell() {

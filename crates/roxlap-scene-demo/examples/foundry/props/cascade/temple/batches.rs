@@ -1,7 +1,7 @@
 //! A wing can lose several storeys in a single solve. Publish complete
 //! members from the ground up, keeping direct mask planning off the hot path
 //! for the rest of the wing. Labels still split disconnected rigid bodies.
-use super::{super::CutMask, FractureAction, Grid, IVec3, LEVELS, Member, frame, label};
+use super::{super::CutMask, FractureAction, IVec3, LEVELS, Member, frame, label};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, VecDeque},
@@ -54,13 +54,12 @@ fn member(p: IVec3, kind: Member) -> (Reverse<i32>, i32, i32) {
     (Reverse(top), row, bay)
 }
 
-pub(in super::super) fn batches(loose: &[IVec3], g: &Grid) -> VecDeque<CutMask> {
+pub(super) fn spans(loose: &[IVec3]) -> VecDeque<CutMask> {
     let mut groups = BTreeMap::<_, CutMask>::new();
     for &p in loose {
         let kind = label(p);
         let mask = groups.entry(member(p, kind)).or_default();
         mask.push((p, FractureAction::Detach(kind as u16)));
-        super::courtyard::trim(g, p, mask);
     }
     let mut queue = VecDeque::<CutMask>::new();
     for mut group in groups.into_values() {
@@ -73,4 +72,48 @@ pub(in super::super) fn batches(loose: &[IVec3], g: &Grid) -> VecDeque<CutMask> 
         }
     }
     queue
+}
+
+pub(super) fn stone(loose: &[IVec3]) -> VecDeque<CutMask> {
+    let mut queue = VecDeque::new();
+    if !loose.is_empty() {
+        let cells = loose
+            .iter()
+            .map(|&p| (p, FractureAction::Detach(1)))
+            .collect();
+        rubble(cells, &mut queue);
+    }
+    queue
+}
+
+// Only split oversized loose stone. Bisect its longest dimension on a
+// rough inclined plane fitted to this release, independent of storey lines.
+// Each mask is flooded by TerrainDemolition, so gaps still separate bodies.
+fn rubble(mut cells: CutMask, queue: &mut VecDeque<CutMask>) {
+    if cells.len() <= TARGET {
+        queue.push_back(cells);
+        return;
+    }
+    let (lo, hi) = cells
+        .iter()
+        .fold((IVec3::MAX, IVec3::MIN), |(lo, hi), &(p, _)| {
+            (lo.min(p), hi.max(p))
+        });
+    let axis = (hi - lo).max_position();
+    let a = (axis + 1) % 3;
+    let b = (axis + 2) % 3;
+    let slope = if (lo[a] + hi[b]) & 1 == 0 { 3 } else { -3 };
+    let mid = cells.len() / 2;
+    cells.select_nth_unstable_by_key(mid, |&(p, _)| {
+        // A coherent seam leaves broad contact faces. Per-voxel noise
+        // turns each side into hundreds of interlocking collider boxes.
+        let u = p[a].div_euclid(4);
+        let v = p[b].div_euclid(4);
+        let grain = ((u * 17) ^ (v * 37) ^ (u * v)) & 3;
+        let plane = 3 * p[axis] + slope * u - 2 * v + grain;
+        (plane, p.to_array())
+    });
+    let high = cells.split_off(mid);
+    rubble(high, queue);
+    rubble(cells, queue);
 }

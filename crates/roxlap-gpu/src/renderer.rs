@@ -558,7 +558,7 @@ impl GpuRenderer {
             dispatch_pixels(
                 &mut encoder,
                 "roxlap-gpu sprites",
-                pass.pipelines.select(device, shadows, false),
+                pass.pipelines.unlayered(device, shadows),
                 &group,
                 targets.march.size,
             );
@@ -686,3 +686,6 @@ impl GpuRenderer {
         Some(((x * 0.5 + 0.5) * w, (y * 0.5 + 0.5) * h))
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;

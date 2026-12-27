@@ -1,5 +1,5 @@
-//! Only secondary chips from impact and pressure cuts may become particles.
-//! The parent, manual cuts and newly unsupported masonry stay interactive.
+//! Small stone fragments can become particles after a fracture or a slow
+//! landing on the paving. Live attachments keep their colliders.
 use super::{
     BodyId, Kind, PIVOT, PhysicsWorld, Volume, Works,
     stonework::{GRANITE, SANDSTONE},
@@ -7,6 +7,9 @@ use super::{
 use glam::Vec3;
 use roxlap_physics::BodyState;
 use roxlap_render::Rgb;
+
+const CROWDED: usize = 80;
+const SETTLED_CELLS: u32 = 1024;
 
 pub(super) fn is_grit(kind: Kind, volume: &Volume, min: u32) -> bool {
     kind == Kind::DEBRIS
@@ -50,16 +53,87 @@ pub(super) fn sample(body: BodyState, volume: &Volume) -> Spray {
 }
 
 impl Works {
+    // A landing slab can split into several load-bearing pieces. Reserve
+    // room for those while the court is quiet, then shed more grit when
+    // a whole wing comes down. Explicit user cutoffs are always fixed.
+    pub(super) fn shard_limit(&self) -> u32 {
+        self.budget.min_shard_cells.unwrap_or_else(|| {
+            if self.secondary.is_none() {
+                32
+            } else {
+                match self.fragments() {
+                    0..16 => 512,
+                    16..=CROWDED => SETTLED_CELLS,
+                    _ => 2 * SETTLED_CELLS,
+                }
+            }
+        })
+    }
+
+    // During a temple collapse, a qualifying fracture can consume a small
+    // remnant outright, even if it used to be the largest piece of a split.
+    pub(super) fn remnant_limit(&self) -> u32 {
+        if self.secondary.is_some() && self.fragments() > 32 {
+            self.shard_limit() / 2
+        } else {
+            0
+        }
+    }
+
+    // A real landing must precede retirement. The host supplies only slow
+    // contacts on the paving, never a slab still resting on a gallery.
+    pub(super) fn settle_stone(
+        &mut self,
+        world: &mut PhysicsWorld,
+        grounded: impl Iterator<Item = BodyId>,
+    ) {
+        if self.budget.min_shard_cells.is_some() || self.fragments() <= CROWDED {
+            return;
+        }
+        let landed: std::collections::HashSet<_> = grounded.collect();
+        let mut candidates: Vec<_> = self
+            .props
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                p.fragment && p.volume.shape.count() < SETTLED_CELLS && landed.contains(&p.id)
+            })
+            .map(|(i, p)| (p.volume.shape.count(), i))
+            .collect();
+        candidates.sort_unstable();
+        for (_, index) in candidates {
+            if self.crumble(world, index, SETTLED_CELLS) {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn crumble(&mut self, world: &mut PhysicsWorld, index: usize, limit: u32) -> bool {
+        let p = &self.props[index];
+        if !p.fragment || !is_grit(p.kind, &p.volume, limit) {
+            return false;
+        }
+        let Some(pose) = world.remove_if_unattached(p.id) else {
+            return false;
+        };
+        let gone = self.props.swap_remove(index);
+        if let Some(pool) = &mut self.dust {
+            pool.shard(pose, &gone.volume);
+        }
+        true
+    }
+
     pub(super) fn add_shards(
         &mut self,
         world: &mut PhysicsWorld,
         kind: Kind,
         pieces: impl IntoIterator<Item = (BodyId, Volume)>,
     ) {
+        let limit = self.shard_limit();
         for (id, volume) in pieces {
             // Rapier has just rebound the joints. Never discard an endpoint,
             // even if the player picked up the stone while the worker ran.
-            if is_grit(kind, &volume, self.budget.min_shard_cells)
+            if is_grit(kind, &volume, limit)
                 && let Some(body) = world.remove_if_unattached(id)
             {
                 if let Some(dust) = &mut self.dust {
@@ -124,6 +198,131 @@ mod tests {
         let one = sample(pose, &bar(0..1, SANDSTONE, 0.5));
         assert_eq!(one.sites.len(), 1);
         assert_eq!(one.scale, 0.5);
+    }
+
+    #[test]
+    fn early_landing_keeps_large_shards_until_the_court_is_crowded() {
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let mut works = Works::default();
+        assert_eq!(works.shard_limit(), 32);
+        works.secondary = Some(0);
+        for i in 0..16 {
+            assert_eq!(works.shard_limit(), 512);
+            works
+                .detach(
+                    &mut world,
+                    GridTransform::identity(),
+                    IVec3::Y * i * 4,
+                    bar(0..32, SANDSTONE, 1.),
+                    DVec3::ZERO,
+                )
+                .unwrap();
+        }
+        assert_eq!(works.shard_limit(), 1024);
+        works.set_min_shard_cells(0);
+        assert_eq!(works.shard_limit(), 0);
+    }
+
+    #[test]
+    fn mass_collapse_retires_one_small_grounded_stone_and_keeps_joint_endpoints() {
+        use roxlap_physics::{Attachment, Joint};
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let mut works = Works {
+            secondary: Some(0),
+            ..Works::default()
+        };
+        let mut ids = Vec::new();
+        for i in 0..82 {
+            let count = if i == 2 { 1024 } else { 32 + i };
+            works
+                .detach(
+                    &mut world,
+                    GridTransform::identity(),
+                    IVec3::Y * i * 4,
+                    bar(0..count, SANDSTONE, 1.),
+                    DVec3::ZERO,
+                )
+                .unwrap();
+            ids.push(works.props[i as usize].id);
+        }
+        world
+            .connect(
+                Attachment::World(DVec3::ZERO),
+                Attachment::Local(ids[0], DVec3::ZERO),
+                Joint::Ball,
+            )
+            .unwrap();
+        // 1 is still in flight, 2 is a large block. 3 is the smallest eligible piece.
+        let grounded = [ids[0], ids[2], ids[4], ids[3]];
+        works.set_min_shard_cells(0);
+        works.settle_stone(&mut world, grounded.into_iter());
+        assert_eq!(works.fragments(), 82);
+        works.budget.min_shard_cells = None;
+        assert_eq!(works.shard_limit(), 2048);
+        works.settle_stone(&mut world, grounded.into_iter());
+        assert_eq!(works.fragments(), 81);
+        assert!(world.body(ids[3]).is_none());
+        for i in [0, 1, 2, 4] {
+            assert!(world.body(ids[i]).is_some());
+        }
+        works.settle_stone(&mut world, grounded.into_iter());
+        assert_eq!(works.fragments(), 80);
+        works.settle_stone(&mut world, [ids[1]].into_iter());
+        assert_eq!(works.fragments(), 80);
+        assert_eq!(works.shard_limit(), 1024);
+    }
+
+    #[test]
+    fn crowded_temple_breaks_only_struck_free_stone_and_preserves_batch_indices() {
+        for min in [0, 196, 1024] {
+            let mut world = PhysicsWorld::new(Config::default()).unwrap();
+            let mut works = Works {
+                secondary: Some(0),
+                ..Works::default()
+            };
+            works.set_min_shard_cells(min);
+            let mut hits = Vec::new();
+            for i in 0..34 {
+                let origin = IVec3::Y * i * 4;
+                works
+                    .detach(
+                        &mut world,
+                        GridTransform::identity(),
+                        origin,
+                        bar(-66..32, SANDSTONE, 1.),
+                        DVec3::ZERO,
+                    )
+                    .unwrap();
+                if i == 31 {
+                    assert_eq!(works.remnant_limit(), 0);
+                }
+                hits.push(Impact {
+                    body: works.props[i as usize].id,
+                    other: None,
+                    impulse: 24.,
+                    speed: 5.,
+                    point: DVec3::new(0.5, 0.5, 0.),
+                    normal: -DVec3::Z,
+                });
+            }
+            use roxlap_physics::{Attachment, Joint};
+            let pinned = hits[1].body;
+            world
+                .connect(
+                    Attachment::World(DVec3::Y * 4.),
+                    Attachment::Local(pinned, DVec3::ZERO),
+                    Joint::Ball,
+                )
+                .unwrap();
+            assert!(!works.crumble(&mut world, 1, 512));
+            works.fractures(&mut world, &[hits[0], hits[33]]).unwrap();
+            assert_eq!(works.fracture_load().0, 2);
+            for i in [0, 33] {
+                assert_eq!(world.body(hits[i].body).is_none(), min == 1024);
+            }
+            assert_eq!(works.count(hits[1].body), 98);
+            assert!(works.props.iter().all(|p| world.body(p.id).is_some()));
+        }
     }
 
     #[test]
