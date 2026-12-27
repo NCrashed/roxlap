@@ -1,7 +1,7 @@
 //! Prepare an independent resident while the window continues to draw.
 use super::{GridSync, detail::Cache};
 use glam::DVec3;
-use roxlap_gpu::scene::GridAllocation;
+use roxlap_gpu::scene::{GridAllocation, SceneBudget};
 use roxlap_gpu::{GpuSceneResident, GridUpload, SceneUpload, SceneUploadProgress};
 use roxlap_scene::chunks::MAX_BACKING_CHUNKS;
 use roxlap_scene::{GridId, Scene, SceneInstance};
@@ -74,6 +74,8 @@ impl SceneLoader {
         let mut allocations = Vec::new();
         let mut streamed = Vec::new();
         let mut info = SceneUpload { grids: Vec::new() };
+        let mut budget = SceneBudget::new(&self.device.limits());
+        let mut skipped = false;
         for (id, grid) in grids {
             // Reserve empty streaming grids and fog-of-war twins too.
             if grid.chunk_count() == 0
@@ -85,16 +87,23 @@ impl SceneLoader {
             let policy = allocation(grid);
             let Some(region) = Region::of(grid, policy) else {
                 log::warn!("grid {id:?} spans too many chunks to draw");
+                skipped = true;
                 continue;
             };
             let paged = matches!(policy, GridAllocation::Streamed { .. });
+            let upload = decode(grid, &region, paged, || {
+                done += 1;
+                progress(SceneUploadProgress::Decompress { done, total });
+            });
+            if !budget.reserve(&upload, policy) {
+                log::warn!("grid {id:?} needs larger buffers than the GPU allows, not drawn");
+                skipped = true;
+                continue;
+            }
             if paged {
                 streamed.push((grid_ids.len(), id));
             }
-            info.grids.push(decode(grid, &region, paged, || {
-                done += 1;
-                progress(SceneUploadProgress::Decompress { done, total });
-            }));
+            info.grids.push(upload);
             allocations.push(policy);
             grid_ids.push(id);
             sync.push(GridSync {
@@ -107,7 +116,9 @@ impl SceneLoader {
                 complete_at: u64::MAX,
             });
         }
-        let mut resident = (!grid_ids.is_empty()).then(|| {
+        // Without a resident the renderer would prepare the scene again every
+        // frame, so make one even if no grid can be drawn.
+        let mut resident = (skipped || !grid_ids.is_empty()).then(|| {
             let resident = GpuSceneResident::upload_with_allocation(
                 &self.device,
                 &info,
@@ -246,36 +257,45 @@ impl Region {
             roxlap_gpu::bounding_box_of(grid.chunk_indices().map(glam::IVec3::to_array))
                 .unwrap_or(([0; 3], [1; 3]))
         });
-        let mut pool = if grid.generator.is_some() && grid.gpu_residency_hint.is_none() {
+        let full = if grid.generator.is_some() && grid.gpu_residency_hint.is_none() {
             [8, 8, 4]
         } else {
             GridUpload::default_pool_dims(dims)
         };
-        // A few chunks far apart don't need a slot for every chunk between
-        // them, only a table where no two share one. Full pools can't shrink:
-        // a chunk that arrives later would replace another.
-        while pool.iter().map(|&n| u128::from(n)).product::<u128>() > MAX_BACKING_CHUNKS as u128 {
-            if policy == GridAllocation::Full {
-                return None;
-            }
-            pool = halve(pool, |half| slots_are_unique(grid, half))?;
-        }
+        let slots: u128 = full.iter().map(|&n| u128::from(n)).product();
+        let pool = if slots <= MAX_BACKING_CHUNKS as u128 {
+            full
+        } else if policy == GridAllocation::Full {
+            // A chunk that arrives later would replace another.
+            return None;
+        } else {
+            // A few chunks far apart don't need a slot for every chunk
+            // between them, only a table where no two share one.
+            largest_pools(full)
+                .into_iter()
+                .find(|&pool| slots_are_unique(grid, pool))?
+        };
         Some(Self { origin, dims, pool })
     }
 }
 
-/// Halve the longest axis that `fits` accepts.
-fn halve(pool: [u32; 3], fits: impl Fn([u32; 3]) -> bool) -> Option<[u32; 3]> {
-    let mut axes = [0, 1, 2];
-    axes.sort_by_key(|&a| std::cmp::Reverse(pool[a]));
-    axes.into_iter()
-        .filter(|&a| pool[a] > 1)
-        .map(|a| {
-            let mut half = pool;
-            half[a] /= 2;
-            half
-        })
-        .find(|&half| fits(half))
+/// Every way to cut a table that is too big down to [`MAX_BACKING_CHUNKS`]
+/// slots, the most even first. Smaller tables needn't be tried: halving an
+/// axis never separates two chunks.
+fn largest_pools(full: [u32; 3]) -> Vec<[u32; 3]> {
+    let bits = MAX_BACKING_CHUNKS.ilog2();
+    let [x, y, z] = full.map(u32::ilog2);
+    let mut pools = Vec::new();
+    for a in 0..=x.min(bits) {
+        for b in 0..=y.min(bits - a) {
+            let c = bits - a - b;
+            if c <= z {
+                pools.push([1 << a, 1 << b, 1 << c]);
+            }
+        }
+    }
+    pools.sort_by_key(|pool| pool.iter().max().copied());
+    pools
 }
 
 fn slots_are_unique(grid: &roxlap_scene::Grid, pool: [u32; 3]) -> bool {
@@ -393,18 +413,50 @@ mod tests {
     }
 
     #[test]
-    fn halving_skips_axes_that_would_make_chunks_collide() {
-        let grid = |at: IVec3| {
-            let mut grid = roxlap_scene::Grid::new(GridTransform::identity());
-            for at in [IVec3::ZERO, at] {
-                grid.set_voxel(at * IVec3::new(128, 128, 256), Some(VoxColor(0x8077_7777)));
-            }
-            grid
+    fn any_shape_of_slot_table_may_separate_the_chunks() {
+        let mut grid = roxlap_scene::Grid::new(GridTransform::identity());
+        for at in [[0, 0, 0], [2048, 2048, 0], [1024, 0, 0]] {
+            let at = IVec3::from_array(at) * IVec3::new(128, 128, 256);
+            grid.set_voxel(at, Some(VoxColor(0x8077_7777)));
+        }
+        // An even table puts two of them into one slot.
+        assert!(!slots_are_unique(&grid, [2048, 2048, 1]));
+        let pool = Region::of(&grid, allocation(&grid)).unwrap().pool;
+        assert!(slots_are_unique(&grid, pool), "{pool:?}");
+        assert!(pool.iter().map(|&n| n as usize).product::<usize>() <= MAX_BACKING_CHUNKS);
+    }
+
+    #[test]
+    fn grids_too_big_for_the_gpu_are_skipped() {
+        let Ok(gpu) =
+            roxlap_gpu::HeadlessGpu::new_blocking(roxlap_gpu::GpuRendererSettings::default())
+        else {
+            eprintln!("No headless GPU, skipping resident upload");
+            return;
         };
-        let shrink = |g: &_| halve([8, 4, 1], |half| slots_are_unique(g, half));
-        assert_eq!(shrink(&grid(IVec3::X)), Some([4, 4, 1]));
-        // Four apart along x: only the full axis keeps them separate.
-        assert_eq!(shrink(&grid(IVec3::X * 4)), Some([8, 2, 1]));
+        let loader = SceneLoader {
+            device: gpu.device,
+            queue: gpu.queue,
+            scan: 140.,
+        };
+        let color = Some(VoxColor(0x8077_7777));
+        let mut scene = Scene::new();
+        let wide = scene.add_grid(GridTransform::identity());
+        let grid = scene.grid_mut(wide).unwrap();
+        grid.set_voxel(IVec3::ZERO, color);
+        // 65536 slots pass the slot limit but need 16 GiB for colours.
+        grid.set_voxel(IVec3::new(255, 255, 0) * 128, color);
+        grid.stream_radius = roxlap_scene::StreamRadius::new(64., 128.);
+        let prepared = loader.prepare(&scene, |_| {});
+        assert!(prepared.grid_ids.is_empty());
+        assert_eq!(prepared.resident.unwrap().grid_count, 0);
+
+        let small = scene.add_grid(GridTransform::identity());
+        scene.grid_mut(small).unwrap().set_voxel(IVec3::ZERO, color);
+        let prepared = loader.prepare(&scene, |_| {});
+        assert_eq!(prepared.grid_ids, [small]);
+        assert_eq!(prepared.sync.len(), 1);
+        assert_eq!(prepared.resident.unwrap().grid_count, 1);
     }
 
     #[test]

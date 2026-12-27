@@ -80,7 +80,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - GPU terrain no longer ends before the scan distance on fine-scaled grids
   and along diagonal rays. Shadow rays through such grids reach further too.
 - The GPU renderer no longer runs out of memory on a grid whose chunks are
-  spread far apart. A streaming grid that spans too many chunks is not drawn.
+  spread far apart. A streaming grid that spans too many chunks, or any grid
+  that needs larger buffers than the GPU allows, is not drawn.
+  `roxlap_gpu::scene::SceneBudget` checks this for hosts that upload directly.
+- On the GPU, fog of war from the previous scene no longer hides voxels in the
+  next one.
 - The GPU renderer no longer freezes if the host skips `present` for a few
   frames, and `read_frame_pixels` returns the right frame after posterize or
   tint is switched on or off.

@@ -57,6 +57,7 @@ pub(super) fn unpack_rgb(packed: u32) -> [u8; 3] {
 pub(crate) struct GpuBackend {
     gpu: GpuRenderer,
     /// Whole-scene residency; `None` until the first non-empty render.
+    /// Has no grids if none of the scene's grids can be drawn.
     resident: Option<GpuSceneResident>,
     /// Lazily-built `grid_count == 0` resident used for the sprite-only
     /// path (a scene with no grids but with sprites — e.g. an asset
@@ -1565,7 +1566,8 @@ impl GpuBackend {
         self.grid_ids = prepared.grid_ids;
         self.sync = prepared.sync;
         self.detail = prepared.detail;
-        self.last_fog = None;
+        // The mask names a grid by its slot, which may now be another grid.
+        self.clear_fog_mask();
     }
 
     /// Recycle stale payloads and upload changes within the frame budget.

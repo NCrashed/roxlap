@@ -7,6 +7,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::IVec3;
 use wgpu::util::DeviceExt;
 
+use super::budget::{Totals, binding_words};
 use super::detail::{DetailPlan, coarse_id};
 use super::occupancy::ChunkOccupancy;
 use super::storage::{self, Storage};
@@ -156,36 +157,25 @@ impl GridStaticMeta {
     }
 }
 
-/// Words used of each buffer while the grids are laid out one after another.
-#[derive(Default)]
-struct Totals {
-    masks: usize,
-    offsets: usize,
-    colors: usize,
-    color_bases: usize,
-    occupancy: usize,
-    slots: usize,
-}
-
 impl Totals {
     /// Reserve space for a grid. Its bounds are still empty.
-    fn append(&mut self, grid: &GridUpload, state: &GridState, streamed: bool) -> GridStaticMeta {
+    fn append(
+        &mut self,
+        grid: &GridUpload,
+        state: &GridState,
+        allocation: GridAllocation,
+    ) -> GridStaticMeta {
         let layout = &state.layout;
-        let payloads = state.storage.bases().len();
         let slot_count = state.slots.len();
+        let streamed = matches!(allocation, GridAllocation::Streamed { .. });
+        let size = Self::of(grid, allocation);
         let mut take = [
-            (
-                &mut self.masks,
-                payloads * layout.occ_words_per_slot as usize,
-            ),
-            (
-                &mut self.offsets,
-                payloads * layout.offsets_words_per_slot as usize,
-            ),
-            (&mut self.colors, state.storage.total()),
-            (&mut self.color_bases, payloads),
-            (&mut self.occupancy, state.occupancy.word_count()),
-            (&mut self.slots, slot_count * 4),
+            (&mut self.masks, size.masks),
+            (&mut self.offsets, size.offsets),
+            (&mut self.colors, size.colors),
+            (&mut self.color_bases, size.color_bases),
+            (&mut self.occupancy, size.occupancy),
+            (&mut self.slots, size.slots),
         ]
         .into_iter()
         .map(|(used, words)| {
@@ -315,6 +305,10 @@ impl GpuSceneResident {
     /// Choose a storage policy per grid in upload order. Logical coordinates,
     /// occupancy pyramids and shader bindings are independent of this choice.
     /// Compact grids require collision-free initial chunk coordinates.
+    ///
+    /// # Panics
+    /// If the grids don't fit the device. Check them with
+    /// [`SceneBudget`](super::SceneBudget) first.
     pub fn upload_with_allocation(
         device: &wgpu::Device,
         info: &SceneUpload,
@@ -330,7 +324,7 @@ impl GpuSceneResident {
             let policy = allocation(i);
             let streamed = details.register(policy, grid);
             let state = GridState::plan(grid, policy, streamed);
-            static_meta.push(totals.append(grid, &state, streamed));
+            static_meta.push(totals.append(grid, &state, policy));
             grids.push(state);
         }
         let detail_count = details.reserve(
@@ -630,7 +624,7 @@ fn split_occupancy_pages(
     report: &mut impl FnMut(u64),
 ) -> (Vec<wgpu::Buffer>, u32, u32) {
     let total_words = words.len() as u64;
-    let limit_words = device.limits().max_storage_buffer_binding_size / 4;
+    let limit_words = binding_words(&device.limits());
     // Largest slot-aligned page that fits one binding (≥ 1 slot).
     let page_slots = (limit_words / slot_align_words).max(1);
     let mut page_words = page_slots.saturating_mul(slot_align_words);

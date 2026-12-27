@@ -9,6 +9,7 @@
 //! index. A slot names the chunk it holds, so the shader can tell when it
 //! belongs to another one.
 
+mod budget;
 mod detail;
 mod layout;
 mod occupancy;
@@ -16,6 +17,7 @@ mod partial;
 mod resident;
 mod storage;
 
+pub use budget::SceneBudget;
 pub use layout::{
     COLORS_PER_CHUNK_WORDS, GridStaticMeta, MAX_GPU_MIPS, MAX_OCC_PAGES, MipLayout,
     SLOT_EMPTY_SENTINEL, colors_stride_for, modular_slot_idx,

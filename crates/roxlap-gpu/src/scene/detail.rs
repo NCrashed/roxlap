@@ -1,6 +1,7 @@
 //! Each visible coordinate has a permanent backdrop and optionally a mip-zero
 //! page. Pack both addresses into the existing identity word so all three
 //! marchers observe the same transition without another shader binding.
+use super::budget::binding_words;
 use super::resident::Array;
 use super::{
     GpuSceneResident, GridAllocation, GridStaticMeta, GridUpload, MAX_OCC_PAGES, MipLayout,
@@ -63,11 +64,7 @@ impl DetailPlan {
         if self.side == 0 {
             return 0;
         }
-        let limits = device.limits();
-        let limit = (limits
-            .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size)
-            / 4) as usize;
+        let limit = binding_words(&device.limits()) as usize;
         let align = meta
             .iter()
             .map(|m| MipLayout::for_vsid(m.vsid).occ_words_per_slot as usize)

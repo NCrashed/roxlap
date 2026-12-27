@@ -12,9 +12,23 @@ impl SpriteLod {
     /// Include the finest level even for a zero limit. Stop at 1³.
     #[must_use]
     pub fn new(model: SpriteModel, max_levels: u32) -> Self {
-        let coarser = |m: &SpriteModel| (m.dims != [1; 3]).then(|| m.downsample());
-        let levels = std::iter::successors(Some(model), coarser);
-        Self(levels.take(max_levels.max(1) as usize).collect())
+        Self::with(model, max_levels, SpriteModel::downsample)
+    }
+
+    fn with(
+        model: SpriteModel,
+        max_levels: u32,
+        mut downsample: impl FnMut(&SpriteModel) -> SpriteModel,
+    ) -> Self {
+        let mut levels = vec![model];
+        for _ in 1..max_levels {
+            let last = &levels[levels.len() - 1];
+            if last.dims == [1; 3] {
+                break;
+            }
+            levels.push(downsample(last));
+        }
+        Self(levels)
     }
 }
 
@@ -164,5 +178,30 @@ impl SpriteModelRegistry {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.chains.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Large models are slow to downsample, so no level may be thrown away.
+    #[test]
+    fn lod_computes_only_the_levels_it_keeps() {
+        let model = SpriteModel {
+            dims: [32; 3],
+            ..SpriteModel::empty()
+        };
+        for (max_levels, kept) in [(0, 1), (1, 1), (4, 4), (6, 6), (9, 6)] {
+            let mut calls = 0;
+            let lod = SpriteLod::with(model.clone(), max_levels, |m| {
+                calls += 1;
+                SpriteModel {
+                    dims: m.dims.map(|n| n / 2),
+                    ..SpriteModel::empty()
+                }
+            });
+            assert_eq!((lod.0.len(), calls), (kept, kept - 1), "{max_levels}");
+        }
     }
 }
