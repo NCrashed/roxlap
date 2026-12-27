@@ -94,7 +94,7 @@ impl From<wgpu::RequestDeviceError> for GpuInitError {
     }
 }
 
-/// RP.2 — flat posterize config for the resolve pass uniform. `levels[c] <= 1`
+/// Flat posterize config for the resolve pass uniform. `levels[c] <= 1`
 /// leaves that channel untouched; `dither` is `0`=none, `1`=Bayer4×4,
 /// `2`=blue-noise (IGN). Mirror of `roxlap_render::PosterizeConfig`.
 #[derive(Clone, Copy, Debug)]
@@ -109,7 +109,7 @@ pub struct PosterizeGpu {
     pub dither: u32,
 }
 
-/// RP.0 — logical render resolution policy for the scene marcher, decoupled
+/// Logical render resolution policy for the scene marcher, decoupled
 /// from the swapchain size. Mirror of `roxlap_render::RenderResolution` (kept
 /// here so `roxlap-gpu` has no upward dependency). See [`GpuRenderer::render_dims`].
 #[derive(Clone, Copy, Debug, PartialEq, Default)]

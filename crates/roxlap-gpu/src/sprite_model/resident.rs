@@ -79,7 +79,7 @@ pub struct SpriteInstance {
     /// Per-instance alpha multiplier (TV stage), `0..=255` (`255` =
     /// unscaled, the default).
     pub alpha_mul: u8,
-    /// XS.4 — sprite shadow flags (`roxlap_formats::sprite` bits 4/5:
+    /// Sprite shadow flags (`roxlap_formats::sprite` bits 4/5:
     /// `NO_SHADOW_CAST` / `NO_SHADOW_RECEIVE`). `0` (default) ⇒ casts +
     /// receives. Only honoured when the device is sprite-shadow capable.
     pub flags: u32,
@@ -115,11 +115,11 @@ pub(super) struct SpriteModelMeta {
     pub(super) color_offsets_offset: u32,
     pub(super) occ_words_per_col: u32,
     pub(super) dims: [u32; 3],
-    /// TV.3 — 1 if this model has per-voxel materials (`materials_vox` is
+    /// 1 if this model has per-voxel materials (`materials_vox` is
     /// populated for it); 0 ⇒ use the instance's uniform material.
     pub(super) has_vox_materials: u32,
     pub(super) pivot: [f32; 3],
-    /// GPU.10.4 — world size of one voxel of this (mip) entry.
+    /// World size of one voxel of this (mip) entry.
     pub(super) voxel_world_size: f32,
     pub(super) occupied: Occupied,
 }
@@ -139,7 +139,7 @@ pub(super) struct SpriteInstanceGpu {
     pub(super) material: u32,
     /// TV: per-instance alpha multiplier, normalised to `0..=1`.
     pub(super) alpha_mul: f32,
-    /// XS.4 — sprite shadow flags (mirror of `roxlap_formats::sprite` bits 4/5):
+    /// Sprite shadow flags (mirror of `roxlap_formats::sprite` bits 4/5):
     /// bit4 = NO_SHADOW_CAST, bit5 = NO_SHADOW_RECEIVE. `0` ⇒ casts + receives.
     pub(super) flags: u32,
     /// Per-instance RGB tint, packed `0x00RRGGBB` (white `0x00FF_FFFF` = no-op).

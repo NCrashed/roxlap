@@ -10,7 +10,7 @@ use roxlap_formats::Rgb;
 use roxlap_formats::kv6::{Kv6, Voxel};
 use roxlap_formats::sprite::Sprite;
 
-/// CA.4 — the footprint rule's point test: inside-footprint +
+/// The footprint rule's point test: inside-footprint +
 /// above-plane hides; below the plane or outside the XY footprint
 /// never does; rotated / scaled grids test in THEIR voxel frame.
 #[test]
@@ -167,7 +167,7 @@ fn remove_is_idempotent_and_bounds_safe() {
 #[test]
 fn registry_gpu_structs_have_expected_sizes() {
     assert_eq!(std::mem::size_of::<SpriteModelMeta>(), 80);
-    // TV — grew 64 → 80 with the per-instance material id + alpha_mul
+    // Grew 64 → 80 with the per-instance material id + alpha_mul
     // (+ 8 bytes pad to keep the 16-byte std430 stride).
     assert_eq!(std::mem::size_of::<SpriteInstanceGpu>(), 80);
 }
@@ -502,7 +502,7 @@ fn inst(model_id: u32, pos: [f32; 3]) -> SpriteInstance {
     )
 }
 
-/// PS.1 — a scaled basis grows the cull sphere with the pose: the
+/// A scaled basis grows the cull sphere with the pose: the
 /// transform keeps the longest basis column, and the cull record has
 /// `radius = model.bound_radius() × max_scale`, so scaled-up
 /// instances (particles) no longer under-cull at screen edges.
@@ -838,7 +838,7 @@ fn growth_after_remove_keeps_offsets_in_sync() {
     }
 }
 
-/// VCL.2 — a decoded voxel clip's frames register as a flipbook of LOD
+/// A decoded voxel clip's frames register as a flipbook of LOD
 /// chains, and `set_instance_model` flips which frame an instance
 /// draws. The cull state it updates is exactly what
 /// `cull_bin_upload` packs into the GPU instance buffer each frame, so

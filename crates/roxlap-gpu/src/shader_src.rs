@@ -18,7 +18,7 @@ fn with_common(base: &str) -> String {
     out
 }
 
-/// XS.4.2 — build the sprite-pass shader source (always prefixed with
+/// Build the sprite-pass shader source (always prefixed with
 /// the QE.8 common snippet). On a sprite-shadow-capable device, splice
 /// `sprite_terrain_shadow.wgsl` over the `//XS4_STUB_BEGIN`..
 /// `//XS4_STUB_END` block so `shadow_occluded_world` becomes the real terrain
@@ -44,7 +44,7 @@ pub(crate) fn sprite_shader_source(capable: bool) -> String {
     with_common(&out)
 }
 
-/// XS.4.3 — build the scene-pass shader source (always prefixed with
+/// Build the scene-pass shader source (always prefixed with
 /// the QE.8 common snippet). On a sprite-shadow-capable device, splice
 /// `scene_sprite_shadow.wgsl` over the `//XS4C_STUB_BEGIN`..
 /// `//XS4C_STUB_END` block so `sprites_occlude` marches the sprite registry
@@ -112,7 +112,7 @@ mod tests {
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("{name}: WGSL validation failed: {e:?}"));
         }
-        // XS.4.2 — the raw `sprite_model_dda.wgsl` above is the unshadowed STUB
+        // The raw `sprite_model_dda.wgsl` above is the unshadowed STUB
         // variant; also validate the sprite-shadow-CAPABLE spliced variant (the
         // terrain-shadow snippet injected) that capable devices build.
         let capable = super::sprite_shader_source(true);
@@ -125,7 +125,7 @@ mod tests {
         validator.validate(&module).unwrap_or_else(|e| {
             panic!("sprite_model_dda.wgsl (capable): validation failed: {e:?}")
         });
-        // XS.4.3 — the capable scene variant (sprite-cast snippet spliced in).
+        // The capable scene variant (sprite-cast snippet spliced in).
         let scene_cap = super::scene_shader_source(true);
         let module = naga::front::wgsl::parse_str(&scene_cap).unwrap_or_else(|e| {
             panic!(

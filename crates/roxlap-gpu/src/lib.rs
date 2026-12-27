@@ -66,7 +66,7 @@ mod volume;
 
 pub use aerial::AerialFog;
 pub use camera::Camera;
-pub use decompress::{BEDROCK_RGB, CHUNK_Z, ChunkUpload, decompress_chunk};
+pub use decompress::{CHUNK_Z, ChunkUpload, decompress_chunk};
 pub use frame::{GpuViewCutout, GridWorldTransform, SceneView};
 pub use grid::{GridUpload, bounding_box_of};
 #[cfg(not(target_arch = "wasm32"))]
@@ -79,8 +79,7 @@ pub use readback::pinhole_pixel_ray;
 pub use renderer::GpuRenderer;
 pub use resident::GpuChunkResident;
 pub use scene::{
-    GpuSceneResident, GridRuntimeTransform, GridStaticMeta, RefreshOutcome, SceneUpload,
-    SceneUploadProgress,
+    GpuSceneResident, GridStaticMeta, RefreshOutcome, SceneUpload, SceneUploadProgress,
 };
 pub use settings::{
     GpuInitError, GpuRendererSettings, PosterizeGpu, PowerPreference, RenderResolution,

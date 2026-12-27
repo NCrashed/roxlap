@@ -8,6 +8,8 @@ use crate::bindings::{
     bgl_storage_entries, bgl_storage_entry, bgl_uniform_entry, bind_group, bind_group_layout,
     buffer, compute_pipeline, dispatch_pixels, read_words, shader, uniform_buffer,
 };
+#[cfg(doc)]
+use crate::decompress::MipUpload;
 use crate::decompress::{CHUNK_Z, ChunkUpload};
 
 /// Uniform handed to `debug_read.wgsl` — the voxel coordinate to
@@ -27,15 +29,15 @@ pub struct GpuChunkResident {
     /// XY extent of the chunk in voxels (typically 128). Copied from
     /// [`ChunkUpload::vsid`]; the probe shader needs it to index columns.
     pub vsid: u32,
-    /// Storage buffer holding [`ChunkUpload::occupancy`]: 1 bit per
+    /// Storage buffer holding [`MipUpload::occupancy`]: 1 bit per
     /// voxel, `bit(x, y, z) = (word[i >> 5] >> (i & 31)) & 1` with
     /// `i = x + y*vsid + z*vsid*vsid`.
     pub occupancy: wgpu::Buffer,
-    /// Storage buffer holding [`ChunkUpload::color_offsets`]:
+    /// Storage buffer holding [`MipUpload::color_offsets`]:
     /// `vsid² + 1` u32s; column `(x, y)`'s colours span
     /// `colors[offsets[x + y*vsid] .. offsets[x + y*vsid + 1]]`.
     pub color_offsets: wgpu::Buffer,
-    /// Storage buffer holding [`ChunkUpload::colors`]: one packed u32
+    /// Storage buffer holding [`MipUpload::colors`]: one packed u32
     /// per solid voxel in ascending-z column order — voxlap wire format
     /// (blue in bits 0-7, green 8-15, red 16-23, brightness 24-31 with
     /// `0x80` = neutral).
@@ -64,9 +66,10 @@ impl GpuChunkResident {
                 usage: wgpu::BufferUsages::STORAGE,
             })
         };
-        let occupancy = storage("roxlap-gpu chunk.occupancy", &chunk.occupancy);
-        let color_offsets = storage("roxlap-gpu chunk.color_offsets", &chunk.color_offsets);
-        let colors = storage("roxlap-gpu chunk.colors", &chunk.colors);
+        let mip = &chunk.mips[0];
+        let occupancy = storage("roxlap-gpu chunk.occupancy", &mip.occupancy);
+        let color_offsets = storage("roxlap-gpu chunk.color_offsets", &mip.color_offsets);
+        let colors = storage("roxlap-gpu chunk.colors", &mip.colors);
 
         let probe_uniform = uniform_buffer::<ProbeUniform>(device, "roxlap-gpu chunk.probe");
         let probe_output = buffer(
@@ -97,9 +100,9 @@ impl GpuChunkResident {
         );
         Self {
             vsid: chunk.vsid,
-            occupancy_bytes: size_of_val(chunk.occupancy.as_slice()) as u64,
-            color_offsets_bytes: size_of_val(chunk.color_offsets.as_slice()) as u64,
-            colors_bytes: size_of_val(chunk.colors.as_slice()) as u64,
+            occupancy_bytes: size_of_val(mip.occupancy.as_slice()) as u64,
+            color_offsets_bytes: size_of_val(mip.color_offsets.as_slice()) as u64,
+            colors_bytes: size_of_val(mip.colors.as_slice()) as u64,
             occupancy,
             color_offsets,
             colors,

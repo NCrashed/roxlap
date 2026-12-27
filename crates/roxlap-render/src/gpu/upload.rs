@@ -200,8 +200,8 @@ pub(super) fn refresh(
     vxl: &roxlap_formats::vxl::Vxl,
     rect: Option<[i32; 4]>,
 ) -> bool {
-    if let Some([x0, y0, x1, y1]) = rect
-        && resident.refresh_chunk_partial(queue, index, at, vxl, x0, y0, x1, y1)
+    if let Some(rect) = rect
+        && resident.refresh_chunk_partial(queue, index, at, vxl, rect)
     {
         return true;
     }

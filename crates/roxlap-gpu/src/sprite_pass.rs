@@ -50,7 +50,7 @@ pub(crate) struct SpriteModelUniform {
     fov_y_rad: f32,
     tiles_x: u32,
     tile_size: u32,
-    /// TV — 1 if any palette material is translucent: gates the shader's
+    /// 1 if any palette material is translucent: gates the shader's
     /// accumulate path. 0 ⇒ the unchanged nearest-hit opaque path.
     has_translucent: u32,
     // ── DL.4 — dynamic lighting for sprites (world space; all-zero ⇒
@@ -64,7 +64,7 @@ pub(crate) struct SpriteModelUniform {
     /// bit0 = sun enabled, bit2 = dynamic lighting active (use the lit path).
     sun_flags: u32,
     point_light_count: u32,
-    /// EV — 1 if any palette material is emissive: gates the opaque
+    /// 1 if any palette material is emissive: gates the opaque
     /// marcher's per-hit material fetch (an emissive-free palette never
     /// touches the palette there).
     has_emissive: u32,
@@ -269,7 +269,7 @@ impl GpuRenderer {
         (visible.count > 0).then_some(visible)
     }
 
-    /// GPU.10.1 — upload a sprite model registry + its instances for
+    /// Upload a sprite model registry + its instances for
     /// the DDA path. An empty instance slice clears all sprites.
     pub fn set_sprite_instances(
         &mut self,
@@ -440,7 +440,7 @@ impl GpuRenderer {
         }
     }
 
-    /// VCL.2 — repoint sprite instance `index` at LOD chain `chain_id`
+    /// Repoint sprite instance `index` at LOD chain `chain_id`
     /// (the per-frame flipbook step for animated voxel clips). `registry`
     /// is the resident one; `chain_id`'s volume must already be uploaded
     /// (e.g. a clip's frames registered via [`Self::add_sprite_model`]).
@@ -469,7 +469,7 @@ impl GpuRenderer {
         }
     }
 
-    /// GPU.10.4 — set the LOD pixel threshold: a sprite steps to the
+    /// Set the LOD pixel threshold: a sprite steps to the
     /// next mip once a mip-0 voxel would project below `px` screen
     /// pixels. `1.0` is the natural "no sub-pixel voxels" default;
     /// larger values force LOD in closer (useful for inspection).
@@ -478,7 +478,7 @@ impl GpuRenderer {
         self.sprite_lod_px = px.max(0.25);
     }
 
-    /// TV — set the global voxel-material palette for the GPU sprite pass.
+    /// Set the global voxel-material palette for the GPU sprite pass.
     /// Mirrors the renderer's [`MaterialTable`](roxlap_formats::material::MaterialTable):
     /// every sprite/clip instance's `material` id indexes it for opacity +
     /// blend mode. While every material is opaque the shader stays on the

@@ -1084,19 +1084,19 @@ impl GpuBackend {
             dims[1] * roxlap_scene::CHUNK_SIZE_XY,
         );
         let mask = fow.gpu_mask(origin_cell, w, h);
-        let words = roxlap_gpu::fow::pack_fog_mask(
-            u32::try_from(slot).unwrap_or(0),
-            mask.origin_cell,
-            mask.width,
-            mask.height,
-            mask.cell_span,
-            &mask.decks,
-            mask.active_deck,
-            mask.memory_dim,
-            mask.memory_desaturate,
-            mask.unseen_occludes,
-            &mask.cells,
-        );
+        let words = roxlap_gpu::fow::pack_fog_mask(&roxlap_gpu::fow::FogMask {
+            grid_index: u32::try_from(slot).unwrap_or(0),
+            origin_cell: mask.origin_cell,
+            width: mask.width,
+            height: mask.height,
+            cell_span: mask.cell_span,
+            decks: &mask.decks,
+            active_deck: mask.active_deck,
+            memory_dim: mask.memory_dim,
+            memory_desaturate: mask.memory_desaturate,
+            unseen_occludes: mask.unseen_occludes,
+            cells: &mask.cells,
+        });
         self.gpu.set_fog_mask(&words);
         self.last_fog = Some(key);
     }

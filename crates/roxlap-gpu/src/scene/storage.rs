@@ -1,6 +1,9 @@
 //! Keep the power-of-two address space for cheap shader lookups and
 //! empty-block skips. Only the large voxel payloads need physical slots.
-use super::{ChunkUpload, GridUpload, SLOT_EMPTY_SENTINEL, colors_stride_for, modular_slot_idx};
+use super::layout::COLORS_HEADROOM_DIV;
+use super::{SLOT_EMPTY_SENTINEL, colors_stride_for, modular_slot_idx};
+use crate::decompress::ChunkUpload;
+use crate::grid::GridUpload;
 
 /// Space to reserve for edits and future chunk installs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,7 +80,7 @@ impl Storage {
             // Keep a quarter of headroom for carving. Even a bare
             // surface can gain a small patch of colour in place.
             let used = words(chunk);
-            storage.push((used + used / super::COLORS_HEADROOM_DIV).max(minimum));
+            storage.push((used + used / COLORS_HEADROOM_DIV).max(minimum));
         }
         let start = grid.chunks.len();
         let end = start.saturating_add(spare).min(logical);

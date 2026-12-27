@@ -282,7 +282,7 @@ impl GpuRenderer {
         &self.device
     }
 
-    /// XS.4 — whether this device can run GPU sprite shadows (it granted
+    /// Whether this device can run GPU sprite shadows (it granted
     /// enough storage buffers per shader stage for the cross-pass occupancy
     /// bindings). `false` ⇒ GPU sprites render unshadowed; the CPU backend
     /// always has sprite shadows. Lets the facade/host report the fallback.
