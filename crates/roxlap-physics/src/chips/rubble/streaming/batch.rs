@@ -2,9 +2,10 @@
 //! worker. No allocation sizes are taken from the file.
 use super::super::{Grid, Paint, SceneInstance, Stone, TerrainVoxel, column};
 use crate::debris::storage::{Record, decode_cell, encode_cell};
+use crc32fast::Hasher as Checksum;
 use glam::IVec3;
 use std::{
-    hash::{DefaultHasher, Hasher},
+    hash::Hasher,
     io::{self, Read, Write},
 };
 
@@ -15,9 +16,9 @@ pub(super) struct Batch {
 }
 
 pub(super) struct Header {
-    sizes: Vec<usize>,
-    scene: SceneInstance,
-    checksum: u64,
+    pub(super) sizes: Vec<usize>,
+    pub(super) scene: SceneInstance,
+    pub(super) checksum: u64,
 }
 
 fn corrupt() -> io::Error {
@@ -25,7 +26,7 @@ fn corrupt() -> io::Error {
 }
 
 impl Header {
-    fn verify(&self, sum: &DefaultHasher, mut input: impl Read) -> io::Result<()> {
+    fn verify(&self, sum: &Checksum, mut input: impl Read) -> io::Result<()> {
         let mut trailing = [0];
         if sum.finish() != self.checksum || input.read(&mut trailing)? != 0 {
             return Err(corrupt());
@@ -39,7 +40,7 @@ impl Record for Batch {
     type Ready = (Self, Grid);
 
     fn encode(&self, out: &mut impl Write) -> io::Result<Header> {
-        let mut sum = DefaultHasher::new();
+        let mut sum = Checksum::new();
         for stone in &self.stones {
             // Feet follow the cell traversal order. A bit records the original
             // bearing even if the floor changes while the stone is on disk.
@@ -67,7 +68,7 @@ impl Record for Batch {
             scene: header.scene,
         };
         let mut stones = Vec::with_capacity(header.sizes.len());
-        let mut sum = DefaultHasher::new();
+        let mut sum = Checksum::new();
         for &n in &header.sizes {
             let mut cells = Vec::with_capacity(n);
             let mut feet = Vec::new();

@@ -88,6 +88,7 @@ fn decode(mut input: impl Read, count: usize) -> io::Result<VoxelVolume> {
 pub(super) enum Job<R> {
     Store(u64, R),
     Load(u64),
+    Inspect(u64, mpsc::Sender<io::Result<R>>),
     Forget(u64),
     Stop,
 }
@@ -113,12 +114,11 @@ impl<R: Record> Backing<R> {
         Ok(Self::File(file.into_temp_path(), header))
     }
 
-    fn load(&self) -> io::Result<R::Ready> {
+    fn read(&self) -> io::Result<R> {
         match self {
-            Self::Memory(record) => record.clone(),
-            Self::File(path, header) => R::decode(BufReader::new(File::open(path)?), header)?,
+            Self::Memory(record) => Ok(record.clone()),
+            Self::File(path, header) => R::decode(BufReader::new(File::open(path)?), header),
         }
-        .prepare()
     }
 }
 
@@ -144,7 +144,14 @@ impl<R: Record> Worker<R> {
                             store.insert(key, data);
                             (key, Reply::Stored(fallback))
                         }
-                        Job::Load(key) => (key, Reply::Loaded(store[&key].load())),
+                        Job::Load(key) => (
+                            key,
+                            Reply::Loaded(store[&key].read().and_then(Record::prepare)),
+                        ),
+                        Job::Inspect(key, send) => {
+                            let _ = send.send(store[&key].read());
+                            continue;
+                        }
                         Job::Stop => break,
                         Job::Forget(key) => {
                             store.remove(&key);

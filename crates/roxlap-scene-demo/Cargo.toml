@@ -64,4 +64,6 @@ audio = ["foundry-audio"]
 workspace = true
 
 [dev-dependencies]
+serde.workspace = true
+tempfile = { version = "3.27", default-features = false }
 roxlap-physics = { path = "../roxlap-physics" }

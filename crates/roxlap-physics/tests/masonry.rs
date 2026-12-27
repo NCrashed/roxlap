@@ -354,3 +354,25 @@ fn weak_interior_face_can_fail_before_the_corners_of_a_square_support() {
     assert_eq!(b.contacts()[0], center);
     assert!(b.utilization > 2.);
 }
+
+#[test]
+fn checkpoint_keeps_partial_overload_when_the_live_load_is_gone() {
+    use roxlap_physics::checkpoint::{Reader, Writer};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("masonry");
+    let geometry = || solve(vec![at(0, 0), at(0, 1), at(1, 0), at(1, 1)]);
+    let mut before = geometry();
+    before.set_loads([(at(1, 0), 150.)]).unwrap();
+    before.step(0.5).unwrap();
+    let joint = &before.bearings()[0];
+    assert!(joint.damage() > 0. && joint.damage() < 1.);
+    let mut out = Writer::create(&path).unwrap();
+    before.save_damage(&mut out).unwrap();
+    out.commit().unwrap();
+    let mut after = geometry();
+    let mut input = Reader::open(&path).unwrap();
+    after.load_damage(&mut input).unwrap();
+    input.finish().unwrap();
+    assert_eq!(after.bearings()[0].damage(), joint.damage());
+    assert_eq!(after.live_load_n(), 0.);
+}

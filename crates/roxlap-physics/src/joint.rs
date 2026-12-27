@@ -1,4 +1,5 @@
 //! Constraints, activation of connected mechanisms and first-person interaction.
+mod save;
 use crate::{Anchor, BodyId, PhysicsWorld, invalid, positive, raw, rp, vec};
 use glam::DVec3;
 use std::{collections::HashSet, io};
@@ -13,7 +14,7 @@ pub enum Attachment {
 }
 
 /// By default connected neighbours ignore each other's contacts. All lengths are in world units.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Joint {
     /// Coincident anchors with free relative rotation.
     Ball,

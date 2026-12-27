@@ -12,6 +12,9 @@ keywords = ["voxels", "physics", "rapier", "streaming"]
 categories = ["game-development", "simulation"]
 
 [dependencies]
+serde.workspace = true
+bincode = "1"
+crc32fast = "1"
 glam.workspace = true
 rapier3d-f64 = "0.36.1"
 rstar = "0.13.1"

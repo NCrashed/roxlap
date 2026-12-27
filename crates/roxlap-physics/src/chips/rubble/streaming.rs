@@ -1,6 +1,7 @@
 //! A stone can straddle chunk seams. Move every chunk touched by the same
 //! stone together. This keeps edits, picks and support checks local.
 mod batch;
+mod save;
 
 use super::{
     Grid, Paint, PhysicsWorld, RubbleLayer, Scene, Stone, TerrainMaterials, invalid, layer_remove,

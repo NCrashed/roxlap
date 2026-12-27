@@ -429,3 +429,83 @@ fn invalid_requests_leave_a_live_stream_usable() {
     c.drain(&[HOME]);
     assert_eq!(c.pile.len(), 2);
 }
+
+#[test]
+fn checkpoint_keeps_a_cold_stack_even_when_the_store_or_load_is_in_flight() {
+    use crate::checkpoint::{Reader, Writer};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stack");
+    let mut c = Court::new();
+    c.pile.enable_streaming(CONFIG).unwrap();
+    c.stack();
+    c.pump(&[]).unwrap();
+    for anchors in [&[][..], &[HOME][..]] {
+        if !anchors.is_empty() {
+            assert_eq!(c.pump(anchors).unwrap().blocking, 1);
+        }
+        let mut writer = Writer::create(&path).unwrap();
+        c.pile.save(&c.scene, &c.materials, &mut writer).unwrap();
+        writer.commit().unwrap();
+        assert_eq!(c.pile.archived(), 2);
+    }
+    drop(c);
+    let mut other = Court::new();
+    other.pile.enable_streaming(CONFIG).unwrap();
+    let mut reader = Reader::open(&path).unwrap();
+    other
+        .pile
+        .load(&mut other.scene, &mut other.materials, &mut reader)
+        .unwrap();
+    reader.finish().unwrap();
+    assert_eq!(other.pile.archived(), 2);
+    assert_eq!(
+        other.scene.grid(other.pile.grid()).unwrap().chunk_count(),
+        0
+    );
+    other
+        .scene
+        .grid_mut(other.pile.base)
+        .unwrap()
+        .set_voxel([1, 1, 12].into(), None);
+    other.drain(&[HOME]);
+    for z in [11, 10] {
+        let cut = other.wake().unwrap();
+        assert_eq!(cut.pieces[0].cells[0].at.z, z);
+        assert!(
+            cut.pieces[0]
+                .cells
+                .iter()
+                .any(|v| v.color == GOLD && v.material == 4)
+        );
+    }
+}
+
+#[test]
+fn checkpoint_restores_a_resident_stack_and_rejects_an_unreleased_cut() {
+    use crate::checkpoint::{Reader, Writer};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stack");
+    let mut c = Court::new();
+    c.stack();
+    let mut writer = Writer::create(&path).unwrap();
+    c.pile.save(&c.scene, &c.materials, &mut writer).unwrap();
+    writer.commit().unwrap();
+    let tip = IVec3::new(1, 1, 11);
+    c.scene
+        .grid_mut(c.pile.grid())
+        .unwrap()
+        .set_voxel(tip, None);
+    let mut writer = Writer::create(&path).unwrap();
+    assert!(c.pile.save(&c.scene, &c.materials, &mut writer).is_err());
+    drop(writer);
+    let mut restored = Court::new();
+    let mut reader = Reader::open(&path).unwrap();
+    restored
+        .pile
+        .load(&mut restored.scene, &mut restored.materials, &mut reader)
+        .unwrap();
+    reader.finish().unwrap();
+    assert_eq!(restored.pile.len(), 2);
+    assert_eq!(restored.materials.at(restored.pile.grid(), tip), 4);
+    assert!(restored.wake().is_none());
+}

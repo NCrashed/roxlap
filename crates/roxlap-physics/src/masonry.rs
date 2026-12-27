@@ -158,6 +158,41 @@ impl Masonry {
         }
     }
 
+    /// Record the stress peaks of damaged joints. Live forces are transient.
+    ///
+    /// # Errors
+    /// Reports checkpoint write failures.
+    pub fn save_damage(&self, out: &mut crate::checkpoint::Writer) -> io::Result<()> {
+        let peaks: Vec<_> = self
+            .bearings
+            .iter()
+            .filter(|b| b.damage > 0.)
+            .map(|b| (b.peak, b.damage))
+            .collect();
+        out.write(&peaks)
+    }
+
+    /// Restore damage after solving the saved geometry. A live force can
+    /// shift the peak, so match the old peak anywhere on the same joint.
+    ///
+    /// # Errors
+    /// Reports invalid damage values and checkpoint read failures.
+    pub fn load_damage(&mut self, input: &mut crate::checkpoint::Reader) -> io::Result<()> {
+        let peaks: Vec<(IVec3, f64)> = input.read()?;
+        if peaks.iter().any(|(_, v)| !(0.0..=1.0).contains(v)) {
+            return Err(crate::checkpoint::damaged());
+        }
+        let peaks: HashMap<_, _> = peaks.into_iter().collect();
+        for b in &mut self.bearings {
+            b.damage = b
+                .contacts()
+                .iter()
+                .filter_map(|p| peaks.get(p).copied())
+                .fold(0., f64::max);
+        }
+        Ok(())
+    }
+
     /// Advance once per completed physics tick. Twice the local strength
     /// breaks a joint in `seconds`. Higher loads break it sooner. The result
     /// stays pending until the host commits a cut and replaces this snapshot.

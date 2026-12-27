@@ -2910,6 +2910,8 @@ dependencies = [
 name = "roxlap-physics"
 version = "0.33.0"
 dependencies = [
+ "bincode",
+ "crc32fast",
  "gif",
  "glam 0.34.4",
  "rapier3d-f64",
@@ -2917,6 +2919,7 @@ dependencies = [
  "roxlap-formats",
  "roxlap-scene",
  "rstar",
+ "serde",
  "tempfile",
 ]
 
@@ -2973,6 +2976,8 @@ dependencies = [
  "roxlap-physics",
  "roxlap-render",
  "roxlap-scene",
+ "serde",
+ "tempfile",
  "winit",
 ]
 

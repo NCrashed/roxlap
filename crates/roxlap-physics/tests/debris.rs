@@ -455,3 +455,77 @@ fn unavailable_cache_keeps_the_only_copy_and_applies_backpressure() {
     );
     assert_eq!(next.park(&mut s, &mut w), DebrisState::Unloaded);
 }
+
+#[test]
+fn checkpoint_restores_editable_bodies_joint_endpoints_and_archived_motion() {
+    use roxlap_physics::checkpoint::{Reader, Writer};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slot");
+    {
+        let mut w = PhysicsWorld::new(Config::default()).unwrap();
+        let mut s = Stream::new(CONFIG).unwrap();
+        let mut far = Fragment::new(&mut w, AWAY.center);
+        drain(&mut s, &mut w, &[NEAR]);
+        assert_eq!(far.park(&mut s, &mut w), DebrisState::Unloaded);
+        let f = Fragment::new(&mut w, DVec3::ZERO);
+        let link = w
+            .connect(
+                Attachment::World(DVec3::Z),
+                Attachment::Local(f.id, DVec3::ZERO),
+                Joint::Rope { length: 1. },
+            )
+            .unwrap();
+        let mut out = Writer::create(&path).unwrap();
+        w.save_voxels(f.id, &f.volume, &f.shape, 0.25, &mut out)
+            .unwrap();
+        assert_eq!(w.save_joints(&[f.id], &mut out).unwrap(), [link]);
+        s.save(&mut out, |tag| *tag).unwrap();
+        out.commit().unwrap();
+    }
+    let mut r = Reader::open(&path).unwrap();
+    let mut w = PhysicsWorld::new(Config::default()).unwrap();
+    let _ = w.spawn(Body::ball(DVec3::splat(22.), 1., 1.)).unwrap();
+    let local = w.load_voxels(&mut r).unwrap();
+    let links = w.load_joints(&[local.body], &mut r).unwrap();
+    assert!(
+        matches!(w.joint_attachments(links[0]),Some([Attachment::World(_),Attachment::Local(id,_)]) if id==local.body)
+    );
+    assert_eq!(local.volume.material(IVec3::X), Some(9));
+    let mut s = Stream::new(CONFIG).unwrap();
+    s.load(&mut r, Ok).unwrap();
+    r.finish().unwrap();
+    assert!(drain(&mut s, &mut w, &[NEAR]).is_empty());
+    assert_eq!(s.archived(), 1);
+    let far = drain(&mut s, &mut w, &[AWAY]).pop().unwrap();
+    assert_eq!(far.tag, 42);
+    assert_eq!(w.body(far.body).unwrap().velocity, DVec3::new(1., -2., 3.));
+    assert_eq!(far.volume.material(-IVec3::X), Some(7));
+    assert_eq!(far.scale, 0.5);
+}
+
+#[test]
+fn checkpoint_keeps_a_primitive_collider_with_its_editable_geometry() {
+    use roxlap_physics::checkpoint::{Reader, Writer};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ball");
+    let mut w = PhysicsWorld::new(Config::default()).unwrap();
+    let f = Fragment::new(&mut w, DVec3::ZERO);
+    let ball = w.spawn(Body::ball(AWAY.center, 2., 1.25)).unwrap();
+    let mut out = Writer::create(&path).unwrap();
+    w.save_voxels(ball, &f.volume, &f.shape, 0.25, &mut out)
+        .unwrap();
+    out.commit().unwrap();
+    let mut input = Reader::open(&path).unwrap();
+    let mut restored = PhysicsWorld::new(Config::default()).unwrap();
+    let local = restored.load_voxels(&mut input).unwrap();
+    input.finish().unwrap();
+    assert_eq!(restored.body(local.body).unwrap().position, AWAY.center);
+    assert_eq!(local.volume.material(IVec3::X), Some(9));
+    assert!(restored.step(&Scene::new(), &[AWAY]).unwrap().advanced);
+    let center = restored.body(local.body).unwrap().position;
+    let hit = restored
+        .ray(center - DVec3::Y * 5., DVec3::Y, 8., None)
+        .unwrap();
+    assert_eq!(hit.body, Some(local.body));
+    assert!((hit.point.distance(center) - 2.).abs() < 1e-8);
+}

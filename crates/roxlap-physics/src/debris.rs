@@ -1,6 +1,7 @@
 //! Reversible residency for opt-in, editable voxel fragments. The host owns
 //! live bodies and render handles. A stream owns only the pieces it unloaded.
 pub(crate) mod cache;
+mod save;
 pub(crate) mod storage;
 use crate::{Anchor, BodyId, PhysicsWorld, VoxelShape, VoxelVolume, invalid, positive, rp};
 use cache::{Bounds, Cache, disconnected};
@@ -48,7 +49,7 @@ impl<T> Debris<'_, T> {
 
 /// A fresh body and its editable source. Recreate visual instances on receipt.
 pub struct RestoredDebris<T> {
-    /// Expired handle for remapping host references.
+    /// Expired handle for remapping host references. Invalid after checkpoint loading.
     pub previous: BodyId,
     /// Fresh handle, already fitted with the rebuilt colliders.
     pub body: BodyId,
@@ -229,14 +230,7 @@ impl<T> DebrisStream<T> {
         rect: Bounds,
     ) -> io::Result<()> {
         let b = &world.sim.bodies[fragment.body.0];
-        let body = rp::RigidBodyBuilder::dynamic()
-            .pose(*b.position())
-            .linvel(b.linvel())
-            .angvel(b.angvel())
-            .linear_damping(b.linear_damping())
-            .angular_damping(b.angular_damping())
-            .locked_axes(b.locked_axes())
-            .ccd_enabled(b.is_ccd_enabled());
+        let body = save::builder(b);
         let material = *world.sim.colliders[b.colliders()[0]].material();
         let entry = Entry {
             previous: fragment.body,

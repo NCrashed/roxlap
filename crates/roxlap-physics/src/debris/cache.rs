@@ -104,6 +104,44 @@ impl<R: Record, M> Cache<R, M> {
         Ok(())
     }
 
+    // An inspect request follows any pending writes on this worker. Reads
+    // are non-destructive until the simulation accepts them in finish().
+    pub(crate) fn visit(
+        &self,
+        mut write: impl FnMut(&M, &Bounds, R) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut keys: Vec<_> = self.cold.keys().copied().collect();
+        keys.sort_unstable();
+        for key in keys {
+            let (send, receive) = mpsc::channel();
+            self.worker
+                .tx
+                .send(Job::Inspect(key, send))
+                .map_err(|_| disconnected())?;
+            write(
+                &self.cold[&key].metadata,
+                &self.cold[&key].bounds,
+                receive.recv().map_err(|_| disconnected())??,
+            )?;
+        }
+        Ok(())
+    }
+
+    // Seed a fresh cache without queuing a whole saved world in RAM.
+    pub(crate) fn seed(&mut self, bounds: Bounds, metadata: M, data: R) -> io::Result<()> {
+        if self.in_flight != 0 || self.fallbacks != 0 {
+            return Err(invalid("expected an idle, writable cache"));
+        }
+        self.store(bounds, metadata, data)
+            .map_err(|_| disconnected())?;
+        let (key, reply) = self.worker.rx.recv().map_err(|_| disconnected())?;
+        self.finish(key, reply, &mut |_, _| unreachable!())?;
+        if self.fallbacks != 0 {
+            return Err(io::Error::other("cannot restore the session cache on disk"));
+        }
+        Ok(())
+    }
+
     fn finish(
         &mut self,
         key: u64,
