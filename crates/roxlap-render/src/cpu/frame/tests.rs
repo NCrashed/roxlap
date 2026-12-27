@@ -1,9 +1,12 @@
 //! Exercise the CPU frame before the platform-specific presentation step.
-use super::{CpuBackend, FrameParams, RenderOptions, SpriteSet};
+use super::{
+    CpuBackend, grant_shadows, projection, scene_params, sprite_shadows, view_cutout, world_lights,
+};
 use crate::{
-    AerialFog, DirectionalLight, DynSpriteTransform, LightRig, LoopMode, PointLight,
+    AerialFog, DirectionalLight, DynSpriteTransform, FrameParams, LightRig, LoopMode, PointLight,
     RenderResolution, Rgb, SceneState, SpotLight, SpriteInstanceDesc, Tint, ViewCutout, VoxelClip,
 };
+use crate::{RenderOptions, SpriteSet};
 use glam::IVec3;
 use roxlap_core::{Camera, opticast::OpticastSettings, sky::Sky};
 use roxlap_formats::{VoxColor, kv6::Kv6, sprite::Sprite};
@@ -41,6 +44,30 @@ fn floor() -> (Scene, roxlap_scene::GridId) {
         .unwrap()
         .set_rect(IVec3::new(4, 4, 40), IVec3::new(60, 60, 42), Some(GREEN));
     (scene, id)
+}
+
+fn grazing_sun() -> LightRig<'static> {
+    LightRig {
+        sun: Some(DirectionalLight {
+            direction: [-1., 0., 1.],
+            casts_shadow: true,
+            ..Default::default()
+        }),
+        ambient: [0.1; 3],
+        ..Default::default()
+    }
+}
+
+fn flat_fog(color: Rgb) -> AerialFog {
+    AerialFog {
+        sky: [color; 4],
+        base_z: 0.,
+        layer_height: 1.,
+        extra_density: 0.,
+        light_dir: [0.; 3],
+        light_color: Rgb(0),
+        glow: 0.,
+    }
 }
 
 #[test]
@@ -172,15 +199,7 @@ fn panorama_and_aerial_fog_respect_final_sprite_depth() {
     let sky = Sky::from_pixels(vec![0x0012_3456; 16], 4, 4);
     frame.sky = Some(&sky);
     frame.fog_color = Rgb(0x0033_2211);
-    frame.aerial_fog = Some(AerialFog {
-        sky: [frame.fog_color; 4],
-        base_z: 0.,
-        layer_height: 1.,
-        extra_density: 0.,
-        light_dir: [0.; 3],
-        light_color: Rgb(0),
-        glow: 0.,
-    });
+    frame.aerial_fog = Some(flat_fog(frame.fog_color));
     let shared = SceneState::default();
     cpu.render(&mut Scene::new(), &CAMERA, &frame, &shared);
     assert_eq!(cpu.framebuffer[MID], RED.0);
@@ -238,15 +257,7 @@ fn disabling_casting_removes_the_sprite_shadow_but_keeps_the_sprite() {
     cpu.set_sprites(&sprite_set());
     let settings = OpticastSettings::for_oracle_framebuffer(SIZE, SIZE);
     let mut frame = FrameParams::new(&settings);
-    frame.lights = Some(LightRig {
-        sun: Some(DirectionalLight {
-            direction: [-1., 0., 1.],
-            casts_shadow: true,
-            ..Default::default()
-        }),
-        ambient: [0.1; 3],
-        ..Default::default()
-    });
+    frame.lights = Some(grazing_sun());
     let shared = SceneState::default();
     cpu.render(&mut scene, &CAMERA, &frame, &shared);
     let shadow = cpu.framebuffer.clone();
@@ -259,8 +270,173 @@ fn disabling_casting_removes_the_sprite_shadow_but_keeps_the_sprite() {
     let lit = cpu.framebuffer[left];
     assert!(lit & 0xff00 > shadow[left] & 0xff00);
     assert_eq!(cpu.framebuffer[MID + 12], shadow[MID + 12]);
+    cpu.sprites[0].flags = 0;
+    frame.draw_sprites = false;
+    cpu.render(&mut scene, &CAMERA, &frame, &shared);
+    assert_eq!(cpu.framebuffer[left], lit);
+    frame.draw_sprites = true;
     cpu.sprites[0].flags = SPRITE_FLAG_INVISIBLE;
     cpu.render(&mut scene, &CAMERA, &frame, &shared);
     assert_eq!(cpu.framebuffer[left], lit);
     assert!((cpu.zbuffer[MID] - 40.).abs() < 0.001);
+}
+
+#[test]
+fn supersampling_grows_both_buffers_and_a_single_pixel_still_renders() {
+    let mut cpu = backend();
+    let settings = OpticastSettings::for_oracle_framebuffer(SIZE, SIZE);
+    let frame = FrameParams::new(&settings);
+    let shared = SceneState::default();
+    cpu.set_sprites(&sprite_set());
+    cpu.set_ssaa(2);
+    cpu.render(&mut Scene::new(), &CAMERA, &frame, &shared);
+    assert_eq!(cpu.last_dims, (96, 96));
+    assert_eq!(cpu.framebuffer[48 * 96 + 48], RED.0);
+    assert!((cpu.pick_depth(24, 24).unwrap() - 16.).abs() < 0.001);
+
+    cpu.set_ssaa(1);
+    // Pixel (0, 0) samples the corner of the projection and misses the cube.
+    cpu.set_render_resolution(RenderResolution::Fixed { w: 1, h: 1 });
+    cpu.render(&mut Scene::new(), &CAMERA, &frame, &shared);
+    assert_eq!(cpu.last_dims, (1, 1));
+    assert_eq!(cpu.framebuffer[0], cpu.clear_sky);
+}
+
+#[test]
+fn foreground_terrain_shadows_sprites_that_receive_shadows() {
+    use roxlap_formats::sprite::SPRITE_FLAG_NO_SHADOW_RECEIVE;
+    let mut cpu = backend();
+    let (mut scene, id) = floor();
+    scene.grid_mut(id).unwrap().set_rect(
+        IVec3::new(37, 27, 7),
+        IVec3::new(44, 37, 11),
+        Some(GREEN),
+    );
+    let settings = OpticastSettings::for_oracle_framebuffer(SIZE, SIZE);
+    let mut frame = FrameParams::new(&settings);
+    frame.lights = Some(grazing_sun());
+    let shared = SceneState::default();
+    cpu.set_sprites(&sprite_set());
+    cpu.render(&mut scene, &CAMERA, &frame, &shared);
+    let shaded = cpu.framebuffer[MID];
+    cpu.sprites[0].flags |= SPRITE_FLAG_NO_SHADOW_RECEIVE;
+    cpu.render(&mut scene, &CAMERA, &frame, &shared);
+    assert!(cpu.framebuffer[MID] & 0xff_0000 > shaded & 0xff_0000);
+}
+
+#[test]
+fn projection_retains_native_strips_and_resets_rescaled_strips() {
+    let src = OpticastSettings::for_oracle_framebuffer(48, 48).with_y_range(10, 20);
+    let native = projection(&src, 48, 48).unwrap();
+    assert_eq!((native.y_start, native.y_end), (10, 20));
+    let scaled = projection(&src, 24, 12).unwrap();
+    assert_eq!((scaled.y_start, scaled.y_end), (0, 12));
+    assert!(projection(&src, 0, 12).is_none());
+    assert!(projection(&src, 24, 0).is_none());
+    let empty = OpticastSettings::for_oracle_framebuffer(0, 0);
+    let scaled = projection(&empty, 1, 1).unwrap();
+    assert!(scaled.hx.is_finite() && scaled.hy.is_finite() && scaled.hz.is_finite());
+}
+
+#[test]
+fn cutout_cone_tracks_logical_pixels_right_up_to_the_near_plane() {
+    let cam = roxlap_core::camera_math::derive(&CAMERA, SIZE, SIZE, 24., 24., 24.);
+    let cut = ViewCutout {
+        radius_px: 6.,
+        feather_px: 3.,
+        ..ViewCutout::new([32., 32., 0.0625])
+    };
+    let cone = view_cutout(cut, &cam, 48., 2).unwrap();
+    assert_eq!((cone.tan_outer, cone.tan_inner), (0.25, 0.125));
+    assert_eq!(view_cutout(cut, &cam, 24., 0), Some(cone));
+    assert_eq!(view_cutout(cut, &cam, 0., 2), None);
+    assert_eq!(
+        view_cutout(ViewCutout::new([32., 32., 0.]), &cam, 24., 1),
+        None
+    );
+}
+
+#[test]
+fn light_conversion_normalises_the_sun_and_keeps_points_omnidirectional() {
+    let settings = OpticastSettings::for_oracle_framebuffer(SIZE, SIZE);
+    let mut frame = FrameParams::new(&settings);
+    let points = [PointLight::default()];
+    for (length, expected) in [(1e-6, [0.; 3]), (5., [0., 0., -1.])] {
+        frame.lights = Some(LightRig {
+            sun: Some(DirectionalLight {
+                direction: [0., 0., length],
+                ..Default::default()
+            }),
+            points: &points,
+            ..Default::default()
+        });
+        let mut storage = Vec::new();
+        let lights = world_lights(&frame, &mut storage, &mut 0);
+        assert_eq!(lights.sun_dir, expected);
+        let point = &lights.points[0];
+        assert_eq!((point.cos_inner, point.cos_outer), (-1., -1.));
+    }
+}
+
+#[test]
+fn shadow_slots_prefer_points_and_warn_only_when_the_excess_changes() {
+    let settings = OpticastSettings::for_oracle_framebuffer(SIZE, SIZE);
+    let mut frame = FrameParams::new(&settings);
+    let points = [PointLight::default(); roxlap_gpu::MAX_SHADOW_CASTERS - 1];
+    let spots = [SpotLight::default()];
+    frame.lights = Some(LightRig {
+        points: &points,
+        spots: &spots,
+        ..Default::default()
+    });
+    let mut storage = Vec::new();
+    let mut warned = 0;
+    let lights = world_lights(&frame, &mut storage, &mut warned);
+    let mut grant = |sun| {
+        let mut requests = lights.points.to_vec();
+        for p in &mut requests {
+            p.casts_shadow = true;
+        }
+        let warning = grant_shadows(&mut requests, sun, &mut warned);
+        assert!(requests[..points.len()].iter().all(|p| p.casts_shadow));
+        assert_eq!(requests[points.len()].casts_shadow, !sun);
+        warning
+    };
+    assert_eq!(grant(true), Some(1));
+    assert_eq!(grant(true), None);
+    assert_eq!(grant(false), None);
+    assert_eq!(grant(true), Some(1));
+}
+
+#[test]
+fn sprite_shadows_require_visible_sprites_and_an_active_caster() {
+    let mut lights = roxlap_core::CpuLights {
+        enabled: true,
+        shadow_strength: 1.,
+        ..Default::default()
+    };
+    assert!(!sprite_shadows(true, lights));
+    lights.sun_casts_shadow = true;
+    assert!(sprite_shadows(true, lights));
+    assert!(!sprite_shadows(false, lights));
+    lights.shadow_strength = 0.;
+    assert!(!sprite_shadows(true, lights));
+    lights.shadow_strength = 1.;
+    lights.enabled = false;
+    assert!(!sprite_shadows(true, lights));
+}
+
+#[test]
+fn aerial_fog_replaces_terrain_fog_even_at_unit_distance() {
+    let settings = OpticastSettings::for_oracle_framebuffer(SIZE, SIZE);
+    let mut frame = FrameParams::new(&settings);
+    frame.fog_max_scan_dist = 1;
+    let shared = SceneState::default();
+    let (params, aerial) = scene_params(&CAMERA, &settings, &frame, &shared);
+    assert_eq!(params.fog.max_scan_dist, 1);
+    assert!(aerial.is_none());
+    frame.aerial_fog = Some(flat_fog(frame.fog_color));
+    let (params, aerial) = scene_params(&CAMERA, &settings, &frame, &shared);
+    assert_eq!(params.fog.max_scan_dist, 0);
+    assert!(aerial.is_some());
 }
