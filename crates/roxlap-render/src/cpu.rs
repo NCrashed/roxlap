@@ -6,6 +6,9 @@
 //! sides of sprites, clips, billboards, materials, dynamic lighting
 //! and the post pipeline.
 
+#[cfg(test)]
+mod frame_tests;
+
 #[cfg(not(target_arch = "wasm32"))]
 use std::num::NonZeroU32;
 #[cfg(not(target_arch = "wasm32"))]
@@ -424,14 +427,16 @@ fn dense_or_decode(
     std::sync::Arc::new(decode_dense(sprite))
 }
 
-pub(crate) struct CpuBackend {
+// Rendering only needs memory. Keep the platform presenter generic so
+// tests can exercise real frames with () and no window or display server.
+pub(crate) struct CpuBackend<P = Presenter> {
     /// Framebuffer presenter — native `softbuffer` window surface, or
     /// the wasm WebGL2 canvas blitter (see [`Presenter`]). On native,
     /// `softbuffer::Context` is dropped after surface creation; the
     /// surface keeps its own clone of the type-erased `Arc<dyn …>`
     /// display/window handles so the backend stays generic-free over
     /// the host's windowing library.
-    present_target: Presenter,
+    present_target: P,
     /// Current **window** (native) size in physical pixels. Seeded at
     /// construction, updated by [`Self::resize`] — replaces the old
     /// per-frame `window.inner_size()` poll so the backend never
@@ -547,11 +552,11 @@ pub(crate) struct CpuBackend {
     egui_raster: crate::cpu_egui::EguiRaster,
 }
 
-impl CpuBackend {
+impl<P> CpuBackend<P> {
     /// Shared construction: build the pool / z-buffer / framebuffer
     /// around an already-created `present_target` (native softbuffer
     /// surface or wasm WebGL2 blitter).
-    fn assemble(present_target: Presenter, size: (u32, u32), opts: &RenderOptions) -> Self {
+    fn assemble(present_target: P, size: (u32, u32), opts: &RenderOptions) -> Self {
         let (w, h) = (size.0.max(1), size.1.max(1));
         let zbuffer = vec![f32::INFINITY; (w as usize) * (h as usize)];
         let framebuffer = vec![opts.clear_sky.0; (w as usize) * (h as usize)];
@@ -607,7 +612,9 @@ impl CpuBackend {
             row.reverse();
         }
     }
+}
 
+impl CpuBackend {
     /// Native: present into a `softbuffer` surface bound to `window`.
     /// QE.2b — fallible: a display/surface the software presenter can't
     /// bind (broken Wayland/X11 connection, unsupported handle kind)
@@ -648,7 +655,9 @@ impl CpuBackend {
             crate::cpu_blit::WebGlBlit::new(canvas, w, h).expect("roxlap-render: WebGL2 blit init");
         Self::assemble(blit, size, opts)
     }
+}
 
+impl<P> CpuBackend<P> {
     /// Request that the next rendered frame be captured for readback.
     pub(crate) fn request_capture(&mut self) {
         self.capture_next = true;
@@ -1097,7 +1106,9 @@ impl CpuBackend {
             }
         }
     }
+}
 
+impl CpuBackend {
     pub(crate) fn resize(&mut self, width: u32, height: u32) {
         // softbuffer + the pool resize lazily inside `render`; we just
         // record the new size the host reported (replacing the old
@@ -1110,7 +1121,9 @@ impl CpuBackend {
         self.present_target
             .resize(self.current_dims.0, self.current_dims.1);
     }
+}
 
+impl<P> CpuBackend<P> {
     /// RP.0 — set the logical render resolution policy.
     pub(crate) fn set_render_resolution(&mut self, res: crate::RenderResolution) {
         self.render_res = res;
@@ -1699,7 +1712,9 @@ impl CpuBackend {
         // snapshot the POST-resolve logical image, or a tinted /
         // posterized frame captures without its grade).
     }
+}
 
+impl CpuBackend {
     /// Blit the composited [`Self::framebuffer`] into the softbuffer
     /// surface and present it. The no-UI counterpart to
     /// [`Self::paint_egui`]; both finish the frame `render` started.
