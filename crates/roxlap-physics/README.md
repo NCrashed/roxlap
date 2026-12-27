@@ -455,8 +455,11 @@ pieces kept solid. Audio stays off during benchmarks.
 
 When an impact or sustained compression splits detached masonry, Foundry
 turns small, free sandstone and granite chips into short-lived particles.
-The default cutoff is 32 voxels in the workshop and aqueduct, and 1,024
-in the Court of the Sun, where a whole wing can fall at once. Set `--min-shard-cells=N` to change this threshold. A chip of
+The default cutoff is 32 voxels in the workshop and aqueduct. In the
+Court of the Sun it starts at 512, so large shards from the first slab can
+keep bearing on the floor below. At 16 detached bodies it rises to 1,024
+to limit the cost of a collapsing wing. Set `--min-shard-cells=N` for a
+fixed threshold. A chip of
 exactly N voxels stays solid. This is independent of the `--max-debris`
 budget for new terrain chips.
 
@@ -651,8 +654,14 @@ A slow contact contributes the downward component of its normal impulse
 divided by the fixed timestep. Only upward-facing supports in grid space
 count. The bottom contact of a sleeping stack already carries the weight
 of the bodies above it. Adding their masses again would double the load.
-Faster landings go to `Impacts::terrain()` for impact damage. A stalled
-physics tick advances neither overload time nor damage.
+Faster landings go to `Impacts::terrain()` for impact damage. In the temple,
+debris of at least 96 voxels striking a top face at 1.5 m/s or more also
+transmits its normal impulse to the structure. Foundry sums the impulses
+per cell before fragmenting the falling body. It applies them over one
+fixed step once the masonry analysis is ready. If the surface chipped
+away, the reaction may move down within one deck thickness. A missing
+deck cannot transmit an impact across the gap to the floor below.
+A stalled physics tick advances neither overload time nor damage.
 
 ### Crushing loose stone under sustained compression
 

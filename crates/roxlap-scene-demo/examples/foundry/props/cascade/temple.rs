@@ -48,6 +48,22 @@ fn regions(mut visit: impl FnMut(IVec3, IVec3, u8)) {
     }
 }
 
+// A landing can chip its own contact cell. Move the reaction only
+// through the thickness of the deck, never across the void to the next
+// floor. Integrate the impulse over exactly one successful masonry step.
+pub(super) fn reactions(
+    grid: &Grid,
+    shocks: std::collections::BTreeMap<[i32; 3], f64>,
+) -> impl Iterator<Item = (IVec3, f64)> {
+    shocks.into_iter().filter_map(|(point, impulse)| {
+        let at = IVec3::from_array(point);
+        let contact = (0..DEPTH)
+            .map(|d| at + IVec3::Z * d)
+            .find(|&p| grid.voxel_solid(p))?;
+        Some((contact, impulse / roxlap_physics::DT))
+    })
+}
+
 pub(super) fn foundation(p: IVec3) -> bool {
     p.z == 159
 }
@@ -288,6 +304,7 @@ impl Arcade {
         let snapshot = Snapshot::capture(g);
         let model = Masonry::solve(snapshot.expand(), foundation)?;
         let arcade = Self {
+            shocks: std::collections::BTreeMap::new(),
             site: super::Site::Temple {
                 request: None,
                 snapshot,
@@ -304,9 +321,6 @@ impl Arcade {
             secondary: Some(0),
             ..Works::default()
         };
-        // Secondary chips from a whole wing can otherwise produce hundreds
-        // of small rigid bodies. Intact structural members always stay solid.
-        works.set_min_shard_cells(1024);
         // A short drop transfers weight gently, below the impact threshold.
         let centre = DVec3::new(-40., 0., f64::from(LEVELS[0]) - 9.12);
         let id = works.prop(

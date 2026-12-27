@@ -494,6 +494,7 @@ impl Playground {
         self.listen();
         let hits = self.impacts.as_slice();
         if let Some(arcade) = &mut self.arcade {
+            arcade.landings(&self.works, self.impacts.terrain());
             arcade
                 .crushing
                 .contacts(&mut self.world, &mut self.works, hits)?;
@@ -676,6 +677,29 @@ mod tests {
                 p.centre()
             );
         }
+    }
+
+    #[test]
+    fn falling_slab_loads_the_next_gallery_on_impact_even_after_chipping() {
+        let mut p = Playground::open(Location::Temple).unwrap();
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 120);
+        c.demolish = true;
+        let mut peak = 0_f64;
+        court_steps(&mut p, &mut c, 160, |arcade, works| {
+            if works.secondary_hits() > 0 {
+                peak = peak.max(arcade.live_newtons());
+            }
+            arcade.standing() < 2
+        });
+        assert!(
+            peak > 10_000.,
+            "only resting weight reached the masonry: {peak} N"
+        );
+        assert!(
+            p.arcade.as_ref().unwrap().standing() < 2,
+            "delayed second failure"
+        );
     }
 
     #[test]

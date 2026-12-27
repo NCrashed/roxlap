@@ -11,6 +11,20 @@ fn shaft(m: &Masonry, x: i32, y: i32, z: i32) -> Option<&Bearing> {
 }
 
 #[test]
+fn landing_follows_a_chip_but_never_skips_an_empty_storey() {
+    let mut g = Grid::new(roxlap_scene::GridTransform::identity());
+    let a = IVec3::new(-40, 0, LEVELS[1]);
+    let b = a + IVec3::X;
+    let c = b + IVec3::X;
+    for cell in [a, b + (DEPTH - 1) * IVec3::Z, c + DEPTH * IVec3::Z] {
+        g.set_voxel(cell, Some(paint(0x84_b1_ad)));
+    }
+    let impulses = [(a.to_array(), 2.), (b.to_array(), 3.), (c.to_array(), 7.)];
+    let loads: Vec<_> = reactions(&g, impulses.into()).collect();
+    assert_eq!(loads, [(a, 120.), (b + (DEPTH - 1) * IVec3::Z, 180.)]);
+}
+
+#[test]
 fn colonnade_carries_the_upper_floors_and_redistributes_a_cut() {
     let mut scene = courtyard::build();
     let id = scene.grids().next().unwrap().0;

@@ -325,15 +325,21 @@ impl Works {
         self.secondary.unwrap_or_default()
     }
 
+    pub(super) fn structural_hit(&self, h: &TerrainImpact) -> bool {
+        h.speed >= 1.5
+            && self
+                .props
+                .iter()
+                .find(|p| p.id == h.body)
+                .is_some_and(|p| p.kind == Kind::DEBRIS && p.volume.shape.count() >= 96)
+    }
+
     fn damaging_hit(&self, h: &TerrainImpact) -> bool {
         let Some(p) = self.props.iter().find(|p| p.id == h.body) else {
             return true;
         };
         p.kind != Kind::DEBRIS
-            || (self.secondary.is_some()
-                && h.speed >= 1.5
-                && h.energy() >= 10.
-                && p.volume.shape.count() >= 96)
+            || (self.secondary.is_some() && h.energy() >= 10. && self.structural_hit(h))
     }
 
     pub fn strike_terrain(

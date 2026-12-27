@@ -7,14 +7,14 @@ use std::io;
 
 pub(super) struct Budget {
     max_debris: usize,
-    pub min_shard_cells: u32,
+    pub min_shard_cells: Option<u32>,
 }
 
 impl Default for Budget {
     fn default() -> Self {
         Self {
             max_debris: 64,
-            min_shard_cells: 32,
+            min_shard_cells: None,
         }
     }
 }
@@ -47,7 +47,7 @@ impl Works {
     }
 
     pub fn set_min_shard_cells(&mut self, min: u32) {
-        self.budget.min_shard_cells = min;
+        self.budget.min_shard_cells = Some(min);
     }
 
     pub fn fragments(&self) -> usize {

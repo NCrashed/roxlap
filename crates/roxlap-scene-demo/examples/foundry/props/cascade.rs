@@ -123,6 +123,8 @@ enum Site {
 type CutMask = Vec<(IVec3, FractureAction)>;
 
 pub(crate) struct Arcade {
+    // Vertical impulses (N·s) accumulated while a chipped course is being rebuilt.
+    shocks: std::collections::BTreeMap<[i32; 3], f64>,
     remaining: std::collections::VecDeque<CutMask>,
     site: Site,
     grid: GridId,
@@ -157,6 +159,7 @@ impl Arcade {
         }
         let g = scene.grid(grid).unwrap();
         let arcade = Self {
+            shocks: std::collections::BTreeMap::new(),
             site: Site::Aqueduct(stone),
             grid,
             crushing: Crushing::default(),
@@ -245,12 +248,20 @@ impl Arcade {
         self.model.live_load_n()
     }
 
-    fn update(
-        &mut self,
-        world: &mut PhysicsWorld,
-        g: &Grid,
-        loads: &[TerrainLoad],
-    ) -> io::Result<bool> {
+    pub fn landings(&mut self, works: &Works, hits: &[roxlap_physics::TerrainImpact]) {
+        if !matches!(self.site, Site::Temple { .. }) {
+            return;
+        }
+        // Slow contacts already supply TerrainLoad. Capture the solved
+        // impulse before fracture can remove the incoming rigid body.
+        for h in hits {
+            if h.grid == self.grid && h.normal == IVec3::NEG_Z && works.structural_hit(h) {
+                *self.shocks.entry(h.cell.to_array()).or_default() += h.impulse;
+            }
+        }
+    }
+
+    fn refresh_geometry(&mut self, g: &Grid) {
         if self.revision != g.mutation_counter() {
             self.job = None;
             self.remaining.clear();
@@ -260,17 +271,33 @@ impl Arcade {
                 Site::Aqueduct(stone) => Masonry::prepare(snapshot(g, *stone), foundation),
             });
         }
+    }
+
+    fn update(
+        &mut self,
+        world: &mut PhysicsWorld,
+        g: &Grid,
+        loads: &[TerrainLoad],
+    ) -> io::Result<bool> {
+        self.refresh_geometry(g);
+        let replacement = if let Some(task) = &mut self.analysis {
+            let Some(model) = task.poll(world)? else {
+                return Ok(false);
+            };
+            self.analysis = None;
+            Some(model)
+        } else {
+            None
+        };
         let forces = loads
             .iter()
             .filter(|l| l.grid == self.grid)
             .map(|l| (l.cell, l.force_n));
-        if let Some(task) = &mut self.analysis {
-            let Some(mut model) = task.poll(world)? else {
-                return Ok(false);
-            };
+        let shocks = std::mem::take(&mut self.shocks);
+        let forces = forces.chain(temple::reactions(g, shocks));
+        if let Some(mut model) = replacement {
             model.set_loads(forces)?;
             model.resume(&self.model);
-            self.analysis = None;
             self.model = model;
         } else if matches!(self.site, Site::Temple { .. }) {
             self.model.set_loads(forces)?;

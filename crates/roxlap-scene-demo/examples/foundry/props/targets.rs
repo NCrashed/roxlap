@@ -205,11 +205,11 @@ impl Works {
         hit: Impact,
         index: usize,
     ) -> io::Result<()> {
+        let min = self.shard_limit();
         let p = &mut self.props[index];
         let v = &mut p.volume;
         if v.shape.count() as usize > self.fracture_budget.cells {
             let (scale, density, backend) = (v.scale, v.kg_per_cell, self.backend);
-            let min = self.budget.min_shard_cells;
             let kind = p.kind;
             self.splitting = Some(world.fracture_async(
                 hit,

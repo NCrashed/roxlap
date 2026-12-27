@@ -50,11 +50,26 @@ pub(super) fn sample(body: BodyState, volume: &Volume) -> Spray {
 }
 
 impl Works {
+    // A landing slab can split into several load-bearing pieces. Reserve
+    // room for those while the court is quiet, then shed more grit when
+    // a whole wing comes down. Explicit user cutoffs are always fixed.
+    pub(super) fn shard_limit(&self) -> u32 {
+        self.budget.min_shard_cells.unwrap_or_else(|| {
+            if self.secondary.is_none() {
+                32
+            } else if self.fragments() < 16 {
+                512
+            } else {
+                1024
+            }
+        })
+    }
+
     // During a temple collapse, a qualifying fracture can consume a small
     // remnant outright, even if it used to be the largest piece of a split.
     pub(super) fn remnant_limit(&self) -> u32 {
         if self.secondary.is_some() && self.fragments() > 32 {
-            self.budget.min_shard_cells / 2
+            self.shard_limit() / 2
         } else {
             0
         }
@@ -81,10 +96,11 @@ impl Works {
         kind: Kind,
         pieces: impl IntoIterator<Item = (BodyId, Volume)>,
     ) {
+        let limit = self.shard_limit();
         for (id, volume) in pieces {
             // Rapier has just rebound the joints. Never discard an endpoint,
             // even if the player picked up the stone while the worker ran.
-            if is_grit(kind, &volume, self.budget.min_shard_cells)
+            if is_grit(kind, &volume, limit)
                 && let Some(body) = world.remove_if_unattached(id)
             {
                 if let Some(dust) = &mut self.dust {
@@ -149,6 +165,29 @@ mod tests {
         let one = sample(pose, &bar(0..1, SANDSTONE, 0.5));
         assert_eq!(one.sites.len(), 1);
         assert_eq!(one.scale, 0.5);
+    }
+
+    #[test]
+    fn early_landing_keeps_large_shards_until_the_court_is_crowded() {
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let mut works = Works::default();
+        assert_eq!(works.shard_limit(), 32);
+        works.secondary = Some(0);
+        for i in 0..16 {
+            assert_eq!(works.shard_limit(), 512);
+            works
+                .detach(
+                    &mut world,
+                    GridTransform::identity(),
+                    IVec3::Y * i * 4,
+                    bar(0..32, SANDSTONE, 1.),
+                    DVec3::ZERO,
+                )
+                .unwrap();
+        }
+        assert_eq!(works.shard_limit(), 1024);
+        works.set_min_shard_cells(0);
+        assert_eq!(works.shard_limit(), 0);
     }
 
     #[test]
