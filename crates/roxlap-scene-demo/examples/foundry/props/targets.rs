@@ -150,7 +150,7 @@ impl Works {
         if hits.is_empty() && self.fracture_load().1 == 0 {
             return Ok(());
         }
-        let targets = self.fracture_targets();
+        let mut targets = self.fracture_targets();
         let busy = self
             .splitting
             .as_ref()
@@ -178,8 +178,29 @@ impl Works {
         };
         self.finish_split(world, &targets)?;
         self.attempts = batch.len();
+        self.apply_fractures(world, &mut targets, batch)
+    }
+
+    fn apply_fractures(
+        &mut self,
+        world: &mut PhysicsWorld,
+        targets: &mut HashMap<BodyId, usize>,
+        batch: Vec<Impact>,
+    ) -> io::Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let limit = self.remnant_limit();
         for hit in batch {
-            self.fracture_one(world, hit, targets[&hit.body])?;
+            let index = targets[&hit.body];
+            if self.crumble(world, index, limit) {
+                // A swap-remove can move a later target in this very batch.
+                if let Some(moved) = self.props.get(index) {
+                    targets.insert(moved.id, index);
+                }
+            } else {
+                self.fracture_one(world, hit, index)?;
+            }
         }
         Ok(())
     }

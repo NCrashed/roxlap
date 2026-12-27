@@ -15,6 +15,19 @@ use std::collections::{BTreeMap, BTreeSet};
 const SIDE: i64 = 32;
 type Key = [i32; 3];
 
+/// Start a detached block on a 16-cell collision page. Longer axes start
+/// on a render tile boundary as well. Choose the pivot nearest the middle.
+pub fn fragment_origin(lo: IVec3, hi: IVec3) -> IVec3 {
+    let side = SIDE as i32;
+    let half = IVec3::splat(side / 2);
+    let extent = hi - lo;
+    lo + IVec3::select(
+        extent.cmplt(half),
+        IVec3::ZERO,
+        (extent / (2 * side)) * side + half,
+    )
+}
+
 fn tile(p: IVec3) -> Key {
     (p.as_i64vec3() - PIVOT.as_i64vec3() + I64Vec3::splat(SIDE / 2))
         .div_euclid(I64Vec3::splat(SIDE))
@@ -95,11 +108,11 @@ impl Tiles {
         self.dirty.extend(grid.cells().map(|(p, _)| tile(p)));
     }
 
-    pub fn changed(&mut self, grid: &VoxelVolume, cells: &[IVec3]) {
+    pub fn changed(&mut self, grid: &VoxelVolume, cells: impl IntoIterator<Item = IVec3>) {
         if self.original.is_some() {
             self.rebuild(grid);
         } else {
-            for key in cells.iter().copied().map(tile) {
+            for key in cells.into_iter().map(tile) {
                 self.prepared.remove(&key);
                 self.dirty.insert(key);
             }
@@ -234,7 +247,7 @@ mod tests {
         tiles.rebuild(&grid);
         tiles.prepare(&grid, Backend::Cpu);
         grid.set_voxel(far, None);
-        tiles.changed(&grid, &[far]);
+        tiles.changed(&grid, [far]);
         let batch = tiles.take_fresh(&grid, Backend::Cpu);
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[&tile(PIVOT)].kv6().voxels.len(), 1);
@@ -256,7 +269,7 @@ mod tests {
         tiles.prepare(&grid, Backend::Cpu);
         assert_eq!(tiles.prepared.len(), 2);
         grid.set_voxel(far, None);
-        tiles.changed(&grid, &[far]);
+        tiles.changed(&grid, [far]);
         assert_eq!(tiles.prepared.len(), 1);
         assert!(!tiles.prepared.contains_key(&tile(far)));
         assert_eq!(tiles.prepared[&tile(PIVOT)].kv6().voxels.len(), 1);
@@ -347,7 +360,7 @@ mod tests {
         for p in removed {
             v.set_voxel(p, None);
         }
-        tiles.changed(&v, &removed);
+        tiles.changed(&v, removed);
         assert_eq!(tiles.take_changes(), [[-2, 0, 0]]);
         assert!(tile_model(&v, tile(far)).voxels.is_empty());
         assert!(tiles.take_changes().is_empty());

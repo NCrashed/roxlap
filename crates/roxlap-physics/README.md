@@ -436,9 +436,14 @@ in the Court of the Sun, where a whole wing can fall at once. Set `--min-shard-c
 exactly N voxels stays solid. This is independent of the `--max-debris`
 budget for new terrain chips.
 
-The largest piece keeps its handle. Initial structural releases, manual
-cuts, mounted pieces and grabbed pieces keep their colliders. Both the
-synchronous and background paths check attachments at publication. To use
+The largest piece normally keeps its handle. In the temple, once more than
+32 detached bodies are present, another impact that meets the fracture
+threshold can turn a free stone remnant smaller than half the cutoff into
+particles (under 512 voxels by default). This avoids repeated fracture and
+contact work on the same small block. `--min-shard-cells=0` disables both
+conversions. Initial structural releases, manual cuts, mounted pieces and
+grabbed pieces keep their colliders. Both the synchronous and background
+paths check attachments at publication. To use
 the same policy in another host, call `world.remove_if_unattached(id)` on
 each disposable child after the split. Only drop its geometry when the call
 returns its last body state. The [example](../roxlap-scene-demo/examples/foundry/props/shards.rs)
@@ -565,6 +570,13 @@ Use `--temple --tour court-frames` with a new directory to record a
 30 fps image sequence following the fall down the courtyard steps.
 Replace `--temple` with `--colonnade` in either command to run the column
 cut instead. `--colonnade --bench` measures rendered frames for ten seconds.
+The interactive loop and window benchmark use the same fixed 60 Hz step.
+Once two due steps have run and the frame has spent 16 ms, further catch-up
+waits until the next frame. The backlog remains capped at six steps. Slow
+machines can still fall behind real time, so compare ticks/s and frame p95
+alongside FPS. Headless runs and recorded tours advance by step count.
+Add `--masonry-seed=1` to repeat the same stone weaknesses. Worker timing
+can still change the order of later impacts and the number of fragments.
 For two runs with identical lighting and no collapse, compare
 `--colonnade --bench --intact --fixed-resolution` with `--colonnade --bench --intact`.
 

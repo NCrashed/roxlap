@@ -2,6 +2,7 @@
 //! cargo run --release -p roxlap-scene-demo --example foundry
 mod architecture;
 mod edit;
+mod pacing;
 mod play;
 mod props;
 mod quality;
@@ -316,15 +317,12 @@ impl Viewer {
                 .expect("edit prop");
             *next = now + Duration::from_millis(115);
         }
-        let mut ticks = 0;
-        self.budget = (self.budget + elapsed).min(6. * DT);
-        while self.budget >= DT {
-            if !self.play.tick(&mut self.controls).expect("advance physics") {
-                break;
-            }
-            self.budget -= DT;
-            ticks += 1;
-        }
+        let ticks = pacing::advance(&mut self.budget, elapsed, || {
+            self.play
+                .tick(&mut self.controls)
+                .expect("advance physics")
+                .then(|| now.elapsed())
+        });
         #[cfg(feature = "foundry-audio")]
         if let Some(playback) = &mut self.playback {
             let strike = self.play.take_strike();

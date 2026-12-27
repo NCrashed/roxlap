@@ -1,5 +1,5 @@
-//! Only secondary chips from impact and pressure cuts may become particles.
-//! The parent, manual cuts and newly unsupported masonry stay interactive.
+//! Stone fragments can become particles after a secondary fracture.
+//! Initial releases, manual cuts and live attachments keep their colliders.
 use super::{
     BodyId, Kind, PIVOT, PhysicsWorld, Volume, Works,
     stonework::{GRANITE, SANDSTONE},
@@ -50,6 +50,34 @@ pub(super) fn sample(body: BodyState, volume: &Volume) -> Spray {
 }
 
 impl Works {
+    // During a temple collapse, a qualifying fracture can consume a small
+    // remnant outright, even if it used to be the largest piece of a split.
+    pub(super) fn remnant_limit(&self) -> u32 {
+        if self.secondary.is_some() && self.fragments() > 32 {
+            self.budget.min_shard_cells / 2
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn crumble(&mut self, world: &mut PhysicsWorld, index: usize, limit: u32) -> bool {
+        let p = &self.props[index];
+        if !p.fragment || !is_grit(p.kind, &p.volume, limit) {
+            return false;
+        }
+        let Some(pose) = world.remove_if_unattached(p.id) else {
+            return false;
+        };
+        let gone = self.props.swap_remove(index);
+        if let Some(pool) = &mut self.dust {
+            pool.shard(pose, &gone.volume);
+        }
+        if gone.volume.tiles.is_registered() {
+            self.retired.push(gone.volume.tiles);
+        }
+        true
+    }
+
     pub(super) fn add_shards(
         &mut self,
         world: &mut PhysicsWorld,
@@ -124,6 +152,59 @@ mod tests {
         let one = sample(pose, &bar(0..1, SANDSTONE, 0.5));
         assert_eq!(one.sites.len(), 1);
         assert_eq!(one.scale, 0.5);
+    }
+
+    #[test]
+    fn crowded_temple_breaks_only_struck_free_stone_and_preserves_batch_indices() {
+        for min in [0, 196, 1024] {
+            let mut world = PhysicsWorld::new(Config::default()).unwrap();
+            let mut works = Works {
+                secondary: Some(0),
+                ..Works::default()
+            };
+            works.set_min_shard_cells(min);
+            let mut hits = Vec::new();
+            for i in 0..34 {
+                let origin = IVec3::Y * i * 4;
+                works
+                    .detach(
+                        &mut world,
+                        GridTransform::identity(),
+                        origin,
+                        bar(-66..32, SANDSTONE, 1.),
+                        DVec3::ZERO,
+                    )
+                    .unwrap();
+                if i == 31 {
+                    assert_eq!(works.remnant_limit(), 0);
+                }
+                hits.push(Impact {
+                    body: works.props[i as usize].id,
+                    other: None,
+                    impulse: 24.,
+                    speed: 5.,
+                    point: DVec3::new(0.5, 0.5, 0.),
+                    normal: -DVec3::Z,
+                });
+            }
+            use roxlap_physics::{Attachment, Joint};
+            let pinned = hits[1].body;
+            world
+                .connect(
+                    Attachment::World(DVec3::Y * 4.),
+                    Attachment::Local(pinned, DVec3::ZERO),
+                    Joint::Ball,
+                )
+                .unwrap();
+            assert!(!works.crumble(&mut world, 1, 512));
+            works.fractures(&mut world, &[hits[0], hits[33]]).unwrap();
+            assert_eq!(works.fracture_load().0, 2);
+            for i in [0, 33] {
+                assert_eq!(world.body(hits[i].body).is_none(), min == 1024);
+            }
+            assert_eq!(works.count(hits[1].body), 98);
+            assert!(works.props.iter().all(|p| world.body(p.id).is_some()));
+        }
     }
 
     #[test]

@@ -270,7 +270,15 @@ impl ChipBatch {
             return Ok(None);
         };
         self.slots = self.slots.saturating_sub(1);
-        let (origin, cells) = piece.to_volume(PIVOT);
+        let first = piece.cells[0].at;
+        let (lo, hi) = piece
+            .cells
+            .iter()
+            .fold((first, first), |(lo, hi), c| (lo.min(c.at), hi.max(c.at)));
+        let origin = crate::tiles::fragment_origin(lo, hi);
+        // to_volume places the first cell at its argument. Compensate for
+        // the shifted pivot so the world pose and mounting points stay put.
+        let (_, cells) = piece.to_volume(PIVOT + (first - origin));
         let mut volume = Volume::debris(cells, t.voxel_world_size)?;
         if let Some(backend) = self.backend {
             volume.tiles.prepare(&volume.grid, backend);
@@ -428,6 +436,35 @@ mod tests {
         assert_eq!(launch_speed(32, false, false, 0, 2.), None);
         assert_eq!(launch_speed(2, true, false, 0, 2.), Some(0.));
         assert_eq!(launch_speed(2, false, true, 0, 2.), Some(0.));
+    }
+
+    #[test]
+    fn detached_block_occupies_one_tile_regardless_of_the_first_cell() {
+        let mut piece = TerrainPiece {
+            cells: Vec::new(),
+            loose: true,
+        };
+        for x in -18..-2 {
+            for z in -2..30 {
+                piece.cells.push(TerrainVoxel {
+                    at: IVec3::new(x, 7, z),
+                    color: paint(TEAL),
+                    material: 2,
+                });
+            }
+        }
+        piece.cells.rotate_left(123);
+        let mut batch = Works::default().chip_batch(None);
+        let mut chip = batch
+            .piece(&piece, GridTransform::identity(), 0., true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(chip.volume.tiles.take_changes(), [[0; 3]]);
+        for cell in piece.cells {
+            let at = PIVOT + (cell.at - chip.origin);
+            assert_eq!(chip.volume.grid.voxel_color(at), Some(cell.color));
+            assert_eq!(chip.volume.grid.material(at), Some(cell.material));
+        }
     }
 
     #[test]
