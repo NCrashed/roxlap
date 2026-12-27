@@ -1,10 +1,5 @@
-// QE.8 — helpers shared VERBATIM by the two DDA marchers
-// (`scene_dda.wgsl` + `sprite_model_dda.wgsl`). Prepended to both by
-// `shader_src.rs` (WGSL module scope is order-independent), so the
-// bodies exist exactly once — the pre-QE.8 copies had already drifted
-// in names/comments. Everything here may reference only the `u`
-// uniform fields both shaders declare identically (`fog_color`,
-// `fog_far`).
+// Shared by the two marchers, `scene_dda.wgsl` and `sprite_model_dda.wgsl`.
+// Their uniforms differ, so only fields that both have may be read here.
 
 // Shadow rays and terrain compositing specialize independently. Opaque
 // glow still needs a material lookup in the shadowless pipeline.
@@ -12,6 +7,49 @@ override SIMPLE_MARCH: bool = false;
 override LAYERED_MARCH: bool = false;
 
 const T_INF: f32 = 1.0e30;
+
+// Mirrors `MaterialGpu`. `mode` is 0 = opaque, 1 = alpha blend, 2 = additive,
+// 3 = volumetric. `emissive` is the brightness of a glowing voxel, or 0.
+struct Mat {
+    alpha: f32,
+    mode: u32,
+    emissive: f32,
+    _pad: u32,
+};
+
+// Mirrors `GpuPointLight`: in the grid's frame for terrain, in the world's for
+// sprites. A plain point light has `cos_outer` = -1.
+struct PointLight {
+    pos: vec3<f32>,
+    radius: f32,
+    color: vec3<f32>,
+    intensity: f32,
+    spot_dir: vec3<f32>,
+    cos_outer: f32,
+    cos_inner: f32,
+    casts_shadow: u32,
+    _p0: u32,
+    _p1: u32,
+};
+
+// The channels of a packed 0x__RRGGBB colour, 0 to 255.
+fn channels(packed: u32) -> vec3<f32> {
+    return vec3<f32>(
+        f32((packed >> 16u) & 0xffu),
+        f32((packed >> 8u) & 0xffu),
+        f32(packed & 0xffu),
+    );
+}
+
+// The ray through the middle of `pixel`, as multiples of the camera's right
+// and up vectors next to one of forward.
+fn pixel_slope(pixel: vec2<u32>) -> vec2<f32> {
+    let half_h = tan(u.fov_y_rad * 0.5);
+    let half_w = half_h * (f32(u.screen_size.x) / f32(u.screen_size.y));
+    let ndc_x = (f32(pixel.x) + 0.5) / f32(u.screen_size.x) * 2.0 - 1.0;
+    let ndc_y = 1.0 - (f32(pixel.y) + 0.5) / f32(u.screen_size.y) * 2.0;
+    return vec2<f32>(ndc_x * half_w, ndc_y * half_h);
+}
 
 // Ray/DDA guard: axes the ray is parallel to never advance (their
 // next-boundary t stays at infinity).
@@ -23,12 +61,8 @@ fn shield_parallel(t_max: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
     return t;
 }
 
-// GPU.8 fog blend. `t` is the world-space hit distance; below
-// `fog_near` (packed in `fog_color.w`) the hit shows through fully;
-// above `fog_far` only the fog colour shows. Linear ramp (not
-// smoothstep) to match the CPU / DDA fog
-// `clamp((t - near) / (far - near))` — smoothstep's S-curve gave
-// visibly weaker mid-distance fog than the DDA renderer.
+// Blend `hit_color` at world distance `t` into the fog. The ramp from
+// `fog_near` (in `fog_color.w`) to `fog_far` is linear, as on the CPU.
 fn apply_fog(hit_color: vec3<f32>, t: f32, dir: vec3<f32>, eye_z: f32) -> vec3<f32> {
     let fog_near = u.fog_color.w;
     let factor = clamp((t - fog_near) / max(u.fog_far - fog_near, 1e-6), 0.0, 1.0);
@@ -52,18 +86,15 @@ fn apply_fog(hit_color: vec3<f32>, t: f32, dir: vec3<f32>, eye_z: f32) -> vec3<f
     return mix(hit_color, mix(air, u.aerial[5].rgb, halo), opacity);
 }
 
-// DL.4 — point-light distance falloff: smooth quadratic from 1 at the
-// light to 0 at `radius` (hard cut).
+// Falls from 1 at the light to 0 at `radius`.
 fn point_falloff(d: f32, radius: f32) -> f32 {
     let x = clamp(1.0 - d / radius, 0.0, 1.0);
     return x * x;
 }
 
-// SL — spot (cone) angular mask. `ldir` = unit dir from surface TO
-// light; `axis` = cone axis. 1.0 for a pure point light
-// (`cos_outer <= -0.999`); else soft smoothstep outer→inner, hard
-// `step` when the angles coincide (WGSL smoothstep is undefined for
-// equal edges).
+// How much of a spot light reaches the surface. `ldir` points to the light.
+// Always 1 for a plain point light. Equal angles give a hard edge, for which
+// `smoothstep` is undefined.
 fn spot_cone(ldir: vec3<f32>, axis: vec3<f32>, cos_inner: f32, cos_outer: f32) -> f32 {
     if (cos_outer <= -0.999) { return 1.0; }
     let cd = dot(-ldir, axis);
@@ -71,8 +102,7 @@ fn spot_cone(ldir: vec3<f32>, axis: vec3<f32>, cos_inner: f32, cos_outer: f32) -
     return smoothstep(cos_outer, cos_inner, cd);
 }
 
-// DL.6 — cel quantization: snap a 0..1 factor to `bands + 1` discrete
-// levels.
+// Snap a factor from 0 to 1 to `bands + 1` levels.
 fn cel_band(x: f32, bands: u32) -> f32 {
     let b = f32(bands);
     return clamp(round(x * b) / b, 0.0, 1.0);
@@ -112,29 +142,4 @@ fn caustic_light(world: vec3<f32>, normal_z: f32, albedo: vec3<f32>,
     let folds = 0.25 * fringe * fringe + 0.75 * core * core;
     let energy = facing * min(depth * water.y, 1.0) / (1.0 + depth * water.w);
     return color * (energy * folds * (0.74 + 0.26 * ripple)) * (albedo * 0.75 + vec3<f32>(0.2));
-}
-
-// The active sprite box can begin or end inside an editable page.
-// A ray parallel to one of its faces belongs to exactly one side of
-// the half-open interval. Avoid 0 * infinity on that face.
-struct SpriteInterval {
-    inv_d: vec3<f32>,
-    near: vec3<f32>,
-    enter: f32,
-    exit: f32,
-};
-
-fn sprite_interval(o: vec3<f32>, d: vec3<f32>, lo: vec3<u32>, hi: vec3<u32>) -> SpriteInterval {
-    let lower = vec3<f32>(lo);
-    let upper = vec3<f32>(hi);
-    let parallel = d == vec3<f32>(0.0);
-    let inv_d = 1.0 / select(d, vec3<f32>(1.0), parallel);
-    let t0 = (lower - o) * inv_d;
-    let t1 = (upper - o) * inv_d;
-    let near = select(min(t0, t1), vec3<f32>(-T_INF), parallel);
-    let far = select(max(t0, t1), vec3<f32>(T_INF), parallel);
-    let enter = max(max(near.x, near.y), max(near.z, 0.0));
-    let outside = any(parallel & ((o < lower) | (o >= upper)));
-    let exit = select(min(far.x, min(far.y, far.z)), -1.0, outside);
-    return SpriteInterval(inv_d, near, enter, exit);
 }

@@ -11,6 +11,7 @@ use crate::bindings::{
     bgl_uniform_entry, bind_group_layout, buffer, for_fragment, screen_pass, screen_pipeline,
     shader, uniform_buffer,
 };
+use crate::shader_src::{image_shader_source, line_shader_source};
 
 /// A world-space line segment for [`GpuRenderer::draw_lines_deferred`].
 /// `color` is straight RGBA in `0..=1` (the alpha drives the over-blend);
@@ -112,7 +113,7 @@ struct ImageVertex {
     tint: [f32; 4],
 }
 
-/// `P` in `line.wgsl` and `image.wgsl`.
+/// `Params` in `overlay.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct OverlayParams {
@@ -313,8 +314,14 @@ impl OverlayPass {
                 3 => Float32x4, // color
             ],
         };
-        let source = include_str!("../shaders/line.wgsl");
-        Self::new(device, format, "roxlap-gpu lines", source, &[], vertex)
+        Self::new(
+            device,
+            format,
+            "roxlap-gpu lines",
+            &line_shader_source(),
+            &[],
+            vertex,
+        )
     }
 
     fn images(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
@@ -338,8 +345,14 @@ impl OverlayPass {
             ),
             bgl_sampler_entry(3),
         ];
-        let source = include_str!("../shaders/image.wgsl");
-        Self::new(device, format, "roxlap-gpu images", source, &extra, vertex)
+        Self::new(
+            device,
+            format,
+            "roxlap-gpu images",
+            &image_shader_source(),
+            &extra,
+            vertex,
+        )
     }
 
     /// Draw vertex ranges onto `view`, each with its own bind group.

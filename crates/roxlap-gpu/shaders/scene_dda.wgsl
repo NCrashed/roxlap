@@ -34,9 +34,7 @@ struct Uniforms {
     // colour to keep std140 alignment simple.
     fog_color: vec4<f32>,
     fog_far: f32,
-    // GPU.9: gate the depth-buffer write. When the sprite pass is
-    // active this is 1 and `render_scene` records `best_t` per
-    // pixel; otherwise 0 and the no-sprite path stays unchanged.
+    // 1: write `depth_buffer`, for the passes and lookups after this one.
     write_depth: u32,
     // Occupancy paging: words per storage page, and the number of
     // real pages. `occ_num_pages == 1` (multi-GiB GPUs) takes a
@@ -125,48 +123,22 @@ struct Uniforms {
 // GPU.8: panoramic sky.
 @group(0) @binding(9) var sky_texture: texture_2d<f32>;
 @group(0) @binding(10) var sky_sampler: sampler;
-// GPU.9: per-pixel world-t depth (f32 bits as u32). Written here
-// when `u.write_depth != 0`, read+tested by the sprite splatter.
+// World distance per pixel, as f32 bits.
 @group(0) @binding(11) var<storage, read_write> depth_buffer: array<u32>;
 // Occupancy pages 1..3 (page 0 is binding 1). Unused pages bind a
 // 1-word dummy and are never indexed.
 @group(0) @binding(12) var<storage, read> occ_page1: array<u32>;
 @group(0) @binding(13) var<storage, read> occ_page2: array<u32>;
 @group(0) @binding(14) var<storage, read> occ_page3: array<u32>;
-// Per-grid world->grid cameras, one per grid (`grid_count` of them).
-// Moved out of the uniform (was a fixed `array<…, 16>`) into a runtime-
-// sized storage array so a scene can hold any number of grids — the cap
-// is now the device's storage limit, not a baked-in 16. The shader only
-// indexes `0..grid_count`, so a grid-less scene binds a 1-element dummy.
+// One camera per grid, in the grid's frame.
 @group(0) @binding(15) var<storage, read> grid_cameras: array<PerGridCamera>;
-// TV.6 — global voxel-material palette (256), `mode`: 0=Opaque,
-// 1=AlphaBlend, 2=Additive; alpha normalised 0..1. EV.2 — `emissive` is
-// the pre-scaled over-bright factor (~1.0..2.0, see `MaterialGpu`), or
-// 0.0 for a normal lit material. 16-byte stride, lockstep with lib.rs.
-struct Mat { alpha: f32, mode: u32, emissive: f32, _pad: u32 };
+// The material palette, 256 entries.
 @group(0) @binding(16) var<storage, read> materials_pal: array<Mat>;
 // TV.6 — terrain colour→material map: `.x` = rgb (0xRRGGBB), `.y` =
 // material id. A hit voxel's colour is matched here to find its material.
 @group(0) @binding(17) var<storage, read> terrain_map: array<vec2<u32>>;
-// DL — dynamic lighting. One point light in a grid's local frame (std430,
-// 64 bytes — four vec4). Mirrors `GpuPointLight` in lib.rs. SL added the
-// spot (cone) fields; `cos_outer == -1.0` marks an omnidirectional point.
-struct PointLight {
-    pos: vec3<f32>,
-    radius: f32,
-    color: vec3<f32>,
-    intensity: f32,
-    spot_dir: vec3<f32>,
-    cos_outer: f32,
-    cos_inner: f32,
-    casts_shadow: u32,
-    _p0: u32,
-    _p1: u32,
-};
-// DL binding 18 — per-grid point lights, grid-major: grid g's lights at
-// [g*point_light_count .. (g+1)*point_light_count]. DL.0 binds the buffer
-// but the hit-site shading that reads it lands in DL.1+. (The per-grid sun
-// direction rides in `grid_cameras[g].sun_dir`, binding 15.)
+// All lights in the frame of grid 0, then of grid 1, and so on. The sun is in
+// `grid_cameras`.
 @group(0) @binding(18) var<storage, read> grid_point_lights: array<PointLight>;
 
 // FW.3 — fog-of-war mask. A single self-describing storage buffer: a
@@ -175,10 +147,10 @@ struct PointLight {
 // (a 1-word dummy is bound when no fog grid is active), so a scene with
 // no fog reads one word and skips — byte-identical to pre-FW. Mirrors
 // `roxlap_scene::GpuFowMask`; the header layout must stay in lockstep
-// with `roxlap-render`'s packer. Binding 22 — 19..21 are the
-// conditional sprite-cast slots, so 22 is always free.
-@group(0) @binding(24) var solar_depth: texture_2d_array<u32>;
+// with `roxlap-render`'s packer.
 @group(0) @binding(22) var<storage, read> fog_mask: array<u32>;
+@group(0) @binding(24) var solar_depth: texture_2d_array<u32>;
+
 // FW.3 — apply a verdict's dim + desaturate to a linear-RGB surface
 // colour (matches the CPU `fow_style`; identity at dim=1, desat=0).
 fn fow_apply_style(c: vec3<f32>, dim: f32, desat: f32) -> vec3<f32> {
@@ -273,11 +245,8 @@ fn voxel_packed_in(g: u32, meta_id: u32, mip: u32, p_voxel: vec3<i32>) -> u32 {
 // words + 3 dependent loads) and shares it with the material lookup.
 fn voxel_color_in(packed: u32, face_shade: f32) -> vec3<f32> {
     let a = f32((packed >> 24u) & 0xffu);
-    let r = f32((packed >> 16u) & 0xffu);
-    let g_chan = f32((packed >> 8u) & 0xffu);
-    let b = f32(packed & 0xffu);
     let brightness = max(0.0, a - face_shade) * (1.0 / 128.0);
-    return vec3<f32>(r, g_chan, b) * (brightness / 255.0);
+    return channels(packed) * (brightness / 255.0);
 }
 
 // DL — face normal in grid-local space: it points back along the ray on
@@ -297,10 +266,7 @@ fn face_normal(axis: i32, ray_dir: vec3<f32>) -> vec3<f32> {
 // clamps elevation, so the poles don't mix.
 fn sky_color(dir: vec3<f32>) -> vec3<f32> {
     let pi = 3.1415926535897932;
-    // QE.8 follow-up: CPU sample_sky uses atan2(y, x) — the swapped
-    // argument order here rotated the panorama 90° AND mirrored the
-    // heading, so the two backends showed different panorama content
-    // at the same camera.
+    // The argument order matches the CPU's `sample_sky`.
     let azimuth = atan2(dir.y, dir.x) * (0.5 / pi) + 0.5;
     let elevation = clamp(acos(-dir.z) * (1.0 / pi), 0.0, 1.0);
     return textureSampleLevel(
@@ -316,6 +282,12 @@ fn grid_local_to_world(g: u32, p: vec3<f32>) -> vec3<f32> {
     let c = grid_cameras[g];
     return c.world_origin.xyz + c.rot0.xyz * p.x + c.rot1.xyz * p.y + c.rot2.xyz * p.z;
 }
+// XS.3 — grid g local → world for a direction (rotation only).
+fn grid_dir_to_world(g: u32, d: vec3<f32>) -> vec3<f32> {
+    let c = grid_cameras[g];
+    return c.rot0.xyz * d.x + c.rot1.xyz * d.y + c.rot2.xyz * d.z;
+}
+
 // Match SunMap::visibility_loss. Compare each depth before filtering.
 // The depth ramp suppresses self-shadow on faces nearly parallel to a ray.
 fn sun_loss(p: vec4<f32>, layer: i32) -> f32 {
@@ -347,20 +319,13 @@ fn solar_light(world: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(1.0) - u.projected_sun[8].rgb * (blocked * lo.w);
 }
 
-// XS.3 — grid g local → world for a direction (rotation only).
-fn grid_dir_to_world(g: u32, d: vec3<f32>) -> vec3<f32> {
-    let c = grid_cameras[g];
-    return c.rot0.xyz * d.x + c.rot1.xyz * d.y + c.rot2.xyz * d.z;
-}
 // XS.3 — cross-grid hard shadow: a world-space shadow ray tested against EVERY
 // grid (transformed into each grid's local frame), so a caster in one grid
 // shadows surfaces in another. Returns `true` on the first occluder. The grid
 // the ray came from is included (its self-shadow is the old intra-grid test).
 //
-// XS.4.3 — `sprites_occlude` also tests sprite volumes so sprites CAST onto
-// terrain. On sprite-shadow-capable devices the renderer splices
-// scene_sprite_shadow.wgsl over the stub below (binds the sprite registry at
-// 19..21, the BVH at 23 and the real march); otherwise the stub returns false (no sprite cast).
+// `sprites_occlude` adds the sprites. On devices with enough storage buffers
+// `scene_sprite_shadow.wgsl` replaces the stub below.
 //XS4C_STUB_BEGIN
 fn sprites_occlude(origin_w: vec3<f32>, dir_w: vec3<f32>, max_t: f32) -> bool {
     return false;
@@ -402,11 +367,7 @@ fn shade_lit(
     t_hit: f32,
 ) -> vec3<f32> {
     let a = f32((packed >> 24u) & 0xffu);
-    let albedo = vec3<f32>(
-        f32((packed >> 16u) & 0xffu),
-        f32((packed >> 8u) & 0xffu),
-        f32(packed & 0xffu),
-    ) * (1.0 / 255.0);
+    let albedo = channels(packed) * (1.0 / 255.0);
     // Baked brightness byte (with the per-face side-shade) = the ambient/AO
     // scalar, matching `voxel_color_in`'s brightness.
     let ao = max(0.0, a - face_shade) * (1.0 / 128.0);
@@ -554,11 +515,7 @@ fn surface_color(
         // FW.3 review #6 — emissive is intrinsic and wins
         // even in memory (a remembered glowing crystal
         // stays lit, dimmed below), never dark rock.
-        let albedo = vec3<f32>(
-            f32((packed >> 16u) & 0xffu),
-            f32((packed >> 8u) & 0xffu),
-            f32(packed & 0xffu),
-        ) * (1.0 / 255.0);
+        let albedo = channels(packed) * (1.0 / 255.0);
         base_color = min(albedo * mm.emissive, vec3<f32>(1.0));
     } else if ((u.sun_flags & 4u) != 0u && fow.dynamic) {
         // FW.3 — memory (`dynamic == false`) suppresses the
@@ -1074,13 +1031,7 @@ fn render_scene(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let aspect = f32(u.screen_size.x) / f32(u.screen_size.y);
-    let half_h = tan(u.fov_y_rad * 0.5);
-    let half_w = half_h * aspect;
-    let ndc_x = (f32(gid.x) + 0.5) / f32(u.screen_size.x) * 2.0 - 1.0;
-    let ndc_y_top_pos = 1.0 - (f32(gid.y) + 0.5) / f32(u.screen_size.y) * 2.0;
-
-    let ray = vec2<f32>(ndc_x * half_w, ndc_y_top_pos * half_h);
+    let ray = pixel_slope(gid.xy);
     // The world ray, valid even without grids. It samples the sky and fog.
     let world_dir = normalize(
         u.sky_cam.forward + ray.x * u.sky_cam.right - ray.y * u.sky_cam.down

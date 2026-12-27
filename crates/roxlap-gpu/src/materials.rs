@@ -7,7 +7,7 @@ use roxlap_formats::material::MaterialTable;
 /// Most colours one terrain map can hold. The shader's buffer is fixed.
 const TERRAIN_MAP_ROWS: usize = 256;
 
-/// Mirrors `Mat` in `scene_dda.wgsl` and `sprite_model_dda.wgsl`.
+/// Mirrors `Mat` in `common.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub(crate) struct MaterialGpu {

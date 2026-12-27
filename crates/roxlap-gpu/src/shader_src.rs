@@ -5,6 +5,8 @@
 const COMMON: &str = include_str!("../shaders/common.wgsl");
 /// The march through a grid's chunks, for rays that meet terrain.
 const GRID_MARCH: &str = include_str!("../shaders/grid_march.wgsl");
+/// The march through one sprite model.
+const SPRITE_MODEL: &str = include_str!("../shaders/sprite_model.wgsl");
 
 /// `source` with the block between the `//<name>_BEGIN` and `//<name>_END`
 /// lines replaced.
@@ -23,92 +25,82 @@ fn replace_stub(source: &str, name: &str, with: &str) -> String {
 pub(crate) fn sprite_shader_source(capable: bool) -> String {
     let base = include_str!("../shaders/sprite_model_dda.wgsl");
     if !capable {
-        return [COMMON, base].join("\n");
+        return [COMMON, SPRITE_MODEL, base].join("\n");
     }
     let shadows = include_str!("../shaders/sprite_terrain_shadow.wgsl");
     let base = replace_stub(base, "XS4_STUB", shadows);
-    [COMMON, GRID_MARCH, &base].join("\n")
+    [COMMON, SPRITE_MODEL, GRID_MARCH, &base].join("\n")
 }
 
 /// The terrain pass. `capable` devices have room for the sprites' bindings,
 /// so that terrain receives their shadows.
 pub(crate) fn scene_shader_source(capable: bool) -> String {
     let base = include_str!("../shaders/scene_dda.wgsl");
+    if !capable {
+        return [COMMON, GRID_MARCH, base].join("\n");
+    }
     let shadows = include_str!("../shaders/scene_sprite_shadow.wgsl");
-    let base = if capable {
-        replace_stub(base, "XS4C_STUB", shadows)
-    } else {
-        base.to_owned()
-    };
-    [COMMON, GRID_MARCH, &base].join("\n")
+    let base = replace_stub(base, "XS4C_STUB", shadows);
+    [COMMON, GRID_MARCH, SPRITE_MODEL, &base].join("\n")
+}
+
+pub(crate) fn line_shader_source() -> String {
+    overlay_shader_source(include_str!("../shaders/line.wgsl"))
+}
+
+pub(crate) fn image_shader_source() -> String {
+    overlay_shader_source(include_str!("../shaders/image.wgsl"))
+}
+
+fn overlay_shader_source(base: &str) -> String {
+    [include_str!("../shaders/overlay.wgsl"), base].join("\n")
 }
 
 #[cfg(test)]
 mod tests {
-    /// Statically validate every WGSL shader with naga (the same
-    /// front-end + validator wgpu runs at pipeline creation), so shader
-    /// edits — e.g. the GPU.10 sprite lighting bindings — are caught in
-    /// CI without needing a GPU device.
+    /// Check every shader as it is put together with naga, which wgpu runs
+    /// too, so mistakes show up without a GPU.
     #[test]
     fn wgsl_shaders_validate() {
-        // QE.8 — the two DDA marchers validate as ASSEMBLED (common
-        // snippet prepended), in their stub variants here; the two
-        // capable spliced variants follow below. The raw base files are
-        // deliberately not standalone-valid any more.
-        let sprite_stub = super::sprite_shader_source(false);
-        let scene_stub = super::scene_shader_source(false);
-        let shaders: &[(&str, &str)] = &[
-            ("volume.wgsl (stub)", &crate::volume::shader_source(false)),
-            ("volume.wgsl (capable)", &crate::volume::shader_source(true)),
-            ("sprite_model_dda.wgsl (stub)", &sprite_stub),
-            ("scene_dda.wgsl (stub)", &scene_stub),
-            ("blit.wgsl", include_str!("../shaders/blit.wgsl")),
+        use super::*;
+        use crate::volume;
+
+        let plain = |source: &str| source.to_owned();
+        let shaders = [
+            ("sprites", sprite_shader_source(false)),
+            ("sprites, shadowed", sprite_shader_source(true)),
+            ("scene", scene_shader_source(false)),
+            ("scene, sprite shadows", scene_shader_source(true)),
+            ("volume", volume::shader_source(false)),
+            ("volume, sprite shadows", volume::shader_source(true)),
+            ("line", line_shader_source()),
+            ("image", image_shader_source()),
             (
-                "scene_blit.wgsl",
-                include_str!("../shaders/scene_blit.wgsl"),
+                "scene_resolve",
+                plain(include_str!("../shaders/scene_resolve.wgsl")),
             ),
             (
-                "scene_resolve.wgsl",
-                include_str!("../shaders/scene_resolve.wgsl"),
+                "scene_blit",
+                plain(include_str!("../shaders/scene_blit.wgsl")),
             ),
-            ("line.wgsl", include_str!("../shaders/line.wgsl")),
-            ("image.wgsl", include_str!("../shaders/image.wgsl")),
+            (
+                "debug_read",
+                plain(include_str!("../shaders/debug_read.wgsl")),
+            ),
+            // Of the `probe` example.
+            ("probe", plain(include_str!("../shaders/probe.wgsl"))),
+            ("blit", plain(include_str!("../shaders/blit.wgsl"))),
         ];
         let mut validator = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::all(),
         );
-        for (name, src) in shaders {
-            let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| {
-                panic!("{name}: WGSL parse failed:\n{}", e.emit_to_string(src))
-            });
+        for (name, source) in &shaders {
+            let module = naga::front::wgsl::parse_str(source)
+                .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(source)));
             validator
                 .validate(&module)
-                .unwrap_or_else(|e| panic!("{name}: WGSL validation failed: {e:?}"));
+                .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(source)));
         }
-        // The raw `sprite_model_dda.wgsl` above is the unshadowed STUB
-        // variant; also validate the sprite-shadow-CAPABLE spliced variant (the
-        // terrain-shadow snippet injected) that capable devices build.
-        let capable = super::sprite_shader_source(true);
-        let module = naga::front::wgsl::parse_str(&capable).unwrap_or_else(|e| {
-            panic!(
-                "sprite_model_dda.wgsl (capable): parse failed:\n{}",
-                e.emit_to_string(&capable)
-            )
-        });
-        validator.validate(&module).unwrap_or_else(|e| {
-            panic!("sprite_model_dda.wgsl (capable): validation failed: {e:?}")
-        });
-        // The capable scene variant (sprite-cast snippet spliced in).
-        let scene_cap = super::scene_shader_source(true);
-        let module = naga::front::wgsl::parse_str(&scene_cap).unwrap_or_else(|e| {
-            panic!(
-                "scene_dda.wgsl (capable): parse failed:\n{}",
-                e.emit_to_string(&scene_cap)
-            )
-        });
-        validator
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("scene_dda.wgsl (capable): validation failed: {e:?}"));
     }
 }
