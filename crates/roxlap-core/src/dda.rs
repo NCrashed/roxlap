@@ -1906,6 +1906,8 @@ fn cast_ray_reference(
 
 #[cfg(test)]
 mod tests {
+    mod primary;
+
     use std::cell::Cell;
 
     use super::*;
