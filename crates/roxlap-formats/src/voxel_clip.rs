@@ -40,38 +40,11 @@
 //! bitmasks + colour runs compress well, while `META` / small chunks stay
 //! raw. **v1** (no `flags` byte, every payload raw) still parses.
 
-use crate::bytes::{Cursor, OutOfBounds};
+use crate::bytes::OutOfBounds;
 use crate::kv6::{Kv6, Voxel, compute_vis_dir};
 
-const MAGIC: [u8; 4] = *b"RVCL";
-/// Current on-disk version. v2 adds a per-chunk `flags` byte (deflate).
-const VERSION: u16 = 2;
-/// v1 had no per-chunk `flags` byte and stored every payload raw; still
-/// readable.
-const VERSION_LEGACY: u16 = 1;
-
-const TAG_META: [u8; 4] = *b"META";
-const TAG_FRMS: [u8; 4] = *b"FRMS";
-const TAG_TIME: [u8; 4] = *b"TIME";
-
-/// Chunk `flags` bit: the payload is raw-deflated (`raw_len(u32) | data`).
-const CHUNK_FLAG_DEFLATED: u8 = 0x01;
-/// Cap on a deflated chunk's claimed uncompressed size (decompression-bomb
-/// guard). A real `.rvc` chunk never approaches this; a larger claim is
-/// rejected before it can drive a giant allocation.
-const MAX_CHUNK_INFLATE: usize = 64 << 20; // 64 MiB
-
-/// QE.6b - per-axis clip dimension cap. Keeps `cols * owpc` far from usize
-/// overflow on 32-bit targets (wasm). The occupancy of one frame can still
-/// reach about 8 GiB at 4096 cubed, so it is only allocated once a keyframe
-/// of that size is present.
-const MAX_CLIP_DIM: u32 = 4096;
-/// miniz_oxide deflate level for `.rvc` writes (clips are written once,
-/// read often — favour ratio over encode speed, but level 10 is overkill).
-const DEFLATE_LEVEL: u8 = 8;
-
-const FRAME_KIND_KEY: u8 = 0;
-const FRAME_KIND_DELTA: u8 = 1;
+mod codec;
+mod encode;
 
 /// How playback advances past the last frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -832,51 +805,6 @@ impl StreamingClip {
     }
 }
 
-/// When the auto-encoder ([`VoxelClip::from_frames_auto`]) stores a frame as
-/// a keyframe instead of a delta: once the delta would be at least this
-/// percentage of the keyframe's size. A delta that big is barely a saving
-/// and a keyframe is independently seekable, so prefer the keyframe.
-const KEYFRAME_COST_PCT: usize = 60;
-
-/// Per-column diff of `frame` against `prev` (same `dims`): the columns whose
-/// occupancy or colour run changed, as [`ColumnDelta`]s. Shared by the
-/// interval + auto encoders.
-fn column_diff(
-    prev: &VoxelFrame,
-    frame: &VoxelFrame,
-    cols: usize,
-    owpc: usize,
-) -> Vec<ColumnDelta> {
-    let mut changed = Vec::new();
-    for col in 0..cols {
-        if prev.column_occ(col, owpc) != frame.column_occ(col, owpc)
-            || prev.column_colors(col) != frame.column_colors(col)
-        {
-            changed.push(ColumnDelta {
-                col: col as u32,
-                occ: frame.column_occ(col, owpc).to_vec(),
-                colors: frame.column_colors(col).to_vec(),
-            });
-        }
-    }
-    changed
-}
-
-/// Serialised size (in u32 words) of `frame` stored as a keyframe.
-fn key_words(frame: &VoxelFrame) -> usize {
-    // occupancy + color_offsets + colors arrays, each with a length prefix.
-    frame.occupancy.len() + frame.color_offsets.len() + frame.colors.len() + 3
-}
-
-/// Serialised size (in u32 words) of a `changed`-column delta.
-fn delta_words(changed: &[ColumnDelta], owpc: usize) -> usize {
-    // changed_count + per column: col + occ words + colour-run (len + data).
-    1 + changed
-        .iter()
-        .map(|d| 1 + owpc + 1 + d.colors.len())
-        .sum::<usize>()
-}
-
 impl VoxelClip {
     /// u32 occupancy words per column for this clip.
     #[must_use]
@@ -979,134 +907,6 @@ impl VoxelClip {
         Ok((dims, pivot, vframes))
     }
 
-    /// Encode a sequence of full frames into a clip. Frame 0 (and every
-    /// `keyframe_interval`-th frame) is stored as a keyframe; the rest are
-    /// diffed against the previous frame. `keyframe_interval == 0` ⇒ only
-    /// frame 0 is a keyframe (smallest, but no mid-stream seek points).
-    ///
-    /// `durations` is per-frame ms; pass an empty slice for uniform
-    /// `default_frame_ms`.
-    ///
-    /// # Panics
-    /// If any frame fails [`VoxelFrame::validate`] for `dims`, or
-    /// `durations` is non-empty but not `frames.len()` long.
-    #[must_use]
-    pub fn from_frames(
-        dims: [u32; 3],
-        pivot: [f32; 3],
-        voxel_world_size: f32,
-        loop_mode: LoopMode,
-        frames: &[VoxelFrame],
-        durations: &[u32],
-        default_frame_ms: u32,
-        keyframe_interval: u32,
-    ) -> Self {
-        for (i, f) in frames.iter().enumerate() {
-            f.validate(dims)
-                .unwrap_or_else(|e| panic!("frame {i} invalid: {e:?}"));
-        }
-        assert!(
-            durations.is_empty() || durations.len() == frames.len(),
-            "durations must be empty or one per frame",
-        );
-        let owpc = occ_words_per_col(dims) as usize;
-        let cols = (dims[0] as usize) * (dims[1] as usize);
-
-        let mut encoded = Vec::with_capacity(frames.len());
-        for (i, frame) in frames.iter().enumerate() {
-            let is_key =
-                i == 0 || (keyframe_interval != 0 && (i as u32).is_multiple_of(keyframe_interval));
-            if is_key {
-                encoded.push(EncodedFrame::Key(frame.clone()));
-            } else {
-                encoded.push(EncodedFrame::Delta(column_diff(
-                    &frames[i - 1],
-                    frame,
-                    cols,
-                    owpc,
-                )));
-            }
-        }
-
-        Self {
-            dims,
-            pivot,
-            voxel_world_size,
-            loop_mode,
-            default_frame_ms,
-            frames: encoded,
-            durations: durations.to_vec(),
-            extra_chunks: Vec::new(),
-        }
-    }
-
-    /// Encode a sequence of full frames, **auto-choosing** keyframe vs. delta
-    /// per frame (VCL.1) instead of a fixed interval — the codec's I-frame
-    /// decision. A frame is stored as a keyframe when its delta would be
-    /// large (a "scene change": at least `KEYFRAME_COST_PCT`% of the
-    /// keyframe's size — a delta that big is barely a saving and a keyframe
-    /// is independently seekable), or when `max_keyframe_gap` frames have
-    /// passed since the last keyframe (a seekability cap; `0` = no cap, fully
-    /// cost-driven). Frame 0 is always a keyframe. Otherwise identical to
-    /// [`from_frames`](Self::from_frames).
-    ///
-    /// # Panics
-    /// Same as [`from_frames`](Self::from_frames).
-    #[must_use]
-    pub fn from_frames_auto(
-        dims: [u32; 3],
-        pivot: [f32; 3],
-        voxel_world_size: f32,
-        loop_mode: LoopMode,
-        frames: &[VoxelFrame],
-        durations: &[u32],
-        default_frame_ms: u32,
-        max_keyframe_gap: u32,
-    ) -> Self {
-        for (i, f) in frames.iter().enumerate() {
-            f.validate(dims)
-                .unwrap_or_else(|e| panic!("frame {i} invalid: {e:?}"));
-        }
-        assert!(
-            durations.is_empty() || durations.len() == frames.len(),
-            "durations must be empty or one per frame",
-        );
-        let owpc = occ_words_per_col(dims) as usize;
-        let cols = (dims[0] as usize) * (dims[1] as usize);
-
-        let mut encoded = Vec::with_capacity(frames.len());
-        let mut since_key = 0u32;
-        for (i, frame) in frames.iter().enumerate() {
-            if i == 0 {
-                encoded.push(EncodedFrame::Key(frame.clone()));
-                since_key = 0;
-                continue;
-            }
-            let changed = column_diff(&frames[i - 1], frame, cols, owpc);
-            let gap_forces_key = max_keyframe_gap != 0 && since_key + 1 >= max_keyframe_gap;
-            let delta_too_big =
-                delta_words(&changed, owpc) * 100 >= key_words(frame) * KEYFRAME_COST_PCT;
-            if gap_forces_key || delta_too_big {
-                encoded.push(EncodedFrame::Key(frame.clone()));
-                since_key = 0;
-            } else {
-                encoded.push(EncodedFrame::Delta(changed));
-                since_key += 1;
-            }
-        }
-
-        Self {
-            dims,
-            pivot,
-            voxel_world_size,
-            loop_mode,
-            default_frame_ms,
-            frames: encoded,
-            durations: durations.to_vec(),
-            extra_chunks: Vec::new(),
-        }
-    }
-
     /// Expand the I/P stream to full frames, compute per-frame `dirs`, and
     /// resolve durations — the runtime flipbook.
     ///
@@ -1161,135 +961,6 @@ impl VoxelClip {
             frames,
             dirs,
             durations,
-        })
-    }
-
-    /// Serialise to the `.rvc` byte form. Round-trips byte-equally with
-    /// [`VoxelClip::parse`].
-    #[must_use]
-    pub fn serialize(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&MAGIC);
-        out.extend_from_slice(&VERSION.to_le_bytes());
-
-        write_chunk(&mut out, TAG_META, |b| {
-            for v in self.dims {
-                b.extend_from_slice(&v.to_le_bytes());
-            }
-            for v in self.pivot {
-                b.extend_from_slice(&v.to_le_bytes());
-            }
-            b.extend_from_slice(&self.voxel_world_size.to_le_bytes());
-            b.push(self.loop_mode.to_u8());
-            b.extend_from_slice(&self.default_frame_ms.to_le_bytes());
-            let fc = u32::try_from(self.frames.len()).expect("frame count fits u32");
-            b.extend_from_slice(&fc.to_le_bytes());
-        });
-
-        write_chunk(&mut out, TAG_FRMS, |b| {
-            for ef in &self.frames {
-                match ef {
-                    EncodedFrame::Key(frame) => {
-                        b.push(FRAME_KIND_KEY);
-                        write_u32_vec(b, &frame.occupancy);
-                        write_u32_vec(b, &frame.color_offsets);
-                        write_u32_vec(b, &frame.colors);
-                    }
-                    EncodedFrame::Delta(changed) => {
-                        b.push(FRAME_KIND_DELTA);
-                        let n = u32::try_from(changed.len()).expect("changed count fits u32");
-                        b.extend_from_slice(&n.to_le_bytes());
-                        for d in changed {
-                            b.extend_from_slice(&d.col.to_le_bytes());
-                            // occ is a fixed occ_words_per_col count → no length prefix.
-                            for w in &d.occ {
-                                b.extend_from_slice(&w.to_le_bytes());
-                            }
-                            write_u32_vec(b, &d.colors);
-                        }
-                    }
-                }
-            }
-        });
-
-        if !self.durations.is_empty() {
-            write_chunk(&mut out, TAG_TIME, |b| {
-                for d in &self.durations {
-                    b.extend_from_slice(&d.to_le_bytes());
-                }
-            });
-        }
-
-        for (tag, payload) in &self.extra_chunks {
-            write_chunk(&mut out, *tag, |b| b.extend_from_slice(payload));
-        }
-
-        out
-    }
-
-    /// Parse the `.rvc` byte form.
-    ///
-    /// # Errors
-    /// [`ParseError`] for a bad magic / unsupported version / truncation /
-    /// missing required chunk / malformed frame stream.
-    pub fn parse(bytes: &[u8]) -> Result<VoxelClip, ParseError> {
-        let mut cur = Cursor::new(bytes);
-        let magic = cur.read_bytes(4)?;
-        if magic != MAGIC {
-            return Err(ParseError::BadMagic {
-                got: [magic[0], magic[1], magic[2], magic[3]],
-            });
-        }
-        let version = cur.read_u16()?;
-        if version != VERSION && version != VERSION_LEGACY {
-            return Err(ParseError::UnsupportedVersion(version));
-        }
-        // v2 prefixes each chunk payload with a `flags` byte; v1 doesn't.
-        let has_flags = version >= VERSION;
-
-        let mut meta: Option<Vec<u8>> = None;
-        let mut frms: Option<Vec<u8>> = None;
-        let mut time: Option<Vec<u8>> = None;
-        let mut extra_chunks = Vec::new();
-        while cur.remaining() > 0 {
-            let tag_buf = cur.read_bytes(4)?;
-            let tag = [tag_buf[0], tag_buf[1], tag_buf[2], tag_buf[3]];
-            let flags = if has_flags { cur.read_u8()? } else { 0 };
-            let len = cur.read_u32()? as usize;
-            let stored = cur.read_bytes(len)?;
-            let payload = if flags & CHUNK_FLAG_DEFLATED != 0 {
-                inflate_chunk(stored)?
-            } else {
-                stored.to_vec()
-            };
-            match tag {
-                TAG_META => meta = Some(payload),
-                TAG_FRMS => frms = Some(payload),
-                TAG_TIME => time = Some(payload),
-                _ => extra_chunks.push((tag, payload)),
-            }
-        }
-
-        let meta = meta.ok_or(ParseError::MissingChunk(TAG_META))?;
-        let frms = frms.ok_or(ParseError::MissingChunk(TAG_FRMS))?;
-
-        let (dims, pivot, voxel_world_size, loop_mode, default_frame_ms, frame_count) =
-            parse_meta(&meta)?;
-        let frames = parse_frms(&frms, dims, frame_count)?;
-        let durations = match time {
-            Some(p) => parse_time(&p, frame_count)?,
-            None => Vec::new(),
-        };
-
-        Ok(VoxelClip {
-            dims,
-            pivot,
-            voxel_world_size,
-            loop_mode,
-            default_frame_ms,
-            frames,
-            durations,
-            extra_chunks,
         })
     }
 }
@@ -1402,155 +1073,6 @@ fn frame_dirs(frame: &VoxelFrame, dims: [u32; 3], owpc: usize) -> Vec<u32> {
         }
     }
     dirs
-}
-
-// ---- serialize / parse helpers ------------------------------------------
-
-/// Write a v2 chunk: `tag(4) | flags(u8) | len(u32) | payload`. The body is
-/// built into a scratch buffer, deflated, and stored compressed
-/// (`CHUNK_FLAG_DEFLATED`, payload = `raw_len(u32) | deflate_bytes`) only
-/// when that actually shrinks it — small/incompressible chunks stay raw.
-fn write_chunk(out: &mut Vec<u8>, tag: [u8; 4], body: impl FnOnce(&mut Vec<u8>)) {
-    let mut raw = Vec::new();
-    body(&mut raw);
-    out.extend_from_slice(&tag);
-
-    let deflated = miniz_oxide::deflate::compress_to_vec(&raw, DEFLATE_LEVEL);
-    // `+4` accounts for the raw-length prefix a deflated payload carries.
-    if deflated.len() + 4 < raw.len() {
-        out.push(CHUNK_FLAG_DEFLATED);
-        let len = u32::try_from(deflated.len() + 4).expect("chunk length fits u32");
-        out.extend_from_slice(&len.to_le_bytes());
-        let raw_len = u32::try_from(raw.len()).expect("raw length fits u32");
-        out.extend_from_slice(&raw_len.to_le_bytes());
-        out.extend_from_slice(&deflated);
-    } else {
-        out.push(0);
-        let len = u32::try_from(raw.len()).expect("chunk length fits u32");
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&raw);
-    }
-}
-
-/// Inflate a `CHUNK_FLAG_DEFLATED` payload (`raw_len(u32) | deflate_bytes`).
-/// The stored `raw_len` bounds the output (decompression-bomb guard) and is
-/// checked against the actual inflated length.
-fn inflate_chunk(payload: &[u8]) -> Result<Vec<u8>, ParseError> {
-    if payload.len() < 4 {
-        return Err(ParseError::BadDeflate);
-    }
-    let raw_len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-    // The stored `raw_len` is untrusted (a crafted file could claim
-    // `u32::MAX` → a ~4 GiB allocation). Reject anything beyond a sane cap so
-    // it can't drive a decompression bomb.
-    if raw_len > MAX_CHUNK_INFLATE {
-        return Err(ParseError::BadDeflate);
-    }
-    let out = miniz_oxide::inflate::decompress_to_vec_with_limit(&payload[4..], raw_len)
-        .map_err(|_| ParseError::BadDeflate)?;
-    if out.len() != raw_len {
-        return Err(ParseError::BadDeflate);
-    }
-    Ok(out)
-}
-
-/// Length-prefixed (`u32`) array of `u32`s.
-fn write_u32_vec(out: &mut Vec<u8>, v: &[u32]) {
-    let n = u32::try_from(v.len()).expect("u32 array length fits u32");
-    out.extend_from_slice(&n.to_le_bytes());
-    for w in v {
-        out.extend_from_slice(&w.to_le_bytes());
-    }
-}
-
-fn read_u32_vec(cur: &mut Cursor) -> Result<Vec<u32>, ParseError> {
-    let n = cur.read_u32()? as usize;
-    // QE.6b - clamp by remaining bytes (4 B/element): a lying count
-    // fails as Truncated instead of allocation-bombing first (the 64
-    // MiB inflate cap bounds the payload but not a crafted count).
-    let mut v = Vec::with_capacity(cur.clamped_capacity(n, 4));
-    for _ in 0..n {
-        v.push(cur.read_u32()?);
-    }
-    Ok(v)
-}
-
-#[allow(clippy::type_complexity)]
-fn parse_meta(payload: &[u8]) -> Result<([u32; 3], [f32; 3], f32, LoopMode, u32, u32), ParseError> {
-    let mut cur = Cursor::new(payload);
-    let dims = [cur.read_u32()?, cur.read_u32()?, cur.read_u32()?];
-    // QE.6b - reject degenerate/huge dims before anything derives an
-    // allocation (or a usize overflow on wasm32) from them.
-    if dims.iter().any(|&d| d == 0 || d > MAX_CLIP_DIM) {
-        return Err(ParseError::BadDims { dims });
-    }
-    let pivot = [cur.read_f32()?, cur.read_f32()?, cur.read_f32()?];
-    let voxel_world_size = cur.read_f32()?;
-    let loop_mode = LoopMode::from_u8(cur.read_u8()?).ok_or(ParseError::BadLoopMode)?;
-    let default_frame_ms = cur.read_u32()?;
-    let frame_count = cur.read_u32()?;
-    Ok((
-        dims,
-        pivot,
-        voxel_world_size,
-        loop_mode,
-        default_frame_ms,
-        frame_count,
-    ))
-}
-
-fn parse_frms(
-    payload: &[u8],
-    dims: [u32; 3],
-    frame_count: u32,
-) -> Result<Vec<EncodedFrame>, ParseError> {
-    let owpc = occ_words_per_col(dims) as usize;
-    let mut cur = Cursor::new(payload);
-    // The counts are untrusted, so reserve no more than the bytes left could
-    // encode. The smallest frame is an empty delta: kind byte + `u32` count.
-    let mut frames = Vec::with_capacity(cur.clamped_capacity(frame_count as usize, 5));
-    for _ in 0..frame_count {
-        let kind = cur.read_u8()?;
-        match kind {
-            FRAME_KIND_KEY => {
-                let occupancy = read_u32_vec(&mut cur)?;
-                let color_offsets = read_u32_vec(&mut cur)?;
-                let colors = read_u32_vec(&mut cur)?;
-                frames.push(EncodedFrame::Key(VoxelFrame {
-                    occupancy,
-                    colors,
-                    color_offsets,
-                }));
-            }
-            FRAME_KIND_DELTA => {
-                let n = cur.read_u32()? as usize;
-                // Each entry is at least a column, `owpc` words and a
-                // colour count.
-                let mut changed = Vec::with_capacity(cur.clamped_capacity(n, 8 + 4 * owpc));
-                for _ in 0..n {
-                    let col = cur.read_u32()?;
-                    let mut occ = Vec::with_capacity(owpc);
-                    for _ in 0..owpc {
-                        occ.push(cur.read_u32()?);
-                    }
-                    let colors = read_u32_vec(&mut cur)?;
-                    changed.push(ColumnDelta { col, occ, colors });
-                }
-                frames.push(EncodedFrame::Delta(changed));
-            }
-            other => return Err(ParseError::BadFrameKind(other)),
-        }
-    }
-    Ok(frames)
-}
-
-fn parse_time(payload: &[u8], frame_count: u32) -> Result<Vec<u32>, ParseError> {
-    let mut cur = Cursor::new(payload);
-    let mut durations = Vec::with_capacity(frame_count as usize);
-    for _ in 0..frame_count {
-        durations.push(cur.read_u32()?);
-    }
-    Ok(durations)
 }
 
 // ---- errors --------------------------------------------------------------
@@ -1829,33 +1351,6 @@ mod tests {
         assert_eq!(parsed.loop_mode, LoopMode::Once);
     }
 
-    /// A corrupt count must fail as `Truncated`, not drive a reservation
-    /// of hundreds of gigabytes (which aborts the process).
-    #[test]
-    fn huge_declared_counts_do_not_preallocate() {
-        let parse = |frame_count: u32, frms: &[u8]| {
-            let mut bytes = MAGIC.to_vec();
-            bytes.extend_from_slice(&VERSION.to_le_bytes());
-            write_chunk(&mut bytes, TAG_META, |b| {
-                for dim in [4u32, 4, 8] {
-                    b.extend_from_slice(&dim.to_le_bytes());
-                }
-                b.extend_from_slice(&[0; 16]); // pivot, voxel_world_size
-                b.push(LoopMode::Once.to_u8());
-                b.extend_from_slice(&33u32.to_le_bytes());
-                b.extend_from_slice(&frame_count.to_le_bytes());
-            });
-            write_chunk(&mut bytes, TAG_FRMS, |b| b.extend_from_slice(frms));
-            VoxelClip::parse(&bytes)
-        };
-
-        assert_eq!(parse(u32::MAX, &[]), Err(ParseError::Truncated));
-
-        let mut delta = vec![FRAME_KIND_DELTA];
-        delta.extend_from_slice(&u32::MAX.to_le_bytes()); // changed columns
-        assert_eq!(parse(1, &delta), Err(ParseError::Truncated));
-    }
-
     #[test]
     fn unknown_chunks_preserved() {
         let dims = [4, 4, 8];
@@ -2102,7 +1597,7 @@ mod tests {
         );
         // Version is 2 and round-trips through parse byte-for-byte (deflate
         // is deterministic).
-        assert_eq!(&bytes[4..6], &VERSION.to_le_bytes());
+        assert_eq!(&bytes[4..6], &2u16.to_le_bytes());
         let parsed = VoxelClip::parse(&bytes).expect("parse");
         assert_eq!(parsed, clip);
         assert_eq!(parsed.serialize(), bytes);
@@ -2144,7 +1639,7 @@ mod tests {
             let EncodedFrame::Key(f) = ef else {
                 panic!("serialize_v1 test helper handles keyframes only");
             };
-            frms.push(FRAME_KIND_KEY);
+            frms.push(0); // keyframe
             u32_vec(&mut frms, &f.occupancy);
             u32_vec(&mut frms, &f.color_offsets);
             u32_vec(&mut frms, &f.colors);
@@ -2163,20 +1658,6 @@ mod tests {
         assert_eq!(&v1[4..6], &1u16.to_le_bytes(), "helper writes version 1");
         let parsed = VoxelClip::parse(&v1).expect("v1 must still parse");
         assert_eq!(parsed, clip);
-    }
-
-    #[test]
-    fn bad_deflate_payload_is_rejected() {
-        // v2 file whose META chunk is flagged deflated but holds garbage.
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"RVCL");
-        bytes.extend_from_slice(&VERSION.to_le_bytes());
-        bytes.extend_from_slice(b"META");
-        bytes.push(CHUNK_FLAG_DEFLATED);
-        let payload = [99u8, 0, 0, 0, 0xDE, 0xAD, 0xBE, 0xEF]; // raw_len=99, junk
-        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&payload);
-        assert_eq!(VoxelClip::parse(&bytes), Err(ParseError::BadDeflate));
     }
 
     // ---- StreamingClip (O(1-frame) seekable cursor) -----------------------
@@ -2397,6 +1878,77 @@ mod tests {
     }
 
     #[test]
+    fn empty_frame_sequences_have_no_initial_keyframe() {
+        for encode in [VoxelClip::from_frames, VoxelClip::from_frames_auto] {
+            let clip = encode([1; 3], [0.0; 3], 1.0, LoopMode::Loop, &[], &[], 33, 2);
+            assert!(clip.frames.is_empty());
+            assert_eq!(VoxelClip::parse(&clip.serialize()).unwrap(), clip);
+        }
+    }
+
+    #[test]
+    fn exact_cost_threshold_starts_a_new_gap_only_in_auto_mode() {
+        let dims = [2, 1, 2];
+        let a = frame_from_fn(dims, |_, _, _| None);
+        let b = frame_from_fn(dims, |x, _, _| (x == 0).then_some(VoxColor(0x8012_3456)));
+        // Frame 1 costs 6 words as a delta and 10 as a keyframe.
+        let frames = [a, b.clone(), b.clone(), b];
+        let encode = |auto, gap| {
+            let build = if auto {
+                VoxelClip::from_frames_auto
+            } else {
+                VoxelClip::from_frames
+            };
+            build(dims, [0.0; 3], 1.0, LoopMode::Loop, &frames, &[], 33, gap)
+        };
+        assert_eq!(key_positions(&encode(true, 2)), [0, 1, 3]);
+        assert_eq!(key_positions(&encode(false, 2)), [0, 2]);
+        assert_eq!(key_positions(&encode(false, 0)), [0]);
+        assert_eq!(key_positions(&encode(true, 1)), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn small_changes_to_only_colour_or_occupancy_stay_deltas() {
+        let dims = [2, 1, 2];
+        let first = frame_from_fn(dims, |_, _, z| (z == 0).then_some(VoxColor(0x8012_3456)));
+        let mut recoloured = first.clone();
+        recoloured.colors[1] = 0x8065_4321;
+        let mut moved = recoloured.clone();
+        moved.occupancy[0] = 2;
+        let frames = [first, recoloured, moved];
+        // Each change takes 5 words against a 10-word keyframe.
+        let clip =
+            VoxelClip::from_frames_auto(dims, [0.0; 3], 1.0, LoopMode::Loop, &frames, &[], 33, 0);
+        assert_eq!(key_positions(&clip), [0]);
+        assert_eq!(clip.decode().unwrap().frames, frames);
+    }
+
+    #[test]
+    #[should_panic(expected = "frame 1 invalid: OccupancyLen")]
+    fn invalid_frame_is_reported_before_duration_mismatch() {
+        let dims = [1; 3];
+        let frame = frame_from_fn(dims, |_, _, _| None);
+        let mut bad = frame.clone();
+        bad.occupancy.clear();
+        let _ = VoxelClip::from_frames_auto(
+            dims,
+            [0.0; 3],
+            1.0,
+            LoopMode::Loop,
+            &[frame, bad],
+            &[15],
+            33,
+            1,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "durations must be empty or one per frame")]
+    fn durations_must_match_the_frame_count() {
+        let _ = VoxelClip::from_frames([1; 3], [0.0; 3], 1.0, LoopMode::Loop, &[], &[15], 33, 1);
+    }
+
+    #[test]
     fn from_frames_auto_gap_caps_keyframe_spacing() {
         let dims = [2u32, 2, 4];
         let f = frame_from_fn(dims, |_, _, z| (z < 2).then_some(VoxColor(0x80FF_FFFF)));
@@ -2469,22 +2021,6 @@ mod tests {
         // mapped into column 0).
         f.validate([2, 2, 4]).expect("frame is well-formed");
         assert_eq!(f.colors, vec![0x80FF_FFFF]);
-    }
-
-    #[test]
-    fn inflate_rejects_oversized_raw_len() {
-        // A deflated META chunk claiming `raw_len = u32::MAX` must be rejected
-        // (decompression-bomb guard), not attempt a ~4 GiB allocation.
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"RVCL");
-        bytes.extend_from_slice(&VERSION.to_le_bytes());
-        bytes.extend_from_slice(b"META");
-        bytes.push(CHUNK_FLAG_DEFLATED);
-        let mut payload = u32::MAX.to_le_bytes().to_vec(); // raw_len = u32::MAX
-        payload.extend_from_slice(&[0x01, 0x00, 0x00]); // junk deflate bytes
-        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&payload);
-        assert_eq!(VoxelClip::parse(&bytes), Err(ParseError::BadDeflate));
     }
 
     #[test]
