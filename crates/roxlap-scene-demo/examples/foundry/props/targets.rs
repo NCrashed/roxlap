@@ -285,8 +285,10 @@ mod tests {
     #[test]
     fn large_stone_keeps_moving_until_tiles_and_colliders_can_be_swapped_together() {
         let mut world = PhysicsWorld::new(Config::default()).unwrap();
-        let mut works = Works::default();
-        works.backend = Some(roxlap_render::Backend::Cpu);
+        let mut works = Works {
+            backend: Some(roxlap_render::Backend::Cpu),
+            ..Works::default()
+        };
         let hit = strike_stone(&mut works, &mut world, IVec3::new(11, 4, 14));
         works.fractures(&mut world, &[hit]).unwrap();
         assert_eq!(works.fracture_load(), (1, 1));

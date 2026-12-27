@@ -111,7 +111,6 @@ jobs:
       # caught. (To link it in CI instead, install SDL3 here where the
       # runner packages it, or add the sdl3 `build-from-source` feature.)
       - run: cargo test --workspace --release --exclude roxlap-sdl-demo
-      - run: cargo test --release -p roxlap-scene-demo --example foundry
       - run: cargo test --release -p roxlap-scene-demo --example foundry --no-default-features
 
   # PW.2 — architecture matrix: Apple Silicon and Linux aarch64 run

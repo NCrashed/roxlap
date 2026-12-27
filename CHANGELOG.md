@@ -30,6 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CharacterBody` can end up somewhere else for the same inputs on scaled,
   rotated or fractionally placed grids, because of the collision fix below.
   Recorded movement replays on such grids can diverge.
+- Opaque CPU sprites are cast 8 pixels at a time on x86-64 CPUs with AVX2,
+  detected at run time. Light bakes read voxel neighbourhoods as bitmasks.
+- Dynamically lit CPU sprites light each visible voxel face once instead of
+  once per pixel, and light bakes skip lights that can't reach a column.
+- CPU terrain renders about 1.4x faster.
 
 ### Fixed
 
@@ -39,6 +44,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stylized lighting.
 - The CPU renderer now draws terrain from mounted archives alongside
   editable voxels. Read-only chunks keep their original ownership.
+- CPU lighting: faces on the edge of a sprite's or grid's box now use their
+  real normal (a sprite's front face could be black), and a sprite's scale no
+  longer changes its brightness.
+- CPU shadows: point-light shadow rays end at the light instead of past
+  it, and coarse terrain mips no longer shadow themselves.
+- CPU sprites: rays no longer skip the outer voxels of small-scaled sprites,
+  and volumetric sprites stop thickening behind the terrain they touch.
 - Loading a damaged or hostile scene snapshot no longer overflows, hangs or
   runs out of memory. Chunk indices outside `i32` voxel space are rejected
   with `FromSnapshotError::ChunkIndex`, a snapshot with no grid ids left is
