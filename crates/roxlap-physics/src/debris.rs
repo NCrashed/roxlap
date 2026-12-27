@@ -42,7 +42,7 @@ pub struct Debris<'a, T> {
 }
 
 impl<T> Debris<'_, T> {
-    fn validate(&self) -> io::Result<()> {
+    pub(crate) fn validate(&self) -> io::Result<()> {
         let count = self.shape.count();
         if self.volume.cells().len() != count as usize
             || !positive(self.kg_per_cell * f64::from(count))
@@ -432,7 +432,7 @@ impl<T> DebrisStream<T> {
 }
 
 impl PhysicsWorld {
-    fn attached(&self, id: BodyId) -> bool {
+    pub(crate) fn attached(&self, id: BodyId) -> bool {
         self.sim
             .impulse_joints
             .attached_joints(id.0)

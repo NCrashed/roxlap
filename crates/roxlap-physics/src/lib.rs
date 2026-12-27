@@ -13,6 +13,7 @@
 //! Use [`LoadGraph`] for sustained overload and redistribution between supports.
 //! Use [`TerrainDemolition`] for scripted cuts through several supports at once.
 //! Pass free fragments to [`DebrisStream`] for reversible sleep and disk paging.
+//! [`RubbleLayer`] merges sleeping stones into editable terrain on resident ground.
 //! See the `foundry`, `physics_lab` and `newtons_cradle` examples.
 
 mod debris;
@@ -24,8 +25,8 @@ mod geometry;
 pub use geometry::{VoxelHit, VoxelPiece, VoxelShape, VoxelVolume};
 mod chips;
 pub use chips::{
-    AsyncDemolition, ChipLimits, ChipMaterial, FractureAction, TerrainChipping, TerrainCut,
-    TerrainDemolition, TerrainFragments, TerrainMaterials, TerrainPiece, TerrainVoxel,
+    AsyncDemolition, ChipLimits, ChipMaterial, FractureAction, RubbleLayer, TerrainChipping,
+    TerrainCut, TerrainDemolition, TerrainFragments, TerrainMaterials, TerrainPiece, TerrainVoxel,
 };
 mod masonry;
 pub use masonry::{AsyncMasonry, Bearing, Masonry, MasonryMaterial};

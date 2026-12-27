@@ -185,7 +185,7 @@ mod tests {
                     Ok(true)
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other("closed gate")),
-                Err(_) => panic!("reader waited on a stalled step"),
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!("reader waited on a stalled step"),
             }
         }
 
