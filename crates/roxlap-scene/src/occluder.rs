@@ -303,7 +303,9 @@ mod tests {
         assert!(blocked(&scene));
         let grid = scene.grid_mut(id).unwrap();
         grid.set_voxel(IVec3::splat(100), COLOR);
-        grid.ensure_dda_bricks(1);
+        // Build the coarser mip so the request cannot fall back to refreshing mip 0.
+        grid.chunk_mut(IVec3::ZERO).unwrap().generate_mips(3);
+        assert_eq!(grid.ensure_dda_bricks(1), 1);
         assert!(blocked(&scene));
     }
 
