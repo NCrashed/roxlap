@@ -127,8 +127,11 @@ impl Slabs<'_> {
         let mut floor = true;
         while z < end {
             if self.len - self.header == usize::from(u8::MAX) {
-                // A continuation has no intervening air (z0 == z1).
-                self.close_floor(z);
+                // A split in the ceiling must preserve the closed floor.
+                // The continuation header supplies the ceiling end.
+                if floor {
+                    self.close_floor(z);
+                }
                 self.start_floor(z, end, z);
             }
             self.push(colour(z));

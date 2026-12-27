@@ -169,3 +169,21 @@ fn split_limit_counts_words_in_the_current_slab_only() {
     assert_eq!(words[2], [0, 2, 255, 1]);
     assert_eq!(words.len(), 257);
 }
+
+#[test]
+fn splitting_a_long_ceiling_keeps_the_buried_gap_out_of_the_floor() {
+    // Only z = 1 is buried. The first header, one floor record and 253
+    // ceiling records fill all 255 words before the final voxel.
+    let rock = VoxColor::rgb(10, 20, 30);
+    let mut world = Vxl::empty(4);
+    world.reserve_edit_capacity(16 * MAXCSIZ);
+    set_rect(&mut world, [0, 0, 0], [3, 3, 1], Some(rock));
+    set_rect(&mut world, [1, 1, 2], [1, 1, 255], Some(rock));
+    assert_eq!(&world.column_data(5)[..4], &[255, 0, 0, 0]);
+    assert_eq!(world.voxel_color(1, 1, 1), None);
+    for z in [0, 2, 254, 255] {
+        assert_eq!(world.voxel_color(1, 1, z), Some(rock));
+    }
+    world.generate_mips(3);
+    assert_eq!(world.mip_count(), 3);
+}
