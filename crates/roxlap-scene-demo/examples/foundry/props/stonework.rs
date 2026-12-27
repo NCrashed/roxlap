@@ -144,7 +144,7 @@ fn rule(id: u8) -> Option<ChipMaterial<'static>> {
 
 pub(super) struct Dust {
     pub(super) pool: ParticleSystem,
-    small: ParticleEmitterDef,
+    pub(super) small: ParticleEmitterDef,
     grit: ParticleEmitterDef,
 }
 impl Dust {

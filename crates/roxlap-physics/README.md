@@ -87,6 +87,30 @@ window resolution, or `-- --no-shadows` to skip direct sun shadows.
 Manual **−** and **+** also allow 450p, 540p and native resolution.
 Press **0** to resume Auto.
 
+### Running physics on a separate thread
+
+Interactive Foundry runs Rapier, terrain edits, fracture and structural loads
+on a fixed 60 Hz simulation thread. Mouse look, audio and rendering stay on
+the window thread. The window interpolates the last two body and camera
+poses over one tick (about 17 ms). If physics falls behind, the camera can
+still turn, while simulated objects hold their last completed pose.
+
+To use the same scheduling in a native host, implement
+[`Simulation`](src/simulation.rs) and pass its owned state to
+`SimulationThread::spawn`. Use `submit` for the latest movement axes and
+ordered actions. Each `step` receives only new input, including when it
+retries a blocked terrain step. Return `Ok(false)` without charging a tick
+and retain unconsumed controls. Poll `try_take` from the rendering loop.
+A single slot holds the next completed snapshot. When full, the worker
+continues stepping and defers the next snapshot, so accumulate edits until
+`snapshot` is called. Dropping the handle stops and joins the worker.
+
+[Foundry’s adapter](../roxlap-scene-demo/examples/foundry/live.rs) keeps
+a compact render copy of its fixed terrain grids. It publishes only changed
+chunks with their dirty bounds, alongside changed sprite pages and current
+poses. This costs additional host memory for resident terrain. A streaming
+host also needs to convey chunk installation and eviction.
+
 From a graphical session, append `-- --bench` for 300 fixed ticks with the
 bell in motion, then a window benchmark with five warm-up frames, an extra
 1.3 seconds of warm-up in Auto mode and 24 timed frames. Physics timings
@@ -570,11 +594,17 @@ Use `--temple --tour court-frames` with a new directory to record a
 30 fps image sequence following the fall down the courtyard steps.
 Replace `--temple` with `--colonnade` in either command to run the column
 cut instead. `--colonnade --bench` measures rendered frames for ten seconds.
-The interactive loop and window benchmark use the same fixed 60 Hz step.
-Once two due steps have run and the frame has spent 16 ms, further catch-up
-waits until the next frame. The backlog remains capped at six steps. Slow
-machines can still fall behind real time, so compare ticks/s and frame p95
-alongside FPS. Headless runs and recorded tours advance by step count.
+To measure **B** from the colonnade viewpoint, use the 20-second bracket
+collapse benchmark. This gives delayed failures time to reach the lower floor.
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --colonnade --bench --bench-blast --masonry-seed=1
+```
+
+The window benchmarks use the interactive simulation thread. Catch-up is
+capped at six steps. Compare ticks/s with FPS and frame p95 to distinguish
+a slow simulation from a slow renderer. Headless runs, fragment publication
+measurements and recorded tours advance synchronously by step count.
 Add `--masonry-seed=1` to repeat the same stone weaknesses. Worker timing
 can still change the order of later impacts and the number of fragments.
 For two runs with identical lighting and no collapse, compare

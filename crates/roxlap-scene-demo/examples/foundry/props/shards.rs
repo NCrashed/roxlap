@@ -72,9 +72,6 @@ impl Works {
         if let Some(pool) = &mut self.dust {
             pool.shard(pose, &gone.volume);
         }
-        if gone.volume.tiles.is_registered() {
-            self.retired.push(gone.volume.tiles);
-        }
         true
     }
 

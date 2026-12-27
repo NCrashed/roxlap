@@ -165,10 +165,7 @@ fn crush(
     }
     if dust.len() == volume.grid.cells().len() {
         world.remove(prop.id);
-        let gone = works.props.swap_remove(index);
-        if gone.volume.tiles.is_registered() {
-            works.retired.push(gone.volume.tiles);
-        }
+        works.props.swap_remove(index);
     } else {
         let changes: Vec<_> = dust.iter().map(|c| c.at).collect();
         for &p in &changes {

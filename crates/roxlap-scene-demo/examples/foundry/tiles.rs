@@ -72,44 +72,51 @@ fn center(body: BodyState, scale: f64, key: Key) -> DVec3 {
     body.position + body.rotation * (offset(key).as_dvec3() * scale)
 }
 
+/// The simulation tracks edited pages without owning a live instance.
 #[derive(Default)]
 pub struct Tiles {
-    original: Option<SpriteInstanceId>,
-    live: BTreeMap<Key, (SpriteModelId, SpriteInstanceId)>,
+    pub shared: bool,
+    sent: bool,
     dirty: BTreeSet<Key>,
     prepared: BTreeMap<Key, PreparedSpriteModel>,
 }
 
+pub struct Changes {
+    pub replace: bool,
+    pub fresh: BTreeMap<Key, PreparedSpriteModel>,
+    pub edited: Vec<(Key, Kv6)>,
+}
+
 impl Tiles {
-    pub fn is_registered(&self) -> bool {
-        self.original.is_some() || !self.live.is_empty()
-    }
-
-    pub fn release(self, r: &mut SceneRenderer) -> usize {
-        if let Some(id) = self.original {
-            r.remove_sprite_instance(id);
+    pub fn publish(&mut self, grid: &VoxelVolume, backend: Backend) -> Option<Changes> {
+        if self.dirty.is_empty() {
+            return None;
         }
-        let count = self.live.len();
-        for (model, instance) in self.live.into_values() {
-            r.remove_sprite_instance(instance);
-            r.remove_sprite_model(model);
-        }
-        count
-    }
-
-    // All unedited crates can still share the compact original model.
-    pub fn attach(&mut self, r: &mut SceneRenderer, model: SpriteModelId) {
-        self.original = r.add_sprite_instance_posed(model, DynSpriteTransform::default());
+        let replace = !self.sent;
+        let fresh = self.take_fresh(grid, backend);
+        let edited = self
+            .take_changes()
+            .into_iter()
+            .map(|key| (key, tile_model(grid, key)))
+            .collect();
+        self.sent = true;
+        Some(Changes {
+            replace,
+            fresh,
+            edited,
+        })
     }
 
     pub fn rebuild(&mut self, grid: &VoxelVolume) {
         self.prepared.clear();
-        self.dirty.extend(self.live.keys().copied());
+        self.dirty.clear();
+        self.shared = false;
+        self.sent = false;
         self.dirty.extend(grid.cells().map(|(p, _)| tile(p)));
     }
 
     pub fn changed(&mut self, grid: &VoxelVolume, cells: impl IntoIterator<Item = IVec3>) {
-        if self.original.is_some() {
+        if self.shared {
             self.rebuild(grid);
         } else {
             for key in cells.into_iter().map(tile) {
@@ -142,13 +149,13 @@ impl Tiles {
 
     // Only new fragments can bypass the refresh path. Edits made after
     // worker preparation have already invalidated their own pages and
-    // must stay dirty for sync(), including newly empty ones.
+    // must stay dirty for publication, including newly empty ones.
     pub fn take_fresh(
         &mut self,
         grid: &VoxelVolume,
         backend: Backend,
     ) -> BTreeMap<Key, PreparedSpriteModel> {
-        if self.is_registered() || self.dirty.is_empty() {
+        if self.sent || self.dirty.is_empty() {
             return BTreeMap::new();
         }
         if self.prepared.is_empty() {
@@ -163,6 +170,31 @@ impl Tiles {
 
     pub fn take_changes(&mut self) -> Vec<Key> {
         std::mem::take(&mut self.dirty).into_iter().collect()
+    }
+}
+
+#[derive(Default)]
+pub struct Instances {
+    original: Option<SpriteInstanceId>,
+    live: BTreeMap<Key, (SpriteModelId, SpriteInstanceId)>,
+}
+
+impl Instances {
+    pub fn release(self, r: &mut SceneRenderer) -> usize {
+        if let Some(id) = self.original {
+            r.remove_sprite_instance(id);
+        }
+        let count = self.live.len();
+        for (model, instance) in self.live.into_values() {
+            r.remove_sprite_instance(instance);
+            r.remove_sprite_model(model);
+        }
+        count
+    }
+
+    // All unedited crates can still share the compact original model.
+    pub fn attach(&mut self, r: &mut SceneRenderer, model: SpriteModelId) {
+        self.original = r.add_sprite_instance_posed(model, DynSpriteTransform::default());
     }
 
     pub fn upload(
@@ -200,27 +232,9 @@ impl Tiles {
         self.live.insert(key, (model, instance));
     }
 
-    pub fn sync(
-        &mut self,
-        grid: &VoxelVolume,
-        body: BodyState,
-        scale: f64,
-        r: &mut SceneRenderer,
-        pool: &mut Vec<SpriteModelId>,
-    ) {
+    pub fn pose(&self, body: BodyState, scale: f64, r: &mut SceneRenderer) {
         if let Some(original) = self.original {
-            if self.dirty.is_empty() {
-                r.set_sprite_instance_transform(
-                    original,
-                    pose(body.position, body.rotation, scale),
-                );
-                return;
-            }
-            r.remove_sprite_instance(original);
-            self.original = None;
-        }
-        for key in self.take_changes() {
-            self.upload(key, &tile_model(grid, key), r, pool);
+            r.set_sprite_instance_transform(original, pose(body.position, body.rotation, scale));
         }
         for (&key, &(_, instance)) in &self.live {
             r.set_sprite_instance_transform(
@@ -236,6 +250,35 @@ mod tests {
     use super::*;
     use crate::architecture::{JADE, paint};
     use glam::DQuat;
+
+    #[test]
+    fn shared_model_becomes_pages_once_then_only_dirty_pages_cross_threads() {
+        let mut tiles = Tiles {
+            shared: true,
+            ..Tiles::default()
+        };
+        let mut grid = VoxelVolume::default();
+        grid.set_voxel(PIVOT, Some(paint(JADE)));
+        assert!(tiles.publish(&grid, Backend::Cpu).is_none());
+        let far = PIVOT + IVec3::X * 32;
+        grid.set_voxel(far, Some(paint(JADE)));
+        tiles.changed(&grid, [far]);
+        let first = tiles.publish(&grid, Backend::Cpu).unwrap();
+        assert!(first.replace && first.edited.is_empty());
+        assert_eq!(first.fresh.len(), 2);
+        assert!(tiles.publish(&grid, Backend::Cpu).is_none());
+
+        grid.set_voxel(far, None);
+        tiles.changed(&grid, [far]);
+        let next = tiles.publish(&grid, Backend::Cpu).unwrap();
+        assert!(!next.replace && next.fresh.is_empty());
+        assert_eq!(next.edited.len(), 1);
+        assert_eq!(next.edited[0].0, tile(far));
+        assert!(next.edited[0].1.voxels.is_empty());
+        tiles.rebuild(&grid);
+        let rebuilt = tiles.publish(&grid, Backend::Cpu).unwrap();
+        assert!(rebuilt.replace && rebuilt.fresh.len() == 1);
+    }
 
     #[test]
     fn fresh_batch_consumes_ready_tiles_once_and_keeps_late_edits_dirty() {

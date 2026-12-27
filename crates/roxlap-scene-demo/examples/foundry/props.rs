@@ -12,6 +12,8 @@ use std::io;
 
 pub(crate) mod cascade;
 mod demolition;
+mod presentation;
+pub use presentation::{Drawing, Models};
 mod shards;
 pub(crate) mod stonework;
 mod streaming;
@@ -71,15 +73,10 @@ pub struct Works {
     splitting: Option<roxlap_physics::AsyncFracture<Volume>>,
     attempts: usize,
     fixed: usize,
-    retired: Vec<crate::tiles::Tiles>,
-    removed_models: usize,
     backend: Option<roxlap_render::Backend>,
     dust: Option<stonework::Dust>,
     shot: Option<BodyId>,
-    shot_sprite: Option<SpriteInstanceId>,
     cables: Vec<JointId>,
-    cable_instances: Vec<SpriteInstanceId>,
-    spare_tiles: Vec<roxlap_render::SpriteModelId>,
     hinges: Vec<JointId>,
     supports: Vec<(JointId, IVec3, OnCut)>,
     pub latch: Option<JointId>,
@@ -95,18 +92,26 @@ pub fn pose(pos: DVec3, rot: DQuat, scale: f64) -> DynSpriteTransform {
     }
 }
 
+#[cfg(test)]
 fn link_pose(world: &PhysicsWorld, link: JointId) -> Option<DynSpriteTransform> {
+    Some(cable_pose(endpoints(world, link)?))
+}
+
+fn endpoints(world: &PhysicsWorld, link: JointId) -> Option<[DVec3; 2]> {
     let [from, to] = world.joint_attachments(link)?.map(|end| match end {
         World(point) => Some(point),
         Local(id, offset) => world.body(id).map(|b| b.position + b.rotation * offset),
     });
-    let from = from?;
-    let delta = to? - from;
-    Some(pose(
+    Some([from?, to?])
+}
+
+fn cable_pose([from, to]: [DVec3; 2]) -> DynSpriteTransform {
+    let delta = to - from;
+    pose(
         from + delta * 0.5,
         DQuat::from_rotation_arc(DVec3::Z, delta.normalize_or(DVec3::Z)),
         delta.length().max(0.01) / 64.,
-    ))
+    )
 }
 
 fn cable_mesh() -> roxlap_render::Kv6 {
@@ -686,92 +691,6 @@ impl Works {
 
     pub fn kind(&self, id: BodyId) -> Option<Kind> {
         self.props.iter().find(|p| p.id == id).map(|p| p.kind)
-    }
-    pub fn register(&mut self, r: &mut SceneRenderer) {
-        self.backend = Some(r.backend());
-        self.dust = Some(stonework::Dust::new(r));
-        let cable = r.add_sprite_model(&cable_mesh());
-        self.cable_instances = self
-            .cables
-            .iter()
-            .map(|_| {
-                r.add_sprite_instance_posed(cable, DynSpriteTransform::default())
-                    .unwrap()
-            })
-            .collect();
-        let mut crate_model = None;
-        for p in &mut self.props {
-            if p.kind == Kind::DEBRIS {
-                continue;
-            }
-            let model = if p.kind == Kind::CARGO {
-                *crate_model.get_or_insert_with(|| p.volume.register(r))
-            } else {
-                p.volume.register(r)
-            };
-            p.volume.tiles.attach(r, model);
-        }
-    }
-
-    fn sync_cables(&mut self, world: &PhysicsWorld, r: &mut SceneRenderer) {
-        // Keep cable handles paired with their live joints.
-        for i in (0..self.cables.len()).rev() {
-            if let Some(xf) = link_pose(world, self.cables[i]) {
-                r.set_sprite_instance_transform(self.cable_instances[i], xf);
-            } else {
-                self.cables.remove(i);
-                r.remove_sprite_instance(self.cable_instances.remove(i));
-            }
-        }
-    }
-
-    // Claim recycled slots first. Publish the remaining pages in one
-    // registry update, then attach every instance before posing the frame.
-    fn publish_fragments(&mut self, r: &mut SceneRenderer) {
-        let mut sites = Vec::new();
-        let mut models = Vec::new();
-        for (index, p) in self.props.iter_mut().enumerate() {
-            let tiles = &mut p.volume.tiles;
-            for (key, prepared) in tiles.take_fresh(&p.volume.grid, r.backend()) {
-                if self.spare_tiles.is_empty() {
-                    sites.push((index, key));
-                    models.push(prepared);
-                } else {
-                    tiles.upload(key, prepared.kv6(), r, &mut self.spare_tiles);
-                }
-            }
-        }
-        let ids = r.add_prepared_sprite_models(models);
-        for ((index, key), id) in sites.into_iter().zip(ids) {
-            self.props[index].volume.tiles.instantiate(key, id, r);
-        }
-    }
-
-    pub fn sync(&mut self, world: &PhysicsWorld, r: &mut SceneRenderer) {
-        for tiles in self.retired.drain(..) {
-            self.removed_models += tiles.release(r);
-        }
-        // Repack in batches so every small chip does not copy the registry.
-        if self.removed_models >= 32 {
-            r.compact_sprite_models();
-            self.removed_models = 0;
-        }
-        self.sync_cables(world, r);
-        self.sync_shot(world, r);
-        if let Some(dust) = &mut self.dust {
-            dust.pool.sync(r);
-        }
-        self.publish_fragments(r);
-        for p in &mut self.props {
-            let body = world.body(p.id).unwrap();
-            p.volume.tiles.sync(
-                &p.volume.grid,
-                body,
-                p.volume.scale,
-                r,
-                &mut self.spare_tiles,
-            );
-        }
     }
 }
 

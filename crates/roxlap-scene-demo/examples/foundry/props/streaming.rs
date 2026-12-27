@@ -84,10 +84,7 @@ impl Works {
             }
             match stream.park(world, self.props[i].debris())? {
                 DebrisState::Unloaded => {
-                    let prop = self.props.swap_remove(i);
-                    if prop.volume.tiles.is_registered() {
-                        self.retired.push(prop.volume.tiles);
-                    }
+                    self.props.swap_remove(i);
                 }
                 DebrisState::Static => self.fixed += 1,
                 _ => {}

@@ -16,8 +16,10 @@
 //! See the `foundry`, `physics_lab` and `newtons_cradle` examples.
 
 mod debris;
+mod simulation;
 mod worker;
 pub use debris::{Debris, DebrisConfig, DebrisState, DebrisStatus, DebrisStream, RestoredDebris};
+pub use simulation::{Simulation, SimulationFrame, SimulationThread};
 mod geometry;
 pub use geometry::{VoxelHit, VoxelPiece, VoxelShape, VoxelVolume};
 mod chips;

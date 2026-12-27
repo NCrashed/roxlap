@@ -22,7 +22,7 @@ pub const SCALE: f64 = 16.;
 const HALF_HEIGHT: f64 = 14.;
 const REACH: f64 = 5. * SCALE;
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Controls {
     pub forward: f64,
     pub right: f64,
@@ -110,7 +110,7 @@ pub struct Playground {
     pub arcade: Option<Arcade>,
     world: PhysicsWorld,
     pub works: Works,
-    walker: BodyId,
+    pub walker: BodyId,
     pub yaw: f64,
     pub pitch: f64,
     driven: bool,
@@ -257,16 +257,22 @@ impl Playground {
         self.experiment == Experiment::Colonnade
     }
 
+    pub fn cut_column(&mut self) {
+        if let Some(arcade) = &mut self.arcade {
+            arcade.cut_column();
+        }
+    }
+
     pub fn trigger_demo(&mut self, input: &mut Controls) {
         if self.colonnade() {
-            self.arcade.as_mut().unwrap().cut_column();
+            self.cut_column();
         } else {
             input.demolish = true;
         }
     }
 
-    pub fn sync(&mut self, r: &mut roxlap_render::SceneRenderer) {
-        self.works.sync(&self.world, r);
+    pub fn drawing(&mut self) -> crate::props::Drawing {
+        self.works.drawing(&self.world)
     }
 
     fn centre(&self) -> DVec3 {
