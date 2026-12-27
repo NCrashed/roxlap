@@ -1,6 +1,7 @@
 //! Stackless BVH for terrain shadow rays. Leaves point into the visible
 //! instance buffer. Sorting the leaves never reorders the draw list.
-use super::{SpriteInstanceGpu, SpriteModelMeta, SpriteRegistryResident, storage_dst_pod_cap};
+use super::resident::filled_buffer;
+use super::{SpriteInstanceGpu, SpriteModelMeta, SpriteRegistryResident};
 use bytemuck::{Pod, Zeroable};
 use glam::{DMat3, DVec3, Vec3};
 use roxlap_formats::sprite::SPRITE_FLAG_NO_SHADOW_CAST;
@@ -88,11 +89,11 @@ impl Casters {
         {
             queue.write_buffer(buf, 0, data);
         } else {
-            self.buffer = Some(storage_dst_pod_cap(
+            self.buffer = Some(filled_buffer(
                 device,
                 "roxlap-gpu sprite casters",
                 &self.nodes,
-                (self.nodes.len() as u32).next_power_of_two(),
+                self.nodes.len().next_power_of_two(),
             ));
         }
     }

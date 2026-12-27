@@ -9,7 +9,7 @@
 use roxlap_formats::VoxColor;
 use roxlap_formats::kv6::Kv6;
 use roxlap_formats::sprite::Sprite;
-use roxlap_gpu::sprite_model::ViewFrustum;
+use roxlap_gpu::sprite_model::{SpriteFog, SpriteView, ViewFrustum};
 use roxlap_gpu::{
     GpuRendererSettings, HeadlessGpu, SpriteInstance, SpriteInstanceTransform, SpriteModelRegistry,
     SpriteRegistryResident, build_sprite_model,
@@ -43,6 +43,16 @@ fn axis_instance(model: u32, pos: [f32; 3]) -> SpriteInstance {
     SpriteInstance::new(model, SpriteInstanceTransform::from_sprite(&sprite))
 }
 
+fn view(frustum: ViewFrustum) -> SpriteView<'static> {
+    SpriteView {
+        frustum,
+        screen: (640, 360),
+        lod_px: 4.0,
+        clips: &[],
+        fog: None,
+    }
+}
+
 #[test]
 fn cull_cache_and_identity_colmul() {
     let Ok(gpu) = HeadlessGpu::new_blocking(GpuRendererSettings::default()) else {
@@ -72,29 +82,32 @@ fn cull_cache_and_identity_colmul() {
         half_h: 0.6,
         far: 1.0e9,
     };
-    let r1 = reg.cull_bin_upload(&gpu.device, &gpu.queue, &f, 640, 360, 16, 4.0, &[], None, 0);
-    assert_eq!(r1.0, 2, "two of three instances are in view");
+    let r1 = reg.cull_bin_upload(&gpu.device, &gpu.queue, &view(f));
+    assert_eq!(r1.count, 2, "two of three instances are in view");
 
     // PF.10 — identity colmul fast path: the buffer must hold the
     // repeating identity pattern (0x0100 per lane) for every visible word.
     let lane = 0x0100u64;
     let w = lane | (lane << 16) | (lane << 32) | (lane << 48);
     let (lo, hi) = ((w & 0xffff_ffff) as u32, (w >> 32) as u32);
-    let colmul = read_u32(&gpu, &reg.colmul, u64::from(r1.0) * 512);
+    let colmul = read_u32(&gpu, &reg.colmul, u64::from(r1.count) * 512);
     for (i, &v) in colmul.iter().enumerate() {
         assert_eq!(v, if i & 1 == 0 { lo } else { hi }, "identity word {i}");
     }
 
     // Same key ⇒ cached result, no re-cull.
-    let r2 = reg.cull_bin_upload(&gpu.device, &gpu.queue, &f, 640, 360, 16, 4.0, &[], None, 0);
+    let r2 = reg.cull_bin_upload(&gpu.device, &gpu.queue, &view(f));
     assert_eq!(r1, r2, "same-key call must return the cached result");
 
     // A transform update must invalidate: move instance 1 out of view.
     let mut moved = instances.clone();
     moved[1] = axis_instance(model, [-10_000.0, 30.0, 0.0]);
     reg.update_transforms(&moved);
-    let r3 = reg.cull_bin_upload(&gpu.device, &gpu.queue, &f, 640, 360, 16, 4.0, &[], None, 0);
-    assert_eq!(r3.0, 1, "moved instance must drop out of the visible set");
+    let r3 = reg.cull_bin_upload(&gpu.device, &gpu.queue, &view(f));
+    assert_eq!(
+        r3.count, 1,
+        "moved instance must drop out of the visible set"
+    );
 
     // A real (non-identity) table leaves the fast path: the packed
     // per-visible tables land in the buffer.
@@ -102,8 +115,8 @@ fn cull_cache_and_identity_colmul() {
     custom[0] = 0x0042_0042_0042_0042;
     let tables: Vec<[u64; 256]> = vec![custom, [w; 256], [w; 256]];
     reg.set_instance_colmul(&tables);
-    let r4 = reg.cull_bin_upload(&gpu.device, &gpu.queue, &f, 640, 360, 16, 4.0, &[], None, 0);
-    assert_eq!(r4.0, 1);
+    let r4 = reg.cull_bin_upload(&gpu.device, &gpu.queue, &view(f));
+    assert_eq!(r4.count, 1);
     let packed = read_u32(&gpu, &reg.colmul, 2);
     assert_eq!(
         (packed[0], packed[1]),
@@ -150,8 +163,11 @@ fn cull_applies_cutaway_footprint_rule() {
         half_h: 8.0,
         far: 1.0e9,
     };
-    let no_clip = reg.cull_bin_upload(&gpu.device, &gpu.queue, &f, 640, 360, 16, 4.0, &[], None, 0);
-    assert_eq!(no_clip.0, 3, "all three instances are in view unclipped");
+    let no_clip = reg.cull_bin_upload(&gpu.device, &gpu.queue, &view(f));
+    assert_eq!(
+        no_clip.count, 3,
+        "all three instances are in view unclipped"
+    );
 
     // Identity grid at the origin, footprint x,y ∈ [0, 128), plane 120.
     let clip = SpriteCutawayClip {
@@ -165,24 +181,22 @@ fn cull_applies_cutaway_footprint_rule() {
     let clipped = reg.cull_bin_upload(
         &gpu.device,
         &gpu.queue,
-        &f,
-        640,
-        360,
-        16,
-        4.0,
-        std::slice::from_ref(&clip),
-        None,
-        0,
+        &SpriteView {
+            clips: &[clip],
+            ..view(f)
+        },
     );
     assert_eq!(
-        clipped.0, 2,
+        clipped.count, 2,
         "only the in-footprint above-plane instance must hide"
     );
     // Dropping the clip again re-culls (cache keyed on the clip set)
     // and restores the full visible set.
-    let restored =
-        reg.cull_bin_upload(&gpu.device, &gpu.queue, &f, 640, 360, 16, 4.0, &[], None, 0);
-    assert_eq!(restored.0, 3, "clearing the clip must restore visibility");
+    let restored = reg.cull_bin_upload(&gpu.device, &gpu.queue, &view(f));
+    assert_eq!(
+        restored.count, 3,
+        "clearing the clip must restore visibility"
+    );
 }
 
 /// FW.4 — the fog-of-war hide test in the live cull: a sprite whose
@@ -217,26 +231,25 @@ fn cull_applies_fog_hide() {
         half_h: 8.0,
         far: 1.0e9,
     };
-    let all = reg.cull_bin_upload(&gpu.device, &gpu.queue, &f, 640, 360, 16, 4.0, &[], None, 0);
-    assert_eq!(all.0, 3, "all three in view without fog");
+    let all = reg.cull_bin_upload(&gpu.device, &gpu.queue, &view(f));
+    assert_eq!(all.count, 3, "all three in view without fog");
 
     // Fog hides the sprite at `hidden` (Memory/Unseen cell).
     let fog = |c: [f32; 3]| c == hidden;
     let fogged = reg.cull_bin_upload(
         &gpu.device,
         &gpu.queue,
-        &f,
-        640,
-        360,
-        16,
-        4.0,
-        &[],
-        Some(&fog),
-        1,
+        &SpriteView {
+            fog: Some(SpriteFog {
+                hidden: &fog,
+                version: 1,
+            }),
+            ..view(f)
+        },
     );
-    assert_eq!(fogged.0, 2, "the fog-hidden sprite drops out");
+    assert_eq!(fogged.count, 2, "the fog-hidden sprite drops out");
 
     // Clearing the fog (version 0) re-culls and restores it.
-    let cleared = reg.cull_bin_upload(&gpu.device, &gpu.queue, &f, 640, 360, 16, 4.0, &[], None, 0);
-    assert_eq!(cleared.0, 3, "clearing the fog restores visibility");
+    let cleared = reg.cull_bin_upload(&gpu.device, &gpu.queue, &view(f));
+    assert_eq!(cleared.count, 3, "clearing the fog restores visibility");
 }

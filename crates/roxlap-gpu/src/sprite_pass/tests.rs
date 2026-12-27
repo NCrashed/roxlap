@@ -3,7 +3,7 @@ use super::{SpriteModelUniform, SpritePass};
 use crate::bindings::{bind_group, dispatch_pixels, read_words};
 use crate::lights::GpuPointLight;
 use crate::materials::Palette;
-use crate::sprite_model::ViewFrustum;
+use crate::sprite_model::{SpriteView, ViewFrustum};
 use crate::{
     HeadlessGpu, SpriteInstance, SpriteInstanceTransform, SpriteModelRegistry,
     SpriteRegistryResident, build_sprite_model_with_materials,
@@ -64,8 +64,15 @@ fn sample_lit(
         half_h: 1.,
         far: 100.,
     };
-    let (visible, tiles_x, _) = reg.cull_bin_upload(device, queue, &f, 1, 1, 16, 0., &[], None, 0);
-    assert_eq!(visible as usize, objects.len());
+    let view = SpriteView {
+        frustum: f,
+        screen: (1, 1),
+        lod_px: 0.,
+        clips: &[],
+        fog: None,
+    };
+    let visible = reg.cull_bin_upload(device, queue, &view);
+    assert_eq!(visible.count as usize, objects.len());
     let mut palette = MaterialTable::default();
     palette.set(1, Material::alpha_blend(128));
     let palette = Palette::from(&palette);
@@ -75,8 +82,8 @@ fn sample_lit(
         cam_forward: f.forward,
         screen_size: [1, 1],
         tile_size: 16,
-        tiles_x,
-        instance_count: visible,
+        tiles_x: visible.tiles_x,
+        instance_count: visible.count,
         fov_y_rad: 1.,
         fog_color: [0., 0., 0., 0.],
         fog_far: if air.is_some() { 8. } else { 1e30 },

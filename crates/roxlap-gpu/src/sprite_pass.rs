@@ -13,29 +13,11 @@ use crate::march::MarchPipelines;
 use crate::materials::Palette;
 use crate::scene_pass::MarchTarget;
 use crate::shader_src::sprite_shader_source;
-use crate::sprite_model::{SpriteCutawayClip, SpriteRegistryResident, ViewFrustum};
+use crate::sprite_model::{
+    SPRITE_TILE_SIZE, SpriteCutawayClip, SpriteFog, SpriteRegistryResident, SpriteView,
+    ViewFrustum, VisibleSprites,
+};
 use crate::{GpuRenderer, GridWorldTransform, SpriteInstance, SpriteModelRegistry};
-
-/// Screen tile edge in pixels. Each tile lists the sprites that may
-/// cover it, so a pixel only tests those.
-const SPRITE_TILE_SIZE: u32 = 16;
-
-/// Which sprites fog of war hides.
-#[derive(Clone, Copy)]
-pub struct SpriteFog<'a> {
-    /// Whether to drop a sprite, given its centre in world space.
-    pub hidden: &'a dyn Fn([f32; 3]) -> bool,
-    /// Change this whenever `hidden` would answer differently. An
-    /// unchanged view reuses the previous cull. Zero means no fog.
-    pub version: u64,
-}
-
-/// The sprites one frame draws, as counted by the cull.
-#[derive(Clone, Copy)]
-pub(crate) struct VisibleSprites {
-    count: u32,
-    tiles_x: u32,
-}
 
 /// The sprite pass, compiled when the first sprite is uploaded.
 pub(crate) struct SpritePass {
@@ -276,19 +258,15 @@ impl GpuRenderer {
             half_h,
             far: 1.0e9,
         };
-        let (count, tiles_x, _) = registry.cull_bin_upload(
-            &self.device,
-            &self.queue,
-            &frustum,
-            w,
-            h,
-            SPRITE_TILE_SIZE,
-            self.sprite_lod_px,
-            &cutaway_clips(view.grid_world),
-            fog.map(|f| f.hidden),
-            fog.map_or(0, |f| f.version),
-        );
-        (count > 0).then_some(VisibleSprites { count, tiles_x })
+        let view = SpriteView {
+            frustum,
+            screen: (w, h),
+            lod_px: self.sprite_lod_px,
+            clips: &cutaway_clips(view.grid_world),
+            fog,
+        };
+        let visible = registry.cull_bin_upload(&self.device, &self.queue, &view);
+        (visible.count > 0).then_some(visible)
     }
 
     /// GPU.10.1 — upload a sprite model registry + its instances for

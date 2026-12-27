@@ -86,12 +86,11 @@ pub use settings::{
     GpuInitError, GpuRendererSettings, PosterizeGpu, PowerPreference, RenderResolution,
 };
 pub use sprite_model::{
-    SpriteInstance, SpriteInstanceTransform, SpriteModel, SpriteModelRegistry,
+    SpriteFog, SpriteInstance, SpriteInstanceTransform, SpriteModel, SpriteModelRegistry,
     SpriteRegistryResident, build_sprite_model, build_sprite_model_with_materials,
     sprite_model_from_clip_frame, sprite_model_from_clip_frame_with_materials,
     sprite_model_from_voxel_frame, sprite_model_from_voxel_frame_with_materials,
 };
-pub use sprite_pass::SpriteFog;
 pub use volume::VolumetricLight;
 /// Device type used for resident uploads, independent of the window surface.
 pub use wgpu::{Device as GpuDevice, Queue as GpuQueue};
