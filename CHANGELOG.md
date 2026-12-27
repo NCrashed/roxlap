@@ -42,7 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dynamically lit CPU sprites light each visible voxel face once instead of
   once per pixel, and light bakes skip lights that can't reach a column.
 - CPU terrain renders about 1.4x faster.
-- GPU scenes with translucent terrain materials render about 1.5x faster, and
+- GPU scenes with translucent terrain materials render 1.4x to 5x faster, and
   GPU sprites are lit only where they are visible.
 - **Breaking** (`roxlap-gpu`, only for hosts that use it directly):
   - `GpuRenderer::render_scene` takes a `SceneView` and an optional
