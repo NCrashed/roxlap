@@ -1142,7 +1142,7 @@ mod tests {
         p.pitch = -0.13;
         let prop = |p: &Playground| match p.selection().unwrap() {
             Selection::Prop(hit) => hit,
-            _ => panic!("crate occluded"),
+            Selection::Ground(..) => panic!("crate occluded"),
         };
         let hit = prop(&p);
         let other = p

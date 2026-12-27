@@ -10,8 +10,7 @@
 //! 1. **Per-chunk seed derivation** (FNV-1a hash of base_seed +
 //!    chunk_idx.xy) — each chunk gets its own Worley cell layout.
 //! 2. **Single-z-slab cave** — caves live in `chz = 0` (world z in
-//!    `[0, 256)`). Other `chz` layers return an empty bedrock-only
-//!    [`Vxl`] (= implicit air).
+//!    `[0, 256)`). Other `chz` layers return an all-air [`Vxl`].
 //!
 //! ## Known limitation: chunk-boundary seams
 //!
@@ -21,10 +20,7 @@
 //! where a fresh cave begins. The result still streams cleanly +
 //! looks "cave-like" everywhere, but the seams are visible.
 //!
-//! S7.5.b will refactor cavegen to support neighbour-aware seed
-//! pools (each chunk's classification reads seeds from a 3×3 pool
-//! of neighbours), erasing the seams. Deferred per [[s7-scope]]
-//! risk R-S7.4's "start with (a), refactor if needed" guidance.
+//! Erasing the seams would need seed pools shared with the neighbours.
 //!
 //! [`Vxl`]: roxlap_formats::vxl::Vxl
 //! [`Generator`]: roxlap_cavegen::Generator
@@ -109,9 +105,7 @@ where
 {
     fn generate(&self, chunk_idx: IVec3) -> Vxl {
         if chunk_idx.z != 0 {
-            // Cave lives in the chz = 0 z-slab; other layers are
-            // implicit air (just the bedrock placeholder, which
-            // the renderer treats as air via `treat_z_max_as_air`).
+            // The cave lives in the chz = 0 z-slab; other layers are air.
             return empty_chunk_vxl();
         }
         let params = CaveParams {
@@ -154,7 +148,7 @@ pub struct CrystalParams {
 /// floating just off the surface (so the glow pool spreads over the
 /// wall). Replaces (clears) any previous build's lights — pair with a
 /// [`crate::BakeMode::PointLights`] bake.
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+#[allow(clippy::cast_possible_truncation)]
 pub fn plant_crystals(grid: &mut crate::Grid, seed: u64, params: &CrystalParams) {
     grid.bake_lights.clear();
     let side = CHUNK_SIZE_XY as i32;
@@ -173,12 +167,12 @@ pub fn plant_crystals(grid: &mut crate::Grid, seed: u64, params: &CrystalParams)
     };
     // The six axis directions a crystal can grow along (into the wall).
     const DIRS: [IVec3; 6] = [
-        IVec3::new(1, 0, 0),
-        IVec3::new(-1, 0, 0),
-        IVec3::new(0, 1, 0),
-        IVec3::new(0, -1, 0),
-        IVec3::new(0, 0, 1),
-        IVec3::new(0, 0, -1),
+        IVec3::X,
+        IVec3::NEG_X,
+        IVec3::Y,
+        IVec3::NEG_Y,
+        IVec3::Z,
+        IVec3::NEG_Z,
     ];
 
     let plant_at = |grid: &mut crate::Grid, air: IVec3, dir: IVec3| {
@@ -210,7 +204,7 @@ pub fn plant_crystals(grid: &mut crate::Grid, seed: u64, params: &CrystalParams)
     };
     let mut planted = 0;
     if let Some(spawn) = params.guaranteed
-        && plant_at(grid, spawn, IVec3::new(0, 0, 1))
+        && plant_at(grid, spawn, IVec3::Z)
     {
         planted += 1;
     }
@@ -218,7 +212,6 @@ pub fn plant_crystals(grid: &mut crate::Grid, seed: u64, params: &CrystalParams)
     let mut attempts = 0;
     while planted < params.count && attempts < 800 {
         attempts += 1;
-        #[allow(clippy::cast_possible_wrap)]
         let cand = IVec3::new(
             (8 + next() % (side as u64 - 16)) as i32,
             (8 + next() % (side as u64 - 16)) as i32,
@@ -391,6 +384,31 @@ mod tests {
             any_solid_above_bedrock,
             "cave should contain solid voxels above bedrock"
         );
+    }
+
+    #[test]
+    fn a_crystal_light_floats_three_voxels_off_the_wall() {
+        let mut params = CrystalParams {
+            color: crate::VoxColor(0x8020_ffff),
+            count: 1,
+            crystal_radius: 2,
+            light_radius: 40.0,
+            light_strength: 2000.0,
+            guaranteed: None,
+            salt: 0,
+        };
+        for (height, light_z) in [(10, 97.0), (2, 98.0)] {
+            let mut grid = Grid::new(GridTransform::identity());
+            let floor = Some(crate::VoxColor(0x8080_8080));
+            grid.set_rect(IVec3::new(0, 0, 100), IVec3::new(127, 127, 110), floor);
+            params.guaranteed = Some(IVec3::new(60, 60, 100 - height));
+            plant_crystals(&mut grid, 1, &params);
+            assert_eq!(grid.bake_lights.len(), 1);
+            assert_eq!(
+                grid.bake_lights[0].pos,
+                glam::Vec3::new(60.0, 60.0, light_z)
+            );
+        }
     }
 
     #[test]

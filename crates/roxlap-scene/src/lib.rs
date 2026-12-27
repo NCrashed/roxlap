@@ -62,13 +62,14 @@ pub mod streaming;
 /// see `docs/porting/PORTING-WATER.md`.
 pub mod water;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use glam::{DQuat, DVec3, IVec3, UVec3};
 use roxlap_formats::vxl::Vxl;
 use serde::{Deserialize, Serialize};
 
+use addr::CHUNK_SIZE;
 pub use addr::{GridLocalPos, grid_local_to_world, voxel_global, voxel_split, world_to_grid_local};
 pub use billboard::{BillboardCache, BillboardSnapshot, canonical_viewpoints};
 pub use character::{CharacterBody, CharacterDef, MoveMode, WalkInput};
@@ -152,27 +153,6 @@ fn ray_box(o: DVec3, d: DVec3, blo: DVec3, bhi: DVec3) -> Option<(f64, f64)> {
     Some((tmin, tmax))
 }
 
-/// The populated chunk extent of `grid` as a grid-local voxel-space AABB
-/// `[lo, hi)`, or `None` for an empty grid. O(chunks) HashMap key walk —
-/// fine for per-call raycast use.
-fn grid_voxel_aabb_f64(grid: &Grid) -> Option<(DVec3, DVec3)> {
-    let mut min = IVec3::splat(i32::MAX);
-    let mut max = IVec3::splat(i32::MIN);
-    let mut any = false;
-    for idx in grid.chunk_indices() {
-        any = true;
-        min = min.min(*idx);
-        max = max.max(*idx);
-    }
-    if !any {
-        return None;
-    }
-    let cs_xy = i64::from(CHUNK_SIZE_XY as i32);
-    let size = glam::I64Vec3::new(cs_xy, cs_xy, i64::from(CHUNK_SIZE_Z as i32));
-    let v = |i: IVec3, add: i64| ((i.as_i64vec3() + add) * size).as_dvec3();
-    Some((v(min, 0), v(max, 1)))
-}
-
 /// CA.4 — a grid's cutaway volume, precomputed for the **footprint
 /// rule**: the grid's world→local transform + its materialised XY
 /// chunk footprint + the clip plane, hoisted out of the per-point test
@@ -236,7 +216,7 @@ impl CutawayVolume {
 #[allow(clippy::cast_possible_truncation)]
 fn voxel_dda(grid: &Grid, lo: DVec3, ld: DVec3, max_t: f64, z_clip: i32) -> Option<(IVec3, f64)> {
     // Clip to the populated chunk AABB: everything outside is air.
-    let (blo, bhi) = grid_voxel_aabb_f64(grid)?;
+    let (blo, bhi) = grid.voxel_bounds()?;
     let (t0, t1) = ray_box(lo, ld, blo, bhi)?;
     let t_enter = t0.max(0.0);
     let t_exit = t1.min(max_t);
@@ -287,10 +267,7 @@ fn voxel_dda(grid: &Grid, lo: DVec3, ld: DVec3, max_t: f64, z_clip: i32) -> Opti
 
     #[allow(clippy::cast_sign_loss)]
     let max_steps = (max_t * 3.0) as u64 + 8;
-    let (cs_xy, cs_z) = (
-        f64::from(CHUNK_SIZE_XY as i32),
-        f64::from(CHUNK_SIZE_Z as i32),
-    );
+    let size = CHUNK_SIZE.as_dvec3();
     for _ in 0..max_steps {
         let (chunk_idx, in_chunk) = voxel_split(p);
         if let Some(vxl) = sampler.chunk_at(chunk_idx) {
@@ -321,7 +298,6 @@ fn voxel_dda(grid: &Grid, lo: DVec3, ld: DVec3, max_t: f64, z_clip: i32) -> Opti
             t_curr = t;
         } else {
             // Absent chunk ⇒ guaranteed air: jump to its exit face.
-            let size = DVec3::new(cs_xy, cs_xy, cs_z);
             let clo = chunk_idx.as_dvec3() * size;
             let chi = clo + size;
             let exit = match ray_box(lo, ld, clo, chi) {
@@ -469,10 +445,8 @@ pub struct GridAddr {
 /// and a sparse map of populated chunks. Empty chunk slots are
 /// implicit air and skipped during rendering / raycasts.
 ///
-/// Each chunk is internally a [`Vxl`] with `vsid = CHUNK_SIZE_XY`
-/// — the existing per-chunk renderer (opticast + grouscan +
-/// sprites + lighting in `roxlap-core`) runs on each chunk
-/// unchanged. Vertical worlds are built by stacking chunks along
+/// Each chunk is internally a [`Vxl`] with `vsid = CHUNK_SIZE_XY`.
+/// Vertical worlds are built by stacking chunks along
 /// grid-local `+z`.
 #[derive(Debug)]
 pub struct Grid {
@@ -494,15 +468,11 @@ pub struct Grid {
     /// during compose. See [`crate::render::render_scene_composed`]
     /// for the masking implementation.
     pub render_sky: bool,
-    /// Override [`roxlap_core::opticast::OpticastSettings::mip_levels`]
-    /// for this grid. `None` ⇒ use the caller's value. `Some(n)`
-    /// ⇒ cap at `n` (clamped to `[1, settings.mip_levels]`). Use
+    /// Cap on the mip levels the CPU renderer may use for this grid, at
+    /// every LOD tier. `None` ⇒ no cap. `Some(n)` ⇒ mips `0..n`. Use
     /// to disable multi-mip on a per-grid basis — small grids
-    /// (rotating ships, billboards) don't benefit from deep mips
-    /// and CAN trigger the
-    /// `[[project_axis_aligned_mip_beams]]`-style cf-cancellation
-    /// artifact when near-axis-aligned rays hit the rotated grid.
-    /// `Some(1)` = mip-0 only, byte-stable to single-mip.
+    /// (rotating ships) don't benefit from deep mips.
+    /// `Some(1)` = mip-0 only.
     pub mip_levels_override: Option<u32>,
     /// CA.0 — cutaway deck clip: grid-local **absolute** voxel z
     /// (z-down, spanning stacked chz chunks — the same space
@@ -522,14 +492,11 @@ pub struct Grid {
     pub z_clip: Option<i32>,
     /// World-distance thresholds for per-grid LOD tier selection
     /// (S6.0). Defaults to [`LodThresholds::always_near`], so a
-    /// freshly-constructed grid always renders at full voxel (the
-    /// S5-and-earlier byte-stable behaviour). S6.1 plugs `Mid` into
-    /// the existing multi-mip path; S6.3 plugs `Far` into the
-    /// billboard impostor cache. See [`crate::lod`].
+    /// freshly-constructed grid always renders at full voxel. See
+    /// [`crate::lod`].
     pub lod_thresholds: LodThresholds,
     /// Lazy [`BillboardCache`] for the `Lod::Far` tier (S6.2).
-    /// `None` until the first time S6.3's render dispatch needs
-    /// it; populated then via [`BillboardCache::build`] and
+    /// `None` until the first Far-tier render needs it; populated then via [`BillboardCache::build`] and
     /// cleared by edits ([`Self::set_voxel`] / [`Self::set_rect`]
     /// / [`Self::set_sphere`]) to force a rebuild on next Far use.
     /// Callers may also force-invalidate via direct assignment.
@@ -538,15 +505,14 @@ pub struct Grid {
     /// [`Self::ensure_chunk_generated`] uses it to materialise
     /// chunks that are still absent from [`Self::chunks`].
     ///
-    /// Streaming layers (S7.1+) walk the active radius around the
-    /// camera and call `ensure_chunk_generated` for missing chunks;
-    /// later stages dispatch this onto a background rayon pool. The
+    /// Streaming generates the missing chunks around the camera with it,
+    /// on a background pool in [`Scene::pump_streaming`]. The
     /// trait bound is `Send + Sync` (needed for S7.3 async
     /// dispatch) + `Debug` (needed so [`Grid`] keeps deriving
     /// `Debug`).
     ///
-    /// `None` is the default — a grid without a generator behaves
-    /// exactly like the pre-S7 grids: absent chunks stay absent.
+    /// `None` is the default — a grid without a generator
+    /// leaves absent chunks absent.
     ///
     /// `Arc` (not `Box`) so S7.3's async dispatch can clone the
     /// generator into background rayon tasks without moving it out
@@ -563,8 +529,7 @@ pub struct Grid {
     /// eviction pass hands every `chunk_version != 0` chunk to
     /// [`ChunkStore::store`] before dropping it, and stream-in asks
     /// [`ChunkStore::load`] before running the generator. `None` (the
-    /// default) keeps the pre-QE.5 behaviour: evicting an edited
-    /// chunk discards the edits.
+    /// default) means evicting an edited chunk discards the edits.
     pub store: Option<Arc<dyn ChunkStore>>,
     /// Streaming activity / eviction radii used by
     /// [`Scene::pump_streaming_sync`] (S7.1). Defaults to
@@ -627,10 +592,14 @@ pub struct Grid {
     /// [`Scene::pump_streaming_sync`] is used — that path generates
     /// inline on the calling thread.
     pub pending_gen: HashSet<IVec3>,
+    /// Ticket of the newest task for each entry of [`Self::pending_gen`].
+    /// An evicted chunk can be dispatched again while its old task still
+    /// runs; the ticket tells their results apart.
+    gen_tickets: HashMap<IVec3, u64>,
     /// Cross-frame DDA brick-occupancy cache (Substage DDA.7 perf).
     /// Keyed by `(chunk, mip)` + the chunk's edit version, so a static
-    /// chunk's brick map is built once and reused every frame. Skipped
-    /// entirely on the voxlap render path. Not serialised.
+    /// chunk's brick map is built once and reused every frame.
+    /// Not serialised.
     pub dda_brick_cache: roxlap_core::BrickCache,
     /// PF.12 — per-chunk change extent accumulated since a consumer
     /// last [`Self::take_chunk_dirty`]'d it: the partial-refresh /
@@ -739,6 +708,7 @@ impl Grid {
             water_volumes: Vec::new(),
             chunk_versions: HashMap::new(),
             pending_gen: HashSet::new(),
+            gen_tickets: HashMap::new(),
             dda_brick_cache: roxlap_core::BrickCache::new(),
             chunk_dirty: HashMap::new(),
             mutations: 0,
@@ -828,7 +798,7 @@ impl Grid {
     #[must_use]
     pub fn cutaway_volume(&self) -> Option<CutawayVolume> {
         let zc = self.z_clip?;
-        let (blo, bhi) = grid_voxel_aabb_f64(self)?;
+        let (blo, bhi) = self.voxel_bounds()?;
         Some(CutawayVolume {
             origin: self.transform.origin,
             rot_inv: self.transform.rotation.inverse(),
@@ -1012,32 +982,36 @@ impl Grid {
         }
         // QE.5a — persisted edits win over regeneration.
         if let Some((vxl, version)) = self.store.as_ref().and_then(|store| store.load(chunk_idx)) {
-            self.chunks.insert(chunk_idx, vxl);
-            self.restore_chunk_version(chunk_idx, version);
-            self.note_chunk_set_changed();
-            self.billboards = None; // same invalidation as below
+            self.install_chunk(chunk_idx, vxl, Some(version));
             return true;
         }
         let Some(generator) = self.generator.as_ref() else {
             return false;
         };
         // S7.6+: generator may decline specific indices (e.g. a
-        // single-z-layer generator skipping placeholder bedrock
+        // single-z-layer generator skipping empty
         // chunks at chz != 0). Respect the filter so we don't
         // materialise an unwanted chunk.
         if !generator.should_generate(chunk_idx) {
             return false;
         }
         let chunk = generator.generate(chunk_idx);
-        self.chunks.insert(chunk_idx, chunk);
-        self.note_chunk_set_changed();
-        // S7.4: a fresh chunk grows the populated AABB → the
-        // bounding sphere shifts/expands → existing impostor
-        // projections become wrong. Match the eviction (S7.1) +
-        // edit (S6.2) invalidation contract and drop the cache.
-        // Next Far-tier render rebuilds lazily.
-        self.billboards = None;
+        self.install_chunk(chunk_idx, chunk, None);
         true
+    }
+
+    /// Put a streamed-in chunk into an empty slot. `restored_version` is
+    /// the persisted edit version of a chunk from the [`ChunkStore`], so
+    /// that consumers see it as edited content (QE.5a).
+    fn install_chunk(&mut self, idx: IVec3, vxl: Vxl, restored_version: Option<u64>) {
+        self.chunks.insert(idx, vxl);
+        if let Some(version) = restored_version {
+            self.restore_chunk_version(idx, version);
+        }
+        self.note_chunk_set_changed();
+        // S7.4: a new chunk can grow the bounding sphere, which makes the
+        // impostor projections wrong. The next Far-tier render rebuilds.
+        self.billboards = None;
     }
 
     /// FW.4 — the grid's XY FOOTPRINT as grid-local cell (mip-0 voxel)
@@ -1056,15 +1030,19 @@ impl Grid {
             let hi = (oc + glam::IVec2::new(dims[0] as i32, dims[1] as i32)) * cs;
             return Some((lo, hi));
         }
-        if self.chunk_count() == 0 {
-            return None;
-        }
-        let (mut min, mut max) = (glam::IVec2::splat(i32::MAX), glam::IVec2::splat(i32::MIN));
-        for idx in self.chunk_indices() {
-            min = min.min(idx.truncate());
-            max = max.max(idx.truncate());
-        }
-        Some((min * cs, (max + glam::IVec2::ONE) * cs))
+        // The outermost chunk's far edge is one past `i32::MAX`; the casts
+        // saturate.
+        let (lo, hi) = self.voxel_bounds()?;
+        Some((lo.truncate().as_ivec2(), hi.truncate().as_ivec2()))
+    }
+
+    /// Box around the populated chunks, in grid-local voxels `[lo, hi)`.
+    /// `None` for an empty grid. Walks every chunk key. In `f64`, which is
+    /// exact for every chunk index.
+    pub(crate) fn voxel_bounds(&self) -> Option<(DVec3, DVec3)> {
+        let (min, max) = chunks::index_bounds(self.chunk_indices().copied())?;
+        let size = CHUNK_SIZE.as_dvec3();
+        Some((min.as_dvec3() * size, (max.as_dvec3() + DVec3::ONE) * size))
     }
 
     /// Bounding-sphere radius of the populated chunk set in
@@ -1083,30 +1061,12 @@ impl Grid {
     /// sphere errs on the side of `Near`.
     ///
     /// Cost: `O(chunks.len())`; recomputed on every call. Callers
-    /// who need this every frame should memoize at the
-    /// [`Scene`]-level cache (added when S6.2 needs it).
+    /// who need this every frame should keep the result until
+    /// chunks are added or removed.
     #[must_use]
     pub fn bounding_radius(&self) -> f64 {
-        if self.chunk_count() == 0 {
-            return 0.0;
-        }
-        let mut min = IVec3::splat(i32::MAX);
-        let mut max = IVec3::splat(i32::MIN);
-        for &idx in self.chunk_indices() {
-            min = min.min(idx);
-            max = max.max(idx);
-        }
-        // Chunk-index bbox → voxel-space half-extent. `+1` on max
-        // converts inclusive chunk index to exclusive voxel upper
-        // bound (chunk `idx` covers voxels `[idx*size, (idx+1)*size)`).
-        let sx = f64::from(CHUNK_SIZE_XY);
-        let sz = f64::from(CHUNK_SIZE_Z);
-        let size = DVec3::new(sx, sx, sz);
-        let lo = min.as_dvec3() * size;
-        let hi = (max + IVec3::ONE).as_dvec3() * size;
-        let half_extent = (hi - lo) * 0.5;
-        // SC.3 — voxel half-extent → world radius (byte-identical at vws==1).
-        half_extent.length() * self.transform.voxel_world_size
+        // SC.3 — voxel radius → world radius (byte-identical at vws==1).
+        billboard::grid_bounds(self).radius * self.transform.voxel_world_size
     }
 
     /// Pick this grid's LOD tier for the given world-space camera
@@ -1136,12 +1096,12 @@ impl Default for SceneInstance {
 /// Top-level scene container. Holds a flat collection of grids
 /// keyed by [`GridId`].
 ///
-/// S2.0 only exposes registration / removal / lookup. Address math
-/// helpers (S2.x), edit API (S2.x), and rendering composition (S3)
-/// land in later sub-substages.
+/// Grids are edited through [`Scene::grid_mut`] and drawn together by
+/// [`render::render_scene_composed`].
 #[derive(Debug, Default)]
 pub struct Scene {
-    grids: HashMap<GridId, Grid>,
+    /// Ordered, so rendering and queries do not depend on hash order.
+    grids: BTreeMap<GridId, Grid>,
     instance: SceneInstance,
     // Transient camera intent. Never copied into a saved scene.
     detail_preload: Option<(DVec3, std::time::Instant)>,
@@ -1179,6 +1139,9 @@ impl Scene {
     /// SC — debug-asserts `transform.voxel_world_size` is finite and `> 0`
     /// (catches a direct `GridTransform { .. }` literal that bypasses
     /// [`GridTransform::at_scale`]); a `0` breaks the scaled marcher.
+    ///
+    /// # Panics
+    /// If every `u32` id has been used.
     pub fn add_grid(&mut self, transform: GridTransform) -> GridId {
         debug_assert!(
             transform.voxel_world_size.is_finite() && transform.voxel_world_size > 0.0,
@@ -1186,7 +1149,7 @@ impl Scene {
             transform.voxel_world_size
         );
         let id = GridId(self.next_grid_id);
-        self.next_grid_id += 1;
+        self.next_grid_id = id.0.checked_add(1).expect("grid ids used up");
         self.grids.insert(id, Grid::new(transform));
         id
     }
@@ -1248,15 +1211,13 @@ impl Scene {
             .any(|(_, g)| g.cutaway_hides_point(world))
     }
 
-    /// Iterator over all `(id, grid)` pairs in registration order
-    /// is **not** guaranteed — the underlying map is a `HashMap`.
-    /// Callers that need a stable order must sort by [`GridId`].
+    /// Iterator over all `(id, grid)` pairs in ascending [`GridId`] order.
     pub fn grids(&self) -> impl Iterator<Item = (GridId, &Grid)> {
         self.grids.iter().map(|(id, g)| (*id, g))
     }
 
-    /// Mutable iterator over all `(id, grid)` pairs. Yield order
-    /// is not guaranteed (HashMap-backed).
+    /// Mutable iterator over all `(id, grid)` pairs in ascending
+    /// [`GridId`] order.
     pub fn grids_mut(&mut self) -> impl Iterator<Item = (GridId, &mut Grid)> {
         self.grids.iter_mut().map(|(id, g)| (*id, g))
     }
@@ -1434,8 +1395,7 @@ impl Scene {
     ///
     /// # Panics
     /// Panics on native if `n == 0` (zero-thread pools are not
-    /// supported; the scene crate's S7.1 helper already disallows
-    /// the equivalent for `StreamRadius::r_active < 0`).
+    /// supported).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_streaming_threads(&mut self, n: usize) {
         self.streaming.set_thread_count(n);
@@ -1485,6 +1445,12 @@ impl Scene {
                 // in-flight. Drop silently.
                 continue;
             };
+            if grid.gen_tickets.get(&result.chunk_idx) != Some(&result.ticket) {
+                // The chunk was evicted since, and maybe dispatched again:
+                // that newer task may load an edit this one never saw.
+                continue;
+            }
+            grid.gen_tickets.remove(&result.chunk_idx);
             // Clearing pending_gen here both for "result delivered"
             // and "we shouldn't try to re-dispatch this chunk just
             // because it's missing".
@@ -1511,20 +1477,7 @@ impl Scene {
                 // declined); the pending entry is already cleared.
                 continue;
             };
-            grid.chunks.insert(result.chunk_idx, vxl);
-            if let Some(version) = result.restored_version {
-                // QE.5a — a store-restored chunk keeps its persisted
-                // edit version (consumers see it as edited content).
-                grid.restore_chunk_version(result.chunk_idx, version);
-            }
-            grid.note_chunk_set_changed();
-            // S7.4: same invalidation contract as the sync
-            // `ensure_chunk_generated` path — installing a new
-            // chunk can grow the bounding sphere, so the
-            // billboard impostor cache must be rebuilt on next
-            // Far entry. Lazy: only one cache wipe per drain
-            // batch, the Far render rebuilds afterwards.
-            grid.billboards = None;
+            grid.install_chunk(result.chunk_idx, vxl, result.restored_version);
         }
 
         // 2. Per-grid: eviction first, then dispatch. Doing evict
@@ -1535,6 +1488,7 @@ impl Scene {
         // grids via `&mut self.grids`. Hold both at once.
         let pool: &rayon::ThreadPool = self.streaming.pool.as_ref().expect("ensure_pool just ran");
         let tx_template = &self.streaming.tx;
+        let next_ticket = &mut self.streaming.next_ticket;
         // FW.1 — never stream a presentation-only twin (derived state).
         // Inline here (not `query_grids_mut`) because the streaming
         // pool/tx borrow of `self.streaming.*` must coexist with the
@@ -1542,7 +1496,14 @@ impl Scene {
         // `Grid::queryable` so the rule stays single-sourced.
         for (grid_id, grid) in self.grids.iter_mut().filter(|(_, g)| g.queryable()) {
             evict_grid_chunks(grid, camera_world_pos);
-            dispatch_grid_async(*grid_id, grid, camera_world_pos, pool, tx_template);
+            dispatch_grid_async(
+                *grid_id,
+                grid,
+                camera_world_pos,
+                pool,
+                tx_template,
+                next_ticket,
+            );
         }
     }
 
@@ -1564,10 +1525,8 @@ impl Scene {
     ///
     /// Both passes use the f64 grid-local position so rotation +
     /// non-axis-aligned grids stream and evict correctly. The
-    /// generate path is blocking — S7.3 will move it to a
-    /// background rayon pool with `pump_streaming` (non-blocking).
-    /// Callers that want the async variant in S7.0/S7.1 stages
-    /// should keep `r_active` small.
+    /// generate path is blocking; [`Self::pump_streaming`] does the same
+    /// work on a background pool.
     pub fn pump_streaming_sync(&mut self, camera_world_pos: DVec3) {
         // FW.1 — skip presentation-only twins (derived state).
         for (_, grid) in self.query_grids_mut() {
@@ -1624,61 +1583,35 @@ fn evict_grid_chunks_with_cam(grid: &mut Grid, cam_local: DVec3) {
         return;
     }
     let r_sq = radius.r_evict * radius.r_evict;
+    let too_far = |idx: &IVec3| streaming::chunk_aabb_dist_sq(cam_local, *idx) > r_sq;
+
+    // S7.3: forget in-flight tasks past r_evict. They can't be cancelled,
+    // but without a ticket their results are dropped on arrival.
+    grid.pending_gen.retain(|idx| !too_far(idx));
+    grid.gen_tickets.retain(|idx, _| !too_far(idx));
+
     let to_evict: Vec<IVec3> = grid
         .chunks
         .keys()
-        .filter(|&&idx| streaming::chunk_aabb_dist_sq(cam_local, idx) > r_sq)
+        .filter(|idx| too_far(idx))
         .copied()
         .collect();
-    // S7.3: also evict pending in-flight tasks past r_evict so the
-    // drain pass doesn't install a chunk that's no longer wanted.
-    // We don't have a way to cancel the rayon task, but we can
-    // drop the pending_gen entry so the result is dropped on
-    // arrival.
-    let to_evict_pending: Vec<IVec3> = grid
-        .pending_gen
-        .iter()
-        .filter(|&&idx| streaming::chunk_aabb_dist_sq(cam_local, idx) > r_sq)
-        .copied()
-        .collect();
-    if to_evict.is_empty() && to_evict_pending.is_empty() {
-        return;
-    }
-    for idx in &to_evict {
-        // QE.5a — an edited chunk (version != 0) is handed to the
-        // ChunkStore before it drops, so the edits survive evict +
-        // re-stream. Pristine generator output (version 0) is
-        // regenerable and skips the store.
-        if let Some(store) = grid.store.as_ref() {
-            let version = grid.chunk_version(*idx);
-            if version != 0
-                && let Some(vxl) = grid.chunks.get(idx)
-            {
-                store.store(*idx, vxl, version);
-            }
+    for idx in to_evict {
+        let version = grid.chunk_version(idx);
+        // S7.2/QE.3b: drop the version and dirty extent too, so both maps
+        // stay bounded. A re-streamed chunk restarts at version 0.
+        grid.forget_chunk_tracking(idx);
+        let vxl = grid.chunks.remove(&idx).expect("listed above");
+        // QE.5a — an edited chunk goes to the ChunkStore, so the edits
+        // survive evict + re-stream. Pristine generator output (version 0)
+        // is regenerable and skips the store.
+        if version != 0
+            && let Some(store) = &grid.store
+        {
+            store.store(idx, &vxl, version);
         }
-        grid.chunks.remove(idx);
         grid.note_chunk_set_changed();
-        // S7.2/QE.3b: drop the chunk's version + dirty-extent tracking
-        // so both maps stay bounded. A future re-stream of the same idx
-        // restarts at 0 — that's fine because any in-flight gen-result
-        // tagged with the pre-eviction version is unreachable (no chunk
-        // to install onto) and gets discarded by the new "version
-        // still 0" check anyway. (A stored edited chunk re-enters with
-        // its persisted version via the QE.5a load path instead.)
-        grid.forget_chunk_tracking(*idx);
-        // S7.3: drop pending entry for the same chunk too. If a
-        // background task is still running, its result will be
-        // dropped on arrival (was_pending = false).
-        grid.pending_gen.remove(idx);
-    }
-    for idx in &to_evict_pending {
-        grid.pending_gen.remove(idx);
-    }
-    if !to_evict.is_empty() {
-        // Bounding sphere can shrink → impostor projections would
-        // be wrong on next Far render. Clear lazily; the next
-        // Far-tier pass repopulates via BillboardCache::build.
+        // The bounding sphere can shrink, see `Grid::install_chunk`.
         grid.billboards = None;
     }
 }
@@ -1691,28 +1624,19 @@ where
     F: FnMut(IVec3),
 {
     let r_sq = r_active * r_active;
-    let sxy = f64::from(CHUNK_SIZE_XY);
-    let sz = f64::from(CHUNK_SIZE_Z);
+    let size = CHUNK_SIZE.as_dvec3();
     // Half-extent in chunk units; ceil to be conservative so any
     // chunk whose AABB clips the radius gets considered. `+1`
     // covers the half-open chunk-AABB upper edge plus the case
     // where the camera sits exactly on a chunk boundary and the
     // closest chunk is one index off.
-    #[allow(clippy::cast_possible_truncation)]
-    let r_chunks_xy = (r_active / sxy).ceil() as i32 + 1;
-    #[allow(clippy::cast_possible_truncation)]
-    let r_chunks_z = (r_active / sz).ceil() as i32 + 1;
-    #[allow(clippy::cast_possible_truncation)]
-    let cx_chunk = (cam_local.x / sxy).floor() as i32;
-    #[allow(clippy::cast_possible_truncation)]
-    let cy_chunk = (cam_local.y / sxy).floor() as i32;
-    #[allow(clippy::cast_possible_truncation)]
-    let cz_chunk = (cam_local.z / sz).floor() as i32;
-    // A distant destination can saturate the coordinate cast above.
-    let span = |c: i32, r| c.saturating_sub(r)..=c.saturating_add(r);
-    for chz in span(cz_chunk, r_chunks_z) {
-        for chy in span(cy_chunk, r_chunks_xy) {
-            for chx in span(cx_chunk, r_chunks_xy) {
+    let reach = (r_active / size).ceil().as_ivec3() + 1;
+    // A distant destination can saturate this cast.
+    let centre = (cam_local / size).floor().as_ivec3();
+    let (lo, hi) = (centre.saturating_sub(reach), centre.saturating_add(reach));
+    for chz in lo.z..=hi.z {
+        for chy in lo.y..=hi.y {
+            for chx in lo.x..=hi.x {
                 let idx = IVec3::new(chx, chy, chz);
                 if streaming::chunk_aabb_dist_sq(cam_local, idx) <= r_sq {
                     f(idx);
@@ -1735,6 +1659,7 @@ fn dispatch_grid_async(
     camera_world_pos: DVec3,
     pool: &rayon::ThreadPool,
     tx: &crossbeam_channel::Sender<streaming::ChunkResult>,
+    next_ticket: &mut u64,
 ) {
     let radius = grid.stream_radius;
     if radius.is_disabled() || radius.r_active <= 0.0 {
@@ -1749,19 +1674,13 @@ fn dispatch_grid_async(
     }
     let cam_local = grid.transform.world_to_local(camera_world_pos);
     for_each_chunk_in_radius(cam_local, radius.r_active, |idx| {
-        if grid.has_chunk(idx) {
-            return; // already present
-        }
-        if grid.pending_gen.contains(&idx) {
-            return; // already in flight
+        if grid.has_chunk(idx) || grid.pending_gen.contains(&idx) {
+            return; // already present or in flight
         }
         // S7.6+: respect the generator's per-chunk filter — same
         // contract as `Grid::ensure_chunk_generated` (sync helper).
         // Lets a generator decline to materialise specific indices
-        // (e.g. `HillsChunkGenerator` skipping placeholder bedrock
-        // chunks at chz != 0 so the camera-above-grid path doesn't
-        // create chz < 0 entries that would shift `origin_chunk_z`
-        // and trigger the S4B.6.j cross-chunk look-down bug).
+        // (e.g. `HillsChunkGenerator` skipping empty chunks at chz != 0).
         // QE.5a — with a store attached the chunk is still
         // dispatched: a persisted edit wins over the decline (edits
         // can materialise chunks the generator never would); the
@@ -1771,6 +1690,9 @@ fn dispatch_grid_async(
             return;
         }
         grid.pending_gen.insert(idx);
+        let ticket = *next_ticket;
+        *next_ticket += 1;
+        grid.gen_tickets.insert(idx, ticket);
         let version_at_dispatch = grid.chunk_version(idx);
         let tx_clone = tx.clone();
         let gen_clone = generator.clone();
@@ -1790,6 +1712,7 @@ fn dispatch_grid_async(
             let _ = tx_clone.send(streaming::ChunkResult {
                 grid_id,
                 chunk_idx: idx,
+                ticket,
                 version_at_dispatch,
                 vxl,
                 restored_version,
@@ -1915,6 +1838,12 @@ mod tests {
         let cut = scene.raycast_clipped(o, d, 256.0).expect("floor visible");
         assert_eq!(cut.voxel, IVec3::new(10, 10, 100));
         assert!((cut.t - 100.0).abs() < 1e-6, "t≈100, got {}", cut.t);
+        // The clip layer itself is kept, the one above it is not.
+        for (clip, z) in [(40, 40), (41, 100)] {
+            scene.set_grid_z_clip(id, Some(clip));
+            let hit = scene.raycast_clipped(o, d, 256.0).expect("a plate");
+            assert_eq!(hit.voxel.z, z, "clip {clip}");
+        }
         // With the clip removed both variants agree again.
         scene.set_grid_z_clip(id, None);
         let back = scene.raycast_clipped(o, d, 256.0).expect("roof again");
@@ -1993,6 +1922,19 @@ mod tests {
              voxel-local units (20 > 6) — the t-conversion must decide by world"
         );
         assert!((hit.t - 10.0).abs() < 1e-4, "world t≈10, got {}", hit.t);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn add_grid_rejects_a_bad_voxel_size() {
+        for size in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+            let transform = GridTransform {
+                voxel_world_size: size,
+                ..GridTransform::identity()
+            };
+            let add = || Scene::new().add_grid(transform);
+            assert!(std::panic::catch_unwind(add).is_err(), "size {size}");
+        }
     }
 
     #[test]

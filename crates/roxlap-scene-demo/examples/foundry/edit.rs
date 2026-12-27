@@ -188,7 +188,7 @@ mod tests {
         let id = world.spawn(body).unwrap();
         let pose = world.body(id).unwrap();
         let mut volume = Volume::new([2, 3, 4], 0.5, 2., |g| {
-            g.set_voxel(PIVOT, Some(paint(EMBER)))
+            g.set_voxel(PIVOT, Some(paint(EMBER)));
         })
         .unwrap();
         assert!(volume.tiles.take_changes().is_empty());
@@ -259,7 +259,7 @@ mod tests {
         let mut world = PhysicsWorld::new(Config::default()).unwrap();
         let id = world.spawn(Body::ball(DVec3::ZERO, 1., 2.)).unwrap();
         let mut volume = Volume::new([1; 3], 1., 2., |g| {
-            g.set_rect(PIVOT - IVec3::ONE, PIVOT, Some(paint(EMBER)))
+            g.set_rect(PIVOT - IVec3::ONE, PIVOT, Some(paint(EMBER)));
         })
         .unwrap();
         assert!((volume.kg_per_cell - 0.25).abs() < 1e-8);

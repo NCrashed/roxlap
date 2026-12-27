@@ -27,35 +27,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::{CHUNK_SIZE_XY, Grid, GridId, GridTransform, LodThresholds, Scene, StreamRadius};
 
-/// Re-encode a [`Vxl`]'s mip-0 columns into a contiguous bytes
-/// blob that round-trips through [`vxl::parse`].
+/// Copy a [`Vxl`]'s mip-0 columns into a contiguous one whose
+/// [`vxl::serialize`] bytes round-trip through [`vxl::parse`].
 ///
 /// [`vxl::serialize`] writes the live `vxl.data` array verbatim,
 /// which breaks the round-trip after edits: post-`voxalloc`
 /// scatter, columns may live in the edit pool past the
 /// originally-contiguous prefix, and `vxl::parse` walks columns
-/// linearly from offset 0. This helper builds a temporary
-/// contiguous [`Vxl`] (column index order) and serialises that —
-/// the result is a layout `vxl::parse` accepts even after
-/// arbitrary `set_voxel` / `set_rect` / `set_sphere` edits.
+/// linearly from offset 0. Here the columns are in index order,
+/// a layout `vxl::parse` accepts even after arbitrary `set_voxel` / `set_rect` / `set_sphere` edits.
 ///
 /// Mip-1+ data isn't preserved (the renderer rebuilds it on
 /// demand). Snapshots are pre-mip; the receiver calls
 /// [`Vxl::generate_mips`] if it wants them.
-fn compact_serialize_chunk(vxl: &Vxl) -> Vec<u8> {
-    vxl::serialize(&compact_chunk(vxl))
-}
-
-impl Grid {
-    /// Release edit arenas after building static geometry. Like a snapshot
-    /// round trip, this drops derived mips. Call before the first render.
-    pub fn compact_chunks(&mut self) {
-        for vxl in self.chunks.values_mut().filter(|v| !v.vbit.is_empty()) {
-            *vxl = compact_chunk(vxl);
-        }
-    }
-}
-
 fn compact_chunk(vxl: &Vxl) -> Vxl {
     let n_cols = (vxl.vsid as usize) * (vxl.vsid as usize);
     let mut data: Vec<u8> = Vec::new();
@@ -77,6 +61,16 @@ fn compact_chunk(vxl: &Vxl) -> Vxl {
         mip_base_offsets: Box::new([0, n_cols + 1]),
         vbit: Box::new([]),
         vbiti: 0,
+    }
+}
+
+impl Grid {
+    /// Release edit arenas after building static geometry. Like a snapshot
+    /// round trip, this drops derived mips. Call before the first render.
+    pub fn compact_chunks(&mut self) {
+        for vxl in self.chunks.values_mut().filter(|v| !v.vbit.is_empty()) {
+            *vxl = compact_chunk(vxl);
+        }
     }
 }
 
@@ -162,57 +156,61 @@ fn one_f64() -> f64 {
     1.0
 }
 
-/// SC.snap — the **frozen v1** wire shape of [`SceneSnapshot`], used only to
-/// deserialize version-1 blobs (which predate the persisted scale). bincode
-/// is positional, so this must mirror v1's fields exactly — it has NO
-/// `voxel_world_size` (grids restore at `1.0` via [`From`]).
+/// The **frozen** wire shape of an older [`SceneSnapshot`], generic over
+/// that version's grid shape.
+///
+/// bincode is positional, so each old grid shape must list its version's
+/// fields exactly (the checked-in fixtures are the gate). It writes a
+/// nested struct as just its fields, so every version holds the previous
+/// one plus what it appended. None of them may ever change; when
+/// [`GridSnapshot`] grows a field, freeze the current shape the same way
+/// and give the new field its default in the `From` impls.
 #[derive(Deserialize)]
-struct SceneSnapshotV1 {
+struct OldSceneSnapshot<G> {
     next_grid_id: u32,
-    grids: Vec<(GridId, GridSnapshotV1)>,
+    grids: Vec<(GridId, G)>,
 }
 
-/// SC.snap — the frozen v1 [`GridSnapshot`] shape (no `voxel_world_size`).
-/// The field list + `#[serde(default)]`s must byte-match what v1
-/// `save_snapshot` wrote (the checked-in fixture is the gate).
 #[derive(Deserialize)]
 struct GridSnapshotV1 {
     transform: GridTransform,
     chunks: Vec<(IVec3, Vec<u8>)>,
-    #[serde(default)]
     chunk_versions: Vec<(IVec3, u64)>,
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default = "default_render_sky")]
     render_sky: bool,
-    #[serde(default)]
     mip_levels_override: Option<u32>,
-    #[serde(default = "LodThresholds::always_near")]
     lod_thresholds: LodThresholds,
-    #[serde(default)]
     stream_radius: StreamRadius,
 }
 
-impl From<SceneSnapshotV1> for SceneSnapshot {
-    fn from(v1: SceneSnapshotV1) -> Self {
+/// SC.snap — appended the persisted scale.
+#[derive(Deserialize)]
+struct GridSnapshotV2 {
+    v1: GridSnapshotV1,
+    voxel_world_size: f64,
+}
+
+/// WT.0 — appended the water volumes.
+#[derive(Deserialize)]
+struct GridSnapshotV3 {
+    v2: GridSnapshotV2,
+    water_volumes: Vec<crate::WaterVolume>,
+}
+
+impl<G: Into<GridSnapshot>> From<OldSceneSnapshot<G>> for SceneSnapshot {
+    fn from(old: OldSceneSnapshot<G>) -> Self {
         Self {
-            next_grid_id: v1.next_grid_id,
-            grids: v1
+            next_grid_id: old.next_grid_id,
+            grids: old
                 .grids
                 .into_iter()
-                // Chain through the frozen v2 + v3 shapes (see the
-                // GridSnapshotV1 → V2 → V3 impls).
-                .map(|(id, g)| (id, GridSnapshotV3::from(GridSnapshotV2::from(g)).into()))
+                .map(|(id, g)| (id, g.into()))
                 .collect(),
         }
     }
 }
 
-impl From<GridSnapshotV1> for GridSnapshotV2 {
-    // FROZEN (WT.0): v1 → v2 adds only the persisted scale. Version
-    // bumps chain shadow shapes (V1 → V2 → … → live), so old links
-    // like this one never change again — only the final
-    // shadow-to-live impl is rewritten per bump.
+impl From<GridSnapshotV1> for GridSnapshot {
     fn from(g: GridSnapshotV1) -> Self {
         Self {
             transform: g.transform,
@@ -223,118 +221,19 @@ impl From<GridSnapshotV1> for GridSnapshotV2 {
             mip_levels_override: g.mip_levels_override,
             lod_thresholds: g.lod_thresholds,
             stream_radius: g.stream_radius,
-            // v1 predates persisted scale — an unscaled grid.
+            // An unscaled, dry, unclipped grid.
             voxel_world_size: 1.0,
+            water_volumes: Vec::new(),
+            z_clip: None,
         }
     }
 }
 
-/// WT.0 — the **frozen v2** wire shape of [`SceneSnapshot`], used only to
-/// deserialize version-2 blobs (which predate water volumes). Same
-/// positional-bincode rationale as [`SceneSnapshotV1`].
-#[derive(Deserialize)]
-struct SceneSnapshotV2 {
-    next_grid_id: u32,
-    grids: Vec<(GridId, GridSnapshotV2)>,
-}
-
-/// WT.0 — the frozen v2 [`GridSnapshot`] shape (no `water_volumes`).
-/// The field list must byte-match what v2 `save_snapshot` wrote (the
-/// checked-in v2 fixture is the gate).
-#[derive(Deserialize)]
-struct GridSnapshotV2 {
-    transform: GridTransform,
-    chunks: Vec<(IVec3, Vec<u8>)>,
-    #[serde(default)]
-    chunk_versions: Vec<(IVec3, u64)>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default = "default_render_sky")]
-    render_sky: bool,
-    #[serde(default)]
-    mip_levels_override: Option<u32>,
-    #[serde(default = "LodThresholds::always_near")]
-    lod_thresholds: LodThresholds,
-    #[serde(default)]
-    stream_radius: StreamRadius,
-    #[serde(default = "one_f64")]
-    voxel_world_size: f64,
-}
-
-impl From<SceneSnapshotV2> for SceneSnapshot {
-    fn from(v2: SceneSnapshotV2) -> Self {
-        Self {
-            next_grid_id: v2.next_grid_id,
-            grids: v2
-                .grids
-                .into_iter()
-                .map(|(id, g)| (id, GridSnapshotV3::from(g).into()))
-                .collect(),
-        }
-    }
-}
-
-impl From<GridSnapshotV2> for GridSnapshotV3 {
-    // FROZEN (CA.0): v2 → v3 adds only the water volumes. Version
-    // bumps chain shadow shapes (V1 → V2 → … → live), so old links
-    // like this one never change again — only the final
-    // shadow-to-live impl is rewritten per bump.
+impl From<GridSnapshotV2> for GridSnapshot {
     fn from(g: GridSnapshotV2) -> Self {
         Self {
-            transform: g.transform,
-            chunks: g.chunks,
-            chunk_versions: g.chunk_versions,
-            name: g.name,
-            render_sky: g.render_sky,
-            mip_levels_override: g.mip_levels_override,
-            lod_thresholds: g.lod_thresholds,
-            stream_radius: g.stream_radius,
             voxel_world_size: g.voxel_world_size,
-            // v2 predates water volumes — a dry grid.
-            water_volumes: Vec::new(),
-        }
-    }
-}
-
-/// CA.0 — the **frozen v3** wire shape of [`SceneSnapshot`], used only to
-/// deserialize version-3 blobs (which predate the cutaway clip). Same
-/// positional-bincode rationale as [`SceneSnapshotV1`].
-#[derive(Deserialize)]
-struct SceneSnapshotV3 {
-    next_grid_id: u32,
-    grids: Vec<(GridId, GridSnapshotV3)>,
-}
-
-/// CA.0 — the frozen v3 [`GridSnapshot`] shape (no `z_clip`). The field
-/// list must byte-match what v3 `save_snapshot` wrote (the checked-in
-/// v3 fixture is the gate).
-#[derive(Deserialize)]
-struct GridSnapshotV3 {
-    transform: GridTransform,
-    chunks: Vec<(IVec3, Vec<u8>)>,
-    #[serde(default)]
-    chunk_versions: Vec<(IVec3, u64)>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default = "default_render_sky")]
-    render_sky: bool,
-    #[serde(default)]
-    mip_levels_override: Option<u32>,
-    #[serde(default = "LodThresholds::always_near")]
-    lod_thresholds: LodThresholds,
-    #[serde(default)]
-    stream_radius: StreamRadius,
-    #[serde(default = "one_f64")]
-    voxel_world_size: f64,
-    #[serde(default)]
-    water_volumes: Vec<crate::WaterVolume>,
-}
-
-impl From<SceneSnapshotV3> for SceneSnapshot {
-    fn from(v3: SceneSnapshotV3) -> Self {
-        Self {
-            next_grid_id: v3.next_grid_id,
-            grids: v3.grids.into_iter().map(|(id, g)| (id, g.into())).collect(),
+            ..g.v1.into()
         }
     }
 }
@@ -342,18 +241,8 @@ impl From<SceneSnapshotV3> for SceneSnapshot {
 impl From<GridSnapshotV3> for GridSnapshot {
     fn from(g: GridSnapshotV3) -> Self {
         Self {
-            transform: g.transform,
-            chunks: g.chunks,
-            chunk_versions: g.chunk_versions,
-            name: g.name,
-            render_sky: g.render_sky,
-            mip_levels_override: g.mip_levels_override,
-            lod_thresholds: g.lod_thresholds,
-            stream_radius: g.stream_radius,
-            voxel_world_size: g.voxel_world_size,
             water_volumes: g.water_volumes,
-            // v3 predates the cutaway clip — an unclipped grid.
-            z_clip: None,
+            ..g.v2.into()
         }
     }
 }
@@ -368,6 +257,7 @@ fn default_render_sky() -> bool {
 /// [`ParseError`] with a tag identifying which grid + chunk
 /// failed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum FromSnapshotError {
     /// One chunk's bytes failed to round-trip through
     /// [`roxlap_formats::vxl::parse`].
@@ -389,6 +279,16 @@ pub enum FromSnapshotError {
         /// The side length the chunk declared.
         vsid: u32,
     },
+    /// A chunk sits where its voxel coordinates don't fit in an `i32`.
+    ChunkIndex {
+        /// The grid that holds the chunk.
+        grid: GridId,
+        /// The chunk's index within `grid`.
+        chunk: IVec3,
+    },
+    /// The saved id counter or a grid's id is so high that
+    /// [`Scene::add_grid`] would have no id left to give.
+    GridIdsUsedUp,
 }
 
 impl std::fmt::Display for FromSnapshotError {
@@ -410,11 +310,25 @@ impl std::fmt::Display for FromSnapshotError {
                 "scene snapshot: grid {} chunk {chunk:?} has vsid {vsid}, expected {CHUNK_SIZE_XY}",
                 grid.raw()
             ),
+            Self::ChunkIndex { grid, chunk } => write!(
+                f,
+                "scene snapshot: grid {} chunk {chunk:?} is out of range",
+                grid.raw()
+            ),
+            Self::GridIdsUsedUp => write!(f, "scene snapshot: no grid ids left"),
         }
     }
 }
 
 impl std::error::Error for FromSnapshotError {}
+
+/// Entries in chunk index order, so that the same scene always gives the
+/// same bytes: `HashMap` iteration order varies.
+fn sorted_by_chunk<T>(entries: impl Iterator<Item = (IVec3, T)>) -> Vec<(IVec3, T)> {
+    let mut entries: Vec<_> = entries.collect();
+    entries.sort_unstable_by_key(|(idx, _)| idx.to_array());
+    entries
+}
 
 impl Scene {
     /// Capture the scene's full state as a serde-friendly value.
@@ -422,10 +336,8 @@ impl Scene {
     /// [`roxlap_formats::vxl::serialize`]; the rest is plain field
     /// data.
     ///
-    /// Grid iteration order in the produced snapshot is sorted by
-    /// [`GridId`] so two snapshots of the same scene produce
-    /// byte-identical output (the live `HashMap` iteration order
-    /// would be non-deterministic).
+    /// Grids and chunks are sorted, so two snapshots of the same scene
+    /// produce byte-identical output.
     #[must_use]
     pub fn to_snapshot(&self) -> SceneSnapshot {
         // FW.1 — a presentation-only twin is DERIVED visual state
@@ -437,38 +349,15 @@ impl Scene {
         // `render_excluded` flag is likewise transient and defaults off
         // on load (fog is off until re-armed — [`crate::FowTwin::sync`]
         // signals a lost twin so a host can detect the re-arm).
-        let mut grid_ids: Vec<GridId> = self.query_grids().map(|(id, _)| id).collect();
-        grid_ids.sort_unstable();
-
-        let mut grids = Vec::with_capacity(grid_ids.len());
-        for id in grid_ids {
-            let grid = &self.grids[&id];
-            let mut chunk_addrs: Vec<IVec3> = grid.chunk_indices().copied().collect();
-            chunk_addrs.sort_unstable_by_key(|a| (a.x, a.y, a.z));
-            let chunks = chunk_addrs
-                .into_iter()
-                .map(|addr| {
-                    (
-                        addr,
-                        compact_serialize_chunk(grid.chunk(addr).expect("indexed chunk")),
-                    )
-                })
-                .collect();
-            // S7.2: emit chunk_versions sorted by chunk idx so the
-            // snapshot bytes stay deterministic (HashMap iter order
-            // is not). Zero entries are dropped on the assumption
-            // "missing == 0" — the snapshot stays compact for grids
-            // whose live counters are dense in 1+.
-            let mut version_addrs: Vec<IVec3> = grid
-                .chunk_versions
-                .iter()
-                .filter_map(|(a, v)| if *v != 0 { Some(*a) } else { None })
-                .collect();
-            version_addrs.sort_unstable_by_key(|a| (a.x, a.y, a.z));
-            let chunk_versions = version_addrs
-                .into_iter()
-                .map(|addr| (addr, grid.chunk_versions[&addr]))
-                .collect();
+        let mut grids = Vec::new();
+        for (id, grid) in self.query_grids() {
+            let chunks = sorted_by_chunk(grid.chunk_indices().map(|&idx| {
+                let vxl = grid.chunk(idx).expect("indexed chunk");
+                (idx, vxl::serialize(&compact_chunk(vxl)))
+            }));
+            // Zero is what a missing entry reads as.
+            let versions = grid.chunk_versions.iter().filter(|(_, v)| **v != 0);
+            let chunk_versions = sorted_by_chunk(versions.map(|(&idx, &v)| (idx, v)));
             grids.push((
                 id,
                 GridSnapshot {
@@ -509,7 +398,12 @@ impl Scene {
     /// all-or-nothing.
     ///
     /// [`FromSnapshotError::ChunkSize`] if a chunk parses but its side
-    /// length is not [`CHUNK_SIZE_XY`].
+    /// length is not [`CHUNK_SIZE_XY`], and
+    /// [`FromSnapshotError::ChunkIndex`] if its voxel coordinates don't fit
+    /// in an `i32`.
+    ///
+    /// [`FromSnapshotError::GridIdsUsedUp`] if no grid could be added to the
+    /// restored scene.
     pub fn from_snapshot(snap: &SceneSnapshot) -> Result<Self, FromSnapshotError> {
         Self::restore(snap, true)
     }
@@ -520,6 +414,12 @@ impl Scene {
         for (id, gsnap) in &snap.grids {
             let mut grid = Grid::new(gsnap.validated_transform(*id));
             for (addr, bytes) in &gsnap.chunks {
+                if !crate::addr::chunk_index_in_range(*addr) {
+                    return Err(FromSnapshotError::ChunkIndex {
+                        grid: *id,
+                        chunk: *addr,
+                    });
+                }
                 let mut vxl =
                     vxl::parse(bytes).map_err(|source| FromSnapshotError::ChunkParse {
                         grid: *id,
@@ -554,7 +454,7 @@ impl Scene {
             grid.render_sky = gsnap.render_sky;
             grid.mip_levels_override = gsnap.mip_levels_override;
             grid.lod_thresholds = gsnap.lod_thresholds;
-            grid.stream_radius = gsnap.stream_radius;
+            grid.stream_radius = gsnap.validated_stream_radius(*id);
             // WT.0 — restore the water volumes VERBATIM. No corner
             // re-normalisation: `WaterVolume::depth_local` accepts
             // either corner order, so normalising here would make a
@@ -565,12 +465,29 @@ impl Scene {
             // `None` via the shadow-shape chain → unclipped).
             grid.z_clip = gsnap.z_clip;
             scene.grids.insert(*id, grid);
+            // Keep new ids clear of the restored ones even if the saved
+            // counter is wrong.
+            scene.next_grid_id = scene.next_grid_id.max(id.0.saturating_add(1));
+        }
+        if scene.next_grid_id == u32::MAX {
+            return Err(FromSnapshotError::GridIdsUsedUp);
         }
         Ok(scene)
     }
 }
 
 impl GridSnapshot {
+    /// The saved radii, or [`StreamRadius::DISABLED`] if they are invalid or
+    /// too large to walk every frame.
+    fn validated_stream_radius(&self, id: GridId) -> StreamRadius {
+        let radius = self.stream_radius;
+        if radius.is_loadable() {
+            return radius;
+        }
+        log::warn!("load_snapshot: grid {id:?} has unusable {radius:?}: streaming disabled");
+        StreamRadius::DISABLED
+    }
+
     fn validated_transform(&self, id: GridId) -> GridTransform {
         // SC.snap — `transform`'s wire form omits `voxel_world_size`
         // (`#[serde(skip)]`); the persisted value rides in the sibling
@@ -753,9 +670,9 @@ impl Scene {
         // (identical shape, sentinel-capable chunk bytes; see
         // [`SNAPSHOT_VERSION`]). All funnel through `from_snapshot`.
         let snap: SceneSnapshot = match version {
-            1 => bincode::deserialize::<SceneSnapshotV1>(payload).map(Into::into),
-            2 => bincode::deserialize::<SceneSnapshotV2>(payload).map(Into::into),
-            3 => bincode::deserialize::<SceneSnapshotV3>(payload).map(Into::into),
+            1 => bincode::deserialize::<OldSceneSnapshot<GridSnapshotV1>>(payload).map(Into::into),
+            2 => bincode::deserialize::<OldSceneSnapshot<GridSnapshotV2>>(payload).map(Into::into),
+            3 => bincode::deserialize::<OldSceneSnapshot<GridSnapshotV3>>(payload).map(Into::into),
             4 | 5 => bincode::deserialize(payload),
             v => return Err(SnapshotLoadError::UnsupportedVersion(v)),
         }
@@ -995,6 +912,42 @@ mod tests {
         assert_eq!(new_id.raw(), 3);
     }
 
+    /// A damaged `next_grid_id` must not make a new grid replace a saved one.
+    #[test]
+    fn new_grid_never_replaces_a_restored_one() {
+        let (scene, _) = build_two_grid_scene();
+        let mut snap = scene.to_snapshot();
+        snap.next_grid_id = 0;
+        let mut restored = Scene::from_snapshot(&snap).expect("restore");
+        let count = restored.grid_count();
+        for _ in 0..3 {
+            restored.add_grid(GridTransform::identity());
+        }
+        assert_eq!(restored.grid_count(), count + 3);
+    }
+
+    /// Otherwise the first `add_grid` after loading would panic.
+    #[test]
+    fn rejects_a_snapshot_without_free_grid_ids() {
+        let mut counter = Scene::new().to_snapshot();
+        counter.next_grid_id = u32::MAX;
+        let (scene, _) = build_two_grid_scene();
+        let mut grid = scene.to_snapshot();
+        grid.grids[0].0 = GridId::from_raw_for_test(u32::MAX);
+        for snap in [counter, grid] {
+            let err = Scene::from_snapshot(&snap).err();
+            assert!(matches!(err, Some(FromSnapshotError::GridIdsUsedUp)));
+        }
+
+        let mut last = Scene::new().to_snapshot();
+        last.next_grid_id = u32::MAX - 1;
+        let mut scene = Scene::from_snapshot(&last).expect("one id left");
+        assert_eq!(
+            scene.add_grid(GridTransform::identity()).raw(),
+            u32::MAX - 1
+        );
+    }
+
     #[test]
     fn restored_scene_is_editable() {
         // The "/ mutate" half of "round-trip serialize / deserialize
@@ -1118,6 +1071,66 @@ mod tests {
             Scene::from_snapshot(&snap),
             Err(FromSnapshotError::ChunkSize { vsid: 8, .. })
         ));
+    }
+
+    #[test]
+    fn chunk_indices_outside_voxel_space_are_rejected() {
+        let restore = |idx| {
+            let mut snap = one_voxel_snapshot();
+            snap.grids[0].1.chunks[0].0 = idx;
+            Scene::from_snapshot(&snap)
+        };
+        for voxel in [IVec3::MIN, IVec3::MAX] {
+            let (idx, _) = crate::voxel_split(voxel);
+            let scene = restore(idx).expect("an editable chunk restores");
+            let (_, g) = scene.grids().next().unwrap();
+            // The far edge is one past `i32::MAX`; none of these may overflow.
+            let (lo, hi) = g.footprint_cells().unwrap();
+            assert!(lo.cmplt(hi).all(), "{lo} {hi}");
+            assert!(g.bounding_radius() < 200.0);
+            assert!(!crate::occluder::SceneOccluder::build(&scene, None).is_empty());
+
+            for axis in [IVec3::X, IVec3::Y, IVec3::Z] {
+                let out = idx + axis * voxel.signum();
+                assert!(
+                    matches!(restore(out), Err(FromSnapshotError::ChunkIndex { chunk, .. }) if chunk == out),
+                    "{out}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unusable_stream_radii_disable_streaming() {
+        let restore = |r_active, r_evict| {
+            let mut snap = one_voxel_snapshot();
+            snap.grids[0].1.stream_radius = StreamRadius { r_active, r_evict };
+            let scene = Scene::from_snapshot(&snap).expect("restore");
+            scene.grids().next().unwrap().1.stream_radius
+        };
+        for (active, evict) in [
+            (0.0, f64::INFINITY),
+            (0.0, 0.0),
+            (150.0, 300.0),
+            (16_384.0, f64::INFINITY),
+        ] {
+            assert_eq!(restore(active, evict), StreamRadius::new(active, evict));
+        }
+        for (active, evict) in [
+            (f64::NAN, 1.0),
+            (1.0, f64::NAN),
+            (-1.0, 1.0),
+            (0.0, -1.0),
+            (500.0, 100.0),
+            (1e6, 2e6),
+            (f64::INFINITY, f64::INFINITY),
+        ] {
+            assert_eq!(
+                restore(active, evict),
+                StreamRadius::DISABLED,
+                "{active} {evict}"
+            );
+        }
     }
 
     #[test]
