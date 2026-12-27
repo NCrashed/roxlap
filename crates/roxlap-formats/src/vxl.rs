@@ -1833,6 +1833,33 @@ mod tests {
     }
 
     #[test]
+    fn generate_mips_single_voxel_supplies_the_floor_colour() {
+        use crate::edit::set_rect;
+
+        let mut v = Vxl::empty(8);
+        let paint = VoxColor(0x8012_3456);
+        set_rect(&mut v, [2, 2, 10], [2, 2, 10], Some(paint));
+        v.generate_mips(2);
+        let column = v.column_data_for_mip(1, 5);
+        assert_eq!(&column[4..8], paint.0.to_le_bytes());
+    }
+
+    #[test]
+    fn generate_mips_single_voxel_supplies_the_last_ceiling_colour() {
+        use crate::edit::set_rect;
+
+        let mut v = Vxl::empty(8);
+        let paint = VoxColor(0x8076_5432);
+        set_rect(&mut v, [0, 0, 10], [7, 7, 20], Some(VoxColor(0x8012_3456)));
+        set_rect(&mut v, [2, 2, 21], [2, 2, 22], Some(paint));
+        v.generate_mips(2);
+        let column = v.column_data_for_mip(1, 5);
+        // The last ceiling colour precedes the air-terminal header.
+        let end = usize::from(column[0]) * 4;
+        assert_eq!(&column[end - 4..end], paint.0.to_le_bytes());
+    }
+
+    #[test]
     fn generate_mips_idempotent_across_calls() {
         // Second invocation should yield bit-identical state.
         let colours = [0x10u32, 0x20, 0x30, 0x40];
