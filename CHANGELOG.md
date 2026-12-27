@@ -60,6 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   drawn.
 - GPU terrain no longer ends before the scan distance on fine-scaled grids
   and along diagonal rays. Shadow rays through such grids reach further too.
+- The GPU renderer no longer runs out of memory on a grid whose chunks are
+  spread far apart. A streaming grid that spans too many chunks is not drawn.
 - `billboard_blit_into` no longer overflows on very large impostors, and
   visits only the pixels on screen.
 - The CPU renderer no longer drops grids near the screen edges that are still

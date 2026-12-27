@@ -3280,3 +3280,58 @@ fn scene_dda_flat_ground_never_shadows_itself() {
         }
     }
 }
+
+/// A slot table smaller than the grid's bounding box draws the same
+/// picture as long as no two chunks share a slot.
+#[test]
+fn small_slot_table_draws_far_apart_chunks() {
+    use roxlap_gpu::scene::GridAllocation;
+    let Some((gpu, _lock)) = try_init() else {
+        return;
+    };
+    let vsid = 32;
+    let renderer = HeadlessSceneRenderer::new(&gpu.device, &gpu.queue, 64, 64);
+    let cam = Camera {
+        position: [16.0, 0.0, 16.0],
+        right: [1.0, 0.0, 0.0],
+        down: [0.0, 0.0, 1.0],
+        forward: [0.0, 1.0, 0.0],
+        fov_y_rad: 60f32.to_radians(),
+    };
+    let render = |pool_dims| {
+        let near = block_chunk_bgra(vsid, 24, 31, [0x00, 0x00, 0xff, 0x80]);
+        let far = block_chunk_bgra(vsid, 0, 31, [0xff, 0x00, 0x00, 0x80]);
+        let grid = GridUpload {
+            vsid,
+            origin_chunk: [0, 2, 0],
+            chunks_dims: [1, 20, 1],
+            pool_dims,
+            chunks: vec![
+                ([0, 2, 0], decompress_chunk(&near)),
+                ([0, 21, 0], decompress_chunk(&far)),
+            ],
+        };
+        let scene = GpuSceneResident::upload_with_allocation(
+            &gpu.device,
+            &SceneUpload { grids: vec![grid] },
+            |_| GridAllocation::Compact { spare: 0 },
+            |_| {},
+        );
+        renderer.render(
+            &gpu.device,
+            &gpu.queue,
+            &scene,
+            &[cam],
+            cam.fov_y_rad,
+            64,
+            0.0,
+        )
+    };
+    let full = render([1, 32, 1]);
+    let has = |shift: u32| {
+        full.iter()
+            .any(|p| (p >> shift) & 0xff > 0x40 && (p >> (16 - shift)) & 0xff == 0)
+    };
+    assert!(has(0) && has(16), "both chunks are in view");
+    assert_eq!(full, render([1, 2, 1]));
+}
