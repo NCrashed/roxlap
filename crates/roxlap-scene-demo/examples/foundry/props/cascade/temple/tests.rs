@@ -435,8 +435,12 @@ fn paving_and_four_braziers_have_chippable_materials() {
     let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
     let (scene, chips, _, _) = Arcade::build_temple(&mut world).unwrap();
     let (id, g) = scene.grids().next().unwrap();
+    for z in 159..=168 {
+        let p = IVec3::new(-93, 0, z);
+        assert_eq!(g.voxel_solid(p), (160..168).contains(&z), "paving at {p}");
+    }
     for at in [
-        [-203, -119, 164],
+        [-203, -119, 167],
         [54, 119, 160],
         [-93, 0, 160],
         [-101, 42, 143],
@@ -456,7 +460,7 @@ fn removing_the_paving_releases_only_the_undermined_brazier() {
     let (mut scene, _) = courtyard::build();
     let id = scene.grids().next().unwrap().0;
     let g = scene.grid_mut(id).unwrap();
-    g.set_rect([-107, 36, 160].into(), [-95, 48, 164].into(), None);
+    g.set_rect([-107, 36, 160].into(), [-95, 48, 167].into(), None);
     let m = frame(g);
     assert!(m.loose().contains(&IVec3::new(-101, 42, 143)));
     assert!(
@@ -505,4 +509,148 @@ fn broken_bowl_removes_only_its_flame_and_point_light() {
         }
     }
     assert!(g.voxel_solid(BRAZIERS[3] - IVec3::Z));
+}
+
+#[test]
+fn command_in_flight_survives_an_unrelated_floor_chip() {
+    let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
+    let (mut scene, chips, mut works, mut arcade) = Arcade::build_temple(&mut world).unwrap();
+    let column = IVec3::new(-82, 73, 146);
+    arcade.request_cut(Cut::Column);
+    arcade
+        .step(&mut world, &mut scene, &mut works, &chips, &[], false)
+        .unwrap();
+    assert!(arcade.job.is_some());
+    // Same VXL chunk, no change to any load-bearing cells.
+    scene
+        .grid_mut(arcade.grid)
+        .unwrap()
+        .set_voxel(IVec3::new(-93, 1, 160), None);
+    let start = std::time::Instant::now();
+    while arcade.pending() {
+        arcade
+            .step(&mut world, &mut scene, &mut works, &chips, &[], false)
+            .unwrap();
+        if !scene.grid(arcade.grid).unwrap().voxel_solid(column) {
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 10);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(!scene.grid(arcade.grid).unwrap().voxel_solid(column));
+}
+
+#[test]
+fn one_crumbling_wing_does_not_block_loads_on_the_approach() {
+    let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
+    let (mut scene, chips, mut works, mut arcade) = Arcade::build_temple(&mut world).unwrap();
+    let body = world.spawn(Body::ball(DVec3::ZERO, 1., 1.)).unwrap();
+    let load = roxlap_physics::TerrainLoad {
+        body,
+        grid: arcade.grid,
+        cell: IVec3::new(-180, 0, 142),
+        force_n: 700.,
+    };
+    for dz in 0..5 {
+        let p = IVec3::new(-82, 73, 145 + dz);
+        scene.grid_mut(arcade.grid).unwrap().set_voxel(p, None);
+        arcade
+            .step(&mut world, &mut scene, &mut works, &chips, &[load], false)
+            .unwrap();
+        assert_eq!(arcade.live_newtons(), 700.);
+    }
+}
+
+#[test]
+fn each_footing_consumes_its_landing_impulse_on_its_first_ready_tick() {
+    let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
+    let (mut scene, _, _, mut arcade) = Arcade::build_temple(&mut world).unwrap();
+    let g = scene.grid_mut(arcade.grid).unwrap();
+    // An edit in a wing delays only the impact on the gallery.
+    g.set_voxel(IVec3::new(-82, 73, 145), None);
+    for patch in &mut arcade.patches {
+        patch.shocks.insert([-180, 0, 142], 1.);
+        patch.shocks.insert([-40, 0, 48], 2.);
+    }
+    assert!(!arcade.update(&mut world, g, &[]).unwrap());
+    assert_eq!(arcade.live_newtons(), 60.);
+    let start = std::time::Instant::now();
+    while !arcade.update(&mut world, g, &[]).unwrap() {
+        assert_eq!(arcade.live_newtons(), 0.);
+        assert!(start.elapsed().as_secs() < 15);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(arcade.live_newtons(), 120.);
+    assert!(arcade.update(&mut world, g, &[]).unwrap());
+    assert_eq!(arcade.live_newtons(), 0.);
+}
+
+#[test]
+fn a_pair_of_commands_in_the_same_tick_cuts_the_gate_and_column() {
+    let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
+    let (mut scene, chips, mut works, mut arcade) = Arcade::build_temple(&mut world).unwrap();
+    arcade.request_cut(Cut::Column);
+    arcade.request_cut(Cut::Gate);
+    let start = std::time::Instant::now();
+    let targets = [IVec3::new(-82, 73, 146), IVec3::new(37, 43, 139)];
+    loop {
+        arcade
+            .step(&mut world, &mut scene, &mut works, &chips, &[], false)
+            .unwrap();
+        let g = scene.grid(arcade.grid).unwrap();
+        if targets.iter().any(|&p| !g.voxel_solid(p)) {
+            assert!(targets.iter().all(|&p| !g.voxel_solid(p)));
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 10);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn ready_stairs_take_turns_and_never_repeat_a_released_batch() {
+    let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
+    let (mut scene, chips, mut works, mut arcade) = Arcade::build_temple(&mut world).unwrap();
+    let g = scene.grid_mut(arcade.grid).unwrap();
+    // Discard the footings so both queues hold multiple batches.
+    for side in [-1, 1] {
+        let y = side * 104;
+        g.set_rect([-156, y - 15, 160].into(), [-43, y + 15, 167].into(), None);
+    }
+    let start = std::time::Instant::now();
+    while !arcade.update(&mut world, g, &[]).unwrap() {
+        assert!(start.elapsed().as_secs() < 15);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let queues = |a: &Arcade| {
+        a.patches.iter().filter(|p| matches!(&p.site,super::super::Site::Temple(s) if matches!(s.zone,frame::Zone::Stairs(_)))).map(|p|p.remaining.len()).collect::<Vec<_>>()
+    };
+    let counts = queues(&arcade);
+    assert_eq!(counts.len(), 2);
+    assert!(counts.iter().all(|&n| n >= 2));
+    for n in 1..=4 {
+        loop {
+            let before = queues(&arcade);
+            arcade
+                .step(&mut world, &mut scene, &mut works, &chips, &[], false)
+                .unwrap();
+            if before != queues(&arcade) {
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 15);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let removed = [
+            counts[0] - queues(&arcade)[0],
+            counts[1] - queues(&arcade)[1],
+        ];
+        assert_eq!(removed.iter().sum::<usize>(), n);
+        assert!(removed[0].abs_diff(removed[1]) <= 1);
+        // An unrelated chip in one of the same chunks must not replay old masks.
+        scene
+            .grid_mut(arcade.grid)
+            .unwrap()
+            .set_voxel(IVec3::new(-95, n as i32, 160), None);
+    }
+    assert!(works.fragments() > 0);
 }

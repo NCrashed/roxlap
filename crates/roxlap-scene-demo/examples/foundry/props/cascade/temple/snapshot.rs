@@ -165,21 +165,29 @@ impl Snapshot {
         let copy = self.clone();
         Some(Masonry::prepare_with(move || {
             let model = Masonry::solve(copy.expand(), foundation)?;
-            if copy.zone != Zone::Arcade {
-                copy.pieces.get_or_init(|| batches::stone(model.loose()));
-            }
+            copy.pieces.get_or_init(|| copy.partition(model.loose()));
             Ok(model)
         }))
     }
 
-    pub(in super::super) fn release(&mut self, loose: &[IVec3]) -> VecDeque<CutMask> {
+    fn partition(&self, loose: &[IVec3]) -> VecDeque<CutMask> {
         if self.zone == Zone::Arcade {
-            return batches::spans(loose);
+            batches::spans(loose)
+        } else {
+            batches::stone(loose)
         }
-        // An unrelated edit may have cancelled the previous queue without
-        // changing this patch. In that case the same loose set is still valid.
+    }
+
+    pub(in super::super) fn release(&mut self, loose: &[IVec3]) -> VecDeque<CutMask> {
         let ready = Arc::unwrap_or_clone(std::mem::take(&mut self.pieces));
-        ready.into_inner().unwrap_or_else(|| batches::stone(loose))
+        ready.into_inner().unwrap_or_else(|| self.partition(loose))
+    }
+
+    // The solver has already excluded these loose cells from all load paths.
+    // Bring the comparison baseline forward so the next unrelated chip in
+    // this chunk cannot restart the release of the same wall.
+    pub(in super::super) fn released(&mut self, g: &Grid) {
+        self.refresh(g);
     }
 
     #[cfg(test)]
@@ -226,7 +234,7 @@ mod tests {
         // Changes to the open court in the same chunk don't require a solve.
         g.set_voxel(at + IVec3::X * 8, None);
         assert_eq!(snap.refresh(g), 0);
-        for z in [160, 162, 164] {
+        for z in [160, 164, 167] {
             g.set_voxel(at.with_z(z), None);
             assert_eq!(snap.refresh(g), 1);
             let cells = snap.expand();
@@ -291,7 +299,9 @@ mod tests {
                         let p = IVec3::new(x, y, z);
                         if !(z <= 16 && x <= -48 && y.abs() <= SUN_RADIUS) && g.voxel_solid(p) {
                             cells.push((p, stone));
-                            if z == 159 && (160..=164).all(|d| g.voxel_solid(p.with_z(d))) {
+                            if z == 159
+                                && (PAVING[0].z..=PAVING[1].z).all(|d| g.voxel_solid(p.with_z(d)))
+                            {
                                 cells.push((p + IVec3::Z, stone));
                             }
                         }

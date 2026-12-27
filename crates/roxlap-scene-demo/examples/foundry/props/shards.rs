@@ -1,5 +1,5 @@
-//! Stone fragments can become particles after a secondary fracture.
-//! Initial releases, manual cuts and live attachments keep their colliders.
+//! Small stone fragments can become particles after a fracture or a slow
+//! landing on the paving. Live attachments keep their colliders.
 use super::{
     BodyId, Kind, PIVOT, PhysicsWorld, Volume, Works,
     stonework::{GRANITE, SANDSTONE},
@@ -7,6 +7,9 @@ use super::{
 use glam::Vec3;
 use roxlap_physics::BodyState;
 use roxlap_render::Rgb;
+
+const CROWDED: usize = 80;
+const SETTLED_CELLS: u32 = 1024;
 
 pub(super) fn is_grit(kind: Kind, volume: &Volume, min: u32) -> bool {
     kind == Kind::DEBRIS
@@ -57,10 +60,12 @@ impl Works {
         self.budget.min_shard_cells.unwrap_or_else(|| {
             if self.secondary.is_none() {
                 32
-            } else if self.fragments() < 16 {
-                512
             } else {
-                1024
+                match self.fragments() {
+                    0..16 => 512,
+                    16..=CROWDED => SETTLED_CELLS,
+                    _ => 2 * SETTLED_CELLS,
+                }
             }
         })
     }
@@ -72,6 +77,34 @@ impl Works {
             self.shard_limit() / 2
         } else {
             0
+        }
+    }
+
+    // A real landing must precede retirement. The host supplies only slow
+    // contacts on the paving, never a slab still resting on a gallery.
+    pub(super) fn settle_stone(
+        &mut self,
+        world: &mut PhysicsWorld,
+        grounded: impl Iterator<Item = BodyId>,
+    ) {
+        if self.budget.min_shard_cells.is_some() || self.fragments() <= CROWDED {
+            return;
+        }
+        let landed: std::collections::HashSet<_> = grounded.collect();
+        let mut candidates: Vec<_> = self
+            .props
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                p.fragment && p.volume.shape.count() < SETTLED_CELLS && landed.contains(&p.id)
+            })
+            .map(|(i, p)| (p.volume.shape.count(), i))
+            .collect();
+        candidates.sort_unstable();
+        for (_, index) in candidates {
+            if self.crumble(world, index, SETTLED_CELLS) {
+                break;
+            }
         }
     }
 
@@ -188,6 +221,55 @@ mod tests {
         assert_eq!(works.shard_limit(), 1024);
         works.set_min_shard_cells(0);
         assert_eq!(works.shard_limit(), 0);
+    }
+
+    #[test]
+    fn mass_collapse_retires_one_small_grounded_stone_and_keeps_joint_endpoints() {
+        use roxlap_physics::{Attachment, Joint};
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let mut works = Works {
+            secondary: Some(0),
+            ..Works::default()
+        };
+        let mut ids = Vec::new();
+        for i in 0..82 {
+            let count = if i == 2 { 1024 } else { 32 + i };
+            works
+                .detach(
+                    &mut world,
+                    GridTransform::identity(),
+                    IVec3::Y * i * 4,
+                    bar(0..count, SANDSTONE, 1.),
+                    DVec3::ZERO,
+                )
+                .unwrap();
+            ids.push(works.props[i as usize].id);
+        }
+        world
+            .connect(
+                Attachment::World(DVec3::ZERO),
+                Attachment::Local(ids[0], DVec3::ZERO),
+                Joint::Ball,
+            )
+            .unwrap();
+        // 1 is still in flight, 2 is a large block. 3 is the smallest eligible piece.
+        let grounded = [ids[0], ids[2], ids[4], ids[3]];
+        works.set_min_shard_cells(0);
+        works.settle_stone(&mut world, grounded.into_iter());
+        assert_eq!(works.fragments(), 82);
+        works.budget.min_shard_cells = None;
+        assert_eq!(works.shard_limit(), 2048);
+        works.settle_stone(&mut world, grounded.into_iter());
+        assert_eq!(works.fragments(), 81);
+        assert!(world.body(ids[3]).is_none());
+        for i in [0, 1, 2, 4] {
+            assert!(world.body(ids[i]).is_some());
+        }
+        works.settle_stone(&mut world, grounded.into_iter());
+        assert_eq!(works.fragments(), 80);
+        works.settle_stone(&mut world, [ids[1]].into_iter());
+        assert_eq!(works.fragments(), 80);
+        assert_eq!(works.shard_limit(), 1024);
     }
 
     #[test]

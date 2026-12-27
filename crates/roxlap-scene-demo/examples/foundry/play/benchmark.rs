@@ -17,6 +17,10 @@ fn step(play: &mut Playground, input: &mut Controls, stalls: &mut usize) -> io::
 fn supported(play: &Playground, arcade: &super::Arcade) -> (usize, &'static str) {
     match play.experiment {
         Experiment::Gate => (arcade.gate_piers().count(), "gate piers"),
+        Experiment::Collapse => (
+            arcade.columns().count() + arcade.standing() + arcade.gate_piers().count(),
+            "columns, galleries and gate piers",
+        ),
         Experiment::Colonnade => (arcade.columns().count(), "columns"),
         Experiment::Default => (arcade.standing(), "galleries"),
     }
@@ -54,6 +58,20 @@ fn report_commit(
     changed
 }
 
+fn report_collapse(play: &Playground) {
+    if play.experiment == Experiment::Collapse {
+        let a = play.arcade.as_ref().unwrap();
+        println!(
+            "Remaining supports: {} columns, {} galleries, {} gate piers. {} secondary hits, {} resident fragments",
+            a.columns().count(),
+            a.standing(),
+            a.gate_piers().count(),
+            play.works.secondary_hits(),
+            play.works.fragments()
+        );
+    }
+}
+
 pub fn bench_demolition() -> io::Result<()> {
     let mut play = Playground::new()?;
     let mut input = Controls::default();
@@ -63,13 +81,14 @@ pub fn bench_demolition() -> io::Result<()> {
     }
     stalls = 0;
     play.trigger_demo(&mut input);
-    let mut times = Vec::with_capacity(600);
+    let ticks = play.experiment.seconds() * 60;
+    let mut times = Vec::with_capacity(ticks);
     let mut peak = 0;
     let mut standing = play.arcade.as_ref().map(|a| supported(&play, a).0);
     let mut commit = None;
     let (mut attempts, mut peak_attempts, mut backlog) = (0, 0, 0);
     let trigger = Instant::now();
-    for tick in 1..=600 {
+    for tick in 1..=ticks {
         let elapsed = step(&mut play, &mut input, &mut stalls)?;
         times.push(elapsed);
         let (processed, waiting) = play.works.fracture_load();
@@ -92,9 +111,10 @@ pub fn bench_demolition() -> io::Result<()> {
     let (tick, cost, bodies, delay) =
         commit.ok_or_else(|| io::Error::other("no demolition committed"))?;
     times.sort_unstable();
+    report_collapse(&play);
     println!(
-        "Foundry demolition, 600 ticks at radius {} (headless)",
-        play.physics_radius
+        "Foundry demolition, {ticks} ticks at radius {} (headless)",
+        play.anchors[0].radius
     );
     println!(
         "Commit tick {tick} after {delay:?}, step {cost:?}, {bodies} resident fragments, peak {peak}, {stalls} retries"
@@ -105,7 +125,10 @@ pub fn bench_demolition() -> io::Result<()> {
     );
     println!(
         "p50 {:?}, p95 {:?}, p99 {:?}, max {:?}",
-        times[299], times[569], times[593], times[599]
+        times[ticks / 2 - 1],
+        times[ticks * 95 / 100 - 1],
+        times[ticks * 99 / 100 - 1],
+        times[ticks - 1]
     );
     Ok(())
 }

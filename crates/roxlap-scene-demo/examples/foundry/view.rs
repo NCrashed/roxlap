@@ -376,9 +376,9 @@ fn actions(kind: crate::props::Kind) -> &'static str {
 
 fn temple_hint(hanging: bool) -> &'static str {
     if hanging {
-        "B  Cut brackets     C  Cut column     G  Undercut gate     F  Release weight     V  Edit     R  Reset     F3  Foundry"
+        "X  Collapse     B  Brackets     C  Column     G  Gate     F  Release weight     V  Edit     R  Reset     F3  Foundry"
     } else {
-        "B  Cut brackets     C  Cut column     G  Undercut gate     V  Edit     R  Reset     F3  Foundry"
+        "X  Collapse     B  Brackets     C  Column     G  Gate     V  Edit     R  Reset     F3  Foundry"
     }
 }
 

@@ -77,14 +77,20 @@ pub enum Experiment {
     Default,
     Colonnade,
     Gate,
+    Collapse,
 }
 
 impl Experiment {
+    pub fn seconds(self) -> usize {
+        if self == Self::Collapse { 20 } else { 10 }
+    }
+
     fn selected(location: Location) -> Self {
         if location == Location::Temple {
             for arg in std::env::args() {
                 match arg.as_str() {
                     "--gate" => return Self::Gate,
+                    "--collapse" => return Self::Collapse,
                     "--colonnade" => return Self::Colonnade,
                     _ => {}
                 }
@@ -96,6 +102,7 @@ impl Experiment {
     fn spawn(self, location: Location) -> (DVec3, f64, f64) {
         match self {
             Self::Colonnade => (DVec3::new(-191., -32., 128.), 0.77, -0.16),
+            Self::Collapse => (DVec3::new(-191., 0., 128.), 0., -0.19),
             Self::Gate => (DVec3::new(-32., 0., 146.), 0., -0.355),
             Self::Default => (location.start(), 0., location.pitch()),
         }
@@ -109,7 +116,7 @@ pub struct Playground {
     impacts: Impacts,
     chips: TerrainChipping,
     debris: roxlap_physics::DebrisStream<Kind>,
-    physics_radius: f64,
+    anchors: Vec<Anchor>,
     cooldown: u8,
     touching: bool,
     pub editing: bool,
@@ -208,8 +215,12 @@ fn apply_budgets(works: &mut Works) -> io::Result<()> {
 impl Playground {
     pub fn new() -> io::Result<Self> {
         Self::open(
-            if std::env::args().any(|a| matches!(a.as_str(), "--temple" | "--colonnade" | "--gate"))
-            {
+            if std::env::args().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "--temple" | "--colonnade" | "--gate" | "--collapse"
+                )
+            }) {
                 Location::Temple
             } else if std::env::args().any(|a| a == "--cascade") {
                 Location::Aqueduct
@@ -244,7 +255,10 @@ impl Playground {
                 Impacts::default()
             },
             chips,
-            physics_radius,
+            anchors: vec![Anchor {
+                center: start,
+                radius: physics_radius,
+            }],
             debris: roxlap_physics::DebrisStream::new(roxlap_physics::DebrisConfig {
                 prefetch: 2. * SCALE,
                 retain: 4. * SCALE,
@@ -270,6 +284,17 @@ impl Playground {
     pub fn cut(&mut self, cut: Cut) {
         if let Some(arcade) = &mut self.arcade {
             arcade.request_cut(cut);
+            // The gate can be outside the walker's sphere when viewed from
+            // the steps. Keep the whole collapse active until the next reset.
+            if self.location == Location::Temple
+                && matches!(cut, Cut::Collapse | Cut::Gate)
+                && self.anchors.len() == 1
+            {
+                self.anchors.push(Anchor {
+                    center: Arcade::court_center(),
+                    radius: self.anchors[0].radius,
+                });
+            }
         }
     }
 
@@ -277,6 +302,7 @@ impl Playground {
         match self.experiment {
             Experiment::Colonnade => self.cut(Cut::Column),
             Experiment::Gate => self.cut(Cut::Gate),
+            Experiment::Collapse => self.cut(Cut::Collapse),
             Experiment::Default => input.demolish = true,
         }
     }
@@ -547,20 +573,17 @@ impl Playground {
     }
 
     pub fn tick(&mut self, input: &mut Controls) -> io::Result<bool> {
-        let nearby = Anchor {
-            center: self.centre(),
-            radius: self.physics_radius,
-        };
+        self.anchors[0].center = self.centre();
         if !self
             .works
-            .stream_debris(&mut self.debris, &mut self.world, &[nearby])?
+            .stream_debris(&mut self.debris, &mut self.world, &self.anchors)?
         {
             return Ok(false);
         }
         self.prepare_input(input)?;
         if !self
             .world
-            .step_with_impacts(&self.scene, &[nearby], &mut self.impacts)?
+            .step_with_impacts(&self.scene, &self.anchors, &mut self.impacts)?
             .advanced
         {
             return Ok(false);
@@ -670,6 +693,63 @@ mod tests {
         p.yaw = yaw;
         p.pitch = pitch;
         p
+    }
+
+    #[test]
+    fn mass_collapse_keeps_distant_gate_debris_falling_from_the_entrance() {
+        let mut p = Playground::open(Location::Temple).unwrap();
+        let start = Experiment::Collapse.spawn(Location::Temple).0;
+        p.world.remove(p.walker);
+        p.walker = walker(&mut p.world, start).unwrap();
+        let far = DVec3::new(52., 0., 102.);
+        let stone = p.world.spawn(Body::ball(far, 1., 1.)).unwrap();
+        let mut input = Controls::default();
+        run(&mut p, &mut input, 2);
+        assert!(p.world.body(stone).unwrap().suspended);
+        p.cut(Cut::Collapse);
+        run(&mut p, &mut input, 6);
+        let dropped = p.world.body(stone).unwrap();
+        assert!(!dropped.suspended && dropped.position.z > far.z);
+        assert!(!p.world.body(p.walker).unwrap().suspended);
+        p.cut(Cut::Gate);
+        p.cut(Cut::Collapse);
+        assert_eq!(p.anchors.len(), 2, "multiple cuts share one court anchor");
+    }
+
+    #[test]
+    fn collapse_starts_at_both_wings_the_stairs_and_the_gate() {
+        let mut p = Playground::open(Location::Temple).unwrap();
+        p.experiment = Experiment::Collapse;
+        let mut c = Controls::default();
+        let id = p.scene.grids().next().unwrap().0;
+        let targets = [
+            [-82, 73, 146],
+            [-82, -73, 146],
+            [-101, 97, 68],
+            [-101, -97, 68],
+            [37, 43, 139],
+            [-50, 20, 52],
+        ]
+        .map(glam::IVec3::from_array);
+        let intact = |p: &Playground| {
+            targets
+                .iter()
+                .filter(|&&q| p.scene.grid(id).unwrap().voxel_solid(q))
+                .count()
+        };
+        assert_eq!(intact(&p), targets.len());
+        p.trigger_demo(&mut c);
+        let start = std::time::Instant::now();
+        while intact(&p) == targets.len() {
+            run(&mut p, &mut c, 1);
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(intact(&p), 0);
+        let grid = p.scene.grid(id).unwrap();
+        assert!(grid.voxel_solid(glam::IVec3::new(44, 43, 139)));
+        assert!(grid.voxel_solid(glam::IVec3::new(-40, 0, 48)));
+        assert!(grid.voxel_solid(glam::IVec3::new(-180, 0, 142)));
     }
 
     #[test]

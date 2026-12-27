@@ -70,10 +70,21 @@ impl Controls {
     }
 }
 
+fn court_cut(key: KeyCode) -> Option<props::cascade::Cut> {
+    use props::cascade::Cut;
+    match key {
+        KeyCode::KeyC => Some(Cut::Column),
+        KeyCode::KeyG => Some(Cut::Gate),
+        KeyCode::KeyX => Some(Cut::Collapse),
+        _ => None,
+    }
+}
+
 fn benchmark_key(experiment: play::Experiment, blast: bool) -> KeyCode {
     match experiment {
         play::Experiment::Colonnade if !blast => KeyCode::KeyC,
         play::Experiment::Gate => KeyCode::KeyG,
+        play::Experiment::Collapse => KeyCode::KeyX,
         _ => KeyCode::KeyB,
     }
 }
@@ -308,7 +319,7 @@ impl Viewer {
     }
 
     // Walk into the court and follow the falling storeys down to the rubble.
-    fn follow_galleries(&mut self, index: i32) {
+    fn follow_galleries(&mut self, index: usize) {
         let [x, _, eye] = self.play.camera().pos;
         self.screen.controls.forward = if index > 53 && x < -103. { 0.58 } else { 0. };
         let height = match self.play.arcade.as_ref().unwrap().standing() {
@@ -323,7 +334,7 @@ impl Viewer {
 
     fn cascade_tour(&mut self, dir: &std::path::Path) {
         let mut settled = 0;
-        for index in 0..300 {
+        for index in 0..self.play.experiment.seconds() * 30 {
             if self.play.location == play::Location::Temple
                 && self.play.experiment == play::Experiment::Default
             {
@@ -334,7 +345,9 @@ impl Viewer {
             }
             self.advance(2);
             self.capture(&dir.join(format!("{index:04}.png")));
-            if self.play.arcade.as_ref().unwrap().standing() == 0 {
+            if self.play.experiment != play::Experiment::Collapse
+                && self.play.arcade.as_ref().unwrap().standing() == 0
+            {
                 settled += 1;
                 if settled == 120 {
                     return;
@@ -460,9 +473,11 @@ impl Viewer<Live> {
         if self.screen.controls.action(key) {
             return;
         }
+        if let Some(cut) = court_cut(key) {
+            self.play.command(Action::Cut(cut));
+            return;
+        }
         match key {
-            KeyCode::KeyC => self.play.command(Action::Cut(props::cascade::Cut::Column)),
-            KeyCode::KeyG => self.play.command(Action::Cut(props::cascade::Cut::Gate)),
             KeyCode::KeyV => {
                 self.screen.painting = None;
                 self.play.editing = !self.play.editing;
@@ -645,7 +660,7 @@ impl Viewer<Live> {
         );
         let mut frames = Vec::new();
         // The bracket failure can take over ten seconds to reach the lower gallery.
-        let seconds = if blast { 20 } else { 10 };
+        let seconds = if blast { 20 } else { experiment.seconds() };
         for second in 1..=seconds {
             let start = Instant::now();
             let mut peak = 0;
@@ -825,6 +840,15 @@ fn reset_keeps_the_court_and_the_scene_keys_toggle_independently() {
 #[test]
 fn the_window_bench_uses_the_selected_demolition_key() {
     use play::Experiment::{Colonnade, Default, Gate};
+    use props::cascade::Cut;
+    assert!(matches!(court_cut(KeyCode::KeyX), Some(Cut::Collapse)));
+    assert!(matches!(court_cut(KeyCode::KeyG), Some(Cut::Gate)));
+    assert!(matches!(court_cut(KeyCode::KeyC), Some(Cut::Column)));
+    assert!(court_cut(KeyCode::KeyB).is_none());
+    assert_eq!(
+        benchmark_key(play::Experiment::Collapse, false),
+        KeyCode::KeyX
+    );
     assert_eq!(benchmark_key(Gate, false), KeyCode::KeyG);
     assert_eq!(benchmark_key(Default, false), KeyCode::KeyB);
     assert_eq!(benchmark_key(Colonnade, false), KeyCode::KeyC);

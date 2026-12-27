@@ -19,7 +19,7 @@ use glam::{DVec3, IVec3};
 use roxlap_physics::Body;
 use std::io;
 
-const PAVING: [IVec3; 2] = [IVec3::new(-203, -119, 160), IVec3::new(54, 119, 164)];
+pub(super) const PAVING: [IVec3; 2] = [IVec3::new(-203, -119, 160), IVec3::new(54, 119, 167)];
 pub(crate) const BRAZIERS: [IVec3; 4] = [
     IVec3::new(-101, -42, 143),
     IVec3::new(-101, 42, 143),
@@ -127,11 +127,12 @@ fn label(p: IVec3) -> Member {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Cut {
     Brackets,
     Column,
     Gate,
+    Collapse,
 }
 
 // Use the same staged cut as a failure. Only the touched 16³ collision
@@ -139,11 +140,8 @@ pub(crate) enum Cut {
 pub(super) fn notch(g: &Grid, cut: Cut) -> Vec<(IVec3, FractureAction)> {
     let mut mask = Vec::new();
     match cut {
-        Cut::Column => {
-            let at = IVec3::new(frame::COLUMNS[2], frame::AXIS, 146);
-            let half = IVec3::new(3, 3, 1);
-            return cut_box(g, at - half, at + half);
-        }
+        Cut::Collapse => return collapse(g),
+        Cut::Column => return column_cut(g, 1),
         // Leave the two back rows intact. Their contact stress decides
         // whether the wall can carry the arch after this cut.
         Cut::Gate => return cut_box(g, [20, 14, 139].into(), [43, 66, 141].into()),
@@ -156,6 +154,29 @@ pub(super) fn notch(g: &Grid, cut: Cut) -> Vec<(IVec3, FractureAction)> {
         }
     }
     mask
+}
+
+// A single edit starts failures on independent footings. Only the initial
+// notches are prescribed. The toe behind the gate still carries the arch.
+fn collapse(g: &Grid) -> super::CutMask {
+    let mut mask = notch(g, Cut::Brackets);
+    mask.extend(notch(g, Cut::Gate));
+    for side in [-1, 1] {
+        mask.extend(column_cut(g, side));
+        let y = side * 97;
+        mask.extend(cut_box(
+            g,
+            [-103, y - 7, 60].into(),
+            [-100, y + 7, 85].into(),
+        ));
+    }
+    mask
+}
+
+fn column_cut(g: &Grid, side: i32) -> super::CutMask {
+    let at = IVec3::new(frame::COLUMNS[2], side * frame::AXIS, 146);
+    let half = IVec3::new(3, 3, 1);
+    cut_box(g, at - half, at + half)
 }
 
 fn cut_box(g: &Grid, lo: IVec3, hi: IVec3) -> super::CutMask {
@@ -303,9 +324,13 @@ impl Arcade {
         })
     }
 
+    pub fn court_center() -> DVec3 {
+        (PAVING[0].with_z(0) + PAVING[1]).as_dvec3() * 0.5
+    }
+
     pub fn request_cut(&mut self, cut: Cut) {
-        if self.is_temple() {
-            self.request = Some(cut);
+        if self.is_temple() && !self.requests.contains(&cut) {
+            self.requests.push(cut);
         }
     }
 
