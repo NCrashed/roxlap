@@ -52,7 +52,7 @@ struct Footprint {
     center: DVec2,
     diagonal: DVec2,
     cross: f64,
-    single: Option<usize>,
+    supports: Box<[usize]>,
     corners: Option<[usize; 4]>,
 }
 
@@ -69,11 +69,19 @@ impl Footprint {
             cross += d.x * d.y;
         }
         let below = faces[0].below;
+        let supports = if faces.iter().all(|f| f.below == below) {
+            vec![below]
+        } else {
+            let mut ids: Vec<_> = faces.iter().map(|f| f.below).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        };
         Self {
             center,
             diagonal,
             cross,
-            single: faces.iter().all(|f| f.below == below).then_some(below),
+            supports: supports.into_boxed_slice(),
             corners: corners(faces),
         }
     }
@@ -144,12 +152,14 @@ impl Pressure {
         (push.max(pull), pull > push)
     }
 
-    fn distribute(&self, course: &Course, lower: &mut [Course]) {
-        if let Some(i) = course.footprint.single {
+    fn distribute(&self, course: &Course, lower: &mut [Course], receives: impl Fn(usize) -> bool) {
+        if let &[i] = course.footprint.supports.as_ref() {
             // With one receiver the entire resultant and moment pass through.
-            lower[i].add(course.weight, course.moment);
+            if receives(i) {
+                lower[i].add(course.weight, course.moment);
+            }
         } else {
-            for face in course.faces.iter() {
+            for face in course.faces.iter().filter(|f| receives(f.below)) {
                 let p = xy(face.at, self.origin);
                 let force = self.force(p);
                 lower[face.below].add(force, force * p + self.slope / 12.);
@@ -201,7 +211,7 @@ fn resolve(course: &Course, origin: DVec2, lower: &mut [Course]) -> io::Result<B
             consider(face)?;
         }
     }
-    field.distribute(course, lower);
+    field.distribute(course, lower, |_| true);
     let (utilization, tension, peak) = worst;
     Ok(Bearing {
         peak,
@@ -316,6 +326,7 @@ pub(super) fn solve(
     }
     let dead = courses.iter().map(|c| (c.weight, c.moment)).collect();
     result.stack = Stack {
+        dirty: vec![false; courses.len()],
         courses,
         indices,
         origin,
@@ -337,6 +348,8 @@ pub(super) struct Stack {
     dead: Vec<(f64, DVec2)>,
     applied: Vec<(usize, IVec3, f64)>,
     pending: Vec<(usize, IVec3, f64)>,
+    dirty: Vec<bool>,
+    updates: Vec<(usize, Bearing)>,
 }
 
 impl Stack {
@@ -369,21 +382,70 @@ impl Stack {
     pub(super) fn loads(
         &mut self,
         loads: impl IntoIterator<Item = (IVec3, f64)>,
-    ) -> io::Result<Option<Vec<Bearing>>> {
+        bearings: &mut [Bearing],
+    ) -> io::Result<()> {
         let total = self.collect_loads(loads)?;
         if self.pending == self.applied {
-            return Ok(None);
+            return Ok(());
         }
-        for (c, &(weight, moment)) in self.courses.iter_mut().zip(&self.dead) {
-            (c.weight, c.moment) = (weight, moment);
+        self.reset_paths();
+        self.refresh(bearings)?;
+        self.live_load_n = total;
+        std::mem::swap(&mut self.pending, &mut self.applied);
+        Ok(())
+    }
+
+    fn reset_paths(&mut self) {
+        // Removing a force affects its old supports just as adding it affects
+        // the new ones. Course IDs decrease strictly towards the foundation.
+        for &(id, _, _) in self.applied.iter().chain(&self.pending) {
+            self.dirty[id] = true;
+        }
+        for (i, course) in self.courses.iter_mut().enumerate().rev() {
+            if self.dirty[i] {
+                (course.weight, course.moment) = self.dead[i];
+                for &receiver in &course.footprint.supports {
+                    self.dirty[receiver] = true;
+                }
+            }
         }
         for &(id, p, f) in &self.pending {
             self.courses[id].add(f, f * xy(p, self.origin));
         }
-        let bearings = self.reactions()?;
-        self.live_load_n = total;
-        std::mem::swap(&mut self.pending, &mut self.applied);
-        Ok(Some(bearings))
+    }
+
+    fn refresh(&mut self, bearings: &mut [Bearing]) -> io::Result<()> {
+        // Keep the full solve's summation order. An unchanged beam may share
+        // a pier with a loaded beam, so replay its field into reset supports.
+        self.updates.clear();
+        let mut slot = 0;
+        for i in (0..self.courses.len()).rev() {
+            let (lower, upper) = self.courses.split_at_mut(i);
+            let course = &upper[0];
+            if course.faces.is_empty() {
+                continue;
+            }
+            if self.dirty[i] {
+                let mut next = resolve(course, self.origin, lower)?;
+                if next.utilization > 1. {
+                    next.damage = bearings[slot].damage;
+                }
+                self.updates.push((slot, next));
+            } else if course.footprint.supports.iter().any(|&s| self.dirty[s]) {
+                bearings[slot]
+                    .contacts
+                    .field
+                    .distribute(course, lower, |s| self.dirty[s]);
+            }
+            slot += 1;
+        }
+        // On overflow leave both published reactions and damage intact.
+        // Dirty scratch courses will be reset before the next attempt.
+        for (slot, next) in self.updates.drain(..) {
+            bearings[slot] = next;
+        }
+        self.dirty.fill(false);
+        Ok(())
     }
 
     fn reactions(&mut self) -> io::Result<Vec<Bearing>> {
@@ -422,4 +484,94 @@ fn only_uniform_joints_with_every_bounding_corner_can_skip_interior_stress_check
     assert_eq!(corners(&faces), Some([0, 2, 5, 7]));
     faces.pop();
     assert_eq!(corners(&faces), None);
+}
+
+#[test]
+fn independent_columns_retain_their_ranked_contacts() {
+    let stone = MasonryMaterial {
+        mass_kg: 1.,
+        compression_n: 25.,
+        tension_n: 4.,
+    };
+    let mut m = solve(
+        [0, 5]
+            .into_iter()
+            .flat_map(|x| (0..=2).map(move |z| (IVec3::new(x, 0, z), stone))),
+        |p| p.z == 2,
+    )
+    .unwrap();
+    for joint in m.bearings() {
+        let _ = joint.contacts();
+    }
+    m.set_loads([(IVec3::ZERO, 48.)]).unwrap();
+    for joint in m.bearings() {
+        assert_eq!(joint.contacts.order.get().is_some(), joint.peak.x == 5);
+    }
+}
+
+#[test]
+fn shared_supports_match_a_full_solve_after_moves_unloads_and_failed_updates() {
+    // Two separate beams share the centre pier. The outer piers also share
+    // a foundation slab. Moving the load must leave every load path balanced.
+    let stone = MasonryMaterial {
+        mass_kg: 1.,
+        compression_n: 25.,
+        tension_n: 4.,
+    };
+    let cells = (0..=3).flat_map(|z| {
+        (0..=6).filter_map(move |x| {
+            let solid = match z {
+                0 => x != 3,
+                1 => matches!(x, 0 | 2..=4 | 6),
+                _ => true,
+            };
+            solid.then_some((IVec3::new(x, 0, z), stone))
+        })
+    });
+    let mut m = solve(cells.clone(), |p| p.z == 3).unwrap();
+    let mut full = solve(cells, |p| p.z == 3).unwrap();
+    let left = IVec3::ZERO;
+    let right = IVec3::new(6, 0, 0);
+    for loads in [
+        vec![(left, 60.)],
+        vec![(right, 90.)],
+        vec![(right, 24.), (left, 13.)],
+        vec![(IVec3::new(3, 0, 1), 50.)],
+        vec![],
+    ] {
+        m.set_loads(loads.clone()).unwrap();
+        full.stack.dirty.fill(true);
+        full.set_loads(loads.clone()).unwrap();
+        m.step(0.5).unwrap();
+        full.step(0.5).unwrap();
+        let live = m.live_load_n();
+        if loads.len() == 2 {
+            assert!(m.set_loads([(right, f64::MAX)]).is_err());
+        }
+        assert_eq!(m.live_load_n(), live);
+        for (one, other) in m.bearings().iter().zip(full.bearings()) {
+            assert_eq!(one.force_n, other.force_n);
+            assert_eq!(one.utilization, other.utilization);
+            assert_eq!(one.tension, other.tension);
+            assert_eq!(one.peak, other.peak);
+            assert_eq!(one.damage(), other.damage());
+            assert_eq!(one.contacts(), other.contacts());
+        }
+    }
+}
+
+#[test]
+fn returning_to_rated_capacity_clears_previous_damage() {
+    let stone = MasonryMaterial {
+        mass_kg: 1.,
+        compression_n: GRAVITY + 100.,
+        tension_n: 25.,
+    };
+    let mut m = solve([(IVec3::ZERO, stone), (IVec3::Z, stone)], |p| p.z == 1).unwrap();
+    m.set_loads([(IVec3::ZERO, 200.)]).unwrap();
+    m.step(0.5).unwrap();
+    assert!(m.bearings()[0].damage() > 0.);
+    m.set_loads([(IVec3::ZERO, 100.)]).unwrap();
+    assert_eq!(m.bearings()[0].utilization, 1.);
+    assert_eq!(m.bearings()[0].damage(), 0.);
 }

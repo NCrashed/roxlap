@@ -125,22 +125,14 @@ impl Masonry {
     /// unsupported cells and foundations are ignored. Pass an empty iterator
     /// to remove all live loads. Call before [`Self::step`].
     ///
-    /// Reuses the existing courses and support graph. A still overloaded
+    /// Only courses on the old and new load paths are solved again. An overloaded
     /// interface retains its damage as the centre of pressure moves.
     ///
     /// # Errors
     /// Rejects negative or nonfinite forces and nonfinite reactions without
     /// replacing the previous readings.
     pub fn set_loads(&mut self, loads: impl IntoIterator<Item = (IVec3, f64)>) -> io::Result<()> {
-        if let Some(mut next) = self.stack.loads(loads)? {
-            for (b, old) in next.iter_mut().zip(&self.bearings) {
-                if b.utilization > 1. {
-                    b.damage = old.damage;
-                }
-            }
-            self.bearings = next;
-        }
-        Ok(())
+        self.stack.loads(loads, &mut self.bearings)
     }
 
     /// Total external load in newtons carried by this snapshot. Excludes
