@@ -1,22 +1,10 @@
-//! Per-grid LOD tier selection — S6.0 of `PORTING-SCENE.md` § S6.
+//! Per-grid LOD tier selection for the CPU renderer.
 //!
-//! S6 introduces three discrete render tiers per grid:
+//! - [`Lod::Near`]: full voxel ray march.
+//! - [`Lod::Mid`]: the same at one of the grid's coarser mip levels.
+//! - [`Lod::Far`]: a pre-rendered [billboard](crate::billboard).
 //!
-//! - [`Lod::Near`]: full voxel raycast (the existing S1..S5 path).
-//! - [`Lod::Mid`]: voxel raycast at the grid's coarser mip level.
-//!   Wires through the R4.5 multi-mip infrastructure via
-//!   [`crate::Grid::mip_levels_override`] in S6.1.
-//! - [`Lod::Far`]: pre-rendered orthographic billboard blit. Lands
-//!   in S6.2 (impostor cache) + S6.3 (blit path).
-//!
-//! S6.0 lands only the **picker infrastructure**: an enum, a
-//! threshold pair on every grid, and a `select_lod` helper. The
-//! render path computes the LOD per grid each frame but always
-//! dispatches the existing `Near` code, so a workspace at S6.0 is
-//! byte-identical to one at the end of S5 — assuming the default
-//! [`LodThresholds::always_near`] (which it is, courtesy of
-//! [`Default`]). Tests pin both the picker's tier dispatch and the
-//! framebuffer invariance.
+//! The default, [`LodThresholds::always_near`], never leaves `Near`.
 //!
 //! Distance metric is **world-space centre-to-centre**:
 //! `(camera_pos - grid.transform.origin).length()`. The grid's
@@ -34,18 +22,16 @@ use crate::GridTransform;
 /// Discrete LOD tier per [PORTING-SCENE.md] § S6.
 ///
 /// Picker output of [`select_lod`]; consumed by
-/// [`crate::render::render_scene_composed`] (S6.1+) to choose
+/// [`crate::render::render_scene_composed`] to choose
 /// between full voxel, low-mip voxel, and billboard impostor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Lod {
-    /// Full voxel raycast through the cross-chunk gline path.
-    /// Default for every grid pre-S6.1.
+    /// Full voxel ray march.
     Near,
-    /// Voxel raycast at the grid's coarser mip level — reuses the
-    /// R4.5 multi-mip infrastructure. Wired in S6.1.
+    /// Voxel ray march at one of the grid's coarser mip levels.
     Mid,
-    /// Pre-rendered orthographic billboard blit. The voxel
-    /// rasterizer is bypassed entirely. Wired in S6.3.
+    /// Pre-rendered orthographic billboard blit, with no voxels
+    /// visited.
     Far,
 }
 
@@ -59,8 +45,7 @@ pub enum Lod {
 ///
 /// All thresholds default to [`f64::INFINITY`] via [`Default`] /
 /// [`Self::always_near`], so a freshly-constructed [`crate::Grid`]
-/// always lands on [`Lod::Near`] — the S5-and-earlier byte-stable
-/// behaviour. Callers that want real LOD opt in by writing a
+/// always lands on [`Lod::Near`]. Callers that want real LOD opt in by writing a
 /// non-default value into [`crate::Grid::lod_thresholds`].
 ///
 /// `NaN` thresholds are treated as "always [`Lod::Far`]" because
@@ -70,28 +55,17 @@ pub enum Lod {
 ///
 /// ## S6.1 — Mid-tier mip overrides
 ///
-/// When the picker returns [`Lod::Mid`], [`Self::mid_mip_levels`]
-/// and [`Self::mid_mip_scan_dist`] (if `Some`) override the
-/// corresponding [`roxlap_core::opticast::OpticastSettings`] fields
-/// for that grid's render. The intent: force coarser-mip rendering
-/// at Mid distance to recover performance, using the existing R4.5
-/// multi-mip infrastructure with no new rasterizer code.
+/// When the picker returns [`Lod::Mid`], the CPU renderer draws the
+/// whole grid at one mip:
 ///
-/// Semantics:
-/// - `mid_mip_levels = Some(n)` — clamp `OpticastSettings.mip_levels`
-///   to `n` for this grid. `n` is then further clamped to
-///   `[1, settings.mip_levels]` at the call site.
-/// - `mid_mip_scan_dist = Some(d)` — set `OpticastSettings.mip_scan_dist`
-///   to `min(settings.mip_scan_dist, d)`. The renderer floors
-///   `mip_scan_dist` at 4 internally; smaller values transition to
-///   coarser mips closer to the camera, biasing the whole frame
-///   toward higher mips.
-/// - Both `None` ⇒ Mid path renders identically to Near (graceful
-///   degrade — callers can opt into the Mid plumbing without
-///   committing to a mip override).
-/// - [`crate::Grid::mip_levels_override`] continues to apply on
-///   top as a global per-grid cap regardless of tier (the ship
-///   anti-beam workaround is preserved at all LOD tiers).
+/// - `mid_mip_levels = Some(n)` — mip `n - 1`, or the coarsest mip
+///   every chunk has built if that is lower.
+/// - `mid_mip_levels = None` — mip 0, identical to Near.
+/// - [`crate::Grid::mip_levels_override`] caps the level count on top,
+///   regardless of tier.
+/// - [`Self::mid_mip_scan_dist`] has no effect: there are no mip
+///   transitions inside a grid. It is kept for API and snapshot
+///   compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LodThresholds {
     /// Maximum world-distance at which the grid renders at
@@ -103,16 +77,10 @@ pub struct LodThresholds {
     /// not enforced (an inverted pair just means the [`Lod::Mid`]
     /// band is empty).
     pub r_mid: f64,
-    /// S6.1 — `OpticastSettings.mip_levels` override applied only
-    /// when the picker returns [`Lod::Mid`]. `None` ⇒ Mid uses the
-    /// caller's `settings.mip_levels` unchanged (graceful degrade
-    /// to Near-equivalent behaviour). See struct doc for semantics.
+    /// Mip level count at [`Lod::Mid`]: `Some(n)` draws the grid at mip
+    /// `n - 1`, `None` at mip 0. See struct doc for semantics.
     pub mid_mip_levels: Option<u32>,
-    /// S6.1 — `OpticastSettings.mip_scan_dist` override applied
-    /// only when the picker returns [`Lod::Mid`]. `None` ⇒ Mid uses
-    /// the caller's value unchanged. Smaller values bias the grid
-    /// toward coarser mips earlier in the ray walk (floor of 4
-    /// inside the renderer).
+    /// Unused by the current renderers; see struct doc.
     pub mid_mip_scan_dist: Option<i32>,
 }
 
@@ -120,8 +88,7 @@ impl LodThresholds {
     /// Always-`Near` thresholds. Both distance fields set to
     /// [`f64::INFINITY`]; the picker can never enter the Mid/Far
     /// branches. Mid-tier mip overrides set to `None` (irrelevant
-    /// since Mid is never selected). Use as the byte-identical
-    /// default during the S6.0..S6.3 staged rollout.
+    /// since Mid is never selected).
     #[must_use]
     pub const fn always_near() -> Self {
         Self {
@@ -161,10 +128,7 @@ impl LodThresholds {
     /// pair. Convenience for S6.1 consumers that want Mid LOD wired
     /// without hand-constructing the struct.
     ///
-    /// Typical values for a `mip_levels = 4, mip_scan_dist = 128`
-    /// world: `mid_mip_levels = 4, mid_mip_scan_dist = 16`. The
-    /// reduced scan distance biases the Mid grid into coarser mips
-    /// across the whole frame.
+    /// `mid_mip_scan_dist` is stored but has no effect (see struct doc).
     #[must_use]
     pub fn from_radius_with_mid_mip(
         bounding_radius: f64,
@@ -172,10 +136,9 @@ impl LodThresholds {
         mid_mip_scan_dist: i32,
     ) -> Self {
         Self {
-            r_near: bounding_radius,
-            r_mid: 10.0 * bounding_radius,
             mid_mip_levels: Some(mid_mip_levels),
             mid_mip_scan_dist: Some(mid_mip_scan_dist),
+            ..Self::from_radius(bounding_radius)
         }
     }
 }

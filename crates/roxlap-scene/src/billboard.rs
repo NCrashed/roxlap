@@ -1,16 +1,9 @@
-//! Billboard impostor cache — S6.2 of `PORTING-SCENE.md` § S6.
+//! Billboard impostors for [`crate::Lod::Far`] grids.
 //!
-//! At `Lod::Far` distance the per-grid rasterizer is too expensive
-//! and produces sub-pixel detail no one will ever see. The
-//! billboard cache replaces it with N pre-rendered orthographic-ish
-//! snapshots from canonical viewpoints arranged on a sphere; the
-//! S6.3 blit path picks the snapshot whose direction most closely
-//! matches the current camera and stamps it into the framebuffer
-//! as a screen-aligned quad with per-pixel depth.
-//!
-//! S6.2 lands the cache infrastructure ONLY — types + viewpoint
-//! generation + lazy population API + edit-time invalidation. The
-//! blit path (consuming the snapshots) is S6.3.
+//! A far grid is drawn as one of 26 pre-rendered, nearly orthographic
+//! snapshots: [`billboard_blit_into`] stamps the one whose direction is
+//! closest to the camera's as a screen-aligned quad. The snapshots are
+//! rendered on first use and dropped by edits.
 //!
 //! ## Viewpoint set
 //!
@@ -22,10 +15,6 @@
 //!   adjacent faces.
 //! - **8 corner viewpoints**: `(1, 1, 1) / √3` — diagonal.
 //!
-//! The set is hand-tuned to PORTING-SCENE.md § S6's "26 is a
-//! reasonable starting point" recommendation; can grow to a
-//! denser Fibonacci sphere later if angular gaps prove visible.
-//!
 //! ## Snapshot camera
 //!
 //! For each unit viewpoint `v`, the snapshot camera lives in
@@ -35,9 +24,9 @@
 //! forward = -v
 //! ```
 //! where `D = 8 * bounding_radius` (well past the Far threshold).
-//! The basis right / down is constructed via Gram-Schmidt from an
-//! arbitrary "up reference" — `(0, 0, 1)` unless the viewpoint is
-//! near-parallel, in which case `(1, 0, 0)`. Final basis satisfies
+//! The basis right / down is constructed via Gram-Schmidt from an "up
+//! reference" — `(0, 0, -1)`, as z points down, or `(1, 0, 0)` for a
+//! viewpoint nearly parallel to it. Final basis satisfies
 //! voxlap's right-handed convention `right × down == forward`.
 //!
 //! The projection is perspective with a large focal length so it
@@ -45,22 +34,15 @@
 //! this is `hz = 4N` — a very narrow FOV, rays diverge by at most
 //! `atan(1/8) ≈ 7°` across the framebuffer, which is "ortho
 //! enough" for impostor purposes.
-//!
-//! S6.2's `mip_levels = 1` keeps the snapshot rendering simple.
-//! Multi-mip and bigger resolutions are a S6.4 polish concern.
 
-use glam::{DVec3, IVec3};
+use glam::DVec3;
 use roxlap_core::Camera;
 use roxlap_core::dda::{DdaEnv, RasterSink, render_dda};
 use roxlap_core::opticast::OpticastSettings;
 
-use crate::{CHUNK_SIZE_XY, CHUNK_SIZE_Z, Grid};
+use crate::{CHUNK_SIZE_XY, Grid};
 
-/// Per-grid bounding metadata in grid-local space — computed once
-/// per render dispatch by `grid_local_centre_and_radius`.
-/// Exposed so S6.3's `render_scene_composed` Far arm can share the
-/// centre/radius pair across the cache lookup AND the blit
-/// projection without recomputing.
+/// A grid's bounding sphere in grid-local space.
 #[derive(Debug, Clone, Copy)]
 pub struct GridLocalBounds {
     /// Grid-local centre of the populated-chunk bounding box.
@@ -69,9 +51,7 @@ pub struct GridLocalBounds {
     pub radius: f64,
 }
 
-/// See `super::grid_local_centre_and_radius` for the internal
-/// version. The pub re-export keeps render.rs out of the
-/// internal-helper namespace.
+/// Bounding sphere of the grid's chunk box. Radius `0.0` for an empty grid.
 #[must_use]
 pub fn grid_bounds(grid: &Grid) -> GridLocalBounds {
     let (centre, radius) = grid_local_centre_and_radius(grid);
@@ -80,18 +60,17 @@ pub fn grid_bounds(grid: &Grid) -> GridLocalBounds {
 
 /// Distance multiple of `bounding_radius` at which the snapshot
 /// camera is placed. 8× is "narrow enough FOV to look orthographic
-/// without busting numerical precision". Documented above; not a
-/// runtime knob in S6.2 (S6.4 polish can expose it).
+/// without busting numerical precision".
 const CAMERA_DISTANCE_FACTOR: f64 = 8.0;
 
 /// Default per-snapshot framebuffer resolution. 128 × 128 keeps
 /// memory budget per grid at `26 × 128² × (4 colour + 4 depth) =
 /// ~3.4 MB` — acceptable for a handful of ships in a scene.
-/// Configurable via `BillboardCache::with_resolution`.
+/// [`BillboardCache::build`] takes any other.
 pub const DEFAULT_RESOLUTION: u32 = 128;
 
 /// Sentinel colour stamped into a snapshot's framebuffer wherever
-/// opticast would have drawn sky. The S6.3 blit detects sentinel
+/// no voxel was hit. The blit detects sentinel
 /// pixels and skips them so the snapshot's sky shows through to
 /// whatever else is in the shared `(fb, zb)` (sky panorama, ground
 /// from another grid, etc.).
@@ -105,17 +84,15 @@ pub const SKY_SENTINEL: u32 = 0x00_00_00_00;
 
 /// One pre-rendered orthographic-ish view of a grid from a fixed
 /// direction. The depth buffer carries grid-local Euclidean
-/// distance (voxlap's z-buffer convention: smaller = closer); S6.3
-/// uses it to z-compose the billboard with other grids' rendered
-/// pixels.
+/// distance (voxlap's z-buffer convention: smaller = closer).
 #[derive(Debug, Clone)]
 pub struct BillboardSnapshot {
     /// Unit vector from the grid centre TO the viewpoint, in
     /// grid-local space. The snapshot camera was at
     /// `centre + view_dir * D` looking back.
     pub view_dir: DVec3,
-    /// Snapshot framebuffer width and height in pixels (square in
-    /// S6.2 but the struct supports rectangular for future work).
+    /// Snapshot framebuffer width and height in pixels (always
+    /// equal when built by [`BillboardCache::build`]).
     pub width: u32,
     /// See [`Self::width`].
     pub height: u32,
@@ -134,7 +111,7 @@ pub struct BillboardSnapshot {
 ///   via [`Self::build`].
 /// - [`Self::build`]: render all 26 snapshots in one call. Use this
 ///   from the render-time lazy path: when a grid first lands on
-///   `Lod::Far`, the S6.3 dispatch checks
+///   `Lod::Far`, the renderer checks
 ///   [`Grid::billboards`]; if `None`, calls `build` and stores.
 #[derive(Debug, Clone)]
 pub struct BillboardCache {
@@ -192,17 +169,11 @@ impl BillboardCache {
     /// edits via [`Grid::set_voxel`] et al.).
     ///
     /// An empty grid (no populated chunks) yields 26 all-sky
-    /// snapshots. The cache is still populated so the S6.3 blit
+    /// snapshots. The cache is still populated so the blit
     /// path doesn't keep retrying — a Far-tier empty grid's blit
     /// is then a no-op (every pixel skipped via [`SKY_SENTINEL`]).
     ///
-    /// **Sky-pixel detection**: the pool's skycast colour is set
-    /// to [`SKY_SENTINEL`] before each snapshot render so opticast
-    /// writes the sentinel (not a real sky colour) into pixels
-    /// rays missed. Post-render, every sentinel pixel's depth is
-    /// reset to [`f32::INFINITY`] (opticast writes a finite "sky
-    /// distance" for these pixels, which would otherwise leak
-    /// through the blit's depth check).
+    /// Pixels no ray hit keep [`SKY_SENTINEL`] and [`f32::INFINITY`].
     #[must_use]
     pub fn build(grid: &Grid, resolution: u32) -> Self {
         let viewpoints = canonical_viewpoints();
@@ -226,14 +197,7 @@ impl BillboardCache {
             // Empty grid → render all-sky and move on (no chunks
             // means `chunk_xyz_backing` returns None).
             if let Some(backing) = grid.chunk_xyz_backing() {
-                let cg = roxlap_core::ChunkGrid {
-                    chunks: &backing.chunks,
-                    origin_chunk_xy: backing.origin_chunk_xy,
-                    origin_chunk_z: backing.origin_chunk_z,
-                    chunks_x: backing.chunks_x,
-                    chunks_y: backing.chunks_y,
-                    chunks_z: backing.chunks_z,
-                };
+                let cg = backing.chunk_grid();
                 let grid_view = roxlap_core::GridView::from_chunk_grid(&cg, CHUNK_SIZE_XY);
                 let settings = snapshot_settings(resolution, d, r, max_scan_dist);
                 // DDA render: no textured sky, so a miss leaves the
@@ -302,19 +266,10 @@ impl BillboardCache {
     /// measure-zero set under f64.
     #[must_use]
     pub fn pick_nearest(&self, query: DVec3) -> Option<&BillboardSnapshot> {
-        if self.snapshots.is_empty() {
-            return None;
-        }
-        let mut best_idx = 0usize;
-        let mut best_dot = self.snapshots[0].view_dir.dot(query);
-        for (i, snap) in self.snapshots.iter().enumerate().skip(1) {
-            let d = snap.view_dir.dot(query);
-            if d > best_dot {
-                best_dot = d;
-                best_idx = i;
-            }
-        }
-        Some(&self.snapshots[best_idx])
+        let dot = |snap: &BillboardSnapshot| snap.view_dir.dot(query);
+        self.snapshots
+            .iter()
+            .reduce(|best, snap| if dot(snap) > dot(best) { snap } else { best })
     }
 }
 
@@ -331,19 +286,15 @@ impl BillboardCache {
 /// typically 1 ULP).
 #[must_use]
 pub fn canonical_viewpoints() -> Vec<DVec3> {
-    let mut out = Vec::with_capacity(26);
-
     // 6 face directions — axis-aligned, exact unit length.
-    for &axis in &[
+    let mut out = vec![
         DVec3::X,
         DVec3::NEG_X,
         DVec3::Y,
         DVec3::NEG_Y,
         DVec3::Z,
         DVec3::NEG_Z,
-    ] {
-        out.push(axis);
-    }
+    ];
 
     // 12 edge directions — (±1, ±1, 0), (±1, 0, ±1), (0, ±1, ±1)
     // normalised to unit length (1/√2 in each non-zero component).
@@ -376,22 +327,11 @@ pub fn canonical_viewpoints() -> Vec<DVec3> {
 ///
 /// Empty grid → centre is `(0, 0, 0)` and radius `0.0`. The
 /// snapshot camera still renders to all-sky in this case (no
-/// chunks → opticast skips the dispatch).
+/// chunks, nothing to march).
 fn grid_local_centre_and_radius(grid: &Grid) -> (DVec3, f64) {
-    if grid.chunk_count() == 0 {
+    let Some((lo_v, hi_v)) = grid.voxel_bounds() else {
         return (DVec3::ZERO, 0.0);
-    }
-    let mut lo = IVec3::splat(i32::MAX);
-    let mut hi = IVec3::splat(i32::MIN);
-    for &idx in grid.chunk_indices() {
-        lo = lo.min(idx);
-        hi = hi.max(idx);
-    }
-    let sx = f64::from(CHUNK_SIZE_XY);
-    let sz = f64::from(CHUNK_SIZE_Z);
-    let size = DVec3::new(sx, sx, sz);
-    let lo_v = lo.as_dvec3() * size;
-    let hi_v = (hi + IVec3::ONE).as_dvec3() * size;
+    };
     let centre = (lo_v + hi_v) * 0.5;
     let half_extent = (hi_v - lo_v) * 0.5;
     let radius = half_extent.length();
@@ -413,13 +353,6 @@ fn snapshot_camera(view_dir: DVec3, centre: DVec3, d: f64) -> Camera {
     // `DVec3::NEG_Z` here gives `down = forward × right` that
     // points toward voxlap's +Z (= screen down) — i.e. the
     // snapshot is rendered right-side-up.
-    //
-    // Pre-2026-05-28 bug: this was `DVec3::Z`, producing
-    // `down = (0,0,-1)` for face viewpoints. The rasterizer
-    // rendered each snapshot upside-down; the blit then stamped
-    // the inverted image at the projected grid centre, making
-    // pillars appear at the wrong vertical position (visually:
-    // "billboards are taller than the voxel model").
     //
     // Falls back to +X when the viewpoint is near-±Z (forward
     // nearly parallel to the up reference).
@@ -479,8 +412,12 @@ fn snapshot_settings(resolution: u32, d: f64, r: f64, max_scan_dist: i32) -> Opt
     }
 }
 
+/// Largest impostor half-extent [`billboard_blit_into`] scales to, in
+/// pixels.
+const MAX_PIXEL_RADIUS: f64 = (1u64 << 30) as f64;
+
 /// Blit one [`BillboardSnapshot`] into a `(fb, zb)` pair as a
-/// camera-aligned 2D quad — the S6.3 Far-tier render path.
+/// camera-aligned 2D quad.
 ///
 /// Projection:
 /// - The grid's world centre projects to a screen pixel via the
@@ -504,9 +441,7 @@ fn snapshot_settings(resolution: u32, d: f64, r: f64, max_scan_dist: i32) -> Opt
 ///
 /// Depth: every non-sky destination pixel gets the same `z` value
 /// — the camera-to-grid-centre distance. This treats the impostor
-/// as a flat disk at the grid centre. Adequate for S6.3 minimum-
-/// viable; S6.4 polish can use per-pixel depth from
-/// `snapshot.depth` to recover internal shape.
+/// as a flat disk at the grid centre.
 ///
 /// Sky pixels: detected via `snapshot.depth[..].is_infinite()`.
 /// Skipped entirely (the destination pixel + zbuffer are
@@ -555,53 +490,38 @@ pub fn billboard_blit_into(
         // Sub-pixel impostor — invisible at this resolution.
         return;
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let pixel_radius = pixel_radius_f.ceil() as i32;
-    let dst_size = pixel_radius * 2;
-    if dst_size <= 0 {
-        return;
-    }
+    // Far past any real screen, and small enough that the `i64` math
+    // below can't overflow.
+    let pixel_radius_f = pixel_radius_f.min(MAX_PIXEL_RADIUS);
+    #[allow(clippy::cast_possible_truncation)]
+    let dst_size = pixel_radius_f.ceil() as i64 * 2;
     // Source dims.
-    let src_w = snapshot.width as i32;
-    let src_h = snapshot.height as i32;
-    if src_w <= 0 || src_h <= 0 {
+    let src_w = i64::from(snapshot.width);
+    let src_h = i64::from(snapshot.height);
+    if src_w == 0 || src_h == 0 {
         return;
     }
-    // Quad's top-left destination corner. Clamped to screen at
-    // sampling time so partially-off-screen quads still render
-    // their visible portion.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let dst_left = (cx - pixel_radius_f) as i32;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let dst_top = (cy - pixel_radius_f) as i32;
+    // Quad's top-left destination corner, possibly off-screen.
+    #[allow(clippy::cast_possible_truncation)]
+    let dst_left = (cx - pixel_radius_f) as i64;
+    #[allow(clippy::cast_possible_truncation)]
+    let dst_top = (cy - pixel_radius_f) as i64;
     // Z value used for every non-sky billboard pixel.
     #[allow(clippy::cast_possible_truncation)]
     let z = depth as f32;
 
-    let w_i = width as i32;
-    let h_i = height as i32;
-    for dy in 0..dst_size {
-        let screen_y = dst_top + dy;
-        if screen_y < 0 || screen_y >= h_i {
-            continue;
-        }
+    // Walk only the on-screen part of the quad.
+    let visible =
+        |start: i64, len: u32| start.max(0)..start.saturating_add(dst_size).min(i64::from(len));
+    for screen_y in visible(dst_top, height) {
         // Nearest-neighbour source y.
-        let sy = (dy * src_h) / dst_size;
+        let sy = ((screen_y - dst_top) * src_h) / dst_size;
         let row_src_base = (sy as usize) * (src_w as usize);
         let row_dst_base = (screen_y as usize) * pitch_pixels;
-        for dx in 0..dst_size {
-            let screen_x = dst_left + dx;
-            if screen_x < 0 || screen_x >= w_i {
-                continue;
-            }
-            let sx = (dx * src_w) / dst_size;
+        for screen_x in visible(dst_left, width) {
+            let sx = ((screen_x - dst_left) * src_w) / dst_size;
             let src_idx = row_src_base + sx as usize;
-            // Sky pixels: skip. Two redundant signals — colour
-            // matches [`SKY_SENTINEL`] (opticast's skycast write)
-            // OR depth is infinite (post-build patch + empty-grid
-            // init). Either alone is sufficient; both are checked
-            // so a future refactor of build's init can drop one
-            // without breaking the blit.
+            // Either signal marks a pixel no ray hit.
             if snapshot.color[src_idx] == SKY_SENTINEL || snapshot.depth[src_idx].is_infinite() {
                 continue;
             }
@@ -618,6 +538,7 @@ pub fn billboard_blit_into(
 mod tests {
     use super::*;
     use crate::GridTransform;
+    use glam::IVec3;
     use roxlap_formats::color::VoxColor;
 
     // Sky pixels in built snapshots are tagged with SKY_SENTINEL
@@ -784,6 +705,52 @@ mod tests {
         let cache = BillboardCache::new_empty(32);
         assert!(cache.is_empty());
         assert!(cache.pick_nearest(DVec3::X).is_none());
+    }
+
+    #[test]
+    fn blit_handles_quads_far_larger_than_the_screen() {
+        // 2x2 snapshot, one colour per quadrant, centred on a 4x4 screen.
+        let snapshot = BillboardSnapshot {
+            view_dir: DVec3::X,
+            width: 2,
+            height: 2,
+            color: vec![1, 2, 3, 4],
+            depth: vec![1.0; 4],
+        };
+        let camera = Camera {
+            pos: [0.0; 3],
+            right: [1.0, 0.0, 0.0],
+            down: [0.0, 1.0, 0.0],
+            forward: [0.0, 0.0, 1.0],
+        };
+        let mut settings = snapshot_settings(4, 1.0, 1.0, 64);
+        settings.hz = 1.0;
+        for radius in [2.0, 1e6, 2e7, 1e9, 1e12, 1e300] {
+            let (mut fb, mut zb) = ([0u32; 16], [f32::INFINITY; 16]);
+            billboard_blit_into(
+                &mut fb,
+                &mut zb,
+                4,
+                4,
+                4,
+                &snapshot,
+                DVec3::Z,
+                radius,
+                &camera,
+                &settings,
+            );
+            #[rustfmt::skip]
+            assert_eq!(
+                fb,
+                [
+                    1, 1, 2, 2,
+                    1, 1, 2, 2,
+                    3, 3, 4, 4,
+                    3, 3, 4, 4,
+                ],
+                "radius {radius}"
+            );
+        }
     }
 
     #[test]
