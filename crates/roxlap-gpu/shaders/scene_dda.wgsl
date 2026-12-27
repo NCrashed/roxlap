@@ -187,6 +187,7 @@ struct Uniforms {
     water: vec4<f32>,
     caustic_color: vec4<f32>,
     aerial: array<vec4<f32>, 6>,
+    projected_sun: array<vec4<f32>, 9>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -264,6 +265,7 @@ struct PointLight {
 // `roxlap_scene::GpuFowMask`; the header layout must stay in lockstep
 // with `roxlap-render`'s packer. Binding 22 — 19..21 are the
 // conditional sprite-cast slots, so 22 is always free.
+@group(0) @binding(24) var solar_depth: texture_2d_array<u32>;
 @group(0) @binding(22) var<storage, read> fog_mask: array<u32>;
 const FOG_ENABLED: u32 = 0u;    // flags word; 0 = off
 const FOG_FLAG_UNSEEN_OCCLUDES: u32 = 2u; // bit 1: unseen renders opaque black
@@ -954,6 +956,37 @@ fn grid_local_to_world(g: u32, p: vec3<f32>) -> vec3<f32> {
     let c = grid_cameras[g];
     return c.world_origin.xyz + c.rot0.xyz * p.x + c.rot1.xyz * p.y + c.rot2.xyz * p.z;
 }
+// Match SunMap::visibility_loss. Compare each depth before filtering.
+// The depth ramp suppresses self-shadow on faces nearly parallel to a ray.
+fn sun_loss(p: vec4<f32>, layer: i32) -> f32 {
+    let i = 3 * layer;
+    let xy = vec2<f32>(dot(u.projected_sun[i], p), dot(u.projected_sun[i+1], p));
+    let z = dot(u.projected_sun[i+2], p);
+    let edge = vec2<f32>(textureDimensions(solar_depth)) - 1.0;
+    if (any(xy < vec2<f32>(1.0)) || any(xy >= edge) || z < 1.0 || z >= 65535.0) {
+        return 0.0;
+    }
+    let base = vec2<i32>(xy);
+    let f = fract(xy);
+    let depth = vec4<f32>(
+        f32(textureLoad(solar_depth, base, layer, 0).x),
+        f32(textureLoad(solar_depth, base + vec2<i32>(1,0), layer, 0).x),
+        f32(textureLoad(solar_depth, base + vec2<i32>(0,1), layer, 0).x),
+        f32(textureLoad(solar_depth, base + vec2<i32>(1,1), layer, 0).x));
+    let coverage = saturate(((depth - z) * u.projected_sun[8].w - 1.5) * 0.25);
+    let rows = mix(coverage.xz, coverage.yw, f.x);
+    return mix(rows.x, rows.y, f.y);
+}
+
+fn solar_light(world: vec3<f32>) -> vec3<f32> {
+    let lo = u.projected_sun[6];
+    let hi = u.projected_sun[7];
+    if (any(world < lo.xyz) || any(world >= hi.xyz)) { return vec3<f32>(1.0); }
+    let p = vec4<f32>(world, 1.0);
+    let blocked = mix(sun_loss(p, 0), sun_loss(p, 1), hi.w);
+    return vec3<f32>(1.0) - u.projected_sun[8].rgb * (blocked * lo.w);
+}
+
 // XS.3 — grid g local → world for a direction (rotation only).
 fn grid_dir_to_world(g: u32, d: vec3<f32>) -> vec3<f32> {
     let c = grid_cameras[g];
@@ -1612,6 +1645,10 @@ fn march_grid(
                         base_color = shade_lit(g, packed, shade, hit_axis, ray_dir, hit_pos, vox_center, vsize, t_hit);
                     } else {
                         base_color = voxel_color_in(packed, shade);
+                    }
+                    if (u.projected_sun[6].w > 0.0 && mm.emissive == 0.0 && fow.dynamic) {
+                        let center = chunk_origin_world + (vec3<f32>(p_voxel) + 0.5) * vsize;
+                        base_color *= solar_light(grid_local_to_world(g, center));
                     }
                     // FW.3 — the memory / FOV-edge taper on the surface,
                     // before distance fog (identity for a full-visible cell).

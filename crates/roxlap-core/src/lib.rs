@@ -66,6 +66,7 @@ mod grid_walk;
 pub mod kfa_draw;
 mod layers;
 pub mod opticast;
+pub mod projected_sun;
 pub mod raster_target;
 pub mod ray_aabb;
 pub mod sky;

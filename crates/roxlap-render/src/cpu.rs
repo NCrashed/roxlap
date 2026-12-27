@@ -1490,6 +1490,7 @@ impl CpuBackend {
         composed.materials = Some(&shared.materials);
         composed.terrain_materials = &shared.terrain_materials;
         composed.lights = cpu_lights;
+        composed.projected_sun = frame.projected_sun;
         composed.sprite_occluder = sprite_occ.as_ref().map(|o| o as &dyn WorldOccluder);
         // OC.0 — the frame's keyhole (None ⇒ byte-identical).
         composed.view_cutout = view_cutout.as_ref();

@@ -1143,6 +1143,8 @@ pub struct FrameParams<'a> {
     pub fog_max_scan_dist: i32,
     /// Optional sky and height profile. `None` preserves linear constant-colour fog.
     pub aerial_fog: Option<AerialFog>,
+    /// Optional world-space solar shadow pair for non-emissive terrain.
+    pub projected_sun: Option<roxlap_core::projected_sun::ProjectedSun<'a>>,
     /// CPU: treat z=255 as air (avoids the S1.X bedrock path for
     /// out-of-bounds cameras).
     pub treat_z_max_as_air: bool,
@@ -1362,6 +1364,7 @@ impl<'a> FrameParams<'a> {
             fog_color: default_sky,
             fog_max_scan_dist: 0,
             aerial_fog: None,
+            projected_sun: None,
             treat_z_max_as_air: true,
             draw_sprites: true,
             side_shades: [0; 6],

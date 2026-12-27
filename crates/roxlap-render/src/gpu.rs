@@ -1180,6 +1180,8 @@ impl GpuBackend {
         // CPU/GPU parity: mirror the frame's flat sky + fog onto the GPU
         // (which carries its own sky texture + fog state).
         self.sync_sky_and_fog(frame);
+        self.gpu
+            .set_projected_sun(frame.projected_sun.map(|s| s.gpu_params()));
 
         // WT.2 — forward this frame's full-screen tint to the resolve
         // pass in the quantized wire form (`Tint::quantized` folds

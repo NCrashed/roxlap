@@ -117,6 +117,16 @@ impl MarchPipelines {
         // FW.3 — fog-of-war mask (22, always present; clears the
         // conditional sprite-cast slots).
         entries.push(bgl_storage_entry(22, true));
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 24,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Uint,
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
+            },
+            count: None,
+        });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("roxlap-gpu scene_dda.bgl"),
             entries: &entries,

@@ -51,6 +51,7 @@ mod lights;
 mod march;
 mod overlay;
 mod pending_pick;
+mod projected_sun;
 mod readback;
 mod shader_src;
 mod sky;
@@ -331,6 +332,7 @@ pub struct GpuRenderer {
     dirty: FrameDirty,
     /// GPU.8 — sampled by the scene pass. Starts as a 1×1 mid-grey sky.
     sky: SkyPanorama,
+    projected_sun: projected_sun::SunAtlas,
     /// Linear RGB distance fog unless a directional profile is set.
     fog_color: [f32; 3],
     fog_near: f32,
@@ -1210,6 +1212,7 @@ struct SceneDdaUniform {
     cutout_b: [f32; 4],
     caustics: [[f32; 4]; 2],
     aerial: [[f32; 4]; 6],
+    projected_sun: [[f32; 4]; 9],
 }
 
 impl GpuRenderer {
@@ -1411,6 +1414,7 @@ impl GpuRenderer {
         // it via `set_sky_panorama` with a real equirectangular
         // panorama; the default stops the shader sampling
         // uninitialised memory before that happens.
+        let projected_sun = projected_sun::SunAtlas::new(&device, 1);
         let sky = SkyPanorama::new(&device, &queue, [0x80, 0x80, 0x80, 0xff]);
 
         // XS.4 — did the device grant enough storage buffers per stage for the
@@ -1450,6 +1454,7 @@ impl GpuRenderer {
             scene_terrain_translucent: false,
             dirty: FrameDirty::default(),
             sky,
+            projected_sun,
             // Fog disabled by default — voxlap's CPU rasterizer
             // also runs without fog in the scene-demo, so matching
             // it means no GPU fog out of the box. Hosts can opt in
@@ -2065,6 +2070,7 @@ impl GpuRenderer {
             ],
             caustics: lights.caustics,
             aerial: self.aerial,
+            projected_sun: self.projected_sun.params,
             cutout_b: [0.0; 4],
         };
         self.queue
@@ -2121,7 +2127,10 @@ impl GpuRenderer {
             "roxlap-gpu scene_dda.bg",
             &march.bgl,
             dda_bufs,
-            vec![(9, self.sky.view.clone())],
+            vec![
+                (9, self.sky.view.clone()),
+                (24, self.projected_sun.view.clone()),
+            ],
             &[(10, &self.sky.sampler)],
         )
         .clone();
@@ -3204,6 +3213,7 @@ pub struct HeadlessSceneRenderer {
     depth_buffer: wgpu::Buffer,
     uniform_buf: wgpu::Buffer,
     sky: SkyPanorama,
+    projected_sun: projected_sun::SunAtlas,
     pipeline: MarchPipelines,
     readback: wgpu::Buffer,
     /// Staging copy of `depth_buffer` for the depth-readback path.
@@ -3269,6 +3279,7 @@ impl HeadlessSceneRenderer {
             mapped_at_creation: false,
         });
 
+        let projected_sun = projected_sun::SunAtlas::new(device, 1);
         let sky = SkyPanorama::new(device, queue, [120, 150, 220, 255]);
         let pipeline = MarchPipelines::scene(device, false);
 
@@ -3294,6 +3305,7 @@ impl HeadlessSceneRenderer {
             depth_buffer,
             uniform_buf,
             sky,
+            projected_sun,
             pipeline,
             readback,
             depth_readback,
@@ -3601,6 +3613,7 @@ impl HeadlessSceneRenderer {
             cutout_b: [0.0; 4],
             caustics: dl.caustics,
             aerial: [[0.; 4]; 6],
+            projected_sun: self.projected_sun.params,
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniform));
 
@@ -3690,6 +3703,10 @@ impl HeadlessSceneRenderer {
                 wgpu::BindGroupEntry {
                     binding: 22,
                     resource: fog_mask_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 24,
+                    resource: wgpu::BindingResource::TextureView(&self.projected_sun.view),
                 },
             ],
         });

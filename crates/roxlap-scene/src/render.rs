@@ -365,6 +365,8 @@ pub struct ComposedFrameParams<'a> {
     pub lights: CpuLights<'a>,
     /// XS.2 — sprite-volume occluder (sprites cast onto terrain).
     pub sprite_occluder: Option<&'a dyn WorldOccluder>,
+    /// Directional shadows sampled in world space before fog.
+    pub projected_sun: Option<roxlap_core::projected_sun::ProjectedSun<'a>>,
     /// OC — the frame's view cutout (keyhole).
     pub view_cutout: Option<&'a SceneViewCutout>,
     /// FW.2 — fog-of-war styling for ONE grid (the twin): its
@@ -389,6 +391,7 @@ impl<'a> ComposedFrameParams<'a> {
             terrain_materials: &[],
             lights: CpuLights::default(),
             sprite_occluder: None,
+            projected_sun: None,
             view_cutout: None,
             fow: None,
         }
@@ -904,6 +907,7 @@ fn render_scene_composed_scissored(
         terrain_materials,
         lights,
         sprite_occluder,
+        projected_sun,
         view_cutout,
         fow,
     } = params;
@@ -1017,6 +1021,14 @@ fn render_scene_composed_scissored(
                 &mut scratch.lights,
                 Some((centre, radius)),
             ),
+            projected_sun: projected_sun.map(|sun| {
+                let local_to_world = glam::DAffine3::from_scale_rotation_translation(
+                    DVec3::splat(vws),
+                    grid.transform.rotation,
+                    grid.transform.origin,
+                );
+                (sun, local_to_world.as_affine3a())
+            }),
             world_shadow: occluder.map(|o| world_shadow_ctx(o, &grid.transform)),
             cutout: view_cutout.map(|c| grid_local_cutout(c, &grid.transform)),
             fow: fow_styler.as_ref().map(|s| s as &dyn FowStyler),

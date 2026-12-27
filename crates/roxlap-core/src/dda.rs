@@ -83,6 +83,8 @@ pub struct DdaEnv<'a> {
     /// local→world transform, instead of the single-grid `SamplerShadow`.
     /// `None` ⇒ single-grid shadows (the direct `render_dda` path / tests).
     pub world_shadow: Option<WorldShadowCtx<'a>>,
+    /// Solar depth samples and this grid's voxel-to-world transform.
+    pub projected_sun: Option<(crate::projected_sun::ProjectedSun<'a>, glam::Affine3A)>,
     /// CA.0 — per-grid cutaway clip (stage CA), grid-local **absolute**
     /// voxel z (the same space as [`GridView::voxel_bounds`], spanning
     /// stacked chz chunks; z-down). `Some(z)` makes the renderer treat
@@ -310,6 +312,7 @@ impl Default for DdaEnv<'_> {
             terrain_materials: &[],
             lights: CpuLights::default(),
             world_shadow: None,
+            projected_sun: None,
             z_clip: None,
             cutout: None,
             fow: None,
@@ -1611,6 +1614,15 @@ fn cell_walk_skip(
                 )
             } else {
                 shade(color, bright_sub)
+            };
+            let shaded = if let Some((sun, basis)) = &env.projected_sun
+                && m.emissive == 0
+                && fow_dynamic
+            {
+                let center = (glam::IVec3::from_array(walk.cell).as_vec3() + 0.5) * cell_size;
+                sun.shade(shaded, basis.transform_point3(center))
+            } else {
+                shaded
             };
             // FW.2 — the memory / FOV-edge taper on the surface colour,
             // BEFORE distance fog (fog is atmospheric, applied to the
