@@ -43,7 +43,7 @@ use crate::grid_view::GridView;
 use crate::grid_walk::{BoxSkip, GridWalk, PARALLEL};
 use crate::layers::Layers;
 use crate::opticast::OpticastSettings;
-use crate::shadow_ray::{ShadowCell, walk_blocked};
+use crate::shadow_ray::{ShadowCell, ShadowWalk, walk_blocked};
 use crate::sky::Sky;
 use roxlap_formats::Rgb;
 use roxlap_formats::material::{Material, MaterialTable, material_for_color};
@@ -1319,10 +1319,10 @@ impl ShadowTester for SamplerShadow<'_, '_> {
         let cell = (origin / self.cell_size).floor().as_ivec3().to_array();
         let (origin, dir) = (origin.to_array(), dir.to_array());
         let walk = GridWalk::from_cell(cell, origin, dir, self.cell_size, (0.0, max_t));
-        let skip = BoxSkip::new(origin, dir, self.cell_size);
+        let walk = ShadowWalk::new(walk, origin, dir, self.cell_size);
         let bounds = (self.lo_c, self.hi_c);
         let mut cursor = self.cursor;
-        walk_blocked(walk, &skip, bounds, SHADOW_MAX_STEPS, |cell| {
+        walk_blocked(walk, bounds, SHADOW_MAX_STEPS, |cell| {
             let cell = cell.to_array();
             if let Some(shift) = cursor.empty_box(cell) {
                 ShadowCell::EmptyBox(shift)

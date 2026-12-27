@@ -287,6 +287,26 @@ mod tests {
         assert!(occluder.occluded_world(origin, Vec3::NEG_Z, 100.0));
     }
 
+    /// The shadow of a voxel whose edge the ray passes through must not depend
+    /// on whether the brick map is up to date.
+    #[test]
+    fn an_old_brick_map_does_not_change_the_shadow() {
+        let mut scene = Scene::new();
+        let id = scene.add_grid(GridTransform::identity());
+        let grid = scene.grid_mut(id).unwrap();
+        grid.set_voxel(IVec3::new(8, 7, 0), COLOR);
+        grid.ensure_dda_bricks(0);
+        let blocked = |scene: &Scene| {
+            let occluder = SceneOccluder::build(scene, None);
+            occluder.occluded_world(DVec3::splat(0.5), Vec3::new(1.0, 1.0, 0.0), 100.0)
+        };
+        assert!(blocked(&scene));
+        let grid = scene.grid_mut(id).unwrap();
+        grid.set_voxel(IVec3::splat(100), COLOR);
+        grid.ensure_dda_bricks(1);
+        assert!(blocked(&scene));
+    }
+
     /// Voxels the fog-of-war observer doesn't know must not cast shadows.
     #[test]
     fn hidden_voxels_do_not_block() {

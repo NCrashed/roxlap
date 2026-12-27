@@ -45,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- CPU shadow rays that only touch the outside of a grid are no longer blocked,
+  and a shadow at a voxel edge no longer changes with outdated brick maps.
 - GPU sprites are lit the same at any scale. Small particles and debris
   were too bright and enlarged sprites too dark.
 - On the GPU, distant ground no longer shadows itself under a low sun in
