@@ -208,14 +208,21 @@ fn apply_tint(c: vec3<f32>, tint: u32) -> vec3<f32> {
     return c * t;
 }
 
+// Inverse of a non-singular matrix (the cull drops singular sprites).
+fn inverse3(a: mat3x3<f32>) -> mat3x3<f32> {
+    let r0 = cross(a[1], a[2]);
+    let r1 = cross(a[2], a[0]);
+    let r2 = cross(a[0], a[1]);
+    return transpose(mat3x3<f32>(r0, r1, r2)) * (1.0 / dot(a[0], r0));
+}
+
 // DL.4/DL.6/DL.7 — dynamic-lighting shade for an opaque sprite voxel: raw
 // albedo × (ambient + sun + point lights), using the DDA hit-FACE normal
 // (`n_model`, model-local) rotated to world. Two looks, matching the terrain:
 // **smooth** (`style_bands == 0`) and **stylized** (`≥ 1`): the sun key +
 // point factors quantize (cel) and the banded sun key gradient-maps
 // `shadow_tint` (cool) → sun colour (warm), sampled **flat per voxel** (at the
-// world voxel centre). No kv6colmul in this path and no sprite shadows
-// (deferred). Used only when `sun_flags` bit 2 is set; else the marcher keeps
+// world voxel centre). No kv6colmul in this path. Used only when `sun_flags` bit 2 is set; else the marcher keeps
 // `model_color` (flat / kv6colmul), unchanged.
 // PF.3 — `vidx` is pre-computed by the hit site (single rank scan per hit).
 fn shade_sprite_lit(m: ModelMeta, vidx: u32, p: vec3<i32>, inst: Instance, ray_dir: vec3<f32>, t_hit: f32, n_model: vec3<f32>) -> vec3<f32> {
@@ -235,14 +242,15 @@ fn shade_sprite_lit(m: ModelMeta, vidx: u32, p: vec3<i32>, inst: Instance, ray_d
         }
         return albedo * u.ambient_color.rgb; // ambient-only flat cutout
     }
-    // Surface normal from the DDA hit FACE (model-local), rotated to world.
-    // `inv` is the world→model rotation (columns); model→world = its
-    // transpose. The face normal is robust (no dependence on the model's
-    // per-voxel `dir` table, which procedural/clip kv6 may not populate) and
-    // matches the terrain + CPU paths — flat per voxel-face (the retro look).
+    // Surface normal from the DDA hit FACE (model-local). It is robust (no
+    // dependence on the model's per-voxel `dir` table, which procedural/clip
+    // kv6 may not populate) and matches the terrain + CPU paths — flat per
+    // voxel-face (the retro look).
+    // `inv` is world→model and may be scaled: points go to world through its
+    // inverse, normals through its transpose, renormalised.
     let inv = mat3x3<f32>(inst.inv_rot0.xyz, inst.inv_rot1.xyz, inst.inv_rot2.xyz);
-    let m2w = transpose(inv);
-    var n_world = m2w * n_model;
+    let m2w = inverse3(inv);
+    var n_world = normalize(transpose(inv) * n_model);
     // World-up (bit6 only): a fixed normal so a camera-facing billboard's
     // shading doesn't track the camera as it orbits.
     if (lm_world_up) {
@@ -262,7 +270,9 @@ fn shade_sprite_lit(m: ModelMeta, vidx: u32, p: vec3<i32>, inst: Instance, ray_d
     // off the surface to avoid acne. `shadow_occluded_world` is the real
     // terrain march on capable devices, else the stub (always unshadowed).
     let recv = !SIMPLE_MARCH && (inst.flags & 32u) == 0u;
-    let shadow_origin_w = sample + n_world * u.shadow_bias;
+    // The bias is in voxels, so scale it by this voxel's world size.
+    let voxel_size = length(m2w * n_model) * m.voxel_world_size;
+    let shadow_origin_w = sample + n_world * (u.shadow_bias * voxel_size);
     let in_shadow = 1.0 - u.shadow_strength;
 
     // Sun key (0..1): N·L × shadow factor.

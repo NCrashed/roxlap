@@ -1,32 +1,18 @@
-//! Streaming + procedural-generation hooks.
+//! Streaming: chunks are generated, or loaded from a [`ChunkStore`], as the
+//! camera nears them and evicted as it leaves.
 //!
-//! S7 of the scene-graph port (see `PORTING-SCENE.md` § S7). This
-//! module lands incrementally:
-//!
-//! - **S7.0** (this commit): the [`ChunkGenerator`] trait and the
-//!   synchronous [`Grid::ensure_chunk_generated`](crate::Grid::ensure_chunk_generated) helper. Generators
-//!   are plain `Box<dyn ChunkGenerator>` — no rayon, no channels,
-//!   no async dispatch yet.
-//! - S7.1: per-grid `StreamRadius { r_active, r_evict }` policy and
-//!   `Scene::pump_streaming_sync(camera)`.
-//! - S7.2: per-chunk version counter for the edit-vs-generate race.
-//! - S7.3: async dispatch through a dedicated rayon pool +
-//!   `crossbeam_channel`.
-//! - S7.4: render integration (pending-chunk reads, billboard cache
-//!   invalidation on stream-in).
-//! - S7.5: `roxlap-cavegen` adapter as the first concrete generator.
-//! - S7.6: streaming demo.
-//!
-//! The `Send + Sync` bound on [`ChunkGenerator`] is needed by S7.3
-//! but is cheap to require now — generators are typically stateless
-//! noise configs that already satisfy it.
+//! - [`ChunkGenerator`] and [`ChunkStore`] supply the chunks.
+//! - [`StreamRadius`] sets the distances, per grid.
+//! - [`Scene::pump_streaming`](crate::Scene::pump_streaming) does the work on
+//!   a background pool,
+//!   [`pump_streaming_sync`](crate::Scene::pump_streaming_sync) in place.
 
 use std::fmt;
 
 use glam::{DVec3, IVec3};
 use roxlap_formats::vxl::Vxl;
 
-use crate::{CHUNK_SIZE_XY, CHUNK_SIZE_Z};
+use crate::addr::CHUNK_SIZE;
 
 /// Pluggable per-chunk procedural generator.
 ///
@@ -41,9 +27,9 @@ use crate::{CHUNK_SIZE_XY, CHUNK_SIZE_Z};
 /// `chunk_idx` plus their own configuration: calling `generate` with
 /// the same index twice should return equivalent chunks. This is
 /// what makes "evict + re-stream" sound under [`crate::Grid`]'s
-/// no-persistence default (see S7 scope brief, decision 5).
+/// no-persistence default.
 ///
-/// `Send + Sync` is required so S7.3 can dispatch generation onto a
+/// `Send + Sync` is required so generation can run on a
 /// background rayon pool without per-call locking. `Debug` is
 /// required so [`crate::Grid`] can derive `Debug` while holding a
 /// `Box<dyn ChunkGenerator>`.
@@ -60,15 +46,11 @@ pub trait ChunkGenerator: fmt::Debug + Send + Sync {
     /// map and `origin_chunk_z` (etc.) reflect only the indices the
     /// generator actually materialises.
     ///
-    /// Used to avoid creating placeholder bedrock-only chunks for
-    /// layers the generator has no real content for (e.g. the
-    /// streaming-hills demo's `HillsChunkGenerator` declines
-    /// `chunk_idx.z != 0` so the camera can fly above the world
-    /// without triggering the S4B.6.j cross-chunk look-down
-    /// limitation).
+    /// Used to avoid creating empty chunks for layers the generator has no
+    /// content for (e.g. the streaming-hills demo's `HillsChunkGenerator`
+    /// declines `chunk_idx.z != 0`).
     ///
-    /// Default returns `true` — pre-fix behaviour, every dispatched
-    /// chunk gets generated.
+    /// Default returns `true`.
     fn should_generate(&self, _chunk_idx: IVec3) -> bool {
         true
     }
@@ -149,6 +131,11 @@ pub struct StreamRadius {
     pub r_evict: f64,
 }
 
+/// Largest `r_active` accepted from a snapshot, in voxels. Each pump visits
+/// every chunk index in range: about 8 million here, and it grows with the
+/// cube of the radius.
+const MAX_LOADED_ACTIVE_RADIUS: f64 = 16_384.0;
+
 impl StreamRadius {
     /// `r_active = 0`, `r_evict = ∞` — `pump_streaming_sync`
     /// never streams a chunk in or evicts one. The default for
@@ -184,6 +171,12 @@ impl StreamRadius {
         Self { r_active, r_evict }
     }
 
+    /// Whether a restored pair passes [`Self::new`]'s rules and its active
+    /// radius is small enough to walk every frame.
+    pub(crate) fn is_loadable(self) -> bool {
+        (0.0..=MAX_LOADED_ACTIVE_RADIUS).contains(&self.r_active) && self.r_evict >= self.r_active
+    }
+
     /// `true` for the [`Self::DISABLED`] sentinel pair. Lets
     /// `pump_streaming_sync` skip the per-grid pass cheaply when
     /// streaming is off.
@@ -211,9 +204,7 @@ impl Default for StreamRadius {
 /// Returns `0.0` if `p_local` is inside the chunk.
 #[must_use]
 pub(crate) fn chunk_aabb_dist_sq(p_local: DVec3, chunk_idx: IVec3) -> f64 {
-    let sxy = f64::from(CHUNK_SIZE_XY);
-    let sz = f64::from(CHUNK_SIZE_Z);
-    let size = DVec3::new(sxy, sxy, sz);
+    let size = CHUNK_SIZE.as_dvec3();
     let lo = chunk_idx.as_dvec3() * size;
     let hi = lo + size;
     // Operand order matters for a NaN position: `DVec3::max` keeps its
@@ -248,6 +239,8 @@ mod native {
     pub(crate) struct ChunkResult {
         pub grid_id: GridId,
         pub chunk_idx: IVec3,
+        /// Unique per dispatch; see `Grid::gen_tickets`.
+        pub ticket: u64,
         /// `Grid::chunk_version(chunk_idx)` at dispatch time. The
         /// main thread compares against the live counter on
         /// install; mismatch ⇒ an edit happened mid-generation,
@@ -275,6 +268,7 @@ mod native {
         pub pool: Option<rayon::ThreadPool>,
         pub tx: crossbeam_channel::Sender<ChunkResult>,
         pub rx: crossbeam_channel::Receiver<ChunkResult>,
+        pub next_ticket: u64,
     }
 
     impl Default for StreamingState {
@@ -290,6 +284,7 @@ mod native {
                 pool: None,
                 tx,
                 rx,
+                next_ticket: 0,
             }
         }
     }
@@ -568,8 +563,7 @@ pub(crate) mod tests {
 
     #[test]
     fn pump_streaming_sync_with_disabled_radius_is_noop() {
-        // Disabled (default) → never generates, never evicts. This is
-        // the byte-stability guarantee for any pre-S7.1 caller.
+        // Disabled (default) → never generates, never evicts.
         let mut scene = Scene::new();
         let id = scene.add_grid(GridTransform::identity());
         let generator = StubGenerator::new();
@@ -1221,6 +1215,48 @@ pub(crate) mod tests {
         );
     }
 
+    /// Edit a chunk whose first generation is still running, walk away and
+    /// come back: the old task's result must not replace the stored edit.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn late_result_does_not_replace_a_stored_edit() {
+        let (arrival_tx, arrival_rx) = crossbeam_channel::unbounded();
+        let (release_tx, release_rx) = crossbeam_channel::unbounded();
+        let mut scene = Scene::new();
+        // One thread, so the old task reports before the new one.
+        scene.set_streaming_threads(1);
+        let id = scene.add_grid(GridTransform::identity());
+        let g = scene.grid_mut(id).unwrap();
+        g.set_generator(Some(Arc::new(BlockingGenerator {
+            arrival_tx,
+            release_rx,
+            call_count: Arc::default(),
+        })));
+        g.set_chunk_store(Some(Arc::new(MemStore::default())));
+        g.stream_radius = StreamRadius::new(10.0, 50.0);
+        let near = DVec3::new(64.0, 64.0, 128.0);
+        scene.pump_streaming(near);
+        arrival_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("task didn't start");
+
+        let edited = IVec3::new(10, 11, 12);
+        let g = scene.grid_mut(id).unwrap();
+        g.set_voxel(edited, Some(VoxColor(0x80_de_ad_be)));
+        // No chunk is in reach from here: this only evicts.
+        scene.grid_mut(id).unwrap().stream_radius = StreamRadius::new(0.0, 50.0);
+        scene.pump_streaming(DVec3::new(10_000.0, 64.0, 128.0));
+        assert_eq!(scene.grid(id).unwrap().chunk_count(), 0);
+        scene.grid_mut(id).unwrap().stream_radius = StreamRadius::new(10.0, 50.0);
+        scene.pump_streaming(near);
+
+        release_tx.send(()).unwrap();
+        pump_until_idle(&mut scene, near, id, Some(&release_tx));
+        let g = scene.grid(id).unwrap();
+        assert!(g.voxel_solid(edited), "the stored edit was lost");
+        assert_eq!(g.chunk_version(IVec3::ZERO), 1);
+    }
+
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn pump_streaming_with_disabled_radius_is_noop() {
@@ -1273,10 +1309,7 @@ pub(crate) mod tests {
 
     #[test]
     fn pump_streaming_sync_eviction_clears_billboard_cache() {
-        // S7.4 will hand off invalidation more carefully; for S7.1
-        // we just pin that eviction nukes the cache so a future Far
-        // render rebuilds it. (Cache stays untouched when nothing
-        // gets evicted.)
+        // Eviction clears the cache so the next Far render rebuilds it.
         use crate::BillboardCache;
         let mut scene = Scene::new();
         let id = scene.add_grid(GridTransform::identity());

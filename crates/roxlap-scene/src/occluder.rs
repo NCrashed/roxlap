@@ -18,7 +18,8 @@
 
 use glam::{DQuat, DVec3, IVec3, Vec3};
 
-use crate::{CHUNK_SIZE_XY, CHUNK_SIZE_Z, Grid, Scene};
+use crate::addr::CHUNK_SIZE;
+use crate::{Grid, Scene};
 
 /// Safety cap on a shadow ray's voxel steps within one grid (the `max_t` /
 /// AABB bound is the real limit; this only backstops a degenerate ray).
@@ -65,7 +66,8 @@ impl<'a> SceneOccluder<'a> {
         // geometry is an information leak); its known twin, being drawn,
         // casts normally.
         for (id, grid) in scene.render_grids() {
-            if let Some((mut lo, hi)) = grid_voxel_aabb(grid) {
+            if let Some((lo, hi)) = grid.voxel_bounds() {
+                let (mut lo, hi) = (lo.as_vec3().to_array(), hi.as_vec3().to_array());
                 // CA.2 — cutaway: everything above the clip plane
                 // (`z < z_clip`, z-down) is air to the renderer, so
                 // shadow rays must not be blocked by it either
@@ -126,30 +128,6 @@ impl roxlap_core::WorldOccluder for SceneOccluder<'_> {
     }
 }
 
-/// World-space voxel AABB → grid-local voxel AABB `[lo, hi)` from the grid's
-/// materialised chunk extent. `None` for an empty grid.
-fn grid_voxel_aabb(grid: &Grid) -> Option<([f32; 3], [f32; 3])> {
-    let mut min = IVec3::splat(i32::MAX);
-    let mut max = IVec3::splat(i32::MIN);
-    let mut any = false;
-    for idx in grid.chunk_indices() {
-        any = true;
-        min = min.min(*idx);
-        max = max.max(*idx);
-    }
-    if !any {
-        return None;
-    }
-    #[allow(clippy::cast_precision_loss)]
-    let cs_xy = CHUNK_SIZE_XY as i32;
-    #[allow(clippy::cast_precision_loss)]
-    let cs_z = CHUNK_SIZE_Z as i32;
-    let size = IVec3::new(cs_xy, cs_xy, cs_z);
-    let lo = (min * size).as_vec3().to_array();
-    let hi = ((max + 1) * size).as_vec3().to_array();
-    Some((lo, hi))
-}
-
 /// March one grid's voxels along a world-space ray (transformed to grid-local)
 /// and report whether a solid voxel blocks it within `max_t` world units.
 ///
@@ -205,7 +183,6 @@ fn occluded_in_grid(g: &GridOcc<'_>, ow: DVec3, dw: DVec3, max_t: f32) -> bool {
     ];
     let mut t_curr = t_enter;
     let (lo_i, hi_i) = (lo_i.to_array(), hi_i.to_array());
-    let (cs_xy, cs_z) = (CHUNK_SIZE_XY as i32, CHUNK_SIZE_Z as i32);
     // PF.6 — chunk-cached sampler: one HashMap probe per chunk crossing
     // (not per step), and the solid test walks the slab chain in place
     // (no per-step allocation / whole-column decode).
@@ -230,18 +207,20 @@ fn occluded_in_grid(g: &GridOcc<'_>, ow: DVec3, dw: DVec3, max_t: f32) -> bool {
         // and `>>` floors for negative coords).
         let vxl = sampler.chunk_at(chunk_idx);
         let skip_box: Option<([i32; 3], [i32; 3])> = if vxl.is_none() {
-            let size = IVec3::new(cs_xy, cs_xy, cs_z);
-            let lo = chunk_idx * size;
-            Some((lo.to_array(), (lo + size).to_array()))
+            let lo = chunk_idx * CHUNK_SIZE;
+            Some((lo.to_array(), lo.saturating_add(CHUNK_SIZE).to_array()))
         } else {
             let ch = chunk_idx.to_array();
             let in_c = in_chunk.as_ivec3().to_array();
             if cache.super_occupied_at(ch, 0, in_c) == Some(false) {
                 let lo: IVec3 = (IVec3::from_array(cell) >> 6) << 6;
-                Some((lo.to_array(), (lo + 64).to_array()))
+                Some((
+                    lo.to_array(),
+                    lo.saturating_add(IVec3::splat(64)).to_array(),
+                ))
             } else if cache.brick_occupied_at(ch, 0, in_c) == Some(false) {
                 let lo: IVec3 = (IVec3::from_array(cell) >> 3) << 3;
-                Some((lo.to_array(), (lo + 8).to_array()))
+                Some((lo.to_array(), lo.saturating_add(IVec3::splat(8)).to_array()))
             } else {
                 None
             }

@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`to_euler` returns yaw, pitch, roll). Unlike the old type,
   `normalize` gives NaN for a zero quaternion and `from_axis_angle` needs
   a unit axis. This also fixes `to_euler` at a pitch of ±90°.
+- **Breaking:** `FromSnapshotError` gained `ChunkIndex` and `GridIdsUsedUp`
+  and is now `#[non_exhaustive]`, so a `match` on it needs a `_` arm.
+- `CharacterBody` can end up somewhere else for the same inputs on scaled,
+  rotated or fractionally placed grids, because of the collision fix below.
+  Recorded movement replays on such grids can diverge.
 - Opaque CPU sprites are cast 8 pixels at a time on x86-64 CPUs with AVX2,
   detected at run time. Light bakes read voxel neighbourhoods as bitmasks.
 - Dynamically lit CPU sprites light each visible voxel face once instead of
@@ -33,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- GPU sprites are lit the same at any scale. Small particles and debris
+  were too bright and enlarged sprites too dark.
+- On the GPU, distant ground no longer shadows itself under a low sun in
+  stylized lighting.
 - The CPU renderer now draws terrain from mounted archives alongside
   editable voxels. Read-only chunks keep their original ownership.
 - CPU lighting: faces on the edge of a sprite's or grid's box now use their
@@ -42,6 +51,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it, and coarse terrain mips no longer shadow themselves.
 - CPU sprites: rays no longer skip the outer voxels of small-scaled sprites,
   and volumetric sprites stop thickening behind the terrain they touch.
+- Loading a damaged or hostile scene snapshot no longer overflows, hangs or
+  runs out of memory. Chunk indices outside `i32` voxel space are rejected
+  with `FromSnapshotError::ChunkIndex`, a snapshot with no grid ids left is
+  rejected with `FromSnapshotError::GridIdsUsedUp`, and an unusable
+  `stream_radius` turns streaming off for that grid. A grid whose chunks are
+  spread too far apart to fit one table (`chunks::MAX_BACKING_CHUNKS`) is not
+  drawn.
+- `billboard_blit_into` no longer overflows on very large impostors, and
+  visits only the pixels on screen.
+- The CPU renderer no longer drops grids near the screen edges that are still
+  within `max_scan_dist`. Range is measured by view depth, as the rays do.
+- `Grid::mip_levels_override` now caps the mip of `Lod::Mid` grids on the CPU
+  renderer. It previously had no effect.
+- `Scene` iterates its grids in ascending `GridId` order. Equal-depth pixels
+  and equal-distance raycast hits between grids now go to the lowest id
+  instead of varying from run to run.
+- `FogOfWar::set_config` now bumps `mask_version` and `sprite_epoch`, so a
+  restyled fog reaches the GPU even when no cell changes.
+- With a `VisionConfig::cell_span` above 1, the vision cone no longer reaches
+  one mask cell past `range`.
+- `Scene::pump_streaming` no longer loses edits when a chunk is edited,
+  evicted and streamed back in while its first generation is still running.
+- A grid added after loading a snapshot with a wrong `next_grid_id` no longer
+  replaces a restored grid.
+- `CharacterBody` now stands, jumps and slides correctly on scaled, rotated
+  and fractionally placed grids. It could stop short of a surface there and
+  never count as grounded. Bodies with a zero radius or a very small height
+  also move and collide properly.
+- `Grid::set_columns` keeps the colour of each span when a column has several.
+- `Island::to_kv6` no longer takes time proportional to the bounding box,
+  which could stall for seconds on a long thin island.
+- `detect_islands` counts mounted archive terrain as support, and the fog
+  twin sizes its GPU pool to include it. `Grid::mount_archive` rejects
+  positions outside `i32` voxel space.
 
 ## [0.33.0] — 2026-12-10
 

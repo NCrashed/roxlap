@@ -63,19 +63,12 @@ pub struct GridLocalPos {
     pub fract: Vec3,
 }
 
-/// Per-axis chunk size as an [`IVec3`]. Used as the divisor for
-/// `div_euclid` / `rem_euclid` when splitting a grid-local voxel
-/// coordinate into chunk + voxel-in-chunk.
-#[inline]
-fn chunk_size_ivec3() -> IVec3 {
-    // `as i32` is exact: both constants are well under `i32::MAX`.
-    #[allow(clippy::cast_possible_wrap)]
-    IVec3::new(
-        CHUNK_SIZE_XY as i32,
-        CHUNK_SIZE_XY as i32,
-        CHUNK_SIZE_Z as i32,
-    )
-}
+/// Voxels per chunk along each axis.
+pub(crate) const CHUNK_SIZE: IVec3 = IVec3::new(
+    CHUNK_SIZE_XY as i32,
+    CHUNK_SIZE_XY as i32,
+    CHUNK_SIZE_Z as i32,
+);
 
 /// Split a grid-local voxel coordinate into `(chunk, voxel-in-chunk)`.
 ///
@@ -86,13 +79,19 @@ fn chunk_size_ivec3() -> IVec3 {
 /// each component `as u32` is safe.
 #[must_use]
 pub fn voxel_split(voxel: IVec3) -> (IVec3, UVec3) {
-    let cs = chunk_size_ivec3();
-    let chunk = voxel.div_euclid(cs);
-    let in_chunk_i = voxel.rem_euclid(cs);
+    let chunk = voxel.div_euclid(CHUNK_SIZE);
+    let in_chunk_i = voxel.rem_euclid(CHUNK_SIZE);
     // rem_euclid postcondition: each component in [0, divisor).
     // Cast is safe.
     let in_chunk = in_chunk_i.as_uvec3();
     (chunk, in_chunk)
+}
+
+/// Whether every voxel of the chunk has `i32` coordinates, as anything a
+/// live scene can edit does.
+pub(crate) fn chunk_index_in_range(chunk: IVec3) -> bool {
+    let (min, max) = (voxel_split(IVec3::MIN).0, voxel_split(IVec3::MAX).0);
+    chunk.cmpge(min).all() && chunk.cmple(max).all()
 }
 
 /// Inverse of [`voxel_split`]: combine a chunk index and a
@@ -107,11 +106,10 @@ pub fn voxel_global(chunk: IVec3, voxel_in_chunk: UVec3) -> IVec3 {
     debug_assert!(voxel_in_chunk.x < CHUNK_SIZE_XY, "voxel.x out of range");
     debug_assert!(voxel_in_chunk.y < CHUNK_SIZE_XY, "voxel.y out of range");
     debug_assert!(voxel_in_chunk.z < CHUNK_SIZE_Z, "voxel.z out of range");
-    let cs = chunk_size_ivec3();
     // The cast is safe: voxel_in_chunk components are < CHUNK_SIZE_*,
     // which fit comfortably in i32.
     let in_chunk_i = voxel_in_chunk.as_ivec3();
-    chunk * cs + in_chunk_i
+    chunk * CHUNK_SIZE + in_chunk_i
 }
 
 /// Project a world-space position into the grid-local frame and
@@ -145,11 +143,6 @@ pub fn world_to_grid_local(world_pos: DVec3, transform: &GridTransform) -> GridL
     // which is acceptable behaviour for a degenerate input — the
     // caller never sees a wrap. f32 fractional cast is lossy by
     // design; sub-mm precision at 1-unit voxel scale.
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_precision_loss,
-        clippy::cast_sign_loss
-    )]
     let voxel = voxel_d.as_ivec3();
     let fract = (local_d - voxel_d).as_vec3();
     let (chunk, in_chunk) = voxel_split(voxel);

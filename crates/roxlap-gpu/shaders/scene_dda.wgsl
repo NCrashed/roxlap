@@ -1017,6 +1017,7 @@ fn shade_lit(
     ray_dir: vec3<f32>,
     hit_pos: vec3<f32>,
     vox_center: vec3<f32>,
+    vsize: f32, // world size of the hit voxel at its mip
     t_hit: f32,
 ) -> vec3<f32> {
     let a = f32((packed >> 24u) & 0xffu);
@@ -1047,9 +1048,11 @@ fn shade_lit(
     // vws` restores the intended 1.5-voxel offset without overshooting a
     // nearby occluder (scaling by the coarse-mip factor too would push the
     // origin metres off a big grid and skip past a low-hovering caster).
-    // vws == 1 ⇒ × 1, byte-identical.
     let vws = grid_cameras[g].world_origin.w;
-    let shadow_origin = sample + n * (u.shadow_bias * vws);
+    // Stylized rays start at the voxel centre, which at a coarse mip is
+    // further below the face: add that extra depth, or they start in solid.
+    let extra_depth = select(0.0, 0.5 * (vsize - vws), styled);
+    let shadow_origin = sample + n * (u.shadow_bias * vws + extra_depth);
     var shadow_origin_w = vec3<f32>(0.0);
     var sow_ready = false;
     // Light remaining in shadow (the strength floor); 1.0 ⇒ unshadowed.
@@ -1606,7 +1609,7 @@ fn march_grid(
                         // lighting; ignored by the smooth path.
                         let vox_center = chunk_origin_world
                             + (vec3<f32>(p_voxel) + vec3<f32>(0.5)) * vsize;
-                        base_color = shade_lit(g, packed, shade, hit_axis, ray_dir, hit_pos, vox_center, t_hit);
+                        base_color = shade_lit(g, packed, shade, hit_axis, ray_dir, hit_pos, vox_center, vsize, t_hit);
                     } else {
                         base_color = voxel_color_in(packed, shade);
                     }

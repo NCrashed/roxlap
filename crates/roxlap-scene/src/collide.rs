@@ -32,7 +32,8 @@
 use glam::{DQuat, DVec3, IVec3, UVec3};
 use roxlap_core::world_query::{Cube, getcube};
 
-use crate::{CHUNK_SIZE_XY, CHUNK_SIZE_Z, Grid, Scene, voxel_global, voxel_split};
+use crate::addr::CHUNK_SIZE;
+use crate::{Grid, Scene, voxel_global, voxel_split};
 
 /// What counts as solid for a collision probe.
 #[derive(Debug, Clone, Copy, Default)]
@@ -137,21 +138,20 @@ pub fn grid_box_overlaps_solid(grid: &Grid, min: DVec3, max: DVec3, solidity: So
 
     // Every voxel cell the local box touches. `floor` of both ends:
     // a face exactly on a cell boundary includes the far cell.
-    #[allow(clippy::cast_possible_truncation)]
     let (lo, hi) = (lmin.floor().as_ivec3(), lmax.floor().as_ivec3());
 
     // A person's box can cover tens of thousands of cells in a miniature
     // rotated grid. Skip absent chunks before enumerating any of them.
-    let last = UVec3::new(CHUNK_SIZE_XY - 1, CHUNK_SIZE_XY - 1, CHUNK_SIZE_Z - 1);
+    let last = CHUNK_SIZE - 1;
     any_cell(voxel_split(lo).0, voxel_split(hi).0, |index| {
         let Some(chunk) = grid.chunk(index) else {
             return false;
         };
         let origin = voxel_global(index, UVec3::ZERO);
         let start = lo.max(origin) - origin;
-        let mut end = hi.min(voxel_global(index, last)) - origin;
+        let mut end = hi.min(origin + last) - origin;
         if !solidity.bedrock_blocks {
-            end.z = end.z.min(last.as_ivec3().z - 1);
+            end.z = end.z.min(last.z - 1);
         }
         any_cell(start, end, |p| {
             solidity.cube_blocks(getcube(
@@ -183,7 +183,7 @@ fn any_cell(lo: IVec3, hi: IVec3, mut hit: impl FnMut(IVec3) -> bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{GridTransform, VoxColor};
+    use crate::{CHUNK_SIZE_Z, GridTransform, VoxColor};
 
     const AIR_BEDROCK: Solidity = Solidity {
         bedrock_blocks: false,
