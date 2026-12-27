@@ -7,17 +7,15 @@
 //! and the post pipeline.
 
 mod frame;
-#[cfg(test)]
-mod overlay_tests;
+mod overlay;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::num::NonZeroU32;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
-use glam::{DVec3, Vec2, Vec3};
+use glam::DVec3;
 use roxlap_core::Camera;
-use roxlap_core::camera_math;
 use roxlap_core::dda_sprite::{ClipFlipbook, SpriteDense};
 use roxlap_core::kfa_draw::solve_kfa_limbs;
 use roxlap_formats::kv6::Kv6;
@@ -28,7 +26,7 @@ use roxlap_scene::render::SceneRenderScratch;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{DynDisplay, DynWindow, HasDisplayHandle, HasWindowHandle};
-use crate::{DynSpriteTransform, KfaSprite, Line3, QuadDraw, RenderOptions, Rgb, SpriteSet};
+use crate::{DynSpriteTransform, KfaSprite, RenderOptions, Rgb, SpriteSet};
 
 /// An empty (zero-voxel) KV6 — the placeholder a removed CPU model
 /// template holds so its slot stays put while its geometry is freed.
@@ -46,15 +44,6 @@ fn empty_kv6() -> Kv6 {
         palette: None,
     }
 }
-
-/// Near plane (camera-forward distance, voxel units) below which a
-/// [`Line3`] endpoint is clipped — keeps the pinhole divide finite and
-/// stops points behind the camera from wrapping onto the screen.
-const NEAR_Z: f32 = 0.0625;
-
-/// Depth-test slack (perpendicular distance) so a line resting on the
-/// surface it traces doesn't z-fight against that surface.
-const DEPTH_BIAS: f32 = 0.5;
 
 /// Alpha-blend `rgb` (`0x__RRGGBB`) over `dst` (`0x00RRGGBB`) by `alpha`
 /// (`0..=255`). Returns `0x00RRGGBB`, matching the framebuffer packing.
@@ -94,156 +83,6 @@ impl CpuImage {
             u32::from(self.rgba[idx + 2]),
             u32::from(self.rgba[idx + 3]),
         )
-    }
-}
-
-/// A near-clipped quad/triangle vertex in camera space (`cam` =
-/// `(right, down, forward)` components) carrying its texture `uv`.
-#[derive(Clone, Copy)]
-struct ClipVert {
-    cam: [f32; 3],
-    uv: [f32; 2],
-}
-
-/// A projected vertex ready for the perspective-correct raster: screen
-/// `(sx, sy)`, the linear-in-screen-space `inv_w = 1/forward`, and the
-/// pre-divided `u/forward`, `v/forward` (also linear in screen space).
-#[derive(Clone, Copy)]
-struct ScreenVert {
-    sx: f32,
-    sy: f32,
-    inv_w: f32,
-    su: f32,
-    sv: f32,
-}
-
-/// Clip a convex camera-space polygon against the near plane
-/// (`forward >= NEAR_Z`) with Sutherland–Hodgman, interpolating UVs at
-/// each crossing. Keeps the pinhole divide finite and drops geometry
-/// behind the camera. Returns `< 3` vertices when fully clipped.
-fn clip_near(poly: &[ClipVert]) -> Vec<ClipVert> {
-    let n = poly.len();
-    let mut out: Vec<ClipVert> = Vec::with_capacity(n + 1);
-    for i in 0..n {
-        let cur = poly[i];
-        let prev = poly[(i + n - 1) % n];
-        let cur_in = cur.cam[2] >= NEAR_Z;
-        let prev_in = prev.cam[2] >= NEAR_Z;
-        if cur_in != prev_in {
-            let t = (NEAR_Z - prev.cam[2]) / (cur.cam[2] - prev.cam[2]);
-            let (from, to) = (Vec3::from_array(prev.cam), Vec3::from_array(cur.cam));
-            let (uv0, uv1) = (Vec2::from_array(prev.uv), Vec2::from_array(cur.uv));
-            let mut cam = from + (to - from) * t;
-            cam.z = NEAR_Z;
-            out.push(ClipVert {
-                cam: cam.to_array(),
-                uv: (uv0 + (uv1 - uv0) * t).to_array(),
-            });
-        }
-        if cur_in {
-            out.push(cur);
-        }
-    }
-    out
-}
-
-/// Pinhole-project a near-clipped camera-space vertex to a [`ScreenVert`],
-/// pre-dividing the UVs by `forward` for the perspective-correct raster.
-fn project_clip(v: ClipVert, hx: f32, hy: f32, hz: f32) -> ScreenVert {
-    let inv_w = 1.0 / v.cam[2];
-    ScreenVert {
-        sx: hx + v.cam[0] * hz * inv_w,
-        sy: hy + v.cam[1] * hz * inv_w,
-        inv_w,
-        su: v.uv[0] * inv_w,
-        sv: v.uv[1] * inv_w,
-    }
-}
-
-/// Rasterise one perspective-correct textured triangle into `fb`,
-/// depth-tested against `zb` (forward distance, smaller = closer). The
-/// per-vertex `inv_w` / `su` / `sv` interpolate linearly in screen space;
-/// the true `u, v, forward` are recovered per pixel by dividing by the
-/// interpolated `inv_w`. Nearest sampling, straight-alpha `tint`, over-blend.
-#[allow(clippy::too_many_arguments)]
-fn fill_textured_tri(
-    fb: &mut [u32],
-    zb: &[f32],
-    w: u32,
-    h: u32,
-    v0: &ScreenVert,
-    v1: &ScreenVert,
-    v2: &ScreenVert,
-    image: &CpuImage,
-    tint: u32,
-    depth_test: bool,
-    alpha_cutoff: f32,
-) {
-    // Texels with alpha below this are discarded outright (crisp edges).
-    let cutoff_u8 = (alpha_cutoff.clamp(0.0, 1.0) * 255.0) as u32;
-    // Signed area (== barycentric denominator); skip degenerate slivers.
-    let det = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v2.sx - v0.sx) * (v1.sy - v0.sy);
-    if det.abs() < 1e-6 {
-        return;
-    }
-    let inv_det = 1.0 / det;
-
-    let (wi, hi) = (w as i32, h as i32);
-    let minx = v0.sx.min(v1.sx).min(v2.sx).floor().max(0.0) as i32;
-    let maxx = v0.sx.max(v1.sx).max(v2.sx).ceil().min(wi as f32 - 1.0) as i32;
-    let miny = v0.sy.min(v1.sy).min(v2.sy).floor().max(0.0) as i32;
-    let maxy = v0.sy.max(v1.sy).max(v2.sy).ceil().min(hi as f32 - 1.0) as i32;
-    if minx > maxx || miny > maxy {
-        return;
-    }
-
-    let tint_a = (tint >> 24) & 0xff;
-    let tint_r = (tint >> 16) & 0xff;
-    let tint_g = (tint >> 8) & 0xff;
-    let tint_b = tint & 0xff;
-
-    for py in miny..=maxy {
-        let fy = py as f32 + 0.5;
-        for px in minx..=maxx {
-            let fx = px as f32 + 0.5;
-            // Barycentric weights (signed-area form; valid for both
-            // windings since each term carries `det`'s sign).
-            let b0 = ((v1.sy - v2.sy) * (fx - v2.sx) + (v2.sx - v1.sx) * (fy - v2.sy)) * inv_det;
-            let b1 = ((v2.sy - v0.sy) * (fx - v2.sx) + (v0.sx - v2.sx) * (fy - v2.sy)) * inv_det;
-            let b2 = 1.0 - b0 - b1;
-            // Small epsilon so shared edges between the two triangles
-            // don't leave a 1px gap.
-            if b0 < -1e-4 || b1 < -1e-4 || b2 < -1e-4 {
-                continue;
-            }
-
-            let inv_w = b0 * v0.inv_w + b1 * v1.inv_w + b2 * v2.inv_w;
-            if inv_w <= 0.0 {
-                continue;
-            }
-            let fwd = 1.0 / inv_w; // forward distance — the z-buffer metric
-
-            let idx = (py as usize) * (w as usize) + (px as usize);
-            if depth_test && fwd > zb[idx] + DEPTH_BIAS {
-                continue; // occluded by nearer rendered geometry
-            }
-
-            let u = (b0 * v0.su + b1 * v1.su + b2 * v2.su) * fwd;
-            let v = (b0 * v0.sv + b1 * v1.sv + b2 * v2.sv) * fwd;
-            let (tr, tg, tb, ta) = image.sample(u, v);
-            if ta < cutoff_u8 {
-                continue; // below the alpha cutoff — discard, don't blend
-            }
-
-            // Combine texel alpha with the tint's alpha byte.
-            let alpha = ta * tint_a / 255;
-            if alpha == 0 {
-                continue;
-            }
-            let rgb =
-                ((tr * tint_r / 255) << 16) | ((tg * tint_g / 255) << 8) | (tb * tint_b / 255);
-            fb[idx] = blend_rgb(fb[idx], rgb, alpha);
-        }
     }
 }
 
@@ -1268,106 +1107,6 @@ impl CpuBackend {
 }
 
 impl<P> CpuBackend<P> {
-    /// Rasterise depth-tested world-space [`Line3`] segments over the
-    /// framebuffer the last [`render`](Self::render) composited. Uses that
-    /// frame's pinhole projection (`last_hxyz` / `last_dims`) and z-buffer
-    /// (perpendicular distance, smaller = closer, sky = `+inf`), so the
-    /// rendered terrain occludes lines behind it. Call after `render`,
-    /// before `present` / `paint_egui`.
-    pub(crate) fn draw_lines(&mut self, camera: &Camera, lines: &[Line3]) {
-        let (w, h) = self.last_dims;
-        let (hx, hy, hz) = self.last_hxyz;
-        if w == 0 || h == 0 || hz <= 0.0 {
-            return; // nothing rendered yet — no projection to reuse
-        }
-        let pixel_count = (w as usize) * (h as usize);
-        if self.framebuffer.len() < pixel_count || self.zbuffer.len() < pixel_count {
-            return;
-        }
-        let cam = camera_math::derive(camera, w, h, hx, hy, hz);
-        // World point → camera-relative (right, down, forward) coords.
-        // The forward component is the CPU z-buffer metric (perpendicular
-        // distance); right/down drive the pinhole screen projection.
-        let cam_coords = |p: [f32; 3]| crate::camera_coords(&cam, p);
-
-        let fb = &mut self.framebuffer[..pixel_count];
-        let zb = &self.zbuffer[..pixel_count];
-        let (wi, hi) = (w as i32, h as i32);
-
-        for line in lines {
-            let a = DVec3::from_array(line.a).as_vec3().to_array();
-            let b = DVec3::from_array(line.b).as_vec3().to_array();
-            let ca = Vec3::from_array(cam_coords(a));
-            let cb = Vec3::from_array(cam_coords(b));
-
-            // Near-plane clip in segment-parameter space (forward depth
-            // `cz >= NEAR_Z`) so the pinhole divide stays finite and points
-            // behind the camera don't wrap. Both behind → invisible.
-            let (cza, czb) = (ca.z, cb.z);
-            if cza < NEAR_Z && czb < NEAR_Z {
-                continue;
-            }
-            let (mut t0, mut t1) = (0.0f32, 1.0f32);
-            let dz = czb - cza;
-            if dz.abs() > f32::EPSILON {
-                let t_near = (NEAR_Z - cza) / dz;
-                if dz > 0.0 {
-                    t0 = t0.max(t_near); // a is behind: enter at the near plane
-                } else {
-                    t1 = t1.min(t_near); // b is behind: leave at the near plane
-                }
-            }
-            if t0 > t1 {
-                continue;
-            }
-            let lerp3 = |t: f32| ca + (cb - ca) * t;
-            let p0 = lerp3(t0);
-            let p1 = lerp3(t1);
-
-            // Pinhole project; carry 1/cz for perspective-correct depth
-            // (1/cz is linear in screen space, cz is not).
-            let inv0 = 1.0 / p0.z;
-            let inv1 = 1.0 / p1.z;
-            let centre = Vec2::new(hx, hy);
-            let s0 = centre + p0.truncate() * hz * inv0;
-            let s1 = centre + p1.truncate() * hz * inv1;
-
-            let alpha = (line.color.0 >> 24) & 0xff;
-            if alpha == 0 {
-                continue; // fully transparent
-            }
-            let rgb = line.color.0 & 0x00ff_ffff;
-
-            // DDA along the dominant screen axis, stamping `width_px`
-            // pixels perpendicular to the segment.
-            let delta = s1 - s0;
-            let steps = delta.abs().max_element().ceil().max(1.0);
-            let len = delta.length().max(1e-6);
-            let (perp_x, perp_y) = (-delta.y / len, delta.x / len);
-            let half = ((line.width_px - 1.0).max(0.0) * 0.5).round() as i32;
-
-            let nsteps = steps as i32;
-            for s in 0..=nsteps {
-                let t = s as f32 / steps;
-                let inv_z = inv0 + (inv1 - inv0) * t;
-                let depth = 1.0 / inv_z; // perpendicular distance at this pixel
-                let Vec2 { x: cx, y: cy } = s0 + delta * t;
-                for woff in -half..=half {
-                    let px = (cx + perp_x * woff as f32).round() as i32;
-                    let py = (cy + perp_y * woff as f32).round() as i32;
-                    if px < 0 || py < 0 || px >= wi || py >= hi {
-                        continue;
-                    }
-                    let idx = (py as usize) * (w as usize) + (px as usize);
-                    if line.depth_test && depth > zb[idx] + DEPTH_BIAS {
-                        continue; // occluded by nearer rendered geometry
-                    }
-                    fb[idx] = blend_rgb(fb[idx], rgb, alpha);
-                }
-            }
-        }
-    }
-
     /// Upload (or replace) an RGBA8 image; reuses a freed slot when one
     /// exists, else appends. See [`SceneRenderer::upload_image`].
     /// Returns the SLOT the image landed in (append or reuse); the
@@ -1415,102 +1154,6 @@ impl<P> CpuBackend<P> {
         }
         let idx = ((ty * img.width + tx) * 4 + 3) as usize;
         img.rgba.get(idx).copied().unwrap_or(0)
-    }
-
-    /// Project a world point to window pixels under the last frame's
-    /// `setcamera` projection. See [`SceneRenderer::project_point`].
-    pub(crate) fn project_point(&self, camera: &Camera, world: [f32; 3]) -> Option<(f32, f32)> {
-        let (hx, hy, hz) = self.last_hxyz;
-        let (w, h) = self.last_dims;
-        if hz <= 0.0 || w == 0 || h == 0 {
-            return None;
-        }
-        let cam = camera_math::derive(camera, w, h, hx, hy, hz);
-        let [cx, cy, cz] = crate::camera_coords(&cam, world);
-        if cz < NEAR_Z {
-            return None;
-        }
-        // RP.0 — the projection was derived at the LOGICAL size, and the
-        // caller is placing something over the window (this is `pixel_ray`
-        // run backwards, and that takes window pixels).
-        Some(self.logical_to_window_f(hx + cx * hz / cz, hy + cy * hz / cz))
-    }
-
-    /// Rasterise world-space textured quads ([`QuadDraw`]) over the
-    /// framebuffer the last [`render`](Self::render) composited, with
-    /// perspective-correct UVs and the same depth buffer the world pass
-    /// filled (so the terrain occludes quads behind it). Nearest-neighbour
-    /// sampling, straight-alpha tint, over-blend. Call after `render`,
-    /// before `present` / `paint_egui`.
-    pub(crate) fn draw_images(&mut self, camera: &Camera, quads: &[QuadDraw]) {
-        let (w, h) = self.last_dims;
-        let (hx, hy, hz) = self.last_hxyz;
-        if w == 0 || h == 0 || hz <= 0.0 {
-            return; // nothing rendered yet — no projection to reuse
-        }
-        let pixel_count = (w as usize) * (h as usize);
-        if self.framebuffer.len() < pixel_count || self.zbuffer.len() < pixel_count {
-            return;
-        }
-        let cam = camera_math::derive(camera, w, h, hx, hy, hz);
-        let cam_coords = |p: [f32; 3]| crate::camera_coords(&cam, p);
-
-        let fb = &mut self.framebuffer[..pixel_count];
-        let zb = &self.zbuffer[..pixel_count];
-
-        for quad in quads {
-            let Some(Some(image)) = self.images.get(quad.image) else {
-                continue; // dropped or never-uploaded id
-            };
-            let [tl, tr, bl, br] = quad.corners;
-            // Per-corner UV: TL(0,0) TR(1,0) BL(0,1) BR(1,1).
-            let verts = [
-                ClipVert {
-                    cam: cam_coords(tl),
-                    uv: [0.0, 0.0],
-                },
-                ClipVert {
-                    cam: cam_coords(tr),
-                    uv: [1.0, 0.0],
-                },
-                ClipVert {
-                    cam: cam_coords(bl),
-                    uv: [0.0, 1.0],
-                },
-                ClipVert {
-                    cam: cam_coords(br),
-                    uv: [1.0, 1.0],
-                },
-            ];
-            // Two triangles: (TL, TR, BL) and (TR, BR, BL).
-            for tri in [[0usize, 1, 2], [1, 3, 2]] {
-                let poly = [verts[tri[0]], verts[tri[1]], verts[tri[2]]];
-                let clipped = clip_near(&poly);
-                if clipped.len() < 3 {
-                    continue;
-                }
-                // Project once, then fan-triangulate the clipped polygon.
-                let screen: Vec<ScreenVert> = clipped
-                    .iter()
-                    .map(|v| project_clip(*v, hx, hy, hz))
-                    .collect();
-                for i in 1..screen.len() - 1 {
-                    fill_textured_tri(
-                        fb,
-                        zb,
-                        w,
-                        h,
-                        &screen[0],
-                        &screen[i],
-                        &screen[i + 1],
-                        image,
-                        quad.tint.0,
-                        quad.depth_test,
-                        quad.alpha_cutoff,
-                    );
-                }
-            }
-        }
     }
 }
 
@@ -1856,173 +1499,6 @@ mod cpu_ray_tests {
     fn offcentre_pixel_tilts_linearly() {
         let d = setcamera_pixel_ray(RIGHT, DOWN, FWD, 384.0, 272.0, 320.0, 240.0, 320.0);
         assert_eq!(d, [64.0, 32.0, 320.0]);
-    }
-}
-
-#[cfg(test)]
-mod image_raster_tests {
-    use super::{ClipVert, CpuImage, NEAR_Z, ScreenVert, clip_near, fill_textured_tri};
-
-    fn cv(cam: [f32; 3], uv: [f32; 2]) -> ClipVert {
-        ClipVert { cam, uv }
-    }
-
-    #[test]
-    fn clip_near_keeps_a_front_triangle() {
-        let tri = [
-            cv([0.0, 0.0, 10.0], [0.0, 0.0]),
-            cv([1.0, 0.0, 10.0], [1.0, 0.0]),
-            cv([0.0, 1.0, 10.0], [0.0, 1.0]),
-        ];
-        assert_eq!(clip_near(&tri).len(), 3, "fully in front: unchanged");
-    }
-
-    #[test]
-    fn clip_near_splits_a_straddling_triangle() {
-        // One vertex behind the near plane → the clipped polygon gains a
-        // vertex (two edges cross the plane).
-        let tri = [
-            cv([0.0, 0.0, -1.0], [0.0, 0.0]), // behind
-            cv([1.0, 0.0, 10.0], [1.0, 0.0]),
-            cv([0.0, 1.0, 10.0], [0.0, 1.0]),
-        ];
-        let out = clip_near(&tri);
-        assert_eq!(out.len(), 4, "one-behind triangle clips to a quad");
-        for v in &out {
-            assert!(v.cam[2] >= NEAR_Z - 1e-6, "no vertex behind the near plane");
-        }
-    }
-
-    /// Render a screen-aligned quad (constant forward depth) over a 10×10
-    /// framebuffer from a 2×2 colour image and read back corner pixels.
-    fn render_quad(depth_test: bool, zb_fill: f32) -> Vec<u32> {
-        render_quad_cutoff(depth_test, zb_fill, 0.0)
-    }
-
-    fn render_quad_cutoff(depth_test: bool, zb_fill: f32, alpha_cutoff: f32) -> Vec<u32> {
-        // 2×2: TL red, TR green, BL blue, BR white (row-major RGBA8).
-        let rgba = vec![
-            255, 0, 0, 255, /* (0,0) */ 0, 255, 0, 255, /* (1,0) */
-            0, 0, 255, 255, /* (0,1) */ 255, 255, 255, 255, /* (1,1) */
-        ];
-        let image = CpuImage {
-            rgba,
-            width: 2,
-            height: 2,
-        };
-        let (w, h) = (10u32, 10u32);
-        let mut fb = vec![0u32; (w * h) as usize];
-        let zb = vec![zb_fill; (w * h) as usize];
-
-        let fwd = 10.0f32;
-        let iw = 1.0 / fwd;
-        // Quad corners in screen space, UVs TL(0,0) TR(1,0) BL(0,1) BR(1,1).
-        let sv = |sx: f32, sy: f32, u: f32, v: f32| ScreenVert {
-            sx,
-            sy,
-            inv_w: iw,
-            su: u * iw,
-            sv: v * iw,
-        };
-        let tl = sv(0.0, 0.0, 0.0, 0.0);
-        let tr = sv(10.0, 0.0, 1.0, 0.0);
-        let bl = sv(0.0, 10.0, 0.0, 1.0);
-        let br = sv(10.0, 10.0, 1.0, 1.0);
-        for tri in [[tl, tr, bl], [tr, br, bl]] {
-            fill_textured_tri(
-                &mut fb,
-                &zb,
-                w,
-                h,
-                &tri[0],
-                &tri[1],
-                &tri[2],
-                &image,
-                0xFFFF_FFFF,
-                depth_test,
-                alpha_cutoff,
-            );
-        }
-        fb
-    }
-
-    #[test]
-    fn textured_quad_maps_uv_corners() {
-        let fb = render_quad(false, f32::INFINITY);
-        let at = |x: u32, y: u32| fb[(y * 10 + x) as usize];
-        // Corners sample the matching texel (top-left of image = TL of quad).
-        assert_eq!(at(1, 1), 0x00FF_0000, "TL → red");
-        assert_eq!(at(8, 1), 0x0000_FF00, "TR → green");
-        assert_eq!(at(1, 8), 0x0000_00FF, "BL → blue");
-        assert_eq!(at(8, 8), 0x00FF_FFFF, "BR → white");
-    }
-
-    #[test]
-    fn depth_test_occludes_quad_behind_geometry() {
-        // Quad at forward distance 10; z-buffer says geometry is at 5
-        // everywhere → the whole quad is occluded and nothing is written.
-        let fb = render_quad(true, 5.0);
-        assert!(fb.iter().all(|&p| p == 0), "occluded quad writes nothing");
-    }
-
-    #[test]
-    fn depth_test_passes_when_in_front() {
-        // Geometry behind the quad (z-buffer at 100) → quad draws.
-        let fb = render_quad(true, 100.0);
-        assert!(fb.iter().any(|&p| p != 0), "unoccluded quad draws");
-    }
-
-    /// A half-transparent (alpha 100) texel draws below its cutoff and is
-    /// discarded above it.
-    #[test]
-    fn alpha_cutoff_discards_below_threshold() {
-        let image = CpuImage {
-            rgba: vec![255, 255, 255, 100], // white, alpha 100/255
-            width: 1,
-            height: 1,
-        };
-        let render = |cutoff: f32| {
-            let (w, h) = (4u32, 4u32);
-            let mut fb = vec![0u32; (w * h) as usize];
-            let zb = vec![f32::INFINITY; (w * h) as usize];
-            let iw = 0.1f32;
-            let sv = |sx: f32, sy: f32, u: f32, v: f32| ScreenVert {
-                sx,
-                sy,
-                inv_w: iw,
-                su: u * iw,
-                sv: v * iw,
-            };
-            let tl = sv(0.0, 0.0, 0.0, 0.0);
-            let tr = sv(4.0, 0.0, 1.0, 0.0);
-            let bl = sv(0.0, 4.0, 0.0, 1.0);
-            let br = sv(4.0, 4.0, 1.0, 1.0);
-            for tri in [[tl, tr, bl], [tr, br, bl]] {
-                fill_textured_tri(
-                    &mut fb,
-                    &zb,
-                    w,
-                    h,
-                    &tri[0],
-                    &tri[1],
-                    &tri[2],
-                    &image,
-                    0xFFFF_FFFF,
-                    false,
-                    cutoff,
-                );
-            }
-            fb
-        };
-        // 100/255 ≈ 0.39 — below 0.3 draws, above 0.5 is discarded.
-        assert!(
-            render(0.3).iter().any(|&p| p != 0),
-            "alpha 100 > cutoff 0.3 draws"
-        );
-        assert!(
-            render(0.5).iter().all(|&p| p == 0),
-            "alpha 100 < cutoff 0.5 discarded"
-        );
     }
 }
 
