@@ -19,9 +19,11 @@
 pub mod checkpoint;
 mod debris;
 mod simulation;
+mod walker;
 mod worker;
 pub use debris::{Debris, DebrisConfig, DebrisState, DebrisStatus, DebrisStream, RestoredDebris};
 pub use simulation::{Simulation, SimulationFrame, SimulationThread};
+pub use walker::WalkerDrive;
 pub use worker::DestructionStats;
 mod geometry;
 pub use geometry::{VoxelHit, VoxelPiece, VoxelShape, VoxelVolume};

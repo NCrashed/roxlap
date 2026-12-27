@@ -235,6 +235,18 @@ fn add_shape(
 }
 
 impl Terrain {
+    // Additional player steps must not cross a still-streaming page, even
+    // when the ordinary single-tick sweep was safe.
+    pub(super) fn ready_for(&self, scene: &Scene, region: Anchor) -> io::Result<bool> {
+        let mut wanted = Requests::new();
+        request_region(&mut wanted, scene, region, true)?;
+        Ok(wanted.iter().all(|(key, request)| {
+            self.installed
+                .get(key)
+                .is_some_and(|tile| tile.revision == request.revision && tile.pose == request.pose)
+        }))
+    }
+
     pub(super) fn owner(
         &self,
         handle: rp::ColliderHandle,

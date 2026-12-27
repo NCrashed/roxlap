@@ -51,8 +51,24 @@ fn next_step(due: Instant, at: Instant, period: Duration) -> Instant {
     (due + period).max(at.checked_sub(period * 5).unwrap_or(due))
 }
 
+// A late real-time host can advance its player through the missed periods
+// without asking the entire simulation to replay those same deadlines.
+fn coalesce(due: Instant, now: Instant, period: Duration) -> (Instant, u32) {
+    let late = now.saturating_duration_since(due);
+    let elapsed = late.as_nanos() / period.as_nanos();
+    let remainder = late.as_nanos() % period.as_nanos();
+    let missed = u32::try_from(elapsed).unwrap_or(u32::MAX);
+    (
+        now.checked_sub(Duration::from_nanos(remainder as u64))
+            .unwrap_or(due),
+        missed,
+    )
+}
+
+type Missed<S> = fn(&mut <S as Simulation>::Input, u32);
+
 impl<S: Simulation> Exchange<S> {
-    fn run(&self, mut sim: S) -> io::Result<()> {
+    fn run(&self, mut sim: S, skipped: Option<Missed<S>>) -> io::Result<()> {
         let period = Duration::from_secs_f64(DT);
         let mut due = Instant::now();
         while !self.stop.load(Ordering::Acquire) {
@@ -62,15 +78,26 @@ impl<S: Simulation> Exchange<S> {
                 continue;
             }
             let empty = S::Input::default();
-            let input = std::mem::replace(&mut *self.input.lock().unwrap(), empty);
+            let mut input = std::mem::replace(&mut *self.input.lock().unwrap(), empty);
+            let deadline = if let Some(report) = skipped {
+                let (deadline, missed) = coalesce(due, Instant::now(), period);
+                report(&mut input, missed);
+                deadline
+            } else {
+                due
+            };
             if !sim.step(input)? {
                 thread::park_timeout(Duration::from_millis(1));
                 continue;
             }
             let tick = self.completed.fetch_add(1, Ordering::Relaxed) + 1;
             let at = Instant::now();
-            // Limit catch-up to six ticks, even after a long streaming stall.
-            due = next_step(due, at, period);
+            due = if skipped.is_some() {
+                deadline + period
+            } else {
+                // Limit ordinary catch-up to six ticks.
+                next_step(deadline, at, period)
+            };
             // Only this thread fills the slot. Both expensive operations
             // (physics and snapshot construction) run outside either lock.
             if self.ready.lock().unwrap().is_none() {
@@ -95,6 +122,22 @@ impl<S: Simulation> SimulationThread<S> {
     /// # Errors
     /// Returns the OS error if the worker could not be created.
     pub fn spawn(sim: S) -> io::Result<Self> {
+        Self::start(sim, None)
+    }
+
+    /// Run one fixed world step per wake-up, reporting any additional elapsed
+    /// periods in its input instead of queuing full catch-up steps. The count
+    /// is measured from the previous successful step. It replaces the count
+    /// on a blocked retry. Consume it only when the step succeeds and bound
+    /// work after long pauses. Frame ticks still count actual world steps.
+    ///
+    /// # Errors
+    /// Returns the OS error if the worker could not be created.
+    pub fn spawn_coalescing(sim: S, report: fn(&mut S::Input, u32)) -> io::Result<Self> {
+        Self::start(sim, Some(report))
+    }
+
+    fn start(sim: S, skipped: Option<Missed<S>>) -> io::Result<Self> {
         let shared = Arc::new(Exchange {
             stop: AtomicBool::new(false),
             completed: AtomicU64::default(),
@@ -104,7 +147,7 @@ impl<S: Simulation> SimulationThread<S> {
         let exchange = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name("roxlap-simulation".into())
-            .spawn(move || exchange.run(sim))?;
+            .spawn(move || exchange.run(sim, skipped))?;
         Ok(Self {
             shared,
             worker: Some(worker),
@@ -235,6 +278,50 @@ mod tests {
             next_step(start, start + period * 100, period),
             start + period * 95
         );
+    }
+
+    #[test]
+    fn coalescing_keeps_phase_and_spends_each_late_period_once() {
+        let start = Instant::now();
+        let dt = Duration::from_secs_f64(DT);
+        let late = start + dt * 3 + dt / 2;
+        assert_eq!(coalesce(start, start, dt), (start, 0));
+        let (deadline, skipped) = coalesce(start, late, dt);
+        assert_eq!((deadline, skipped), (start + dt * 3, 3));
+        assert_eq!(coalesce(deadline + dt, start + dt * 4, dt).1, 0);
+        // A retry still uses the original deadline.
+        assert_eq!(coalesce(start, late + dt, dt).1, 4);
+    }
+
+    #[test]
+    fn late_thread_reports_elapsed_periods_without_replaying_the_world() {
+        struct Slow {
+            started: mpsc::Sender<u32>,
+            gate: mpsc::Receiver<()>,
+        }
+        impl Simulation for Slow {
+            type Input = u32;
+            type Frame = ();
+            fn step(&mut self, input: u32) -> io::Result<bool> {
+                self.started.send(input).unwrap();
+                self.gate
+                    .recv_timeout(Duration::from_secs(3))
+                    .map_err(|_| io::Error::other("closed gate"))?;
+                Ok(true)
+            }
+            fn snapshot(&mut self) {}
+        }
+        let (started, calls) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let sim = SimulationThread::spawn_coalescing(Slow { started, gate }, |input, n| *input = n)
+            .unwrap();
+        let call = || calls.recv_timeout(Duration::from_secs(3)).unwrap();
+        call();
+        thread::sleep(Duration::from_secs_f64(DT * 4.25));
+        release.send(()).unwrap();
+        assert!(call() >= 3);
+        assert_eq!(sim.completed_steps(), 1);
+        drop(release);
     }
 
     struct Streaming(u32);
