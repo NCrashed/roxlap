@@ -385,6 +385,69 @@ mod tests {
         assert_eq!(out.as_slice(), COCO_KVX, "byte content differs");
     }
 
+    // Only (1, 1) has a slab budget. The second row's offsets start above zero.
+    fn last_column(end: u16, slabs: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0; 28];
+        bytes[4..8].copy_from_slice(&2u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+        for offset in [24u32, 24, 24 + slabs.len() as u32] {
+            bytes.extend_from_slice(&offset.to_le_bytes());
+        }
+        for offset in [0, 0, 0, 7, 7, end] {
+            bytes.extend_from_slice(&offset.to_le_bytes());
+        }
+        bytes.extend_from_slice(slabs);
+        let numbytes = (bytes.len() - 4) as u32;
+        bytes[..4].copy_from_slice(&numbytes.to_le_bytes());
+        bytes.extend([0xab; 768]);
+        bytes
+    }
+
+    #[test]
+    fn slab_budgets_are_local_to_each_column() {
+        let bytes = last_column(15, &[2, 0, 1, 8, 2, 3, 5, 6]);
+        let model = parse(&bytes).unwrap();
+        assert_eq!(model.columns[1][1].len(), 2);
+        assert_eq!(model.columns[1][1][1].colors, [5, 6]);
+        assert_eq!(serialize(&model), bytes);
+        assert_eq!(
+            parse(&last_column(6, &[])).unwrap_err(),
+            ParseError::NonMonotonicOffsets { x: 1, y: 1 }
+        );
+        for end in [8, 9, 10, 11] {
+            assert_eq!(
+                parse(&last_column(end, &[2, 2, 1, 4, 5])).unwrap_err(),
+                ParseError::SlabOverrun { x: 1, y: 1 }
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_slabs_cannot_consume_palette_bytes() {
+        let slab = [2, 2, 1, 4, 5];
+        for n in 0..slab.len() {
+            assert_eq!(
+                parse(&last_column(12, &slab[..n])).unwrap_err(),
+                ParseError::Truncated {
+                    at: 52 + n,
+                    need: 1
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn no_rows_need_only_the_final_x_offset() {
+        let mut bytes = vec![0; 28 + 4 + 768];
+        bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse(&bytes).unwrap().columns.is_empty());
+        bytes.pop();
+        assert_eq!(
+            parse(&bytes).unwrap_err(),
+            ParseError::Truncated { at: 28, need: 4 }
+        );
+    }
+
     #[test]
     fn parse_truncated_fails() {
         let r = parse(&[0u8; 16]);

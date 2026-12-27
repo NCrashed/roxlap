@@ -1057,6 +1057,41 @@ mod tests {
     }
 
     #[test]
+    fn only_a_complete_spal_trailer_supplies_a_palette() {
+        let body = COCO_KV6.len() - 772;
+        for end in [body, body + 3, body + 4, COCO_KV6.len() - 1] {
+            let model = parse(&COCO_KV6[..end]).unwrap();
+            assert!(model.palette.is_none());
+            assert_eq!(serialize(&model), COCO_KV6[..body]);
+        }
+        let mut bytes = COCO_KV6.to_vec();
+        bytes[body] = b'X';
+        assert!(parse(&bytes).unwrap().palette.is_none());
+        bytes[body] = b'S';
+        bytes.push(0xff);
+        assert_eq!(serialize(&parse(&bytes).unwrap()), COCO_KV6);
+    }
+
+    #[test]
+    fn truncation_reports_the_first_incomplete_field() {
+        let model = Kv6::solid_box(1, 2, 1, VoxColor::rgb(10, 20, 30));
+        let bytes = serialize(&model);
+        // Two voxel records, one x count and two y counts.
+        let mut at = 32;
+        for need in [4, 2, 1, 1, 4, 2, 1, 1, 4, 2, 2] {
+            for end in at..at + need {
+                assert_eq!(
+                    parse(&bytes[..end]).unwrap_err(),
+                    ParseError::Truncated { at, need }
+                );
+            }
+            at += need;
+        }
+        assert_eq!(at, bytes.len());
+        assert_eq!(serialize(&parse(&bytes).unwrap()), bytes);
+    }
+
+    #[test]
     fn parse_truncated_header_fails() {
         let r = parse(&[0u8; 16]);
         assert!(matches!(r, Err(ParseError::TooSmall { .. })));
