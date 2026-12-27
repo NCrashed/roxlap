@@ -22,6 +22,7 @@ mod simulation;
 mod worker;
 pub use debris::{Debris, DebrisConfig, DebrisState, DebrisStatus, DebrisStream, RestoredDebris};
 pub use simulation::{Simulation, SimulationFrame, SimulationThread};
+pub use worker::DestructionStats;
 mod geometry;
 pub use geometry::{VoxelHit, VoxelPiece, VoxelShape, VoxelVolume};
 mod chips;
@@ -474,6 +475,7 @@ impl PhysicsWorld {
         let terrain = self.terrain.pump(&mut self.sim, scene, anchors, &active)?;
         let advanced = terrain.blocking == 0;
         if advanced {
+            self.demolition.commits = 0;
             self.activate(&active);
         }
         Ok(Step { advanced, terrain })

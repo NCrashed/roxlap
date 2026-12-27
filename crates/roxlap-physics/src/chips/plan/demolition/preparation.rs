@@ -18,13 +18,14 @@ enum Stage<T> {
 pub struct AsyncDemolition<T> {
     job: TerrainDemolition,
     stage: Stage<T>,
+    priority: bool,
 }
 
 impl TerrainDemolition {
     /// Prepare collision shapes, CPU models or other application data off-thread.
     /// The callback receives the intact plan and grid transform. It should only
     /// produce data, as changes to the scene can invalidate it at any time.
-    /// One worker per world runs callbacks serially, with one queued slot.
+    /// Configure concurrency with [PhysicsWorld::set_destruction_workers].
     /// Additional jobs retain their plans and retry on subsequent polls.
     #[must_use]
     pub fn prepare_async<T: Send + 'static>(
@@ -33,12 +34,21 @@ impl TerrainDemolition {
     ) -> AsyncDemolition<T> {
         AsyncDemolition {
             job: self,
+            priority: false,
             stage: Stage::Planning(Box::new(prepare)),
         }
     }
 }
 
 impl<T: Send + 'static> AsyncDemolition<T> {
+    /// Request the reserved player input slot before the first poll.
+    /// Priority affects queued preparation only. A running job is never interrupted.
+    #[must_use]
+    pub fn prioritized(mut self) -> Self {
+        self.priority = true;
+        self
+    }
+
     /// False for stale, completed or failed preparations.
     #[must_use]
     pub fn is_current(&self, scene: &Scene) -> bool {
@@ -50,9 +60,9 @@ impl<T: Send + 'static> AsyncDemolition<T> {
             unreachable!()
         };
         let transform = self.job.transform;
-        self.stage = Stage::Preparing(Task::new(move || {
-            prepare(&cut, transform).map(|data| (cut, data))
-        }));
+        let mut task = Task::new(move || prepare(&cut, transform).map(|data| (cut, data)));
+        task.priority = self.priority;
+        self.stage = Stage::Preparing(task);
     }
 
     /// Advance the same support search as [`TerrainDemolition::poll`] without
@@ -88,6 +98,7 @@ impl<T: Send + 'static> AsyncDemolition<T> {
         };
         self.stage = Stage::Finished;
         self.job.commit(world, scene, materials, &mut cut);
+        world.demolition.commits += 1;
         Ok(Some((cut, data)))
     }
 
@@ -95,6 +106,6 @@ impl<T: Send + 'static> AsyncDemolition<T> {
         let Stage::Preparing(task) = &mut self.stage else {
             return Err(invalid("completed demolition"));
         };
-        task.poll(&mut world.demolition)
+        task.poll_cut(&mut world.demolition)
     }
 }

@@ -133,7 +133,7 @@ impl<T: Send + 'static> AsyncFracture<T> {
             world.fractures.remove(&self.body);
             return Ok(Poll::Ready(None));
         }
-        let reply = task.poll(&mut world.demolition);
+        let reply = task.poll_cut(&mut world.demolition);
         if matches!(reply, Ok(None)) {
             self.task = Some(task);
             return Ok(Poll::Pending);
@@ -148,6 +148,7 @@ impl<T: Send + 'static> AsyncFracture<T> {
             pieces,
         } = prepared.cut;
         let live = world.install_pieces(self.body, pieces, self.density)?;
+        world.demolition.commits += 1;
         let pieces = live
             .into_iter()
             .map(|p| p.body)

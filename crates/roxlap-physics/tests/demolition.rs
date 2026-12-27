@@ -493,3 +493,112 @@ fn an_uncollected_reply_does_not_hold_up_the_next_cut() {
     assert!(scene.grid(id).unwrap().voxel_solid(a));
     assert!(!scene.grid(id).unwrap().voxel_solid(b));
 }
+
+#[test]
+fn parallel_cuts_overlap_but_publish_only_within_the_tick_budget() {
+    let (mut scene, id, [a, _]) = frame();
+    let b = a + IVec3::X * 512;
+    scene.grid_mut(id).unwrap().set_voxel(b, Some(ROCK));
+    let mut world = PhysicsWorld::new(Config::default()).unwrap();
+    assert!(world.set_destruction_workers(0).is_err());
+    world.set_destruction_workers(2).unwrap();
+    world.set_destruction_commit_limit(1);
+    let (started, rx) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let first = started.clone();
+    let mut left = TerrainDemolition::new(&scene, id, [(a, Crush)], limits())
+        .unwrap()
+        .prepare_async(move |_, _| {
+            first.send(std::thread::current().id()).unwrap();
+            gate.recv_timeout(Duration::from_secs(8)).unwrap();
+            Ok(())
+        });
+    let mut right = TerrainDemolition::new(&scene, id, [(b, Crush)], limits())
+        .unwrap()
+        .prepare_async(move |_, _| {
+            started.send(std::thread::current().id()).unwrap();
+            Ok(())
+        });
+    let materials = TerrainMaterials::default();
+    assert!(
+        left.poll(&mut world, &mut scene, &materials, 100)
+            .unwrap()
+            .is_none()
+    );
+    let slow = rx.recv_timeout(Duration::from_secs(4)).unwrap();
+    assert!(world.set_destruction_workers(1).is_err());
+    assert!(
+        right
+            .poll(&mut world, &mut scene, &materials, 100)
+            .unwrap()
+            .is_none()
+    );
+    assert_ne!(slow, rx.recv_timeout(Duration::from_secs(4)).unwrap());
+    wait_for(&mut right, &mut world, &mut scene).unwrap();
+    release.send(()).unwrap();
+    let until = Instant::now() + Duration::from_secs(4);
+    while world.destruction_stats().completed != 2 {
+        assert!(Instant::now() < until);
+        std::thread::yield_now();
+    }
+    assert!(
+        left.poll(&mut world, &mut scene, &materials, 100)
+            .unwrap()
+            .is_none()
+    );
+    assert!(scene.grid(id).unwrap().voxel_solid(a));
+    assert!(!scene.grid(id).unwrap().voxel_solid(b));
+    let stats = world.destruction_stats();
+    assert_eq!((stats.peak_running, stats.commits), (2, 1));
+    assert!(world.step(&scene, &[]).unwrap().advanced);
+    assert!(
+        left.poll(&mut world, &mut scene, &materials, 100)
+            .unwrap()
+            .is_some()
+    );
+    assert!(!scene.grid(id).unwrap().voxel_solid(a));
+}
+
+#[test]
+fn player_cut_passes_a_waiting_background_cut() {
+    let (mut scene, id, [a, b]) = frame();
+    let mut world = PhysicsWorld::new(Config::default()).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let plan = |p| TerrainDemolition::new(&scene, id, [(p, Crush)], limits()).unwrap();
+    let active = tx.clone();
+    let mut running = plan(a).prepare_async(move |_, _| {
+        active.send(0).unwrap();
+        gate.recv_timeout(Duration::from_secs(8)).unwrap();
+        Ok(())
+    });
+    let ordinary = tx.clone();
+    let mut background = plan(a).prepare_async(move |_, _| {
+        ordinary.send(1).unwrap();
+        Ok(())
+    });
+    let mut player = plan(b)
+        .prepare_async(move |_, _| {
+            tx.send(2).unwrap();
+            Ok(())
+        })
+        .prioritized();
+    let materials = TerrainMaterials::default();
+    running
+        .poll(&mut world, &mut scene, &materials, 100)
+        .unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(4)).unwrap(), 0);
+    for job in [&mut background, &mut player] {
+        assert!(
+            job.poll(&mut world, &mut scene, &materials, 100)
+                .unwrap()
+                .is_none()
+        );
+    }
+    release.send(()).unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(4)).unwrap(), 2);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(4)).unwrap(), 1);
+    wait_for(&mut player, &mut world, &mut scene).unwrap();
+    assert!(wait_for(&mut background, &mut world, &mut scene).is_err());
+    assert!(scene.grid(id).unwrap().voxel_solid(a));
+}

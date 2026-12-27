@@ -285,3 +285,57 @@ fn invalid_impulses_and_empty_masks_never_replace_the_collider() {
         );
     }
 }
+
+#[test]
+fn body_and_terrain_share_only_successful_commits() {
+    use roxlap_physics::{ChipLimits, FractureAction, TerrainDemolition, TerrainMaterials};
+    let (mut world, grid, shape, hit) = bar();
+    world.set_destruction_workers(2).unwrap();
+    world.set_destruction_commit_limit(1);
+    let mut scene = Scene::new();
+    let ground = scene.add_grid(roxlap_scene::GridTransform::identity());
+    let tip = IVec3::new(1, 2, 15);
+    scene.grid_mut(ground).unwrap().set_voxel(tip, Some(COLOR));
+    let materials = TerrainMaterials::default();
+    let mut cut = TerrainDemolition::new(
+        &scene,
+        ground,
+        [(tip, FractureAction::Crush)],
+        ChipLimits::default(),
+    )
+    .unwrap()
+    .prepare_async(|_, _| Ok(()));
+    cut.poll(&mut world, &mut scene, &materials, 50).unwrap();
+    let mut job = world
+        .fracture_async(hit, &grid, &shape, 1., rule, |_, _| Ok(()))
+        .unwrap();
+    assert!(
+        finish(&mut job, &mut world, &grid, &shape)
+            .unwrap()
+            .is_some()
+    );
+    let start = Instant::now();
+    while world.destruction_stats().completed != 2 {
+        assert!(start.elapsed() < LIMIT);
+        thread::yield_now();
+    }
+    assert!(
+        cut.poll(&mut world, &mut scene, &materials, 50)
+            .unwrap()
+            .is_none()
+    );
+    assert!(scene.grid(ground).unwrap().voxel_solid(tip));
+    let mut impacts = roxlap_physics::Impacts::default();
+    assert!(
+        world
+            .step_with_impacts(&scene, &[], &mut impacts)
+            .unwrap()
+            .advanced
+    );
+    assert!(
+        cut.poll(&mut world, &mut scene, &materials, 50)
+            .unwrap()
+            .is_some()
+    );
+    assert!(!scene.grid(ground).unwrap().voxel_solid(tip));
+}
