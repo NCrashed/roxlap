@@ -88,6 +88,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   drawn.
 - GPU terrain no longer ends before the scan distance on fine-scaled grids
   and along diagonal rays. Shadow rays through such grids reach further too.
+- GPU terrain: glass and other translucent voxels stay visible in front of
+  another grid, no longer show a seam at chunk borders, and show the right
+  part of the sky on rotated grids.
+- The GPU sky no longer mixes its top and bottom colours straight up and down.
+- On the GPU, depth-tested lines and image quads are hidden by their real
+  distance at each pixel. Long lines and large, close quads could vanish.
 - The GPU renderer no longer runs out of memory on a grid whose chunks are
   spread far apart. A streaming grid that spans too many chunks, or any grid
   that needs larger buffers than the GPU allows, is not drawn.

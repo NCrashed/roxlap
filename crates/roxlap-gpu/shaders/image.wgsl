@@ -6,12 +6,12 @@
 // samples an RGBA texture, multiplied by a per-quad tint.
 //
 // Vertices are projected + near-clipped CPU-side (`build_image_vertices`)
-// and arrive as `(ndc.xy, w, depth, depth_test, uv)`. The vertex stage
+// and arrive as `(ndc.xy, cam, depth_test, uv)`. The vertex stage
 // re-homogenises them — `clip = vec4(ndc * w, 0, w)` — so the rasterizer
 // interpolates `uv` with full perspective correction (no affine warp on
-// an obliquely-viewed quad). `depth` is the source vertex's euclidean
-// world distance (= the marcher's `best_t`), perspective-interpolated for
-// the manual depth test against the scene-DDA depth buffer.
+// an obliquely-viewed quad). `cam` is the camera-space point. Its length
+// per pixel is the world distance (= the marcher's `best_t`) for the
+// manual depth test against the scene-DDA depth buffer.
 
 struct Params {
     // Target (swapchain) size — the range of the fragment's `clip.xy`.
@@ -40,19 +40,18 @@ struct Params {
 
 struct VsIn {
     @location(0) ndc: vec2<f32>,
-    @location(1) w: f32,
-    @location(2) depth: f32,
-    @location(3) depth_test: f32,
-    @location(4) cutoff: f32,
-    @location(5) uv: vec2<f32>,
-    @location(6) tint: vec4<f32>,
+    @location(1) cam: vec3<f32>, // right, down, forward
+    @location(2) depth_test: f32,
+    @location(3) cutoff: f32,
+    @location(4) uv: vec2<f32>,
+    @location(5) tint: vec4<f32>,
 };
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) tint: vec4<f32>,
-    @location(2) depth: f32,
+    @location(2) cam: vec3<f32>,
     @location(3) depth_test: f32,
     @location(4) cutoff: f32,
 };
@@ -60,13 +59,13 @@ struct VsOut {
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
     var o: VsOut;
-    // Re-homogenise so uv / depth interpolate perspective-correctly.
+    // Re-homogenise so uv / cam interpolate perspective-correctly.
     // z = 0 keeps the vertex inside the [0, w] clip range (no depth
     // attachment — the depth test is manual in the fragment stage).
-    o.clip = vec4<f32>(in.ndc * in.w, 0.0, in.w);
+    o.clip = vec4<f32>(in.ndc * in.cam.z, 0.0, in.cam.z);
     o.uv = in.uv;
     o.tint = in.tint;
-    o.depth = in.depth;
+    o.cam = in.cam;
     o.depth_test = in.depth_test;
     o.cutoff = in.cutoff;
     return o;
@@ -89,7 +88,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 dx = params.depth_w - 1u - dx;
             }
             let scene_t = bitcast<f32>(depth_buf[dy * params.depth_w + dx]);
-            if (in.depth > scene_t + params.depth_bias) {
+            if (length(in.cam) > scene_t + params.depth_bias) {
                 discard;
             }
         }

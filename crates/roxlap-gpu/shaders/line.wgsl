@@ -4,12 +4,12 @@
 // drawn over the marched frame. Geometry is expanded to screen-space
 // quads CPU-side (`build_line_vertices`); each vertex carries:
 //   - NDC position (the quad corner),
-//   - the euclidean scene-depth of its source endpoint (= the marcher's
-//     `best_t` metric: world distance from the camera),
+//   - its source endpoint in camera space,
 //   - an alpha-blended colour, and
 //   - a per-vertex depth-test flag.
 //
-// The fragment shader compares the interpolated euclidean depth against
+// The fragment shader compares the length of the interpolated point (world
+// distance from the camera, the marcher's `best_t` metric) against
 // the scene-DDA depth buffer (`best_t`, smaller = closer; `T_INF` for
 // sky) so terrain in front occludes a line behind it. `depth_test = 0`
 // lines (e.g. a hover highlight) skip the test and always draw on top.
@@ -39,8 +39,8 @@ struct Params {
 @group(0) @binding(1) var<storage, read> depth_buf: array<u32>;
 
 struct VsIn {
-    @location(0) pos: vec2<f32>,
-    @location(1) depth: f32,
+    @location(0) ndc: vec2<f32>,
+    @location(1) cam: vec3<f32>, // right, down, forward
     @location(2) depth_test: f32,
     @location(3) color: vec4<f32>,
 };
@@ -48,16 +48,17 @@ struct VsIn {
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) color: vec4<f32>,
-    @location(1) depth: f32,
+    @location(1) cam: vec3<f32>,
     @location(2) depth_test: f32,
 };
 
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
     var o: VsOut;
-    o.clip = vec4<f32>(in.pos, 0.0, 1.0);
+    // `w` makes the rasterizer interpolate `cam` perspective-correctly.
+    o.clip = vec4<f32>(in.ndc * in.cam.z, 0.0, in.cam.z);
     o.color = in.color;
-    o.depth = in.depth;
+    o.cam = in.cam;
     o.depth_test = in.depth_test;
     return o;
 }
@@ -80,7 +81,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 dx = params.depth_w - 1u - dx;
             }
             let scene_t = bitcast<f32>(depth_buf[dy * params.depth_w + dx]);
-            if (in.depth > scene_t + params.depth_bias) {
+            if (length(in.cam) > scene_t + params.depth_bias) {
                 discard;
             }
         }

@@ -243,7 +243,7 @@ fn view<'a>(
 pub(crate) mod tests {
     use super::*;
     use crate::{GpuRendererSettings, GridUpload, HeadlessGpu, SceneUpload, decompress_chunk};
-    use roxlap_formats::{VoxColor, vxl::Vxl};
+    use roxlap_formats::{VoxColor, material::Material, vxl::Vxl};
 
     pub(crate) const CAMERA: Camera = Camera {
         position: [16., 16., 4.],
@@ -334,5 +334,212 @@ pub(crate) mod tests {
         scatter(&mut fresh);
         assert_ne!(scattered, lit);
         assert_eq!(scattered, render(&fresh, near));
+    }
+
+    const GLASS: VoxColor = VoxColor(0x80_10_a0_30);
+    const WALL: VoxColor = VoxColor(0x80_f0_20_10);
+
+    /// Looking along +x through the middle of a grid.
+    const ALONG_X: Camera = Camera {
+        position: [4., 16.5, 100.5],
+        right: [0., 1., 0.],
+        down: [0., 0., 1.],
+        forward: [1., 0., 0.],
+        fov_y_rad: 0.2,
+    };
+
+    fn grid(voxel: impl Fn(u32, u32, u32) -> Option<VoxColor>) -> GridUpload {
+        GridUpload {
+            vsid: 32,
+            origin_chunk: [0; 3],
+            chunks_dims: [1; 3],
+            pool_dims: [1; 3],
+            chunks: vec![([0; 3], decompress_chunk(&Vxl::from_dense(32, voxel)))],
+        }
+    }
+
+    /// Planes across the view at the given x.
+    fn planes(at: &[(u32, VoxColor)]) -> GridUpload {
+        grid(|x, _, _| at.iter().find(|p| p.0 == x).map(|p| p.1))
+    }
+
+    /// One pixel, with [`GLASS`] made of `glass`.
+    struct Pixel {
+        gpu: HeadlessGpu,
+        renderer: HeadlessSceneRenderer,
+    }
+
+    impl Pixel {
+        fn new(glass: Material) -> Option<Self> {
+            let Ok(gpu) = HeadlessGpu::new_blocking(GpuRendererSettings::default()) else {
+                eprintln!("[skip] no GPU adapter reachable");
+                return None;
+            };
+            let mut renderer = HeadlessSceneRenderer::new(&gpu.device, &gpu.queue, 1, 1);
+            let mut table = MaterialTable::new();
+            table.set(1, glass);
+            renderer.set_terrain_materials(&table, &[(Rgb(GLASS.0 & 0x00ff_ffff), 1)]);
+            Some(Self { gpu, renderer })
+        }
+
+        fn draw(&self, grids: Vec<GridUpload>, cameras: &[Camera]) -> ([u8; 3], f32) {
+            let (device, queue) = (&self.gpu.device, &self.gpu.queue);
+            let scene = GpuSceneResident::upload(device, &SceneUpload { grids });
+            self.renderer
+                .draw(device, queue, &view(&scene, cameras, &[], 0.2, 64), 0.);
+            let target = &self.renderer.target;
+            let [r, g, b, _] = read(device, queue, &target.color)[0].to_le_bytes();
+            let depth = f32::from_bits(read(device, queue, &target.depth)[0]);
+            ([r, g, b], depth)
+        }
+
+        /// The same view of every grid.
+        fn along_x(&self, grids: Vec<GridUpload>) -> ([u8; 3], f32) {
+            let cameras = vec![ALONG_X; grids.len()];
+            self.draw(grids, &cameras)
+        }
+    }
+
+    fn assert_close(a: [u8; 3], b: [u8; 3], what: &str) {
+        let close = a.iter().zip(b).all(|(&a, b)| a.abs_diff(b) <= 1);
+        assert!(close, "{what}: {a:?}, expected {b:?}");
+    }
+
+    #[test]
+    fn layers_of_several_grids_blend_like_one_grid() {
+        for glass in [
+            Material::alpha_blend(100),
+            Material::additive(100),
+            Material::volumetric(100),
+        ] {
+            let Some(pixel) = Pixel::new(glass) else {
+                return;
+            };
+            let pane = |x| (x, GLASS);
+            let one = |at: &[(u32, VoxColor)]| pixel.along_x(vec![planes(at)]);
+            // In front of a wall, behind it, and on both sides.
+            for panes in [&[12][..], &[24], &[12, 24]] {
+                let glass: Vec<_> = panes.iter().map(|&x| pane(x)).collect();
+                let mut all = vec![(18, WALL)];
+                all.extend(&glass);
+                let (expected, depth) = one(&all);
+                for wall_first in [false, true] {
+                    let mut grids = vec![planes(&glass), planes(&[(18, WALL)])];
+                    if wall_first {
+                        grids.reverse();
+                    }
+                    let (color, t) = pixel.along_x(grids);
+                    assert_close(
+                        color,
+                        expected,
+                        &format!("{glass:?}, wall first: {wall_first}"),
+                    );
+                    assert_eq!(t, depth);
+                }
+            }
+            // More grids than the shader keeps apart, over the sky.
+            let xs = [8, 11, 14, 17, 20, 23];
+            let (expected, depth) = one(&xs.map(pane));
+            let mut grids: Vec<_> = xs.iter().map(|&x| planes(&[pane(x)])).collect();
+            for order in ["near to far", "far to near"] {
+                let (color, t) = pixel.along_x(std::mem::take(&mut grids));
+                assert_close(color, expected, order);
+                assert_eq!(t, depth);
+                grids = xs.iter().rev().map(|&x| planes(&[pane(x)])).collect();
+            }
+        }
+    }
+
+    #[test]
+    fn a_dense_volume_counts_as_a_surface() {
+        let Some(pixel) = Pixel::new(Material::volumetric(250)) else {
+            return;
+        };
+        let volume = || grid(|x, _, _| (10..20).contains(&x).then_some(GLASS));
+        let (color, depth) = pixel.along_x(vec![planes(&[(25, WALL)]), volume()]);
+        assert_close(color, [0x10, 0xa0, 0x30], "volume");
+        assert!((6. ..10.).contains(&depth), "{depth}");
+    }
+
+    #[test]
+    fn a_pane_across_a_chunk_border_is_one_layer() {
+        let Some(pixel) = Pixel::new(Material::alpha_blend(100)) else {
+            return;
+        };
+        let slab = |from: u32, to: u32| {
+            decompress_chunk(&Vxl::from_dense(32, move |x, _, _| {
+                (from..to).contains(&x).then_some(GLASS)
+            }))
+        };
+        let row = |chunks| GridUpload {
+            chunks_dims: [2, 1, 1],
+            pool_dims: [2, 1, 1],
+            chunks,
+            ..planes(&[])
+        };
+        let within = row(vec![([0; 3], slab(20, 28)), ([1, 0, 0], slab(0, 0))]);
+        let across = row(vec![([0; 3], slab(28, 32)), ([1, 0, 0], slab(0, 4))]);
+        let [within, across] = [within, across].map(|g| pixel.along_x(vec![g]).0);
+        assert_eq!(across, within);
+    }
+
+    #[test]
+    fn sky_behind_glass_does_not_turn_with_the_grid() {
+        let Some(mut pixel) = Pixel::new(Material::alpha_blend(100)) else {
+            return;
+        };
+        let (device, queue) = (&pixel.gpu.device, &pixel.gpu.queue);
+        // One colour per quarter turn, blended between.
+        let sky = [[250, 0, 0, 255], [0, 250, 0, 255], [0, 0, 250, 255], [0; 4]];
+        pixel
+            .renderer
+            .sky
+            .upload(device, queue, sky.as_flattened(), 1, 4);
+        // The first camera is the world's. Its own grid is out of view and
+        // the second grid is turned against it by a quarter.
+        let world = Camera {
+            position: [500.5, 500.5, 100.5],
+            right: [-1., 0., 0.],
+            forward: [0., 1., 0.],
+            ..ALONG_X
+        };
+        let draw = |pane| {
+            let grids = vec![planes(&[(9, WALL)]), planes(&[(pane, GLASS)])];
+            pixel.draw(grids, &[world, ALONG_X]).0
+        };
+        let (bare, through) = (draw(1), draw(20));
+        let alpha = 100. / 255.;
+        let expected = std::array::from_fn(|i| {
+            let glass = f32::from([0x10u8, 0xa0, 0x30][i]);
+            (glass * alpha + f32::from(bare[i]) * (1. - alpha)).round() as u8
+        });
+        assert_close(through, expected, "sky through glass");
+    }
+
+    #[test]
+    fn sky_poles_do_not_mix() {
+        let Some(mut pixel) = Pixel::new(Material::OPAQUE) else {
+            return;
+        };
+        let (device, queue) = (&pixel.gpu.device, &pixel.gpu.queue);
+        // Zenith red, nadir blue.
+        let sky = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+        pixel
+            .renderer
+            .sky
+            .upload(device, queue, sky.as_flattened(), 3, 1);
+        for (z, expected) in [(-1., [255, 0, 0]), (1., [0, 0, 255])] {
+            let camera = Camera {
+                position: [500.5, 500.5, 100.5],
+                right: [1., 0., 0.],
+                down: [0., -z, 0.],
+                forward: [0., 0., z],
+                ..ALONG_X
+            };
+            assert_eq!(
+                pixel.draw(vec![planes(&[(9, WALL)])], &[camera]).0,
+                expected
+            );
+        }
     }
 }

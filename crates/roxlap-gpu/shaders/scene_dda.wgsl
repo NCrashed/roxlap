@@ -4,8 +4,9 @@
 //   build the grid-local ray from per_grid_camera[i]
 //   outer DDA over chunks (skip via chunk_occupancy)
 //   inner DDA over voxels (bounded to current chunk)
-//   on hit at world-t < best_t: update best_color + best_t
-// emit best_color (or sky if no hit).
+//   keep the nearest opaque cell
+// shade that cell, or the sky if there is none, then blend the
+// translucent cells of all grids in front of it.
 //
 // All grids' chunks share one set of storage buffers; per-grid
 // offsets live in `grid_static_meta`. Per-grid camera state lives
@@ -20,6 +21,8 @@
 const OCC_WORDS_PER_COLUMN: u32 = 8u; // CHUNK_Z (256) / 32
 const CHUNK_Z: u32 = 256u;
 const MAX_INNER_STEPS: u32 = 768u;
+// Grids whose translucent cells one pixel blends in depth order.
+const MAX_LAYERED_GRIDS: u32 = 4u;
 const MAX_GPU_MIPS: u32 = 6u; // GPU.11 — must match scene::MAX_GPU_MIPS
 
 struct PerGridCamera {
@@ -602,9 +605,8 @@ fn chunk_block_empty(g: u32, pool_dims: vec3<u32>, lvl: u32, c: vec3<i32>) -> bo
 // `width = elevation` (horizon → zenith), `height = azimuth`
 // (wraps 360°) — the OPPOSITE axes of a standard equirectangular
 // panorama. We sample `(elevation, azimuth)` in `(u, v)` to match
-// the CPU rasterizer's orientation, and rely on the sampler's
-// `Repeat` mode on both axes (elevation values stay in [0, 1] so
-// Repeat is a no-op there; azimuth needs the wrap).
+// the CPU rasterizer's orientation. The sampler wraps azimuth and
+// clamps elevation, so the poles don't mix.
 fn sky_color(dir: vec3<f32>) -> vec3<f32> {
     let pi = 3.1415926535897932;
     // QE.8 follow-up: CPU sample_sky uses atan2(y, x) — the swapped
@@ -1228,30 +1230,20 @@ fn surface_color(
     return apply_fog(base_color, t_hit, world_dir, u.sky_cam.pos.z);
 }
 
-// Layered hits are composited during traversal. An opaque hit returns its
-// cell instead so the lanes can start their lighting rays together.
+// One march through one grid. The first march stops at the nearest opaque
+// cell and returns its address, so the lanes can start their lighting rays
+// together. The layer march returns the translucent cells before `limit`.
 struct GridHit {
     surface: Surface,
     hit: bool,
+    // Of the opaque hit, or where the layers got too dense to see through.
     t: f32,
-    color: vec3<f32>,
+    // The nearest translucent cell, T_INF without one.
+    layer_t: f32,
+    // Colour of the layers, and how much light still gets through them.
+    rgb: vec3<f32>,
+    trans: f32,
 };
-
-// TV.6 — finalize a translucent terrain ray that exited the grid: composite
-// the accumulated layers over the sky. `touched == false` ⇒ no contribution,
-// returns a non-hit (identical to the opaque path's plain exit). Depth is a
-// large finite value (far) so it loses to nearer opaque grids but still wins
-// over the T_INF sky seed in `render_scene`.
-fn finalize_sky_grid(touched: bool, accum: vec3<f32>, trans: f32, ray_dir: vec3<f32>) -> GridHit {
-    var o: GridHit;
-    o.hit = touched;
-    o.t = 1.0e29;
-    o.color = vec3<f32>(0.0);
-    if (touched) {
-        o.color = accum + trans * sky_color(ray_dir);
-    }
-    return o;
-}
 
 fn march_grid(
     g: u32,
@@ -1259,7 +1251,12 @@ fn march_grid(
     ray_dir: vec3<f32>,
     best_t: f32,
     world_dir: vec3<f32>,
+    layers: bool,
 ) -> GridHit {
+    var out: GridHit;
+    out.t = T_INF;
+    out.layer_t = T_INF;
+    out.trans = 1.0;
     // PF.1 — hoist loop-invariant meta fields once per march; a whole-struct
     // `let m = grid_static_meta[g]` would make naga materialise both 6-word
     // mip arrays (mip_occ_rel is instead read per chunk entry, where `mip`
@@ -1345,9 +1342,7 @@ fn march_grid(
         let t_in = max(max(t_lo.x, t_lo.y), t_lo.z);
         let t_out = min(min(t_hi.x, t_hi.y), t_hi.z);
         if (t_out < max(t_in, 0.0)) {
-            // Nothing of this grid on the ray — pristine sky (the
-            // translucent accumulator hasn't started yet).
-            return finalize_sky_grid(false, vec3<f32>(0.0), 1.0, ray_dir);
+            return out; // nothing of this grid on the ray
         }
         if (t_out < 1e29) {
             t_gone = t_out + 1.0;
@@ -1378,31 +1373,23 @@ fn march_grid(
     // boundary gets its real face axis, not a hardcoded z. Defaults to z
     // only for the first chunk (t_enter==0, ray starts inside it).
     var entry_axis: i32 = 2;
-    var out: GridHit;
-    out.hit = false;
-    out.t = T_INF;
-    out.color = vec3<f32>(0.0);
 
-    // Layered pipeline only. Reset the solid span at chunk borders.
-    var accum = vec3<f32>(0.0);
-    var trans = 1.0;
-    var touched = false;
+    // Layered pipeline only. A solid run continues across chunk borders.
     var prev_solid = false;
     var prev_mat = 0u;
 
     let max_chunks = chunk_steps(u.max_outer_steps, ray_dir, vws);
     for (var step: u32 = 0u; step < max_chunks; step = step + 1u) {
         if (t_enter > best_t || t_enter > t_gone) {
-            return finalize_sky_grid(touched, accum, trans, ray_dir);
+            return out;
         }
         // GPU.13.0 — once the ray has left the occupied chunk-AABB
         // along its travel direction, no resident chunk lies ahead:
         // stop instead of stepping empty space to max_outer_steps.
         if (aabb_passed(aabb_mn, aabb_mx, p_chunk, step_chunk)) {
-            return finalize_sky_grid(touched, accum, trans, ray_dir);
+            return out;
         }
         let logical = slot_idx_of(pool_dims, p_chunk);
-        prev_solid = false; // fresh chunk: start a new solid run
         let payload = chunk_payload(slot_base, chunk_occ_off, logical, p_chunk);
         if (payload >= 0) {
             let slot_id = u32(payload) & 0xfffffu;
@@ -1540,7 +1527,7 @@ fn march_grid(
                         let t_exit = select(t_exit_raw, vec3<f32>(1e30), step_chunk == vec3<i32>(0));
                         let t_box = min(t_exit.x, min(t_exit.y, t_exit.z));
                         if (t_box >= best_t) {
-                            return finalize_sky_grid(touched, accum, trans, ray_dir);
+                            return out;
                         }
                         let num = max(vec3<f32>(t_box) - t_max_voxel, vec3<f32>(0.0));
                         let crossed = t_max_voxel <= vec3<f32>(t_box);
@@ -1651,56 +1638,40 @@ fn march_grid(
                     && !cut_hidden
                     && !fow.hidden) {
                     if (t_hit >= best_t) {
-                        return finalize_sky_grid(touched, accum, trans, ray_dir);
+                        return out;
                     }
                     let surface = Surface(hit_axis, p_voxel, chunk_origin_world, vsize, u32(payload), mip, fow);
-                    if (!LAYERED_MARCH) {
+                    var packed = 0u;
+                    var mat_id = 0u;
+                    var mm = Mat(1.0, 0u, 0.0, 0u);
+                    if (LAYERED_MARCH) {
+                        packed = voxel_packed_in(g, u32(payload), mip, p_voxel);
+                        mat_id = terrain_material_id(packed);
+                        mm = materials_pal[mat_id];
+                    }
+                    if (mm.mode == 0u) {
                         out.hit = true;
                         out.t = t_hit;
                         out.surface = surface;
                         return out;
                     }
-                    let packed = voxel_packed_in(g, u32(payload), mip, p_voxel);
-                    let mat_id = terrain_material_id(packed);
-                    let mm = materials_pal[mat_id];
-                    let lit = surface_color(g, ray_origin, ray_dir, world_dir, t_hit, surface, packed, mm);
-                    if (mm.mode == 0u) {
-                        // Opaque surface backs the translucent layers in front.
-                        out.hit = true;
-                        out.t = t_hit;
-                        out.color = select(lit, accum + trans * lit, touched);
-                        return out;
-                    }
-                    let a = mm.alpha;
-                    if (mm.mode == 3u) {
-                        // Volumetric (Beer–Lambert): per-cell opacity weighted
-                        // by the ray's path length (voxel units); occludes.
-                        // PF.3 — `ray_dir` is unit (normalized in render_scene),
-                        // so the t-span IS the world path length; /vsize only.
-                        let t_exit = min(t_max_voxel.x, min(t_max_voxel.y, t_max_voxel.z));
-                        let seg_len = max(t_exit - t_hit, 0.0) / vsize;
-                        let eff_a = 1.0 - pow(1.0 - a, seg_len);
-                        accum = accum + trans * eff_a * lit;
-                        trans = trans * (1.0 - eff_a);
-                        touched = true;
-                        prev_mat = mat_id;
-                        if (trans < (1.0 / 256.0)) {
-                            out.hit = true;
-                            out.t = t_hit;
-                            out.color = accum;
-                            return out;
+                    out.layer_t = min(out.layer_t, t_hit);
+                    // Volumetric (Beer–Lambert): every cell adds opacity by the
+                    // ray's path length inside it, in voxels. The others add
+                    // one layer per run of solid cells or change of material.
+                    if (layers && (mm.mode == 3u || !prev_solid || mat_id != prev_mat)) {
+                        var a = mm.alpha;
+                        if (mm.mode == 3u) {
+                            let t_exit = min(t_max_voxel.x, min(t_max_voxel.y, t_max_voxel.z));
+                            let path = max(min(t_exit, best_t) - t_hit, 0.0) / vsize;
+                            a = 1.0 - pow(1.0 - a, path);
                         }
-                    } else if (!prev_solid || mat_id != prev_mat) {
-                        // AlphaBlend / Additive: one layer per solid-run entry
-                        // / material change (thickness-independent).
-                        accum = accum + trans * a * lit;
-                        if (mm.mode != 2u) { trans = trans * (1.0 - a); }
-                        touched = true;
+                        let lit = surface_color(g, ray_origin, ray_dir, world_dir, t_hit, surface, packed, mm);
+                        out.rgb += out.trans * a * lit;
+                        if (mm.mode != 2u) { out.trans *= 1.0 - a; } // a glow hides nothing
                         prev_mat = mat_id;
-                        if (trans < (1.0 / 256.0)) {
-                            out.hit = true;
+                        if (out.trans < (1.0 / 256.0)) {
                             out.t = t_hit;
-                            out.color = accum;
                             return out;
                         }
                     }
@@ -1747,6 +1718,7 @@ fn march_grid(
         // byte-identical, only the control flow over empty space
         // changes.
         var skip_lvl: u32 = 0u;
+        if (payload < 0) { prev_solid = false; }
         if (payload < 0 && occ_levels > 0u) {
             loop {
                 if (skip_lvl >= occ_levels) { break; }
@@ -1782,7 +1754,55 @@ fn march_grid(
             if (t_enter > best_t) { break; }
         }
     }
-    return finalize_sky_grid(touched, accum, trans, ray_dir);
+    return out;
+}
+
+struct Layer { t: f32, rgb: vec3<f32>, trans: f32 };
+
+// Blend the translucent cells of all grids over `behind`, far to near.
+// `best_t` is the nearest opaque hit. Grids are ordered by their nearest
+// layer, so the layers of overlapping grids don't interleave.
+fn blend_layers(grids: u32, ray: vec2<f32>, best_t: f32, world_dir: vec3<f32>, behind: Layer) -> Layer {
+    var near: array<Layer, MAX_LAYERED_GRIDS>; // nearest first
+    var count = 0u;
+    var solid_t = T_INF;
+    for (var g: u32 = 0u; g < u.grid_count; g = g + 1u) {
+        if ((grids & (1u << (g & 31u))) == 0u) { continue; }
+        let hit = march_grid(g, grid_cameras[g].pos, grid_ray(g, ray), best_t, world_dir, true);
+        if (hit.layer_t >= T_INF) { continue; }
+        solid_t = min(solid_t, hit.t);
+        var layer = Layer(hit.layer_t, hit.rgb, hit.trans);
+        for (var i: u32 = 0u; i < count; i = i + 1u) {
+            if (layer.t < near[i].t) {
+                let farther = near[i];
+                near[i] = layer;
+                layer = farther;
+            }
+        }
+        if (count < MAX_LAYERED_GRIDS) {
+            near[count] = layer;
+            count = count + 1u;
+        } else {
+            // Out of room: put the farthest one behind the last.
+            let last = near[count - 1u];
+            near[count - 1u] = Layer(last.t, last.rgb + last.trans * layer.rgb, last.trans * layer.trans);
+        }
+    }
+    var out = behind;
+    for (var i = count; i > 0u; i = i - 1u) {
+        let layer = near[i - 1u];
+        out.rgb = layer.rgb + layer.trans * out.rgb;
+    }
+    // Later passes test against this depth. Layers over the sky keep a
+    // large finite one, and dense layers count as a surface.
+    if (count > 0u) { out.t = min(min(out.t, solid_t), 1.0e29); }
+    return out;
+}
+
+// The pixel's unit ray in the frame of grid `g`.
+fn grid_ray(g: u32, ray: vec2<f32>) -> vec3<f32> {
+    let cam = grid_cameras[g];
+    return normalize(cam.forward + ray.x * cam.right - ray.y * cam.down);
 }
 
 @compute @workgroup_size(8, 8)
@@ -1797,52 +1817,57 @@ fn render_scene(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ndc_x = (f32(gid.x) + 0.5) / f32(u.screen_size.x) * 2.0 - 1.0;
     let ndc_y_top_pos = 1.0 - (f32(gid.y) + 0.5) / f32(u.screen_size.y) * 2.0;
 
-    var best_t: f32 = T_INF;
-    // Sky direction = the per-pixel ray of the dedicated world/sky
-    // camera. Valid regardless of grid_count (a grid-less scene has no
-    // grid ray), so a sprite-only / empty scene paints a real sky.
-    let sky_dir = normalize(
-        u.sky_cam.forward
-        + ndc_x * half_w * u.sky_cam.right
-        - ndc_y_top_pos * half_h * u.sky_cam.down
+    let ray = vec2<f32>(ndc_x * half_w, ndc_y_top_pos * half_h);
+    // The world ray, valid even without grids. It samples the sky and fog.
+    let world_dir = normalize(
+        u.sky_cam.forward + ray.x * u.sky_cam.right - ray.y * u.sky_cam.down
     );
-    var best_color = vec3<f32>(0.6, 0.7, 0.85);
-    var any_hit = false;
 
+    // Find the nearest opaque cell first. The layers in front of it can
+    // belong to any grid, whatever the order of the grids.
+    var best: GridHit;
+    best.t = T_INF;
+    var best_grid = 0u;
+    var layer_t = T_INF;
+    var layered = 0u; // bit g % 32: grid g has translucent cells on the ray
     for (var g: u32 = 0u; g < u.grid_count; g = g + 1u) {
-        let cam = grid_cameras[g];
-        let ray_dir = normalize(
-            cam.forward
-            + ndc_x * half_w * cam.right
-            - ndc_y_top_pos * half_h * cam.down
-        );
-        let hit = march_grid(g, cam.pos, ray_dir, best_t, sky_dir);
-        if (hit.hit && hit.t < best_t) {
-            best_t = hit.t;
-            if (LAYERED_MARCH) {
-                best_color = hit.color;
-            } else {
-                // A shadow march inside the voxel loop serializes neighbours
-                // hitting on different iterations. Fetch and shade after the
-                // primary rays reconverge, still within this one dispatch.
-                let cell = hit.surface;
-                let packed = voxel_packed_in(g, cell.payload, cell.mip, cell.voxel);
-                var mm = Mat(1.0, 0u, 0.0, 0u);
-                if (u.terrain_map_count != 0u) {
-                    mm = materials_pal[terrain_material_id(packed)];
-                }
-                best_color = surface_color(g, cam.pos, ray_dir, sky_dir, hit.t, cell, packed, mm);
-            }
-            any_hit = true;
+        let hit = march_grid(g, grid_cameras[g].pos, grid_ray(g, ray), best.t, world_dir, false);
+        if (hit.layer_t < T_INF) {
+            layered |= 1u << (g & 31u);
+            layer_t = min(layer_t, hit.layer_t);
+        }
+        if (hit.hit && hit.t < best.t) {
+            best = hit;
+            best_grid = g;
         }
     }
-    if (!any_hit) {
-        best_color = sky_color(sky_dir);
+
+    // A shadow march inside the voxel loop serializes neighbours hitting on
+    // different iterations. Fetch and shade after the primary rays
+    // reconverge, still within this one dispatch.
+    var color: vec3<f32>;
+    if (best.hit) {
+        let cell = best.surface;
+        let packed = voxel_packed_in(best_grid, cell.payload, cell.mip, cell.voxel);
+        var mm = Mat(1.0, 0u, 0.0, 0u);
+        if (u.terrain_map_count != 0u) {
+            mm = materials_pal[terrain_material_id(packed)];
+        }
+        color = surface_color(best_grid, grid_cameras[best_grid].pos, grid_ray(best_grid, ray),
+                              world_dir, best.t, cell, packed, mm);
+    } else {
+        color = sky_color(world_dir);
+    }
+    var depth = best.t;
+    if (LAYERED_MARCH && layer_t < best.t) {
+        let out = blend_layers(layered, ray, best.t, world_dir, Layer(depth, color, 1.0));
+        color = out.rgb;
+        depth = out.t;
     }
 
-    output[gid.y * u.screen_size.x + gid.x] = pack4x8unorm(vec4<f32>(best_color, 1.0));
+    let pix_idx = gid.y * u.screen_size.x + gid.x;
+    output[pix_idx] = pack4x8unorm(vec4<f32>(color, 1.0));
     if (u.write_depth != 0u) {
-        let pix_idx = gid.y * u.screen_size.x + gid.x;
-        depth_buffer[pix_idx] = bitcast<u32>(best_t);
+        depth_buffer[pix_idx] = bitcast<u32>(depth);
     }
 }
