@@ -37,8 +37,15 @@ impl<'a> Packets<'a> {
         // Float to int conversion differs from Rust's `as` for huge values
         // and NaN, so leave those poses to the scalar code.
         let ordinary = |v: Vec3| v.abs().cmplt(Vec3::splat(1e6)).all();
+        // `Rays::on_solid` loads 4 bytes at an `i32` index without a bounds
+        // check, so every voxel in `dims` must have an entry in `occ`.
+        let cells = dense
+            .dims
+            .iter()
+            .try_fold(1i32, |n, &d| n.checked_mul(d).filter(|&n| n > 0));
+        let indexable = cells.is_some_and(|n| n >= 4 && n as usize == dense.occ.len());
         let supported = is_x86_feature_detected!("avx2")
-            && dense.occ.len() >= 4 // see `Rays::on_solid`
+            && indexable
             && ordinary(origin)
             && ordinary(minv.x_axis)
             && ordinary(minv.y_axis)
@@ -225,7 +232,9 @@ impl Rays {
             let down = _mm256_cmp_ps::<_CMP_LT_OQ>(dir[a], _mm256_set1_ps(-PARALLEL));
 
             let point = _mm256_add_ps(start, _mm256_mul_ps(dir[a], t));
-            let cell = _mm256_cvttps_epi32(_mm256_floor_ps(point));
+            // On a boundary, a ray going down starts in the lower cell.
+            let below = _mm256_sub_ps(_mm256_ceil_ps(point), _mm256_set1_ps(1.0));
+            let cell = _mm256_cvttps_epi32(select(down, below, _mm256_floor_ps(point)));
             let cell = _mm256_min_epi32(_mm256_max_epi32(cell, zero), last);
             // On the entry axis `point` is on the boundary: take the edge cell.
             let edge = _mm256_and_si256(_mm256_castps_si256(down), last);
@@ -264,7 +273,8 @@ impl Rays {
         _mm256_andnot_ps(_mm256_castsi256_ps(outside), all)
     }
 
-    /// Active rays whose current voxel is solid. Needs `occ.len() >= 4`.
+    /// Active rays whose current voxel is solid. Needs the
+    /// `occ` size that [`Packets::new`] checks.
     #[target_feature(enable = "avx2")]
     fn on_solid(&self, dense: &SpriteDense, active: __m256) -> __m256 {
         // AVX2 can only load 4 bytes per ray, so near the end of the array
@@ -455,6 +465,71 @@ mod tests {
             hit_count > 1000,
             "too few hits to mean anything: {hit_count}"
         );
+    }
+
+    /// Same, for a camera exactly on voxel boundaries inside the sprite.
+    #[test]
+    fn packets_match_single_rays_on_a_boundary() {
+        // Solid below z = 4 only, so rays going up from there see nothing.
+        let dense = SpriteDense::from_kv6(&Kv6::from_fn_keep_interior(
+            8,
+            8,
+            8,
+            |_, _, z| (z >= 4).then_some(VoxColor(0x8011_2233)),
+            |_| true,
+        ));
+        let mut settings = OpticastSettings::for_oracle_framebuffer(8, 8);
+        (settings.hx, settings.hy, settings.hz) = (4.0, 4.0, 4.0);
+        let origin = Vec3::splat(4.0);
+        for (down, forward) in [
+            ([0.0, -1.0, 0.0], [0.0, 0.0, -1.0]),
+            ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            // Almost parallel to the boundary.
+            ([0.0, 0.0, 1e-6], [0.0, 1.0, 0.0]),
+        ] {
+            let camera = Camera {
+                pos: [0.0; 3],
+                right: [1.0, 0.0, 0.0],
+                down,
+                forward,
+            };
+            let cam = camera_math::derive(&camera, 8, 8, 4.0, 4.0, 4.0);
+            let Some(packets) = Packets::new(&dense, &cam, &settings, Mat3::IDENTITY, origin)
+            else {
+                assert!(!is_x86_feature_detected!("avx2"), "packets must be used");
+                return;
+            };
+            for py in 0..8 {
+                let hits = packets.cast8(0, py);
+                for px in 0..8 {
+                    let got = hits.as_ref().and_then(|h| h.get(px));
+                    let (_, dir) = pixel_ray(&cam, &settings, px as u32, py);
+                    assert_eq!(got, first_solid(&dense, origin.to_array(), dir));
+                    assert_eq!(got.is_some(), dir[2] >= 0.0, "pixel ({px}, {py})");
+                }
+            }
+        }
+    }
+
+    /// The gather has no bounds check, so sizes that don't match the voxel
+    /// array must not reach it.
+    #[test]
+    fn mismatched_sizes_use_single_rays() {
+        let cam = camera_math::derive(&Camera::default(), 8, 8, 4.0, 4.0, 4.0);
+        let settings = OpticastSettings::for_oracle_framebuffer(8, 8);
+        for dims in [
+            [4, 4, 5],
+            [4, 4, 3],
+            [-4, -4, 4],
+            // 2^32 + 64 cells, which is 64 in 32 bits.
+            [64, 1, 67_108_865],
+        ] {
+            let mut dense =
+                SpriteDense::from_kv6(&Kv6::from_fn(4, 4, 4, |_, _, _| Some(VoxColor(0))));
+            dense.dims = dims;
+            let packets = Packets::new(&dense, &cam, &settings, Mat3::IDENTITY, Vec3::ZERO);
+            assert!(packets.is_none(), "{dims:?}");
+        }
     }
 
     #[test]

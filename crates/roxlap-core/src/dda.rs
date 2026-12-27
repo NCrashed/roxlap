@@ -2509,6 +2509,35 @@ mod tests {
         );
     }
 
+    /// A camera exactly on the floor's surface is still above the floor.
+    #[test]
+    fn camera_on_the_floor_plane_is_outside_the_floor() {
+        let vxl = roxlap_formats::vxl::Vxl::from_dense(32, |_, _, z| {
+            (z >= 40).then_some(VoxColor(0x80_30_60_90))
+        });
+        let grid = GridView::from_single_vxl(&vxl);
+        let settings = OpticastSettings::for_oracle_framebuffer(48, 48);
+        let up = Camera {
+            down: [0.0, -1.0, 0.0],
+            forward: [0.0, 0.0, -1.0],
+            ..cam_down([16.0, 16.0, 40.0])
+        };
+        let horizon = Camera {
+            pos: up.pos,
+            right: [0.0, 1.0, 0.0],
+            down: [0.0, 0.0, 1.0],
+            forward: [1.0, 0.0, 0.0],
+        };
+        // Row 24 of the horizon view runs parallel to the floor.
+        for (cam, first_row) in [(up, 48), (horizon, 24)] {
+            let mut rec = Recorder::default();
+            render_dda(&cam, &settings, grid, 48, &DdaEnv::default(), 0, &mut rec);
+            let mut hits: Vec<_> = rec.puts.iter().map(|put| put.0).collect();
+            hits.sort_unstable();
+            assert!(hits.into_iter().eq(first_row * 48..48 * 48));
+        }
+    }
+
     /// DDA.2: a camera looking at the horizon splits the frame into
     /// sky (upward rays miss → no write) and floor (downward rays hit).
     /// The top of the frame must be mostly sky, the bottom mostly

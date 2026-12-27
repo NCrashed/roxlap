@@ -90,7 +90,9 @@ impl GridWalk {
         (t, t_exit): (f32, f32),
     ) -> Self {
         let p = (Vec3::from(origin) + Vec3::from(dir) * t) / cell_size;
-        let cell = p.floor().as_ivec3();
+        // On a boundary, a ray going down is about to enter the lower cell.
+        let down = Vec3::from(dir).cmplt(Vec3::splat(-PARALLEL));
+        let cell = Vec3::select(down, p.ceil() - 1.0, p.floor()).as_ivec3();
         let mut cell = cell.clamp(IVec3::from(lo), IVec3::from(hi) - 1).to_array();
 
         // The ray is inside once it has crossed the near plane of every axis,
@@ -290,6 +292,28 @@ mod tests {
         walk.advance();
         assert_eq!((walk.cell, walk.t), ([4, 21, 30], 0.5));
         assert_eq!(walk.normal(), [0.0, -1.0, 0.0]);
+    }
+
+    /// A ray starting exactly on a boundary starts in the cell it moves into,
+    /// however slowly it moves.
+    #[test]
+    fn starts_in_the_cell_ahead_of_a_boundary() {
+        for a in 0..3 {
+            for speed in [1.0, 1e-3, 1e-7] {
+                for (dir_a, step) in [(speed, 0), (-speed, -1)] {
+                    let mut origin: [f32; 3] = [4.5, 20.5, 30.5];
+                    origin[a] = origin[a].floor();
+                    let mut dir = [0.0; 3];
+                    dir[(a + 1) % 3] = 1.0;
+                    dir[a] = dir_a;
+                    let mut want = [4, 20, 30];
+                    want[a] += step;
+                    let walk = enter(origin, dir, 0.0);
+                    assert_eq!(walk.cell, want, "axis {a}, direction {dir_a}");
+                    assert_eq!(walk.normal(), [0.0; 3]);
+                }
+            }
+        }
     }
 
     /// Each cell must hold the ray between the parameters it is entered and
