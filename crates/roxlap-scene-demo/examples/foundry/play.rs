@@ -1,5 +1,6 @@
 //! Shared simulation for the window and the headless traversal tests.
 mod benchmark;
+mod save;
 pub use benchmark::bench_demolition;
 
 use crate::{
@@ -52,7 +53,7 @@ pub struct Strike {
     pub gain: f32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Debug)]
 pub enum Location {
     Foundry,
     Aqueduct,
@@ -60,6 +61,15 @@ pub enum Location {
 }
 
 impl Location {
+    pub fn selected() -> Option<Self> {
+        std::env::args().find_map(|arg| match arg.as_str() {
+            "--temple" | "--colonnade" | "--gate" | "--collapse" => Some(Self::Temple),
+            "--cascade" => Some(Self::Aqueduct),
+            "--foundry" => Some(Self::Foundry),
+            _ => None,
+        })
+    }
+
     fn start(self) -> DVec3 {
         if self == Self::Temple {
             DVec3::new(-179., 0., 128.)
@@ -77,7 +87,7 @@ impl Location {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Experiment {
     Default,
     Colonnade,
@@ -219,20 +229,7 @@ fn apply_budgets(works: &mut Works) -> io::Result<()> {
 
 impl Playground {
     pub fn new() -> io::Result<Self> {
-        Self::open(
-            if std::env::args().any(|a| {
-                matches!(
-                    a.as_str(),
-                    "--temple" | "--colonnade" | "--gate" | "--collapse"
-                )
-            }) {
-                Location::Temple
-            } else if std::env::args().any(|a| a == "--cascade") {
-                Location::Aqueduct
-            } else {
-                Location::Foundry
-            },
-        )
+        Self::open(Location::selected().unwrap_or(Location::Foundry))
     }
 
     pub fn open(location: Location) -> io::Result<Self> {
@@ -1275,6 +1272,95 @@ mod tests {
         let late = swing(120);
         assert!((6.5..8.5).contains(&radius));
         assert!(early > 8. && late < early * 0.08);
+    }
+
+    #[test]
+    fn temple_checkpoint_survives_restart_and_a_second_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("temple");
+        let visit = |p: &mut Playground, x| {
+            p.world.remove(p.walker);
+            p.walker = walker(&mut p.world, DVec3::new(x, 0., 146.)).unwrap();
+        };
+        let mut input = Controls::default();
+        let mut p = Playground::open(Location::Temple).unwrap();
+        p.experiment = Experiment::Colonnade;
+        p.anchors[0].radius = 32.;
+        visit(&mut p, -119.);
+        p.works.drop_test_stone(&mut p.world, [-93, 0, 152].into());
+        court_steps(&mut p, &mut input, 450, |_, w| w.rubble_count() == 1);
+        let hit = p
+            .scene
+            .raycast([-93., 0., 152.].into(), DVec3::Z, 20.)
+            .unwrap();
+        assert!(p.works.is_rubble(hit.grid));
+        let ground = p.scene.grids().find(|(id, _)| *id != hit.grid).unwrap().0;
+        let hole = glam::IVec3::new(-104, 4, 160);
+        assert!(p.scene.grid(ground).unwrap().voxel_solid(hole));
+        p.scene.grid_mut(ground).unwrap().set_voxel(hole, None);
+        visit(&mut p, 25.);
+        run(&mut p, &mut input, 5);
+        assert_eq!(p.works.cached_stones(), 1);
+        p.cut(Cut::Column);
+        p.save(&path).unwrap();
+        drop(p);
+        let mut loaded = Playground::load(Location::Temple, &path).unwrap();
+        assert!(loaded.colonnade());
+        assert!(loaded.arcade.as_ref().unwrap().pending());
+        assert_eq!(loaded.works.cached_stones(), 1);
+        assert!(!loaded.scene.grid(ground).unwrap().voxel_solid(hole));
+        visit(&mut loaded, -119.);
+        run(&mut loaded, &mut input, 2);
+        assert!(loaded.scene.grid(hit.grid).unwrap().voxel_solid(hit.voxel));
+        loaded.pitch = (23f64).atan2(26.);
+        loaded.begin_drag().unwrap();
+        assert!(loaded.drag_point().is_some());
+        loaded.save(&path).unwrap();
+        drop(loaded);
+        let p = Playground::load(Location::Temple, &path).unwrap();
+        assert_eq!(p.works.fragments(), 1);
+        assert_eq!(p.works.rubble_count() + p.works.cached_stones(), 0);
+        assert!(p.drag_point().is_none());
+        assert!(!p.scene.grid(hit.grid).unwrap().voxel_solid(hit.voxel));
+        assert!(Playground::load(Location::Foundry, &path).is_err());
+    }
+
+    #[test]
+    fn workshop_checkpoint_preserves_dropped_weight_and_bell_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workshop");
+        let mut p = Playground::open(Location::Foundry).unwrap();
+        p.world.remove(p.walker);
+        p.walker = walker(
+            &mut p.world,
+            DVec3::new(f64::from(architecture::HAMMER_X) - 25., 0., 146.),
+        )
+        .unwrap();
+        assert!(p.can_release());
+        let mut input = Controls {
+            release: true,
+            ..Controls::default()
+        };
+        run(&mut p, &mut input, 5);
+        assert!(p.works.latch.is_none());
+        let bell = p.works.bodies(Kind::BELL)[0];
+        let before = p.world.body(bell).unwrap().position;
+        p.save(&path).unwrap();
+        drop(p);
+        let mut restored = Playground::load(Location::Foundry, &path).unwrap();
+        assert!(restored.works.latch.is_none());
+        let bell = restored.works.bodies(Kind::BELL)[0];
+        assert_eq!(restored.world.body(bell).unwrap().position, before);
+        assert!(
+            restored
+                .world
+                .joint_attachments(restored.works.bell.unwrap())
+                .is_some()
+        );
+        run(&mut restored, &mut input, 4);
+        std::fs::write(&path, b"broken").unwrap();
+        assert!(Playground::load(Location::Foundry, &path).is_err());
+        run(&mut restored, &mut input, 1);
     }
 
     #[test]

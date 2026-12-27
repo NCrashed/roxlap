@@ -1,5 +1,6 @@
 //! The window never borrows the running Playground. Mouse look is local,
 //! while clicks carry the aim at the instant they were issued.
+use crate::slots::Save;
 use crate::{
     play::{Controls, Location, Playground, Strike},
     props::{Drawing, Models},
@@ -11,7 +12,11 @@ use roxlap_formats::vxl::Vxl;
 use roxlap_physics::{BodyId, DT, Simulation, SimulationThread};
 use roxlap_render::SceneRenderer;
 use roxlap_scene::{DirtyExtent, GridId, Scene};
-use std::{io, time::Instant};
+use std::{
+    io,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Copy)]
 struct Aim {
@@ -52,11 +57,13 @@ pub enum Action {
 
 #[derive(Default)]
 struct Input {
+    save: Option<Save>,
     actions: Vec<(Aim, Action)>,
     movement: Option<(Aim, Controls)>,
 }
 
 struct World {
+    save: Option<Save>,
     play: Playground,
     controls: Controls,
 }
@@ -84,6 +91,9 @@ impl World {
     }
 
     fn receive(&mut self, input: Input) -> io::Result<()> {
+        if let Some(save) = input.save {
+            self.save = Some(save);
+        }
         for (aim, action) in input.actions {
             aim.apply(&mut self.play);
             self.command(action)?;
@@ -186,7 +196,11 @@ impl Simulation for World {
 
     fn step(&mut self, input: Input) -> io::Result<bool> {
         self.receive(input)?;
-        self.play.tick(&mut self.controls)
+        let advanced = self.play.tick(&mut self.controls)?;
+        if advanced && let Some(save) = self.save.take() {
+            save.run(&mut self.play);
+        }
+        Ok(advanced)
     }
 
     fn snapshot(&mut self) -> Frame {
@@ -251,6 +265,7 @@ impl CameraTrack {
 }
 
 pub struct Live {
+    saving: Option<mpsc::Receiver<io::Result<()>>>,
     thread: SimulationThread<World>,
     camera: CameraTrack,
     pub location: Location,
@@ -272,6 +287,7 @@ impl Live {
         let location = play.location;
         let editing = play.editing;
         let mut world = World {
+            save: None,
             play,
             controls: Controls::default(),
         };
@@ -279,6 +295,7 @@ impl Live {
         models.accept(frame.drawing, r);
         Ok(Self {
             thread: SimulationThread::spawn(world)?,
+            saving: None,
             camera: CameraTrack::new(frame.aim, frame.eye),
             location,
             editing,
@@ -288,6 +305,28 @@ impl Live {
             fragments: frame.fragments,
             particles: frame.particles,
         })
+    }
+
+    pub fn save(&mut self, path: std::path::PathBuf) {
+        if !self.saving() {
+            let (request, ack) = Save::new(path);
+            self.thread.submit(|input| input.save = Some(request));
+            self.saving = Some(ack);
+        }
+    }
+
+    pub fn saving(&self) -> bool {
+        self.saving.is_some()
+    }
+
+    pub fn saved(&mut self) -> Option<io::Result<()>> {
+        let result = match self.saving.as_ref()?.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => Err(io::Error::other("save interrupted")),
+        };
+        self.saving = None;
+        Some(result)
     }
 
     pub fn look(&mut self, dx: f64, dy: f64) {
@@ -339,6 +378,22 @@ impl Live {
         self.hud.camera = camera;
         models.pose(alpha, r);
         Ok(result)
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        // A close immediately after F5 must not abandon the queued request.
+        // Consume any last frame only here, when the renderer is going away.
+        if let Some(ack) = self.saving.take() {
+            while let Err(mpsc::RecvTimeoutError::Timeout) =
+                ack.recv_timeout(Duration::from_millis(100))
+            {
+                if self.thread.try_take().is_err() {
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -471,6 +526,7 @@ mod tests {
     #[test]
     fn commands_keep_their_aim_and_order_and_blur_stops_motion() {
         let mut sim = World {
+            save: None,
             play: Playground::open(Location::Foundry).unwrap(),
             controls: Controls::default(),
         };
@@ -481,6 +537,7 @@ mod tests {
             ..old
         };
         sim.receive(Input {
+            save: None,
             actions: vec![
                 (old, Action::Editing(true)),
                 (old, Action::Scroll(1.)),

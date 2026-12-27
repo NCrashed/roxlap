@@ -15,6 +15,7 @@ mod demolition;
 mod presentation;
 pub use presentation::{Drawing, Models};
 mod rubble;
+mod save;
 mod shards;
 pub(crate) mod stonework;
 mod streaming;
@@ -57,7 +58,7 @@ struct Prop {
     kind: Kind,
     fragment: bool,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum OnCut {
     Release,
     FollowFragment,

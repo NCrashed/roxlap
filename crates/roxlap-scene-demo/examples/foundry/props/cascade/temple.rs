@@ -128,7 +128,7 @@ fn label(p: IVec3) -> Member {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Cut {
     Brackets,
     Column,
@@ -295,6 +295,19 @@ impl Works {
     }
 }
 
+pub(super) fn temple_patches(g: &Grid) -> io::Result<Vec<super::Patch>> {
+    let mut patches = Vec::new();
+    for zone in frame::Zone::ALL {
+        let mut snapshot = Snapshot::capture(g, zone);
+        let model = Masonry::solve(snapshot.expand(), foundation)?;
+        let remaining = snapshot.release(model.loose());
+        let mut patch = super::Patch::new(super::Site::Temple(snapshot), model);
+        patch.remaining = remaining;
+        patches.push(patch);
+    }
+    Ok(patches)
+}
+
 impl Arcade {
     pub fn columns(&self) -> impl Iterator<Item = (DVec3, &Bearing)> {
         self.is_temple()
@@ -346,12 +359,7 @@ impl Arcade {
         chips.materials.set_interior(SANDSTONE, paint(0xd2_81_47));
         chips.materials.paint(grid, PAVING[0], PAVING[1], SANDSTONE);
         frame::parts(|lo, hi, id, _| chips.materials.paint(grid, lo, hi, id));
-        let mut patches = Vec::new();
-        for zone in frame::Zone::ALL {
-            let snapshot = Snapshot::capture(g, zone);
-            let model = Masonry::solve(snapshot.expand(), foundation)?;
-            patches.push(super::Patch::new(super::Site::Temple(snapshot), model));
-        }
+        let patches = temple_patches(g)?;
         let mut arcade = Self::new(grid, g, patches);
         arcade.ornaments = ornaments;
         let mut works = Works {

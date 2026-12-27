@@ -241,6 +241,51 @@ impl Arcade {
         }
     }
 
+    pub fn seed(&self) -> Option<u32> {
+        match &self.patches[0].site {
+            Site::Temple(_) => None,
+            Site::Aqueduct(stone) => Some(stone.0),
+        }
+    }
+
+    // Worker tokens and support paths refer to the old scene. Recompute
+    // them from the saved cells before the first HUD or simulation step.
+    pub fn rebind(&mut self, scene: &mut Scene, seed: Option<u32>) -> io::Result<()> {
+        let g = scene.grid_mut(self.grid).unwrap();
+        self.ornaments.prune(g);
+        self.patches = match (self.is_temple(), seed) {
+            (true, None) => temple::temple_patches(g)?,
+            (false, Some(seed)) => {
+                eprintln!("Restored aqueduct --masonry-seed={seed}");
+                let stone = Sandstone(seed);
+                let model = Masonry::solve(snapshot(g, stone), foundation)?;
+                vec![Patch::new(Site::Aqueduct(stone), model)]
+            }
+            _ => return Err(io::Error::other("incompatible saved masonry")),
+        };
+        self.revision = g.mutation_counter();
+        Ok(())
+    }
+
+    pub fn save_damage(&self, out: &mut roxlap_physics::checkpoint::Writer) -> io::Result<()> {
+        out.write(&self.requests)?;
+        for patch in &self.patches {
+            patch.model.save_damage(out)?;
+        }
+        Ok(())
+    }
+
+    pub fn load_damage(
+        &mut self,
+        input: &mut roxlap_physics::checkpoint::Reader,
+    ) -> io::Result<()> {
+        self.requests = input.read()?;
+        for patch in &mut self.patches {
+            patch.model.load_damage(input)?;
+        }
+        Ok(())
+    }
+
     fn is_temple(&self) -> bool {
         matches!(self.patches[0].site, Site::Temple(_))
     }

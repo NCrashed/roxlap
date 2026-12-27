@@ -9,7 +9,7 @@ use std::io;
 const MAX_STONE_CELLS: u32 = 8192;
 
 pub(super) struct Pile {
-    layer: RubbleLayer,
+    pub(super) layer: RubbleLayer,
     cursor: usize,
 }
 
@@ -91,14 +91,25 @@ impl Works {
         scene: &mut Scene,
         chips: &mut TerrainChipping,
     ) -> io::Result<()> {
-        let Some(pile) = &mut self.rubble else {
-            return Ok(());
-        };
-        if let Some(cut) = pile.layer.release(world, scene, &mut chips.materials)? {
-            let t = scene.grid(pile.layer.grid()).unwrap().transform;
-            return self.restore_rubble(world, t, cut.pieces);
+        if self.rubble.is_some() && !self.release_stone(world, scene, chips)? {
+            self.settle_next(world, scene, chips)?;
         }
-        self.settle_next(world, scene, chips)
+        Ok(())
+    }
+
+    pub(super) fn release_stone(
+        &mut self,
+        world: &mut PhysicsWorld,
+        scene: &mut Scene,
+        chips: &mut TerrainChipping,
+    ) -> io::Result<bool> {
+        let pile = self.rubble.as_mut().unwrap();
+        let Some(cut) = pile.layer.release(world, scene, &mut chips.materials)? else {
+            return Ok(false);
+        };
+        let t = scene.grid(pile.layer.grid()).unwrap().transform;
+        self.restore_rubble(world, t, cut.pieces)?;
+        Ok(true)
     }
 
     fn settle_next(
