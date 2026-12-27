@@ -86,8 +86,13 @@ pub fn build_sprite_model_with_materials(kv6: &Kv6, material_map: &[(Rgb, u8)]) 
             unsorted.sort_by_key(|v| v.z);
             column = &unsorted;
         }
-        for v in column {
-            model.push(col, v.z.into(), v.col, v.dir.into());
+        for (i, v) in column.iter().enumerate() {
+            // Each solid cell has one colour. The last voxel of a cell wins,
+            // as on the CPU, and those above the model are left out.
+            let replaced = column.get(i + 1).is_some_and(|next| next.z == v.z);
+            if !replaced && u32::from(v.z) < kv6.zsiz {
+                model.push(col, v.z.into(), v.col, v.dir.into());
+            }
         }
     }
     model.finish_columns();
@@ -314,16 +319,16 @@ impl SpriteModel {
         let dims = self.dims.map(|n| n.div_ceil(2).max(1));
         let [nx, ny, nz] = dims.map(|n| n as usize);
         let mut merged = vec![Merged::default(); nx * ny * nz];
-        for (rank, [x, y, z]) in self.voxels().enumerate() {
+        for (index, [x, y, z]) in self.voxels() {
             let col = (x / 2) as usize + (y / 2) as usize * nx;
             let m = &mut merged[col * nz + (z / 2) as usize];
             // Columns arrive in `(y, x)` order, so only z can come late.
             if m.count == 0 || z < m.first_z {
                 m.first_z = z;
-                m.dir = self.dirs[rank];
-                m.material = self.materials.get(rank).copied().unwrap_or(0);
+                m.dir = self.dirs[index];
+                m.material = self.materials.get(index).copied().unwrap_or(0);
             }
-            for (sum, byte) in m.argb.iter_mut().zip(self.colors[rank].to_be_bytes()) {
+            for (sum, byte) in m.argb.iter_mut().zip(self.colors[index].to_be_bytes()) {
                 *sum += u32::from(byte);
             }
             m.count += 1;
@@ -343,21 +348,23 @@ impl SpriteModel {
         coarse
     }
 
-    /// Positions of the solid voxels, in the order of [`Self::colors`].
-    fn voxels(&self) -> impl Iterator<Item = [u32; 3]> + '_ {
-        let words = self.occ_words_per_col;
-        let set = self
-            .occupancy
-            .iter()
-            .zip(0..)
-            .filter(|(bits, _)| **bits != 0);
-        set.flat_map(move |(&bits, i)| {
-            let (col, base) = (i / words, i % words * 32);
-            let [x, y] = [col % self.dims[0], col / self.dims[0]];
-            let heights = (base..).take(32);
-            heights
-                .filter(move |z| bits >> (z - base) & 1 == 1)
-                .map(move |z| [x, y, z])
+    /// Index into [`Self::colors`] and position of the solid voxels.
+    fn voxels(&self) -> impl Iterator<Item = (usize, [u32; 3])> + '_ {
+        let [width, _, height] = self.dims;
+        let columns = self.occupancy.chunks_exact(self.occ_words_per_col as usize);
+        columns.zip(0..).flat_map(move |(words, col)| {
+            let set = words.iter().zip(0..).filter(|(bits, _)| **bits != 0);
+            let heights = set.flat_map(|(&bits, word)| {
+                (0..32)
+                    .filter(move |bit| bits >> bit & 1 == 1)
+                    .map(move |bit| word * 32 + bit)
+            });
+            // Count from the column's own start, so that a stray bit can't
+            // shift the colours of the columns after it.
+            let first = self.color_offsets[col as usize] as usize;
+            (first..)
+                .zip(heights.take_while(move |&z| z < height))
+                .map(move |(index, z)| (index, [col % width, col / width, z]))
         })
     }
 

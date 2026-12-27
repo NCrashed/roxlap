@@ -23,25 +23,20 @@ pub(super) struct ChangedWord {
 
 impl ChunkOccupancy {
     pub(super) fn empty(pool: [u32; 3]) -> Self {
-        let [x, y, z] = pool;
-        let above = x.max(y).max(z).max(1).ilog2().min(MAX_LEVELS);
-        let words = |level| {
-            let [x, y, z] = dims(pool, level);
-            vec![0; (x * y * z).div_ceil(32) as usize]
-        };
         Self {
             pool,
-            levels: (0..=above).map(words).collect(),
+            levels: level_words(pool).map(|words| vec![0; words]).collect(),
         }
+    }
+
+    /// How many [`Self::words`] a pool has, without allocating it. Saturates.
+    pub(super) fn words_for(pool: [u32; 3]) -> usize {
+        level_words(pool).fold(0, usize::saturating_add)
     }
 
     /// All words in buffer order.
     pub(super) fn words(&self) -> impl Iterator<Item = u32> + '_ {
         self.levels.iter().flatten().copied()
-    }
-
-    pub(super) fn word_count(&self) -> usize {
-        self.levels.iter().map(Vec::len).sum()
     }
 
     /// The levels above the slots.
@@ -99,6 +94,19 @@ impl ChunkOccupancy {
     }
 }
 
+/// Words of each level, from the slots up.
+fn level_words(pool: [u32; 3]) -> impl Iterator<Item = usize> {
+    let [x, y, z] = pool;
+    let above = x.max(y).max(z).max(1).ilog2().min(MAX_LEVELS);
+    (0..=above).map(move |level| slot_count(dims(pool, level)).div_ceil(32))
+}
+
+/// Cells in a box, saturating.
+pub(super) fn slot_count(dims: [u32; 3]) -> usize {
+    dims.into_iter()
+        .fold(1, |n: usize, dim| n.saturating_mul(dim as usize))
+}
+
 /// Cells per axis of a level.
 fn dims(pool: [u32; 3], level: u32) -> [u32; 3] {
     pool.map(|n| (n >> level).max(1))
@@ -115,9 +123,10 @@ mod tests {
     fn every_level_follows_the_slots() {
         for pool in [[8, 8, 4], [1, 1, 1], [32, 2, 1], [2, 64, 4]] {
             let mut grid = ChunkOccupancy::empty(pool);
+            assert_eq!(ChunkOccupancy::words_for(pool), grid.words().count());
             let slots = (pool[0] * pool[1] * pool[2]) as usize;
             let mut solid = vec![false; slots];
-            let mut mirror = vec![0; grid.word_count()];
+            let mut mirror = vec![0; ChunkOccupancy::words_for(pool)];
             let mut random = 12345u32;
             for step in 0..300 {
                 random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);

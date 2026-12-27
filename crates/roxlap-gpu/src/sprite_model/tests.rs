@@ -94,6 +94,41 @@ fn colors_are_ascending_z_for_rank_lookup() {
     assert_eq!(&m.colors, &[0xBB, 0xAA, 0xCC]);
 }
 
+/// The KV6 parser accepts voxels above the model and several in one place.
+#[test]
+fn malformed_columns_do_not_shift_the_colours_of_others() {
+    let voxel = |z, col| Voxel {
+        col,
+        z,
+        vis: 0,
+        dir: 0,
+    };
+    let mut kv6 = kv6_unsorted();
+    kv6.zsiz = 5;
+    kv6.voxels = vec![
+        voxel(1, 0x10),
+        voxel(1, 0x20),
+        voxel(4, 0x30),
+        voxel(0, 0x40),
+        voxel(6, 0x50),
+        voxel(40, 0x60),
+    ];
+    kv6.xlen = vec![3, 3];
+    kv6.ylen = vec![vec![3], vec![3]];
+    let model = build_sprite_model(&kv6);
+    assert_eq!(model.occupancy, [1 << 1 | 1 << 4, 1]);
+    assert_eq!(model.color_offsets, [0, 2, 3]);
+    assert_eq!(model.colors, [0x20, 0x30, 0x40]);
+
+    let coarse = model.downsample();
+    assert_eq!(coarse.occupancy, [1 | 1 << 2]);
+    assert_eq!(coarse.colors, [0x30, 0x30]);
+    // A model whose occupancy was edited by hand can still have stray bits.
+    let mut edited = model.clone();
+    edited.occupancy[1] |= 1 << 6;
+    assert_eq!(edited.downsample().colors, coarse.colors);
+}
+
 #[test]
 fn identity_basis_inverts_to_identity() {
     let inv = resident::mat3_inverse([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);

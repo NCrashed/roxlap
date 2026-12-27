@@ -90,8 +90,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and along diagonal rays. Shadow rays through such grids reach further too.
 - The GPU renderer no longer runs out of memory on a grid whose chunks are
   spread far apart. A streaming grid that spans too many chunks, or any grid
-  that needs larger buffers than the GPU allows, is not drawn.
-  `roxlap_gpu::scene::SceneBudget` checks this for hosts that upload directly.
+  that needs larger buffers than the GPU allows, is not drawn until enough of
+  its chunks are gone. `roxlap_gpu::scene::SceneBudget` checks this for hosts
+  that upload directly.
+- On the GPU, KV6 voxels above the model's height are ignored, and the last of
+  several voxels in one place wins, as on the CPU.
 - On the GPU, fog of war from the previous scene no longer hides voxels in the
   next one.
 - The GPU renderer no longer freezes if the host skips `present` for a few
