@@ -1,28 +1,16 @@
-//! QE.8b — dynamic-lighting upload, split verbatim out of `lib.rs`
-//! (stages DL + SL): the [`SceneLights`] per-frame rig, the packed
-//! [`GpuPointLight`] GPU mirror, the pack/upload helpers shared by
-//! the surface + headless paths, and the `set_scene_lights` entry
-//! points on both renderers.
+//! Dynamic lights: what the host sets, and how it is packed for the
+//! terrain and sprite passes.
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::{GpuRenderer, HeadlessSceneRenderer, SceneDdaPerGridCamera};
-
-// ───────────────────────── DL — dynamic lighting ─────────────────────────
-// Stage DL (GPU-only). The scene-DDA pass gains a runtime sun + point
-// lights + stylized hard shadows. The host passes lights already
-// transformed into each grid's local frame (mirroring the per-grid
-// cameras); the shader works entirely in grid-local space. DL.0 wires the
-// buffers + uniform fields + bindings; the shader receives them but does
-// not yet read them (the hit-site shading lands in DL.1+).
+use crate::GpuRenderer;
 
 /// Max point lights honoured per frame. Excess are dropped with a warning
 /// (never silently truncated). The per-grid buffer is sized
 /// `grid_count * point_count`.
 pub const MAX_POINT_LIGHTS: usize = 32;
 /// Max simultaneous shadow casters (the sun counts as one). Lights flagged
-/// to cast beyond this are demoted to shadowless with a warning. Enforced
-/// in DL.3 (shadow stage); declared here so the budget is one constant.
+/// to cast beyond this are demoted to shadowless with a warning.
 pub const MAX_SHADOW_CASTERS: usize = 4;
 
 /// A point light in a grid's **local** space, as handed to
@@ -109,13 +97,13 @@ pub struct SceneLights {
     /// sun. Empty `grid_sun_dirs` and a zero `world_sun_dir` both mean
     /// "no sun" for their respective passes.
     pub world_sun_dir: [f32; 3],
-    /// DL.4 — world-space point lights for the sprite pass (positions in
+    /// World-space point lights for the sprite pass (positions in
     /// world coords; same colour/intensity/radius as the per-grid copies).
     pub world_points: Vec<GpuLight>,
-    /// DL.6 — stylized cel banding: `0` = smooth, `≥1` = quantize the
+    /// Stylized cel banding: `0` = smooth, `≥1` = quantize the
     /// diffuse to `bands + 1` levels + gradient-map the sun key.
     pub style_bands: u32,
-    /// DL.6 — cool shadow/ambient tint (the stylized ramp's unlit end).
+    /// Cool shadow/ambient tint (the stylized ramp's unlit end).
     pub shadow_tint: [f32; 3],
 }
 
@@ -156,134 +144,123 @@ pub(crate) struct GpuPointLight {
 // `vec4<f32>`); a mismatch silently corrupts every light past the first.
 const _: () = assert!(core::mem::size_of::<GpuPointLight>() == 64);
 
-/// Build the per-grid point-light storage buffer (binding 18), grid-major:
-/// grid `g`'s lights occupy `[g*count .. (g+1)*count]`. Pads to one zeroed
-/// element when empty (wgpu rejects a zero-sized storage binding).
-pub(crate) fn upload_grid_point_lights(
-    device: &wgpu::Device,
-    lights: &[GpuPointLight],
-) -> wgpu::Buffer {
-    use wgpu::util::DeviceExt;
-    let one = [GpuPointLight::zeroed()];
-    let src: &[GpuPointLight] = if lights.is_empty() { &one } else { lights };
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("roxlap-gpu scene_dda.grid_point_lights"),
-        contents: bytemuck::cast_slice(src),
-        usage: wgpu::BufferUsages::STORAGE,
+impl GpuPointLight {
+    fn new(l: &GpuLight, casts_shadow: bool) -> Self {
+        Self {
+            pos: l.position,
+            radius: l.radius,
+            color: l.color,
+            intensity: l.intensity,
+            spot_dir: l.spot_dir,
+            cos_outer: l.cos_outer,
+            cos_inner: l.cos_inner,
+            casts_shadow: casts_shadow.into(),
+            _pad: [0; 2],
+        }
+    }
+}
+
+/// How the shaders read the lights of one frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct LightCounts {
+    /// Bit 0: there is a sun. Bit 1: it casts shadows. Bit 2: dynamic
+    /// lighting is on.
+    pub(crate) sun_flags: u32,
+    /// Lights per grid, or in the world list for sprites.
+    pub(crate) points: u32,
+}
+
+impl LightCounts {
+    fn new(lights: &SceneLights, sun: bool, points: usize) -> Self {
+        let sun_casts = sun && lights.sun_casts_shadow;
+        Self {
+            sun_flags: u32::from(sun) | u32::from(sun_casts) << 1 | u32::from(lights.enabled) << 2,
+            points: points.min(MAX_POINT_LIGHTS) as u32,
+        }
+    }
+
+    fn sun_casts(self) -> bool {
+        self.sun_flags & 2 != 0
+    }
+}
+
+/// Pack one list of lights, granting shadows in order until the sun and
+/// the lights before have used up [`MAX_SHADOW_CASTERS`].
+fn pack_row(row: &[GpuLight], sun_casts: bool) -> impl Iterator<Item = GpuPointLight> + '_ {
+    let mut slots = MAX_SHADOW_CASTERS - usize::from(sun_casts);
+    row.iter().take(MAX_POINT_LIGHTS).map(move |light| {
+        let casts = light.casts_shadow && slots > 0;
+        slots -= usize::from(casts);
+        GpuPointLight::new(light, casts)
     })
 }
 
-/// DL — inject each grid's sun direction into `cam_vec[g].sun_dir`
-/// (binding 15). PF.5 — split from [`pack_scene_lights`]: the camera
-/// vector is rebuilt every frame, so the injection must run every frame,
-/// while the point-light pack is gated behind the lights dirty flag.
-pub(crate) fn inject_grid_sun_dirs(lights: &SceneLights, cam_vec: &mut [SceneDdaPerGridCamera]) {
-    if lights.grid_sun_dirs.is_empty() {
-        return;
-    }
-    for (g, cam) in cam_vec.iter_mut().enumerate() {
-        let d = lights.grid_sun_dirs.get(g).copied().unwrap_or([0.0; 3]);
-        cam.sun_dir = [d[0], d[1], d[2], 0.0];
-    }
-}
-
-/// DL — pack `lights` for the scene-DDA pass, shared by the surface and
-/// headless paths: the grid-major point-light rows (binding 18), returned
-/// as `(packed_lights, sun_flags, point_count)`. PF.4 — packing only; the
-/// caller uploads (the surface path into a persistent buffer, headless via
-/// `create_buffer_init`). PF.5 — the surface path calls this only when the
-/// lights changed (so the over-cap warnings below also fire once per
-/// change, not per frame). `sun_flags`: bit0 = sun enabled, bit1 = sun
-/// casts shadow, bit2 = dynamic lighting active. Over-cap point lights are
-/// dropped with a warning (never silently truncated).
+/// Lights for the terrain pass, one row per grid. The rows hold the same
+/// lights and differ only in position. Logs what the caps drop, so call
+/// it when the lights change and not every frame.
 pub(crate) fn pack_scene_lights(
     lights: &SceneLights,
-    grid_count: usize,
-) -> (Vec<GpuPointLight>, u32, u32) {
-    let sun_enabled = !lights.grid_sun_dirs.is_empty();
-    // Point-light count per grid (same across grids); capped + warned.
-    let mut point_count = lights
-        .grid_point_lights
-        .first()
-        .map_or(0, std::vec::Vec::len);
-    if point_count > MAX_POINT_LIGHTS {
-        eprintln!(
-            "roxlap-gpu: {point_count} point lights > MAX_POINT_LIGHTS ({MAX_POINT_LIGHTS}); dropping the excess"
-        );
-        point_count = MAX_POINT_LIGHTS;
-    }
-    // MAX_SHADOW_CASTERS cap (locked decision #5): the sun (if it casts) is
-    // the first caster; keep at most MAX_SHADOW_CASTERS shadow casters total
-    // and demote the rest to shadowless — never silently. The point list is
-    // identical across grids (only positions differ), so decide per index
-    // once from the representative (grid-0) row.
-    let mut budget = MAX_SHADOW_CASTERS;
-    if sun_enabled && lights.sun_casts_shadow {
-        budget = budget.saturating_sub(1);
-    }
-    let mut allow_shadow = vec![false; point_count];
-    let mut demoted = 0usize;
-    if let Some(rep) = lights.grid_point_lights.first() {
-        for (i, slot) in allow_shadow.iter_mut().enumerate() {
-            if rep.get(i).is_some_and(|l| l.casts_shadow) {
-                if budget > 0 {
-                    *slot = true;
-                    budget -= 1;
-                } else {
-                    demoted += 1;
-                }
-            }
-        }
-    }
-    if demoted > 0 {
-        eprintln!(
-            "roxlap-gpu: {demoted} shadow-casting point lights > MAX_SHADOW_CASTERS ({MAX_SHADOW_CASTERS}); demoting the excess to shadowless"
+    grid_count: u32,
+) -> (Vec<GpuPointLight>, LightCounts) {
+    let row = |g: usize| {
+        lights
+            .grid_point_lights
+            .get(g)
+            .map_or(&[][..], Vec::as_slice)
+    };
+    let first = row(0);
+    let counts = LightCounts::new(lights, !lights.grid_sun_dirs.is_empty(), first.len());
+    let points = counts.points as usize;
+    if first.len() > points {
+        log::warn!(
+            "{} point lights > MAX_POINT_LIGHTS ({MAX_POINT_LIGHTS}); dropping the excess",
+            first.len()
         );
     }
-    // Grid-major point-light buffer: grid g at [g*count .. (g+1)*count].
-    let mut packed: Vec<GpuPointLight> = Vec::with_capacity(grid_count * point_count);
-    for g in 0..grid_count {
-        let row = lights.grid_point_lights.get(g);
-        for (i, &allow) in allow_shadow.iter().enumerate() {
-            let p = row.and_then(|r| r.get(i));
-            packed.push(p.map_or(GpuPointLight::zeroed(), |l| GpuPointLight {
-                pos: l.position,
-                radius: l.radius,
-                color: l.color,
-                intensity: l.intensity,
-                spot_dir: l.spot_dir,
-                cos_outer: l.cos_outer,
-                cos_inner: l.cos_inner,
-                casts_shadow: u32::from(l.casts_shadow && allow),
-                _pad: [0; 2],
-            }));
-        }
+    let asked =
+        usize::from(counts.sun_casts()) + first[..points].iter().filter(|l| l.casts_shadow).count();
+    if asked > MAX_SHADOW_CASTERS {
+        log::warn!(
+            "{asked} shadow casters > MAX_SHADOW_CASTERS ({MAX_SHADOW_CASTERS}); the last ones cast no shadow"
+        );
     }
-    let sun_flags = u32::from(sun_enabled)
-        | (u32::from(sun_enabled && lights.sun_casts_shadow) << 1)
-        | (u32::from(lights.enabled) << 2);
-    (packed, sun_flags, point_count as u32)
+    let mut packed = Vec::with_capacity(grid_count as usize * points);
+    for g in 0..grid_count as usize {
+        packed.extend(pack_row(row(g), counts.sun_casts()).take(points));
+        packed.resize((g + 1) * points, GpuPointLight::zeroed());
+    }
+    (packed, counts)
+}
+
+/// Lights for the sprite pass, which works in world space.
+pub(crate) fn pack_sprite_lights(lights: &SceneLights) -> (Vec<GpuPointLight>, LightCounts) {
+    let sun = lights.world_sun_dir != [0.0; 3];
+    let counts = LightCounts::new(lights, sun, lights.world_points.len());
+    let packed = pack_row(&lights.world_points, counts.sun_casts()).collect();
+    (packed, counts)
 }
 
 impl GpuRenderer {
-    /// DL — set the per-frame dynamic lights (sun + point lights), already
+    /// Set the per-frame dynamic lights (sun + point lights), already
     /// transformed into each grid's local frame. Call once per frame before
     /// [`Self::render_scene`] (the facade does this from
     /// `FrameParams::lights`). [`SceneLights::default`] clears all lights —
     /// the pre-DL render. GPU-only; the CPU backend has no analogue.
-    /// PF.5 — an unchanged rig is a no-op: `render_scene` re-packs +
+    /// An unchanged rig is a no-op: `render_scene` re-packs +
     /// re-uploads the light buffers only when this actually stores
     /// something different, so a static rig costs nothing per frame.
     pub fn set_scene_lights(&mut self, lights: SceneLights) {
         if self.scene_lights != lights {
             self.scene_lights = lights;
-            self.dirty.mark_lights_changed();
+            self.scene_light_counts = None;
+            self.sprite_light_counts = None;
         }
     }
 }
 
-impl HeadlessSceneRenderer {
-    /// DL — set dynamic lights for subsequent [`Self::render`] calls
+#[cfg(not(target_arch = "wasm32"))]
+impl crate::HeadlessSceneRenderer {
+    /// Set dynamic lights for subsequent [`Self::render`] calls
     /// (already in grid-local space). Lets tests exercise the lit path
     /// (sun N·L, point lights). Default = none (baked-only).
     pub fn set_scene_lights(&mut self, lights: SceneLights) {
@@ -326,5 +303,48 @@ mod tests {
         assert!(rig.needs_shadows());
         rig.enabled = false;
         assert!(!rig.needs_shadows());
+    }
+
+    #[test]
+    fn terrain_and_sprites_grant_the_same_lights_shadows() {
+        let light = GpuLight {
+            position: [0.0; 3],
+            radius: 5.0,
+            color: [1.0; 3],
+            intensity: 1.0,
+            casts_shadow: true,
+            spot_dir: [0.0; 3],
+            cos_inner: 1.0,
+            cos_outer: -1.0,
+        };
+        let mut row = vec![light; MAX_POINT_LIGHTS + 3];
+        row[1].casts_shadow = false;
+        let mut rig = SceneLights {
+            enabled: true,
+            sun_casts_shadow: true,
+            grid_sun_dirs: vec![[0.0, 0.0, -1.0]; 2],
+            world_sun_dir: [0.0, 0.0, -1.0],
+            grid_point_lights: vec![row.clone(), row.clone()],
+            world_points: row,
+            ..Default::default()
+        };
+        let casters = |lights: &[GpuPointLight]| -> Vec<usize> {
+            let cast = |(i, l): (usize, &GpuPointLight)| (l.casts_shadow != 0).then_some(i);
+            lights.iter().enumerate().filter_map(cast).collect()
+        };
+        let check = |rig: &SceneLights, sun_flags, expected: &[usize]| {
+            let (terrain, counts) = pack_scene_lights(rig, 3);
+            let (sprites, sprite_counts) = pack_sprite_lights(rig);
+            assert_eq!(counts, sprite_counts);
+            assert_eq!(counts.sun_flags, sun_flags);
+            assert_eq!(counts.points as usize, MAX_POINT_LIGHTS);
+            let rows: Vec<_> = terrain.chunks(MAX_POINT_LIGHTS).map(casters).collect();
+            // The third grid has no row of its own.
+            assert_eq!(rows, [expected, expected, &[]]);
+            assert_eq!(casters(&sprites), expected);
+        };
+        check(&rig, 0b111, &[0, 2, 3]);
+        rig.sun_casts_shadow = false;
+        check(&rig, 0b101, &[0, 2, 3, 4]);
     }
 }

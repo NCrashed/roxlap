@@ -1,22 +1,17 @@
-//! QE.8b — deferred overlay passes, split verbatim out of `lib.rs`:
-//! the world-space debug-line pass (`line.wgsl`), the textured
-//! image-quad pass (`image.wgsl`) with its retained image textures,
-//! and the egui HUD paint (`hud` feature). All draw `LoadOp::Load`
-//! over the pending frame, between `render_scene` and `present`.
+//! Overlays drawn over the pending frame, between
+//! [`GpuRenderer::render_scene`] and [`GpuRenderer::present`]: world-space
+//! lines, textured quads and the egui HUD.
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3};
 
 use crate::GpuRenderer;
+use crate::bindings::{
+    BindGroupCache, Bindings, GrowBuffer, bgl_sampler_entry, bgl_storage_entry, bgl_texture_entry,
+    bgl_uniform_entry, bind_group_layout, buffer, for_fragment, screen_pass, screen_pipeline,
+    shader, uniform_buffer,
+};
 
-/// WGPU-backed renderer. Owns the device, queue, and surface
-/// bound to the host's window. [`GpuRenderer::render`] is the GPU.1
-/// clear-to-colour path; [`GpuRenderer::render_scene`] is the
-/// multi-grid scene marcher.
-///
-/// The window is consumed only at construction — `wgpu`'s
-/// `Surface<'static>` keeps its own `Arc` clone of the handle, so
-/// the renderer holds no window field of its own.
 /// A world-space line segment for [`GpuRenderer::draw_lines_deferred`].
 /// `color` is straight RGBA in `0..=1` (the alpha drives the over-blend);
 /// `width_px` is the screen-space thickness; `depth_test` occludes the
@@ -56,152 +51,6 @@ pub struct GpuLineCamera {
     pub forward: [f32; 3],
 }
 
-/// Near plane (camera-forward distance) below which a [`GpuLine`] endpoint
-/// is clipped, so the pinhole divide stays finite.
-pub(crate) const LINE_NEAR_Z: f32 = 0.0625;
-/// Depth-test slack (euclidean world distance) so a line resting on the
-/// surface it traces doesn't z-fight the marched geometry.
-const LINE_DEPTH_BIAS: f32 = 0.5;
-
-/// One expanded-quad vertex (`build_line_vertices` output). `pos` is NDC;
-/// `depth` is the euclidean world distance of the source endpoint (the
-/// marcher's `best_t` metric); `depth_test` is `1.0`/`0.0`.
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct LineVertex {
-    pos: [f32; 2],
-    depth: f32,
-    depth_test: f32,
-    color: [f32; 4],
-}
-
-/// `line.wgsl` / `image.wgsl` fragment uniform (std140; padded to 32 bytes
-/// so the uniform's struct stride is a 16-byte multiple).
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct LineParams {
-    /// Target (swapchain) size — the range of the fragment's `clip.xy`.
-    screen_w: u32,
-    screen_h: u32,
-    depth_bias: f32,
-    no_depth: u32,
-    /// 1 when the viewport flip is on. The depth buffer is written
-    /// unflipped (the blit mirrors at read time), but these passes flip the
-    /// vertex NDC X, so the fragment must mirror its depth lookup to match.
-    flip_x: u32,
-    /// RP.0 — the **render** (logical) size the depth buffer is stored at.
-    /// The fragment scales its swapchain `clip.xy` into this grid for the
-    /// depth lookup. Equal to `screen_*` under `Native` (identity).
-    depth_w: u32,
-    depth_h: u32,
-    _pad: u32,
-}
-
-/// Lazy-built debug-line pipeline (L3.2). The bind group is rebuilt each
-/// draw (it references the current `scene_dda.depth_buffer`, which the
-/// swapchain resize recreates); the pipeline / layout / uniform persist.
-pub(crate) struct LineResources {
-    pipeline: wgpu::RenderPipeline,
-    bgl: wgpu::BindGroupLayout,
-    uniform_buf: wgpu::Buffer,
-    /// 1-word stand-in bound when no scene depth exists (sprite-only /
-    /// empty scene); `no_depth = 1` keeps the shader from indexing it.
-    dummy_depth: wgpu::Buffer,
-}
-
-/// Project + expand world-space [`GpuLine`]s into screen-space quad
-/// vertices (6 per visible segment) for `line.wgsl`. Mirrors the
-/// scene-DDA pinhole (`forward + ndc_x·half_w·right − ndc_y·half_h·down`)
-/// so lines land on the marched geometry, carrying each endpoint's
-/// euclidean world distance as the depth-test key (= the marcher's
-/// `best_t`). Segments fully behind the near plane are dropped; the rest
-/// are clipped to it.
-fn build_line_vertices(
-    cam: &GpuLineCamera,
-    lines: &[GpuLine],
-    w: u32,
-    h: u32,
-    fov_y: f32,
-    flip_x: bool,
-) -> Vec<LineVertex> {
-    let aspect = w as f32 / h as f32;
-    let half_h = (fov_y * 0.5).tan();
-    let half_w = half_h * aspect;
-    let (wf, hf) = (w as f32, h as f32);
-
-    let cam_coords =
-        |p: [f32; 3]| crate::camera_coords(cam.pos, cam.right, cam.down, cam.forward, p);
-    // Camera-space point → (NDC xy, euclidean depth). NDC y is up (+1 top),
-    // matching WebGPU clip space; depth is the marcher's world-t metric.
-    let project = |q: [f32; 3]| -> ([f32; 2], f32) {
-        let inv = 1.0 / q[2];
-        let nx = q[0] * inv / half_w;
-        let ny = -q[1] * inv / half_h;
-        let depth = Vec3::from_array(q).length();
-        ([nx, ny], depth)
-    };
-
-    let mut out = Vec::with_capacity(lines.len() * 6);
-    for line in lines {
-        let ca = cam_coords(line.a);
-        let cb = cam_coords(line.b);
-        let (cfa, cfb) = (ca[2], cb[2]);
-        if cfa < LINE_NEAR_Z && cfb < LINE_NEAR_Z {
-            continue;
-        }
-        // Near-clip in segment-parameter space on the forward component.
-        let (mut t0, mut t1) = (0.0f32, 1.0f32);
-        let dz = cfb - cfa;
-        if dz.abs() > f32::EPSILON {
-            let tn = (LINE_NEAR_Z - cfa) / dz;
-            if dz > 0.0 {
-                t0 = t0.max(tn);
-            } else {
-                t1 = t1.min(tn);
-            }
-        }
-        if t0 > t1 {
-            continue;
-        }
-        let (from, to) = (Vec3::from_array(ca), Vec3::from_array(cb));
-        let lerp3 = |t: f32| (from + (to - from) * t).to_array();
-        let (n0, d0) = project(lerp3(t0));
-        let (n1, d1) = project(lerp3(t1));
-
-        // Expand in pixel space for a uniform screen-space thickness.
-        let size = Vec2::new(wf, hf);
-        let to_px = |n: [f32; 2]| (Vec2::from_array(n) * Vec2::new(0.5, -0.5) + 0.5) * size;
-        let to_ndc = |p: Vec2| (p / size * Vec2::new(2.0, -2.0) + Vec2::new(-1.0, 1.0)).to_array();
-        let p0 = to_px(n0);
-        let p1 = to_px(n1);
-        let delta = p1 - p0;
-        let len = delta.length().max(1e-6);
-        let half = line.width_px.max(1.0) * 0.5;
-        let offset = Vec2::new(-delta.y / len * half, delta.x / len * half);
-
-        let c0a = to_ndc(p0 + offset);
-        let c0b = to_ndc(p0 - offset);
-        let c1a = to_ndc(p1 + offset);
-        let c1b = to_ndc(p1 - offset);
-        let dt = if line.depth_test { 1.0 } else { 0.0 };
-        // Mirror the overlay's NDC x to match the flipped scene blit.
-        let vert = |pos: [f32; 2], depth: f32| LineVertex {
-            pos: [if flip_x { -pos[0] } else { pos[0] }, pos[1]],
-            depth,
-            depth_test: dt,
-            color: line.color,
-        };
-        // Two triangles, cull disabled so winding is irrelevant.
-        out.push(vert(c0a, d0));
-        out.push(vert(c0b, d0));
-        out.push(vert(c1a, d1));
-        out.push(vert(c1a, d1));
-        out.push(vert(c0b, d0));
-        out.push(vert(c1b, d1));
-    }
-    out
-}
-
 /// A world-space 2D image-sprite quad for [`GpuRenderer::draw_images_deferred`].
 /// `corners` are the four world points `TL, TR, BL, BR` (UVs `(0,0) (1,0)
 /// (0,1) (1,1)`); `image` indexes a texture uploaded via
@@ -231,11 +80,26 @@ pub struct GpuImageQuad {
     pub alpha_cutoff: f32,
 }
 
-/// One expanded textured-quad vertex (`build_image_vertices` output).
-/// `ndc` is the projected NDC xy; `w` is the source `forward` depth, fed
-/// back into a homogeneous clip position so the rasterizer interpolates
-/// `uv` perspective-correctly; `depth` is the euclidean world distance
-/// (the marcher's `best_t`) for the manual depth test.
+/// Near plane (camera-forward distance) that overlays are clipped to, so
+/// the pinhole divide stays finite.
+pub(crate) const LINE_NEAR_Z: f32 = 0.0625;
+/// Depth-test slack (euclidean world distance) so a line resting on the
+/// surface it traces doesn't z-fight the marched geometry.
+const LINE_DEPTH_BIAS: f32 = 0.5;
+
+/// `pos` is NDC and `depth` the world distance to the camera, which is
+/// what the marcher stores per pixel. `depth_test` is `1.0` or `0.0`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LineVertex {
+    pos: [f32; 2],
+    depth: f32,
+    depth_test: f32,
+    color: [f32; 4],
+}
+
+/// `w` is the distance along `forward`. The shader feeds it back into the
+/// clip position, so `uv` is interpolated perspective-correctly.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ImageVertex {
@@ -248,38 +112,107 @@ struct ImageVertex {
     tint: [f32; 4],
 }
 
-/// Lazy-built image-sprite pipeline (mirrors [`LineResources`]). The
-/// per-draw bind group adds the quad's texture + a sampler to the line
-/// pass's uniform + scene-depth bindings.
-pub(crate) struct ImageResources {
-    pipeline: wgpu::RenderPipeline,
-    bgl: wgpu::BindGroupLayout,
-    uniform_buf: wgpu::Buffer,
-    dummy_depth: wgpu::Buffer,
-    sampler: wgpu::Sampler,
+/// `P` in `line.wgsl` and `image.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct OverlayParams {
+    /// The window, which `clip.xy` ranges over.
+    screen: [u32; 2],
+    depth_bias: f32,
+    /// Ignore the depth buffer: it is missing or from an older frame.
+    no_depth: u32,
+    /// The depth buffer is stored unflipped, so the lookup is mirrored.
+    flip_x: u32,
+    /// The size the scene was marched at.
+    depth: [u32; 2],
+    _pad: u32,
 }
 
-/// A retained image-sprite texture (uploaded via
-/// [`GpuRenderer::upload_image`], referenced by [`GpuImageQuad::image`]).
-pub(crate) struct ImageResident {
-    view: wgpu::TextureView,
-    // Held so the view stays valid + the texture shows in profiler dumps.
-    _texture: wgpu::Texture,
+/// The marcher's pinhole, for projecting overlays onto its pixels.
+struct Projection<'a> {
+    cam: &'a GpuLineCamera,
+    size: Vec2,
+    half_w: f32,
+    half_h: f32,
+    flip_x: bool,
+}
+
+impl<'a> Projection<'a> {
+    fn new(cam: &'a GpuLineCamera, (w, h): (u32, u32), fov_y: f32, flip_x: bool) -> Self {
+        let size = Vec2::new(w as f32, h as f32);
+        let half_h = (fov_y * 0.5).tan();
+        Self {
+            cam,
+            size,
+            half_w: half_h * (size.x / size.y),
+            half_h,
+            flip_x,
+        }
+    }
+
+    fn to_camera(&self, p: [f32; 3]) -> [f32; 3] {
+        let c = self.cam;
+        crate::camera_coords(c.pos, c.right, c.down, c.forward, p)
+    }
+
+    /// NDC of a camera-space point, before [`Self::flip`].
+    fn ndc(&self, [x, y, z]: [f32; 3]) -> Vec2 {
+        Vec2::new(x / (z * self.half_w), -y / (z * self.half_h))
+    }
+
+    /// Mirror x like the blit does.
+    fn flip(&self, ndc: Vec2) -> [f32; 2] {
+        [if self.flip_x { -ndc.x } else { ndc.x }, ndc.y]
+    }
+}
+
+/// Six vertices per line in view: a quad of constant screen width.
+fn build_line_vertices(proj: &Projection, lines: &[GpuLine]) -> Vec<LineVertex> {
+    let mut out = Vec::with_capacity(lines.len() * 6);
+    for line in lines {
+        let [from, to] = [line.a, line.b].map(|p| Vec3::from(proj.to_camera(p)));
+        let dz = to.z - from.z;
+        let (mut t0, mut t1) = (0.0f32, 1.0f32);
+        if from.z < LINE_NEAR_Z && to.z < LINE_NEAR_Z {
+            continue;
+        }
+        if from.z < LINE_NEAR_Z {
+            t0 = (LINE_NEAR_Z - from.z) / dz;
+        } else if to.z < LINE_NEAR_Z {
+            t1 = (LINE_NEAR_Z - from.z) / dz;
+        }
+        let ends = [t0, t1].map(|t| from + (to - from) * t);
+        let [p0, p1] =
+            ends.map(|p| (proj.ndc(p.to_array()) * Vec2::new(0.5, -0.5) + 0.5) * proj.size);
+        let half = line.width_px.max(1.0) * 0.5;
+        let along = p1 - p0;
+        let offset = along.perp() / along.length().max(1e-6) * half;
+        let vertex = |px: Vec2, end: Vec3| LineVertex {
+            pos: proj.flip(px / proj.size * Vec2::new(2.0, -2.0) + Vec2::new(-1.0, 1.0)),
+            depth: end.length(),
+            depth_test: f32::from(line.depth_test),
+            color: line.color,
+        };
+        let [a, b] = [p0 + offset, p0 - offset].map(|p| vertex(p, ends[0]));
+        let [c, d] = [p1 + offset, p1 - offset].map(|p| vertex(p, ends[1]));
+        out.extend([a, b, c, c, b, d]);
+    }
+    out
 }
 
 /// Camera-space textured-quad vertex (near-clip working set): the
 /// `(right, down, forward)` components + the texture `uv`.
 #[derive(Clone, Copy)]
-struct ImgClipV {
+struct ClipVertex {
     cam: [f32; 3],
     uv: [f32; 2],
 }
 
 /// Clip a convex camera-space polygon against the near plane
 /// (`forward >= LINE_NEAR_Z`), interpolating UVs at each crossing.
-fn clip_near_image(poly: &[ImgClipV]) -> Vec<ImgClipV> {
+fn clip_near(poly: &[ClipVertex]) -> Vec<ClipVertex> {
     let n = poly.len();
-    let mut out: Vec<ImgClipV> = Vec::with_capacity(n + 1);
+    let mut out = Vec::with_capacity(n + 1);
     for i in 0..n {
         let cur = poly[i];
         let prev = poly[(i + n - 1) % n];
@@ -291,7 +224,7 @@ fn clip_near_image(poly: &[ImgClipV]) -> Vec<ImgClipV> {
             let (uv0, uv1) = (Vec2::from_array(prev.uv), Vec2::from_array(cur.uv));
             let mut cam = from + (to - from) * t;
             cam.z = LINE_NEAR_Z;
-            out.push(ImgClipV {
+            out.push(ClipVertex {
                 cam: cam.to_array(),
                 uv: (uv0 + (uv1 - uv0) * t).to_array(),
             });
@@ -303,669 +236,291 @@ fn clip_near_image(poly: &[ImgClipV]) -> Vec<ImgClipV> {
     out
 }
 
-/// Project + near-clip a world-space [`GpuImageQuad`] into perspective-correct
-/// textured-quad vertices for `image.wgsl`. Mirrors the scene-DDA pinhole
-/// (the same one [`build_line_vertices`] uses), carrying each vertex's
-/// euclidean world distance as the depth-test key. Quads fully behind the
-/// near plane produce no vertices.
-fn build_image_vertices(
-    cam: &GpuLineCamera,
-    quad: &GpuImageQuad,
-    w: u32,
-    h: u32,
-    fov_y: f32,
-    flip_x: bool,
-) -> Vec<ImageVertex> {
-    let aspect = w as f32 / h as f32;
-    let half_h = (fov_y * 0.5).tan();
-    let half_w = half_h * aspect;
-    let dt = if quad.depth_test { 1.0 } else { 0.0 };
-
-    let cam_coords =
-        |p: [f32; 3]| crate::camera_coords(cam.pos, cam.right, cam.down, cam.forward, p);
-    let project = |v: ImgClipV| -> ImageVertex {
-        let (cx, cy, cz) = (v.cam[0], v.cam[1], v.cam[2]);
-        let nx = cx / (cz * half_w);
-        ImageVertex {
-            // Mirror NDC x to match the flipped scene blit.
-            ndc: [if flip_x { -nx } else { nx }, -cy / (cz * half_h)],
-            w: cz,
-            depth: Vec3::new(cx, cy, cz).length(),
-            depth_test: dt,
-            cutoff: quad.alpha_cutoff,
-            uv: v.uv,
-            tint: quad.tint,
-        }
+/// Triangles for the part of `quad` in front of the near plane.
+fn build_image_vertices(proj: &Projection, quad: &GpuImageQuad) -> Vec<ImageVertex> {
+    let project = |v: ClipVertex| ImageVertex {
+        ndc: proj.flip(proj.ndc(v.cam)),
+        w: v.cam[2],
+        depth: Vec3::from(v.cam).length(),
+        depth_test: f32::from(quad.depth_test),
+        cutoff: quad.alpha_cutoff,
+        uv: v.uv,
+        tint: quad.tint,
     };
-
-    // Per-corner UV: TL(0,0) TR(1,0) BL(0,1) BR(1,1).
-    let uvs = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
-    let verts: Vec<ImgClipV> = quad
-        .corners
-        .iter()
-        .zip(uvs)
-        .map(|(c, uv)| ImgClipV {
-            cam: cam_coords(*c),
-            uv,
-        })
-        .collect();
-
+    let corner = |i: usize| ClipVertex {
+        cam: proj.to_camera(quad.corners[i]),
+        uv: [(i & 1) as f32, (i >> 1) as f32],
+    };
+    let [tl, tr, bl, br] = [0, 1, 2, 3].map(corner);
     let mut out = Vec::with_capacity(12);
-    for tri in [[0usize, 1, 2], [1, 3, 2]] {
-        let poly = [verts[tri[0]], verts[tri[1]], verts[tri[2]]];
-        let clipped = clip_near_image(&poly);
-        if clipped.len() < 3 {
-            continue;
-        }
-        for i in 1..clipped.len() - 1 {
-            out.push(project(clipped[0]));
-            out.push(project(clipped[i]));
-            out.push(project(clipped[i + 1]));
+    for triangle in [[tl, tr, bl], [tr, br, bl]] {
+        let clipped = clip_near(&triangle);
+        if let Some((&first, rest)) = clipped.split_first() {
+            for edge in rest.windows(2) {
+                out.extend([first, edge[0], edge[1]].map(project));
+            }
         }
     }
     out
 }
 
+/// One kind of overlay: straight-alpha triangles, depth-tested by the
+/// fragment shader against the marched scene.
+struct OverlayPass {
+    pipeline: wgpu::RenderPipeline,
+    bgl: wgpu::BindGroupLayout,
+    params: wgpu::Buffer,
+    vertices: GrowBuffer,
+    /// Bound as the depth buffer before the first scene.
+    no_scene: wgpu::Buffer,
+}
+
+impl OverlayPass {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        label: &'static str,
+        source: &str,
+        extra: &[wgpu::BindGroupLayoutEntry],
+        vertex: wgpu::VertexBufferLayout<'_>,
+    ) -> Self {
+        let mut entries = vec![bgl_uniform_entry(0), bgl_storage_entry(1, true)];
+        entries.extend_from_slice(extra);
+        let entries: Vec<_> = entries.into_iter().map(for_fragment).collect();
+        let bgl = bind_group_layout(device, label, &entries);
+        let target = wgpu::ColorTargetState {
+            format,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        };
+        let module = shader(device, label, source);
+        Self {
+            pipeline: screen_pipeline(device, label, &bgl, &module, &[Some(vertex)], target),
+            bgl,
+            params: uniform_buffer::<OverlayParams>(device, label),
+            vertices: GrowBuffer::new(device, label, 4096, wgpu::BufferUsages::VERTEX),
+            no_scene: buffer(device, label, 4, wgpu::BufferUsages::STORAGE),
+        }
+    }
+
+    fn lines(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let vertex = wgpu::VertexBufferLayout {
+            array_stride: size_of::<LineVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x2, // pos
+                1 => Float32,   // depth
+                2 => Float32,   // depth_test
+                3 => Float32x4, // color
+            ],
+        };
+        let source = include_str!("../shaders/line.wgsl");
+        Self::new(device, format, "roxlap-gpu lines", source, &[], vertex)
+    }
+
+    fn images(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let vertex = wgpu::VertexBufferLayout {
+            array_stride: size_of::<ImageVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x2, // ndc
+                1 => Float32,   // w
+                2 => Float32,   // depth
+                3 => Float32,   // depth_test
+                4 => Float32,   // cutoff
+                5 => Float32x2, // uv
+                6 => Float32x4, // tint
+            ],
+        };
+        let extra = [
+            bgl_texture_entry(
+                2,
+                wgpu::TextureSampleType::Float { filterable: true },
+                wgpu::TextureViewDimension::D2,
+            ),
+            bgl_sampler_entry(3),
+        ];
+        let source = include_str!("../shaders/image.wgsl");
+        Self::new(device, format, "roxlap-gpu images", source, &extra, vertex)
+    }
+
+    /// Draw vertex ranges onto `view`, each with its own bind group.
+    fn paint(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view: &wgpu::TextureView,
+        draws: impl IntoIterator<Item = (std::ops::Range<u32>, wgpu::BindGroup)>,
+    ) {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let mut pass = screen_pass(&mut encoder, "roxlap-gpu overlay", view, wgpu::LoadOp::Load);
+        pass.set_pipeline(&self.pipeline);
+        pass.set_vertex_buffer(0, self.vertices.get().slice(..));
+        for (range, group) in draws {
+            pass.set_bind_group(0, &group, &[]);
+            pass.draw(range, 0..1);
+        }
+        drop(pass);
+        queue.submit([encoder.finish()]);
+    }
+
+    /// The bindings every overlay shares.
+    fn bindings(&self, depth: Option<&wgpu::Buffer>) -> Bindings {
+        vec![
+            (0, (&self.params).into()),
+            (1, depth.unwrap_or(&self.no_scene).into()),
+        ]
+    }
+}
+
+struct ImagePass {
+    overlay: OverlayPass,
+    sampler: wgpu::Sampler,
+}
+
+/// An uploaded image and the bind group that draws it.
+struct Image {
+    view: wgpu::TextureView,
+    bind_group: BindGroupCache,
+}
+
+/// Overlay state. The pipelines compile on first use.
+#[derive(Default)]
+pub(crate) struct Overlays {
+    lines: Option<OverlayPass>,
+    line_bind_group: BindGroupCache,
+    image_pass: Option<ImagePass>,
+    /// Indexed by image id. A dropped image leaves a free slot.
+    images: Vec<Option<Image>>,
+}
+
 impl GpuRenderer {
-    /// Draw depth-tested world-space [`GpuLine`]s over the pending frame
-    /// (L3.2). Projects each endpoint with `cam` (the marcher's pinhole) +
-    /// the last frame's FOV / surface size, expands to screen-space quads,
-    /// and runs a `LoadOp::Load` pass into the pending swapchain view — so
-    /// the lines land on the marched frame and a later `present` /
-    /// `paint_egui` still finishes it (the pending frame is left intact).
-    /// Depth-tested lines are occluded by nearer marched geometry (compared
-    /// against the scene-DDA depth buffer's `best_t`); call after `render`,
-    /// before `present` / `paint_egui`. No-op if no frame is pending.
+    /// `None` before any scene has set the field of view.
+    fn overlay_projection<'a>(&self, cam: &'a GpuLineCamera) -> Option<Projection<'a>> {
+        (self.last_fov_y_rad > 0.0)
+            .then(|| Projection::new(cam, self.render_dims(), self.last_fov_y_rad, self.flip_x))
+    }
+
+    fn overlay_params(&self) -> OverlayParams {
+        OverlayParams {
+            screen: self.surface_dims().into(),
+            depth_bias: LINE_DEPTH_BIAS,
+            no_depth: (!self.scene_depth_valid).into(),
+            flip_x: self.flip_x.into(),
+            depth: self.render_dims().into(),
+            _pad: 0,
+        }
+    }
+
+    /// Draw world-space lines over the pending frame, using the last
+    /// scene's field of view. They land on the marched geometry and are
+    /// hidden behind it if depth-tested. Does nothing if no frame is
+    /// pending.
     pub fn draw_lines_deferred(&mut self, cam: &GpuLineCamera, lines: &[GpuLine]) {
-        if self.pending_frame.is_none() || lines.is_empty() {
+        let (Some(projection), Some(frame)) = (self.overlay_projection(cam), &self.pending_frame)
+        else {
             return;
-        }
-        let (w, h) = (self.surface_config.width, self.surface_config.height);
-        // RP.0 — project with the render (logical) aspect so the lines align
-        // with the upscaled scene; the depth buffer is render-sized too.
-        let (rw, rh) = self.render_dims();
-        let fov = self.last_fov_y_rad;
-        if w == 0 || h == 0 || fov <= 0.0 {
-            return; // no frame marched yet — no projection to reuse
-        }
-        let verts = build_line_vertices(cam, lines, rw, rh, fov, self.flip_x);
-        if verts.is_empty() {
-            return;
-        }
-        self.ensure_line_resources();
-        let res = self.line_resources.as_ref().expect("just built");
-
-        // Skip the depth test when there's no current scene depth to read —
-        // either no buffer at all (sprite-only / never-rendered) or this
-        // frame was a color-only clear so the buffer is stale (an empty
-        // scene drawn after a grid scene). The 1-word dummy / stale buffer
-        // is still bound to satisfy the layout; `no_depth = 1` keeps the
-        // shader from indexing it.
-        let no_depth = u32::from(self.scene_dda.is_none() || !self.dirty.scene_depth_valid);
-        let params = LineParams {
-            screen_w: w,
-            screen_h: h,
-            depth_bias: LINE_DEPTH_BIAS,
-            no_depth,
-            flip_x: u32::from(self.flip_x),
-            depth_w: rw,
-            depth_h: rh,
-            _pad: 0,
         };
-        self.queue
-            .write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&params));
-
-        // PF.13 (H7-lite) — the bind group depends only on the uniform
-        // buffer (stable) and the depth buffer identity, so cache it and
-        // rebuild only when the depth buffer is swapped (resize / scene
-        // rebuild). wgpu buffers compare by identity.
-        let depth_key: Option<wgpu::Buffer> =
-            self.scene_dda.as_ref().map(|dda| dda.depth_buffer.clone());
-        if !matches!(&self.line_bg_cache, Some((_, key)) if *key == depth_key) {
-            let depth_resource = match &self.scene_dda {
-                Some(dda) => dda.depth_buffer.as_entire_binding(),
-                None => res.dummy_depth.as_entire_binding(),
-            };
-            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("roxlap-gpu line.bg"),
-                layout: &res.bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: res.uniform_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: depth_resource,
-                    },
-                ],
-            });
-            self.line_bg_cache = Some((bg, depth_key));
-        }
-        let bg = &self.line_bg_cache.as_ref().expect("just ensured").0;
-
-        // Grow-only persistent vertex buffer (L3.3): one `write_buffer`
-        // per overlay, reused across frames. Power-of-two capacity keeps
-        // re-allocation rare as the segment count drifts.
-        let needed = std::mem::size_of_val(verts.as_slice()) as u64;
-        if self.line_vbuf_cap < needed {
-            let cap = needed.next_power_of_two().max(4096);
-            self.line_vbuf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("roxlap-gpu line.vbuf"),
-                size: cap,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
-            self.line_vbuf_cap = cap;
-        }
-        let vbuf = self.line_vbuf.as_ref().expect("ensured above");
-        self.queue
-            .write_buffer(vbuf, 0, bytemuck::cast_slice(&verts));
-
-        let view = &self.pending_frame.as_ref().expect("checked above").1;
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("roxlap-gpu lines"),
-            });
-        {
-            // `LoadOp::Load` keeps the marcher's frame; the lines draw over
-            // it. Manual depth test in the FS (no depth-stencil attachment).
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("roxlap-gpu line paint"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&res.pipeline);
-            pass.set_bind_group(0, bg, &[]);
-            pass.set_vertex_buffer(0, vbuf.slice(..));
-            pass.draw(0..verts.len() as u32, 0..1);
-        }
-        self.queue.submit(std::iter::once(encoder.finish()));
-        // pending_frame left intact — present/paint_egui finishes the frame.
-    }
-
-    /// Lazy-build the [`LineResources`] (`line.wgsl` pipeline + uniform +
-    /// dummy depth buffer). The colour target uses the surface format with
-    /// straight-alpha over-blending; no depth-stencil attachment (the depth
-    /// test is manual in the fragment shader against the scene depth buffer).
-    fn ensure_line_resources(&mut self) {
-        if self.line_resources.is_some() {
+        let vertices = build_line_vertices(&projection, lines);
+        if vertices.is_empty() {
             return;
         }
-        let shader = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("line.wgsl"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/line.wgsl").into()),
-            });
-        let bgl = self
-            .device
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("roxlap-gpu line.bgl"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
-            });
-        let layout = self
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("roxlap-gpu line.layout"),
-                bind_group_layouts: &[Some(&bgl)],
-                immediate_size: 0,
-            });
-        let pipeline = self
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("roxlap-gpu line.pipeline"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<LineVertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![
-                            0 => Float32x2, // pos (NDC)
-                            1 => Float32,   // depth
-                            2 => Float32,   // depth_test
-                            3 => Float32x4, // color
-                        ],
-                    })],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: self.surface_config.format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            });
-        let uniform_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("roxlap-gpu line.uniform"),
-            size: std::mem::size_of::<LineParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let dummy_depth = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("roxlap-gpu line.dummy_depth"),
-            size: 4,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        self.line_resources = Some(LineResources {
-            pipeline,
-            bgl,
-            uniform_buf,
-            dummy_depth,
-        });
+        let params = self.overlay_params();
+        let (device, queue) = (&self.device, &self.queue);
+        let pass = self
+            .overlays
+            .lines
+            .get_or_insert_with(|| OverlayPass::lines(device, self.surface_config.format));
+        queue.write_buffer(&pass.params, 0, bytemuck::bytes_of(&params));
+        pass.vertices.write(device, queue, &vertices);
+        let depth = self.targets.as_ref().map(|t| &t.march.depth);
+        let bindings = pass.bindings(depth);
+        let group =
+            self.overlays
+                .line_bind_group
+                .get(device, "roxlap-gpu lines", &pass.bgl, bindings);
+        pass.paint(device, queue, &frame.1, [(0..vertices.len() as u32, group)]);
     }
 
-    /// Upload (or replace) an RGBA8 image as a sampled texture, returning
-    /// a stable id for [`GpuImageQuad::image`]. `rgba` is row-major,
-    /// `width * height * 4` bytes, straight (un-premultiplied) alpha.
-    /// Reuses a dropped slot when one exists. Returns `0` for malformed
-    /// input (an id that draws nothing).
-    pub fn upload_image(&mut self, rgba: &[u8], width: u32, height: u32) -> usize {
+    /// Upload an RGBA8 image and return its id for [`GpuImageQuad::image`].
+    /// `rgba` is row-major with straight alpha. Ids of dropped images are
+    /// used again. `None` if a side is zero or the data doesn't have
+    /// `width * height * 4` bytes.
+    pub fn upload_image(&mut self, rgba: &[u8], width: u32, height: u32) -> Option<usize> {
         if width == 0 || height == 0 || rgba.len() != (width as usize) * (height as usize) * 4 {
-            return 0;
+            return None;
         }
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("roxlap-gpu image_sprite"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let resident = ImageResident {
-            view,
-            _texture: texture,
+        let image = Image {
+            view: crate::sky::upload_rgba(&self.device, &self.queue, rgba, width, height),
+            bind_group: BindGroupCache::default(),
         };
-        if let Some(slot) = self.images.iter().position(Option::is_none) {
-            self.images[slot] = Some(resident);
-            // PF.13 (H7-lite) — the slot now holds a different texture;
-            // any cached bind group for the old occupant is stale.
-            self.image_bg_cache.remove(&slot);
-            slot
-        } else {
-            self.images.push(Some(resident));
-            self.images.len() - 1
+        let images = &mut self.overlays.images;
+        let slot = images
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(images.len());
+        if slot == images.len() {
+            images.push(None);
         }
+        images[slot] = Some(image);
+        Some(slot)
     }
 
-    /// Release an image uploaded with [`Self::upload_image`] (the slot
-    /// becomes reusable).
+    /// Release an image uploaded with [`Self::upload_image`].
     pub fn drop_image(&mut self, id: usize) {
-        if let Some(slot) = self.images.get_mut(id) {
+        if let Some(slot) = self.overlays.images.get_mut(id) {
             *slot = None;
-            self.image_bg_cache.remove(&id);
         }
     }
 
-    /// Draw world-space 2D image sprites ([`GpuImageQuad`]) over the
-    /// pending frame — the textured-quad sibling of
-    /// [`Self::draw_lines_deferred`]. Projects each quad with `cam` (the
-    /// marcher's pinhole) + the last frame's FOV / surface size, expands +
-    /// near-clips to triangles, and runs one `LoadOp::Load` pass with a
-    /// draw per quad (each binds its own texture). UVs are perspective-correct;
-    /// depth-tested quads are occluded by nearer marched geometry. Call
-    /// after `render`, before `present` / `paint_egui`. No-op if no frame
-    /// is pending.
+    /// Draw textured quads over the pending frame, in order. The rules of
+    /// [`Self::draw_lines_deferred`] apply. Quads with an unknown image
+    /// are skipped.
     pub fn draw_images_deferred(&mut self, cam: &GpuLineCamera, quads: &[GpuImageQuad]) {
-        if self.pending_frame.is_none() || quads.is_empty() {
+        let (Some(projection), Some(frame)) = (self.overlay_projection(cam), &self.pending_frame)
+        else {
             return;
-        }
-        let (w, h) = (self.surface_config.width, self.surface_config.height);
-        // RP.0 — project with the render (logical) aspect (see
-        // `draw_lines_deferred`); depth buffer is render-sized.
-        let (rw, rh) = self.render_dims();
-        let fov = self.last_fov_y_rad;
-        if w == 0 || h == 0 || fov <= 0.0 {
-            return;
-        }
-
-        // Concatenate every quad's verts into one buffer, recording each
-        // quad's (range, texture) so they share a single render pass.
-        let mut verts: Vec<ImageVertex> = Vec::new();
-        let mut draws: Vec<(u32, u32, usize)> = Vec::new();
+        };
+        let params = self.overlay_params();
+        let (device, queue) = (&self.device, &self.queue);
+        let mut vertices = Vec::new();
+        let mut ranges = Vec::new();
         for quad in quads {
-            if !matches!(self.images.get(quad.image), Some(Some(_))) {
-                continue; // dropped / never-uploaded id
+            if let Some(Some(_)) = self.overlays.images.get(quad.image) {
+                let start = vertices.len() as u32;
+                vertices.extend(build_image_vertices(&projection, quad));
+                ranges.push((start..vertices.len() as u32, quad.image));
             }
-            let v = build_image_vertices(cam, quad, rw, rh, fov, self.flip_x);
-            if v.is_empty() {
-                continue;
-            }
-            let start = verts.len() as u32;
-            verts.extend_from_slice(&v);
-            draws.push((start, verts.len() as u32, quad.image));
         }
-        if draws.is_empty() {
+        if vertices.is_empty() {
             return;
         }
-
-        self.ensure_image_resources();
-        // See `draw_lines_deferred`: skip depth when there's no valid
-        // current-frame scene depth (none built, or a color-only clear).
-        let no_depth = u32::from(self.scene_dda.is_none() || !self.dirty.scene_depth_valid);
-        let params = LineParams {
-            screen_w: w,
-            screen_h: h,
-            depth_bias: LINE_DEPTH_BIAS,
-            no_depth,
-            flip_x: u32::from(self.flip_x),
-            depth_w: rw,
-            depth_h: rh,
-            _pad: 0,
-        };
-        {
-            let res = self.image_resources.as_ref().expect("just built");
-            self.queue
-                .write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&params));
-        }
-
-        // Grow-only persistent vertex buffer (mirrors the line vbuf).
-        let needed = std::mem::size_of_val(verts.as_slice()) as u64;
-        if self.image_vbuf_cap < needed {
-            let cap = needed.next_power_of_two().max(4096);
-            self.image_vbuf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("roxlap-gpu image.vbuf"),
-                size: cap,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
-            self.image_vbuf_cap = cap;
-        }
-        let vbuf = self.image_vbuf.as_ref().expect("ensured above");
-        self.queue
-            .write_buffer(vbuf, 0, bytemuck::cast_slice(&verts));
-
-        // One bind group per image id (the texture view differs per
-        // image). PF.13 (H7-lite) — cached across frames keyed by image
-        // id, valid while the depth buffer identity holds; a static HUD
-        // costs zero bind-group creations per frame. Entries evict on
-        // image drop / slot re-upload.
-        let res = self.image_resources.as_ref().expect("just built");
-        let depth_key: Option<wgpu::Buffer> =
-            self.scene_dda.as_ref().map(|dda| dda.depth_buffer.clone());
-        if self.image_bg_depth != depth_key {
-            self.image_bg_cache.clear();
-            self.image_bg_depth = depth_key;
-        }
-        let depth_resource = match &self.scene_dda {
-            Some(dda) => dda.depth_buffer.as_entire_binding(),
-            None => res.dummy_depth.as_entire_binding(),
-        };
-        for &(_, _, image_id) in &draws {
-            if self.image_bg_cache.contains_key(&image_id) {
-                continue;
-            }
-            let resident = self.images[image_id].as_ref().expect("checked present");
-            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("roxlap-gpu image.bg"),
-                layout: &res.bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: res.uniform_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: depth_resource.clone(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&resident.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(&res.sampler),
-                    },
-                ],
-            });
-            self.image_bg_cache.insert(image_id, bg);
-        }
-
-        let view = &self.pending_frame.as_ref().expect("checked above").1;
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("roxlap-gpu images"),
-            });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("roxlap-gpu image paint"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&res.pipeline);
-            pass.set_vertex_buffer(0, vbuf.slice(..));
-            for &(start, end, image_id) in &draws {
-                let bg = self.image_bg_cache.get(&image_id).expect("just ensured");
-                pass.set_bind_group(0, bg, &[]);
-                pass.draw(start..end, 0..1);
-            }
-        }
-        self.queue.submit(std::iter::once(encoder.finish()));
-        // pending_frame left intact — present/paint_egui finishes it.
-    }
-
-    /// Lazy-build the [`ImageResources`] (`image.wgsl` pipeline + uniform +
-    /// nearest sampler + dummy depth). Straight-alpha over-blend, no
-    /// depth-stencil attachment (the depth test is manual in the FS).
-    fn ensure_image_resources(&mut self) {
-        if self.image_resources.is_some() {
-            return;
-        }
-        let shader = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("image.wgsl"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/image.wgsl").into()),
-            });
-        let bgl = self
-            .device
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("roxlap-gpu image.bgl"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
-            });
-        let layout = self
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("roxlap-gpu image.layout"),
-                bind_group_layouts: &[Some(&bgl)],
-                immediate_size: 0,
-            });
-        let pipeline = self
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("roxlap-gpu image.pipeline"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<ImageVertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![
-                            0 => Float32x2, // ndc
-                            1 => Float32,   // w
-                            2 => Float32,   // depth
-                            3 => Float32,   // depth_test
-                            4 => Float32,   // cutoff
-                            5 => Float32x2, // uv
-                            6 => Float32x4, // tint
-                        ],
-                    })],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: self.surface_config.format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    cull_mode: None,
+        let ImagePass { overlay, sampler } = self.overlays.image_pass.get_or_insert_with(|| {
+            ImagePass {
+                overlay: OverlayPass::images(device, self.surface_config.format),
+                // Crisp texels, and no wrapping at the edges.
+                sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                    label: Some("roxlap-gpu images"),
                     ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            });
-        let uniform_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("roxlap-gpu image.uniform"),
-            size: std::mem::size_of::<LineParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+                }),
+            }
         });
-        let dummy_depth = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("roxlap-gpu image.dummy_depth"),
-            size: 4,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("roxlap-gpu image.sampler"),
-            // Nearest + clamp: pixel-art references want crisp texels and
-            // no wrap bleed at the quad edges.
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
-        self.image_resources = Some(ImageResources {
-            pipeline,
-            bgl,
-            uniform_buf,
-            dummy_depth,
-            sampler,
-        });
+        queue.write_buffer(&overlay.params, 0, bytemuck::bytes_of(&params));
+        overlay.vertices.write(device, queue, &vertices);
+        let depth = self.targets.as_ref().map(|t| &t.march.depth);
+        let mut draws = Vec::with_capacity(ranges.len());
+        for (range, id) in ranges {
+            let Some(image) = &mut self.overlays.images[id] else {
+                continue;
+            };
+            let mut bindings = overlay.bindings(depth);
+            bindings.extend([(2, (&image.view).into()), (3, (&*sampler).into())]);
+            let group = image
+                .bind_group
+                .get(device, "roxlap-gpu images", &overlay.bgl, bindings);
+            draws.push((range, group));
+        }
+        overlay.paint(device, queue, &frame.1, draws);
     }
 
     /// Overlay an `egui` UI on the pending frame, then present it
@@ -1022,26 +577,14 @@ impl GpuRenderer {
         let user_bufs =
             egui_rend.update_buffers(&self.device, &self.queue, &mut encoder, jobs, &screen);
         {
-            // `LoadOp::Load` keeps the marcher's frame; egui draws over it.
-            let mut pass = encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("roxlap-gpu egui paint"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &surf_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                })
-                // egui-wgpu 0.29 requires a `'static` pass (see its docs).
-                .forget_lifetime();
+            // egui-wgpu wants a `'static` pass.
+            let mut pass = screen_pass(
+                &mut encoder,
+                "roxlap-gpu egui",
+                &surf_view,
+                wgpu::LoadOp::Load,
+            )
+            .forget_lifetime();
             egui_rend.render(&mut pass, jobs, &screen);
         }
         self.queue.submit(
@@ -1084,12 +627,39 @@ mod tests {
             depth_test: true,
             alpha_cutoff: 0.0,
         };
-        let verts = super::build_image_vertices(&cam, &quad, 800, 600, 60_f32.to_radians(), false);
+        let projection = super::Projection::new(&cam, (800, 600), 60_f32.to_radians(), false);
+        let verts = super::build_image_vertices(&projection, &quad);
         assert_eq!(verts.len(), 6, "two triangles, no near-clip");
         for v in &verts {
             assert!((v.w - 10.0).abs() < 1e-4, "w == forward distance");
             assert!(v.depth >= 10.0, "euclidean depth >= forward distance");
             assert_eq!(v.depth_test, 1.0);
         }
+    }
+
+    #[test]
+    fn a_line_through_the_near_plane_is_cut_there() {
+        let cam = crate::GpuLineCamera {
+            pos: [0.0; 3],
+            right: [1.0, 0.0, 0.0],
+            down: [0.0, 1.0, 0.0],
+            forward: [0.0, 0.0, 1.0],
+        };
+        let projection = super::Projection::new(&cam, (100, 100), 1.0, false);
+        let depths = |a: f32, b: f32| -> Vec<f32> {
+            let line = crate::GpuLine {
+                a: [0.0, 0.0, a],
+                b: [0.0, 0.0, b],
+                color: [1.0; 4],
+                width_px: 2.0,
+                depth_test: true,
+            };
+            let vertices = super::build_line_vertices(&projection, &[line]);
+            vertices.iter().map(|v| v.depth).collect()
+        };
+        let near = super::LINE_NEAR_Z;
+        assert_eq!(depths(-2.0, 2.0), [near, near, 2.0, 2.0, near, 2.0]);
+        assert_eq!(depths(2.0, -2.0), [2.0, 2.0, near, near, 2.0, near]);
+        assert!(depths(-1.0, 0.0).is_empty());
     }
 }

@@ -2,23 +2,13 @@
 //! light settings so toggling shadows never needs a new pipeline. A
 //! uniform branch alone can retain the shadow march's register footprint.
 
-use crate::{bgl_storage_entry, bgl_uniform_entry, shader_src::scene_shader_source};
 use std::sync::OnceLock;
 
-// Only mapped materials within the uploaded prefix can require compositing.
-// A glowing voxel still terminates its ray at the first occupied cell.
-pub(super) fn terrain_mapping(
-    table: &roxlap_formats::material::MaterialTable,
-    map: &[(roxlap_formats::Rgb, u8)],
-) -> (Vec<[u32; 2]>, bool) {
-    let rows = &map[..map.len().min(256)];
-    let layered = rows.iter().any(|&(_, m)| !table.get(m).is_opaque());
-    let packed = rows
-        .iter()
-        .map(|&(c, m)| [c.0 & 0x00ff_ffff, u32::from(m)])
-        .collect();
-    (packed, layered)
-}
+use crate::bindings::{
+    bgl_sampler_entry, bgl_storage_entries, bgl_storage_entry, bgl_texture_entry,
+    bgl_uniform_entry, bind_group_layout, pipeline_layout, shader,
+};
+use crate::shader_src::scene_shader_source;
 
 struct Opaque {
     shadowed: wgpu::ComputePipeline,
@@ -44,11 +34,7 @@ impl MarchPipelines {
         entry: &'static str,
         specialize: bool,
     ) -> Self {
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(entry),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
+        let layout = pipeline_layout(device, entry, &bgl);
         Self {
             bgl,
             module,
@@ -78,85 +64,31 @@ impl MarchPipelines {
         })
     }
 
+    /// The terrain marcher. `capable` adds the sprite registry and its
+    /// shadow tree, for shadows cast by sprites.
     pub(super) fn scene(device: &wgpu::Device, capable: bool) -> Self {
-        // XS.4.3 — on sprite-shadow-capable devices, splice the sprite-cast
-        // snippet over the `sprites_occlude` stub (binds the sprite registry at
-        // 19..21 and the sprite shadow BVH at 23).
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("scene_dda.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(scene_shader_source(capable).into()),
-        });
-        let mut entries = vec![
-            bgl_uniform_entry(0),
-            bgl_storage_entry(1, true),
-            bgl_storage_entry(2, true),
-            bgl_storage_entry(3, true),
-            bgl_storage_entry(4, true),
-            bgl_storage_entry(5, true),
-            bgl_storage_entry(6, true),
-            bgl_storage_entry(7, true),
-            // Framebuffer storage buffer (read-write; the scene +
-            // sprite passes write packed pixels into it).
-            bgl_storage_entry(8, false),
-            // GPU.8 sky panorama + sampler.
-            wgpu::BindGroupLayoutEntry {
-                binding: 9,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 10,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-            // GPU.9 — read-write per-pixel depth buffer.
-            bgl_storage_entry(11, false),
-            // Occupancy pages 1..MAX_OCC_PAGES (page 0 is
-            // binding 1). Unused pages bind a dummy buffer.
-            bgl_storage_entry(12, true),
-            bgl_storage_entry(13, true),
-            bgl_storage_entry(14, true),
-            // Per-grid cameras (runtime-sized; one per grid).
-            bgl_storage_entry(15, true),
-            // TV.6 — material palette + terrain colour→material map.
-            bgl_storage_entry(16, true),
-            bgl_storage_entry(17, true),
-            // DL — per-grid point lights (18). Sun dir rides in
-            // PerGridCamera (binding 15) to stay within the 16
-            // storage-buffer limit.
-            bgl_storage_entry(18, true),
-        ];
+        use wgpu::{TextureSampleType as Sample, TextureViewDimension as View};
+        let module = shader(device, "scene_dda.wgsl", &scene_shader_source(capable));
+        let mut entries = vec![bgl_uniform_entry(0)];
+        entries.extend(bgl_storage_entries(1..=7)); // voxels and grids
+        entries.push(bgl_storage_entry(8, false)); // colour
+        entries.push(bgl_texture_entry(
+            9,
+            Sample::Float { filterable: true },
+            View::D2,
+        )); // sky
+        entries.push(bgl_sampler_entry(10));
+        entries.push(bgl_storage_entry(11, false)); // depth
+        entries.extend(bgl_storage_entries(12..=14)); // occupancy pages 1 to 3
+        entries.extend(bgl_storage_entries(15..=18)); // cameras, materials, lights
+        entries.push(bgl_storage_entry(22, true)); // fog of war
+        entries.push(bgl_texture_entry(24, Sample::Uint, View::D2Array)); // sun depths
         if capable {
-            // XS.4.3 — sprite registry for the sprite-cast shadow march.
-            entries.push(bgl_storage_entry(19, true)); // sprite_instances
-            entries.push(bgl_storage_entry(20, true)); // sprite_models
-            entries.push(bgl_storage_entry(21, true)); // sprite_occupancy
-            entries.push(bgl_storage_entry(23, true)); // sprite shadow BVH
+            entries.extend(bgl_storage_entries(19..=21)); // sprites
+            entries.push(bgl_storage_entry(23, true)); // sprite shadow tree
         }
-        // FW.3 — fog-of-war mask (22, always present; clears the
-        // conditional sprite-cast slots).
-        entries.push(bgl_storage_entry(22, true));
-        entries.push(wgpu::BindGroupLayoutEntry {
-            binding: 24,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Uint,
-                view_dimension: wgpu::TextureViewDimension::D2Array,
-                multisampled: false,
-            },
-            count: None,
-        });
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("roxlap-gpu scene_dda.bgl"),
-            entries: &entries,
-        });
-        Self::new(device, bgl, shader, "render_scene", true)
+        let bgl = bind_group_layout(device, "roxlap-gpu scene", &entries);
+        Self::new(device, bgl, module, "render_scene", true)
     }
 
     pub(super) fn select(
@@ -190,25 +122,6 @@ impl MarchPipelines {
 mod tests {
     use super::*;
     use crate::{GpuRendererSettings, HeadlessGpu};
-
-    #[test]
-    fn only_uploaded_blend_modes_need_the_layered_march() {
-        use roxlap_formats::{
-            Rgb,
-            material::{Material, MaterialTable},
-        };
-        let mut table = MaterialTable::new();
-        table.set(1, Material::glow(175));
-        table.set(2, Material::alpha_blend(120));
-        let mut map = vec![(Rgb(0xab12_3456), 1); 256];
-        map.push((Rgb(0), 2));
-        let (packed, layered) = terrain_mapping(&table, &map);
-        assert_eq!(packed, vec![[0x12_3456, 1]; 256]);
-        assert!(!layered);
-        map.swap(255, 256);
-        assert!(terrain_mapping(&table, &map).1);
-        assert_eq!(terrain_mapping(&table, &[]), (vec![], false));
-    }
 
     // All variants should normally draw identical pixels. Use a one-word
     // shader to make an accidental fallback to the expensive one observable.

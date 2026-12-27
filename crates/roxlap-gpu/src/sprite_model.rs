@@ -1386,6 +1386,10 @@ impl PackedColors {
 }
 
 impl SpriteRegistryResident {
+    /// Enough for one record of any buffer the terrain pass binds from
+    /// here, for the frames that bind a stand-in.
+    pub(crate) const STAND_IN_BYTES: u64 = size_of::<SpriteModelMeta>() as u64;
+
     /// Concatenate `registry`'s models into shared buffers and prepare
     /// `instances` for per-frame culling. Model-relative indices stay
     /// as built; the shader adds each model's base offset from the

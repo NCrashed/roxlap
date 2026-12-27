@@ -1,235 +1,104 @@
-//! QE.8b — blocking GPU readbacks + unproject, split verbatim out
-//! of `lib.rs`: click-time depth picking, whole-frame colour capture
-//! (QE.7a), and the vertical-FOV pinhole pixel→ray helper the
-//! picking path shares with the facade.
+//! Reading back what was drawn: depth picking, frame capture, and the
+//! pixel-to-ray projection that goes with a pick.
 
-use crate::GpuRenderer;
+use std::sync::{Arc, Mutex};
+
 use glam::DVec3;
 
+use crate::GpuRenderer;
+use crate::bindings::{mapped_words, read_words, stage};
+
+/// A pixel's distance, or `None` for the sky, which the shaders store
+/// as `1e30`.
+fn hit_distance(bits: u32) -> Option<f32> {
+    Some(f32::from_bits(bits)).filter(|t| t.is_finite() && *t < 1.0e29)
+}
+
 impl GpuRenderer {
-    /// Read back the per-pixel world-t depth at window pixel `(x, y)`
-    /// from the last rendered frame, for screen→world picking. Returns
-    /// the distance `t` along the (normalised) view ray to the nearest
-    /// scene-grid surface, so the host reconstructs the world hit as
-    /// `cam.pos + t * normalize(ray_dir)`. `None` for out-of-bounds
-    /// pixels, sky / no-hit (the `T_INF` sentinel), or when no scene
-    /// frame has been rendered.
-    ///
-    /// The depth buffer is the SCENE pass's output (terrain + grids),
-    /// untouched by the sprite pass (which reads it read-only), so a
-    /// cursor sprite under the pointer does not occlude the pick.
-    ///
-    /// Synchronous: copies the depth buffer to a mapped staging buffer
-    /// and blocks on `device.poll(Wait)`. Cheap enough for click-time
-    /// picks; do not call it every frame.
-    ///
-    /// The scene pass always writes depth (L3.1), so the last rendered
-    /// frame is pickable with or without sprites in it.
-    ///
-    /// Compiles on wasm, but the wasm facade never calls it: WebGPU's
-    /// `device.poll` doesn't block for the GPU, so the blocking
-    /// `recv()` here would hang the single browser thread. The wasm
-    /// facade calls [`Self::read_depth_pixel_async`] instead (PW.1 —
-    /// one-frame latency).
-    #[must_use]
-    pub fn read_depth_pixel(&self, x: u32, y: u32) -> Option<f32> {
-        let dda = self.scene_dda.as_ref()?;
-        let (w, h) = dda.storage_size;
-        if x >= w || y >= h {
-            return None;
-        }
-        let mut enc = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("roxlap-gpu depth readback"),
-            });
-        // PF.5 (H4) — copy ONLY the picked pixel's 4 bytes, not the whole
-        // depth buffer (8+ MB at high res): the pick still blocks on the
-        // poll below, but the copy + map are now O(1). The 4-byte offset
-        // meets wgpu's copy alignment.
-        let offset = (u64::from(y) * u64::from(w) + u64::from(x)) * 4;
-        enc.copy_buffer_to_buffer(&dda.depth_buffer, offset, &dda.depth_readback, 0, 4);
-        self.queue.submit(std::iter::once(enc.finish()));
-
-        let slice = dda.depth_readback.slice(..4);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
-        rx.recv().ok()?.ok()?;
-
-        let t = {
-            let data = slice.get_mapped_range().expect("buffer is mapped");
-            let bytes: [u8; 4] = data[0..4].try_into().ok()?;
-            f32::from_le_bytes(bytes)
-        };
-        dda.depth_readback.unmap();
-
-        // Reject sky / no-hit (T_INF == 1e30 in the shader) + non-finite.
-        if !t.is_finite() || t >= 1.0e29 {
-            return None;
-        }
-        Some(t)
+    /// The depth buffer and the byte offset of a marched pixel.
+    fn depth_at(&self, x: u32, y: u32) -> Option<(&wgpu::Buffer, u64)> {
+        let march = &self.targets.as_ref()?.march;
+        let (w, h) = march.size;
+        (x < w && y < h).then(|| {
+            let pixel = u64::from(y) * u64::from(w) + u64::from(x);
+            (&march.depth, pixel * 4)
+        })
     }
 
-    /// PW.1 — the async counterpart of [`Self::read_depth_pixel`] for
-    /// the wasm GPU path, where `map_async` only resolves on browser
-    /// event-loop turns and blocking would hang the single thread.
+    /// The distance `t` from the camera to the terrain at marched pixel
+    /// `(x, y)` of the last frame, so the hit is at
+    /// `cam.pos + t * normalize(ray)` with the ray from
+    /// [`Self::pixel_ray`]. `None` for the sky, outside the image, or
+    /// before the first scene. Sprites don't write depth and are ignored.
     ///
-    /// Each call: (1) **harvests** the previous readback if its map
-    /// has resolved (the browser resolves it between RAF frames), (2)
-    /// **re-arms** — submits a fresh 4-byte copy + map for THIS call's
-    /// pixel if nothing is in flight (clicks arriving while one is
-    /// mapping are coalesced away; the next call re-arms with its own,
-    /// newest pixel), and (3) returns the **latest completed** depth —
-    /// usually `None` on the first call and the value on the next
-    /// (one-frame latency; the result may correspond to the previously
-    /// requested pixel). Same `T_INF`/non-finite sky filtering as the
-    /// sync path.
+    /// Blocks until the GPU is done, so use it for clicks and not every
+    /// frame. In the browser it would hang the only thread: call
+    /// [`Self::read_depth_pixel_async`] there.
+    #[must_use]
+    pub fn read_depth_pixel(&self, x: u32, y: u32) -> Option<f32> {
+        let (depth, offset) = self.depth_at(x, y)?;
+        let words = read_words(&self.device, &self.queue, depth, offset, 1)?;
+        hit_distance(words[0])
+    }
+
+    /// [`Self::read_depth_pixel`] for the browser, one call behind. Each
+    /// call collects the previous readback if it is ready, starts one for
+    /// its own pixel if none is in flight, and returns the latest result.
+    /// That is usually `None` the first time, and may belong to the pixel
+    /// of an earlier call.
     ///
-    /// The staging buffer is created per pick (4 bytes) and owned by
-    /// the pick state, NOT the shared `depth_readback`: the copy
-    /// executes against the depth buffer at submit time, so a resize /
-    /// scene swap between calls cannot invalidate an in-flight pick.
+    /// Works natively too, but only if something polls the device between
+    /// calls.
     ///
-    /// Compiles and works on every target (the state machine
-    /// unit-tests natively), but native hosts should call the sync
-    /// [`Self::read_depth_pixel`]: without the browser event loop the
-    /// map only resolves if something polls the device between calls.
+    /// # Panics
+    /// If another thread panicked during a pick.
     #[must_use]
     pub fn read_depth_pixel_async(&self, x: u32, y: u32) -> Option<f32> {
         let mut st = self.async_pick.lock().expect("async-pick lock");
-
-        // (1) Harvest a resolved map: read the 4 bytes, drop the
-        // staging buffer (mapped buffers unmap on drop).
-        if st.pending.is_in_flight() {
-            let resolved = st.map_result.lock().expect("map-result lock").take();
-            if let Some(res) = resolved {
-                let staging = st.staging.take();
-                let depth = res.ok().and(staging).and_then(|buf| {
-                    let data = buf.slice(..4).get_mapped_range().expect("buffer is mapped");
-                    let bytes: [u8; 4] = data[0..4].try_into().ok()?;
-                    let t = f32::from_le_bytes(bytes);
-                    // Reject sky / no-hit (T_INF == 1e30) + non-finite.
-                    (t.is_finite() && t < 1.0e29).then_some(t)
-                });
-                st.pending.complete(depth);
-            }
+        let resolved = st.map_result.lock().expect("map-result lock").take();
+        if let Some(result) = resolved {
+            let staging = st.staging.take();
+            let words = result.ok().and(staging).and_then(|b| mapped_words(&b));
+            st.pending.complete(words.and_then(|w| hit_distance(w[0])));
         }
 
-        // (2) Re-arm for THIS pixel (request() refuses while in flight).
-        if let Some(dda) = self.scene_dda.as_ref() {
-            let (w, h) = dda.storage_size;
-            if x < w && y < h && st.pending.request(x, y) {
-                let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("roxlap-gpu async depth pick"),
-                    size: 4,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                });
-                let mut enc = self
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("roxlap-gpu async depth pick"),
-                    });
-                let offset = (u64::from(y) * u64::from(w) + u64::from(x)) * 4;
-                enc.copy_buffer_to_buffer(&dda.depth_buffer, offset, &staging, 0, 4);
-                self.queue.submit(std::iter::once(enc.finish()));
-
-                // A fresh result cell per submission: a late callback
-                // from an abandoned pick writes into an orphaned cell.
-                let cell = std::sync::Arc::new(std::sync::Mutex::new(None));
-                let cb = std::sync::Arc::clone(&cell);
-                staging.slice(..4).map_async(wgpu::MapMode::Read, move |r| {
-                    *cb.lock().expect("map-result lock (callback)") = Some(r);
-                });
-                st.map_result = cell;
-                st.staging = Some(staging);
-            }
+        if let Some((depth, offset)) = self.depth_at(x, y)
+            && st.pending.request(x, y)
+        {
+            // Copied now, so a resize before the result arrives is fine.
+            let staging = stage(&self.device, &self.queue, depth, offset, 4);
+            let cell = Arc::new(Mutex::new(None));
+            let done = Arc::clone(&cell);
+            staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                *done.lock().expect("map-result lock") = Some(r);
+            });
+            st.map_result = cell;
+            st.staging = Some(staging);
         }
-
-        // (3) The latest completed pick (sky/no-hit folds to None).
         st.pending.latest().and_then(|(_pixel, depth)| depth)
     }
 
-    /// QE.7a — read back the last rendered frame's colour at the
-    /// **logical** resolution (post-SSAA/posterize, pre-upscale) as
-    /// `0x00RRGGBB` pixels — the GPU side of frame capture, closing
-    /// the "screenshots impossible on the GPU backend" parity gap.
+    /// The last frame as `0x00RRGGBB` pixels with its width and height, at
+    /// the logical resolution: after supersampling, tint and posterize,
+    /// before the upscale. Overlays aren't included. `None` before the
+    /// first scene.
     ///
-    /// Blocking (encode copy → submit → map, like
-    /// [`Self::read_depth_pixel`]): a screenshot hotkey, not a
-    /// per-frame path. `None` before the first scene render. Compiles
-    /// on wasm but must not be called there — WebGPU's `poll` can't
-    /// block, so the facade returns `None` on the wasm GPU path.
+    /// Blocks, so it is for screenshots, and not for the browser.
     #[must_use]
     pub fn read_frame_pixels(&self) -> Option<(Vec<u32>, u32, u32)> {
-        let dda = self.scene_dda.as_ref()?;
-        let (w, h) = dda.logical_size;
-        if w == 0 || h == 0 {
-            return None;
+        let targets = self.targets.as_ref()?;
+        let (w, h) = targets.logical_size;
+        let words = u64::from(w) * u64::from(h);
+        let mut pixels = read_words(&self.device, &self.queue, targets.frame_pixels(), 0, words)?;
+        for pixel in &mut pixels {
+            // The shaders pack red into the low byte.
+            *pixel = pixel.swap_bytes() >> 8;
         }
-        // Mirror `render_scene`'s identity-resolve choice: with ssaa 1,
-        // posterize off AND no tint last frame (WT.2), the resolve pass
-        // was skipped and the march framebuffer IS the logical image.
-        // Drift trap: these two conditions MUST stay in lockstep, or a
-        // capture returns the ungraded march buffer while the screen
-        // shows the graded resolve_buf.
-        let identity =
-            dda.storage_size == dda.logical_size && self.posterize.is_none() && self.tint.is_none();
-        let src = if identity {
-            &dda.framebuffer
-        } else {
-            &dda.resolve_buf
-        };
-        let size = u64::from(w) * u64::from(h) * 4;
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("roxlap-gpu capture staging"),
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut enc = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("roxlap-gpu capture readback"),
-            });
-        enc.copy_buffer_to_buffer(src, 0, &staging, 0, size);
-        self.queue.submit(std::iter::once(enc.finish()));
-
-        let slice = staging.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
-        rx.recv().ok()?.ok()?;
-
-        let pixels = {
-            let data = slice.get_mapped_range().expect("buffer is mapped");
-            // The shaders store `pack4x8unorm(r, g, b, a)` — r in the
-            // low byte. Repack to the facade's `0x00RRGGBB`.
-            data.as_chunks::<4>()
-                .0
-                .iter()
-                .map(|px| {
-                    let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
-                    let (r, g, b) = (v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff);
-                    (r << 16) | (g << 8) | b
-                })
-                .collect()
-        };
-        staging.unmap();
         Some((pixels, w, h))
     }
 
-    /// World-space view-ray direction (un-normalised) for window pixel
-    /// `(x, y)`, under the GPU marcher's projection — the canonical GPU
-    /// unproject, mirroring `scene_dda.wgsl`'s `render_scene`
-    /// (vertical-FOV pinhole). Uses the last-rendered frame's target
-    /// size + FOV; `None` before the first scene render. Pair with
-    /// [`Self::read_depth_pixel`] for screen→world picking.
+    /// World-space direction of the ray through marched pixel `(x, y)` of
+    /// the last frame, not normalised. `None` before the first scene.
     #[must_use]
     pub fn pixel_ray(
         &self,
@@ -239,21 +108,9 @@ impl GpuRenderer {
         x: f64,
         y: f64,
     ) -> Option<[f64; 3]> {
-        let dda = self.scene_dda.as_ref()?;
-        let (w, h) = dda.storage_size;
-        if w == 0 || h == 0 || self.last_fov_y_rad <= 0.0 {
-            return None;
-        }
-        Some(pinhole_pixel_ray(
-            right,
-            down,
-            forward,
-            x,
-            y,
-            f64::from(w),
-            f64::from(h),
-            f64::from(self.last_fov_y_rad),
-        ))
+        let (w, h) = self.targets.as_ref()?.march.size;
+        let fov = f64::from(self.last_fov_y_rad);
+        (fov > 0.0).then(|| pinhole_pixel_ray(right, down, forward, x, y, w.into(), h.into(), fov))
     }
 }
 

@@ -8,7 +8,7 @@ pub(super) struct SkyPanorama {
 
 impl SkyPanorama {
     pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue, pixel: [u8; 4]) -> Self {
-        let view = Self::allocate(device, 1, 1);
+        let view = rgba_texture(device, 1, 1);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("roxlap-gpu sky_sampler"),
             // Voxlap stores elevation along U and wrapping azimuth along V.
@@ -21,25 +21,6 @@ impl SkyPanorama {
         let mut sky = Self { view, sampler };
         sky.upload(device, queue, &pixel, 1, 1);
         sky
-    }
-
-    fn allocate(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
-        device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("roxlap-gpu sky_texture"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            })
-            .create_view(&wgpu::TextureViewDescriptor::default())
     }
 
     pub(super) fn upload(
@@ -58,20 +39,57 @@ impl SkyPanorama {
         );
         let size = self.view.texture().size();
         if (width, height) != (size.width, size.height) {
-            self.view = Self::allocate(device, width, height);
+            self.view = rgba_texture(device, width, height);
         }
-        let texture = self.view.texture();
-        queue.write_texture(
-            texture.as_image_copy(),
-            rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            texture.size(),
-        );
+        write_rgba(queue, &self.view, rgba);
     }
+}
+
+fn rgba_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("roxlap-gpu rgba"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+        .create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn write_rgba(queue: &wgpu::Queue, view: &wgpu::TextureView, rgba: &[u8]) {
+    let texture = view.texture();
+    let size = texture.size();
+    queue.write_texture(
+        texture.as_image_copy(),
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(size.width * 4),
+            rows_per_image: Some(size.height),
+        },
+        size,
+    );
+}
+
+/// A new texture holding tightly packed RGBA8 rows.
+pub(super) fn upload_rgba(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> wgpu::TextureView {
+    let view = rgba_texture(device, width, height);
+    write_rgba(queue, &view, rgba);
+    view
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

@@ -1,15 +1,6 @@
-//! GPU.2 — headless device + queue for tests and offline tools.
-//!
-//! Stands up a wgpu device with no surface — the surface is the only
-//! part of `GpuRenderer` that needs a host window handle. Tests that
-//! exercise the
-//! decompressed-chunk upload + read-back path want neither a window
-//! nor a swapchain; this module exposes that bare device.
-//!
-//! Same `GpuInitError` surface as `GpuRenderer::new` so callers can
-//! share the fall-back-to-CPU pattern.
+//! A device without a window, for tests and offline tools.
 
-use crate::{GpuInitError, GpuRendererSettings, PowerPreference};
+use crate::{GpuInitError, GpuRendererSettings, device};
 
 /// Bare wgpu device + queue with no surface. Suitable for
 /// `wgpu::ComputePass` work that doesn't present.
@@ -31,36 +22,9 @@ impl HeadlessGpu {
     /// [`GpuInitError::RequestDevice`] if device creation fails.
     pub async fn new(settings: GpuRendererSettings) -> Result<Self, GpuInitError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let power_preference = match settings.power_preference {
-            PowerPreference::Low => wgpu::PowerPreference::LowPower,
-            PowerPreference::High => wgpu::PowerPreference::HighPerformance,
-        };
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference,
-                compatible_surface: None,
-                apply_limit_buckets: false,
-                force_fallback_adapter: false,
-            })
-            .await
-            .map_err(|_| GpuInitError::NoAdapter)?;
-        let info = adapter.get_info();
-        let adapter_info = format!(
-            "{name} ({backend:?}, {device_type:?})",
-            name = info.name,
-            backend = info.backend,
-            device_type = info.device_type,
-        );
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("roxlap-gpu headless device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: crate::pick_required_limits(&adapter.limits()),
-                experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                memory_hints: wgpu::MemoryHints::default(),
-                trace: wgpu::Trace::Off,
-            })
-            .await?;
+        let adapter = device::request_adapter(&instance, None, settings).await?;
+        let (device, queue) = device::request_device(&adapter).await?;
+        let adapter_info = device::describe(&adapter.get_info());
         Ok(Self {
             device,
             queue,

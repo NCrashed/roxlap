@@ -2542,7 +2542,7 @@ impl SceneRenderer {
         }
         let slot = match &mut self.inner {
             BackendImpl::Cpu(c) => c.upload_image(rgba, width, height),
-            BackendImpl::Gpu(g) => g.upload_image(rgba, width, height),
+            BackendImpl::Gpu(g) => g.upload_image(rgba, width, height)?,
         };
         Some(self.image_map.alloc(slot))
     }

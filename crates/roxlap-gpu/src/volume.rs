@@ -1,9 +1,9 @@
 //! Single scattering in lit air. Shares the terrain pass's bindings and
 //! shadow marcher, but compiles only on first use and runs after sprites.
 
-use crate::{
-    GpuRenderer, HeadlessSceneRenderer, SceneDdaUniform, SceneLights, march::MarchPipelines,
-};
+use crate::bindings::{compute_pipeline, shader};
+use crate::frame::SceneDdaUniform;
+use crate::{GpuRenderer, SceneLights, march::MarchPipelines};
 
 /// GPU light shafts from the shadow-casting sun, points and spots.
 /// The renderer adds the scattered light to the scene. Distance fog can
@@ -66,7 +66,8 @@ impl GpuRenderer {
     }
 }
 
-impl HeadlessSceneRenderer {
+#[cfg(not(target_arch = "wasm32"))]
+impl crate::HeadlessSceneRenderer {
     /// Set scattering for subsequent renders, as on [`GpuRenderer`].
     pub fn set_volumetric_light(&mut self, settings: Option<VolumetricLight>) {
         self.volumetric_light = settings;
@@ -92,23 +93,9 @@ impl MarchPipelines {
             return;
         }
         let pipeline = self.volume.get_or_init(|| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("roxlap-gpu volume.wgsl"),
-                source: wgpu::ShaderSource::Wgsl(shader_source(capable).into()),
-            });
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("roxlap-gpu volume"),
-                bind_group_layouts: &[Some(&self.bgl)],
-                immediate_size: 0,
-            });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("roxlap-gpu volume"),
-                layout: Some(&layout),
-                module: &module,
-                entry_point: Some("scatter"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
-            })
+            let source = shader_source(capable);
+            let module = shader(device, "volume.wgsl", &source);
+            compute_pipeline(device, "roxlap-gpu volume", &self.bgl, &module, "scatter")
         });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("roxlap-gpu volume"),
