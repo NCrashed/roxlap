@@ -16,7 +16,7 @@ use roxlap_formats::{
 };
 use roxlap_gpu::{
     Camera, GpuRendererSettings, GpuSceneResident, GridUpload, HeadlessGpu, HeadlessSceneRenderer,
-    SceneUpload, decompress_chunk,
+    SceneLights, SceneUpload, decompress_chunk,
 };
 
 /// One textured floor voxel per column at z = 100 (same as scene_render.rs).
@@ -78,23 +78,23 @@ fn headless_march_timing() {
         forward: [0.0, 1.0, 0.0],
         fov_y_rad: 60f32.to_radians(),
     };
+    let draw = |r: &HeadlessSceneRenderer| {
+        r.render(
+            &gpu.device,
+            &gpu.queue,
+            &scene,
+            &[cam],
+            cam.fov_y_rad,
+            64,
+            64.0,
+        )
+    };
     let measure = |label: &str, r: &HeadlessSceneRenderer| {
-        let draw = || {
-            r.render(
-                &gpu.device,
-                &gpu.queue,
-                &scene,
-                &[cam],
-                cam.fov_y_rad,
-                64,
-                64.0,
-            )
-        };
-        let pixels = draw();
+        let pixels = draw(r);
         let mut times = [0.0; 40];
         for ms in &mut times {
             let start = std::time::Instant::now();
-            let _ = draw();
+            let _ = draw(r);
             *ms = start.elapsed().as_secs_f64() * 1e3;
         }
         times.sort_by(f64::total_cmp);
@@ -116,14 +116,49 @@ fn headless_march_timing() {
         (pixels, depth)
     };
     let simple = measure("opaque", &renderer);
-    // Map an absent colour to force the general shader on the same floor.
-    // Its extra material lookup is included in the timing.
+    // Map an absent colour to force the layered shader on the same floor.
     let mut table = MaterialTable::new();
-    table.set(1, Material::OPAQUE.with_emissive(255));
+    table.set(1, Material::alpha_blend(125));
     renderer.set_terrain_materials(&table, &[(Rgb(0x0000_ff00), 1)]);
-    let full = measure("material map", &renderer);
+    let full = measure("layered", &renderer);
     assert!(simple.1.iter().any(|&d| d < 1.0e29));
     assert!(simple.1.iter().any(|&d| d >= 1.0e29));
     assert!(simple.0 == full.0, "colour differs between scene pipelines");
     assert!(simple.1 == full.1, "depth differs between scene pipelines");
+
+    // A mapped glow needs the palette but still stops at the first voxel.
+    // The visible floor receives real sun rays in both variants.
+    let sun = std::f32::consts::FRAC_1_SQRT_2;
+    renderer.set_scene_lights(SceneLights {
+        enabled: true,
+        grid_sun_dirs: vec![[sun, 0., -sun]],
+        sun_color: [1., 0.6, 0.3],
+        sun_intensity: 1.4,
+        sun_casts_shadow: true,
+        ambient: [0.35; 3],
+        shadow_strength: 0.9,
+        shadow_bias: 1.5,
+        shadow_max_dist: 120.,
+        shadow_max_steps: 256,
+        ..SceneLights::default()
+    });
+    table.set(2, Material::glow(175));
+    let glow = (Rgb(0x0000_00ff), 2);
+    renderer.set_terrain_materials(&table, &[glow]);
+    let opaque = measure("sun + glow palette", &renderer);
+    renderer.set_terrain_materials(&table, &[glow, (Rgb(0x0000_ff00), 1)]);
+    let layers = measure("sun + layered", &renderer);
+    assert!(opaque.0 != simple.0, "sun did not change any pixels");
+    assert!(opaque.0 == layers.0, "shadowed colour differs");
+    assert!(opaque.1 == layers.1, "shadowed depth differs");
+
+    // Change the visible floor itself and switch back on the same renderer.
+    // The unused palette entry above only verifies the two shading sites.
+    renderer.set_terrain_materials(&table, &[(Rgb(0x00ff_8000), 1)]);
+    assert!(draw(&renderer) != opaque.0, "glass rendered as solid");
+    renderer.set_terrain_materials(&table, &[glow]);
+    assert!(
+        draw(&renderer) == opaque.0,
+        "stale glass after palette reset"
+    );
 }

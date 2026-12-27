@@ -1155,10 +1155,7 @@ struct SceneDdaUniform {
     /// `floor(log2(max(t, msd) / msd))`, clamped to the grid's mip
     /// count. `0` disables LOD (always mip-0).
     mip_scan_dist: f32,
-    /// TV.6 — `1` if any mapped terrain material is translucent OR
-    /// emissive (EV.2) — gates the material lookup + accumulate path;
-    /// `0` ⇒ unchanged opaque first-hit march.
-    terrain_has_translucent: u32,
+    _pad_material: u32,
     /// TV.6 — number of `(rgb, material_id)` entries in the terrain map.
     terrain_map_count: u32,
     _pad4: u32,
@@ -2024,7 +2021,7 @@ impl GpuRenderer {
             occ_page_words: scene.occupancy_page_words,
             occ_num_pages: scene.occupancy_num_pages,
             mip_scan_dist: self.scene_mip_scan_dist,
-            terrain_has_translucent: u32::from(self.scene_terrain_translucent),
+            _pad_material: 0,
             terrain_map_count: self.scene_terrain_map.len() as u32,
             _pad4: 0,
             // Sky direction comes from the world (sprite) camera, so a
@@ -2308,7 +2305,7 @@ impl GpuRenderer {
                 label: Some("roxlap-gpu scene_dda compute"),
                 timestamp_writes: None,
             });
-            cpass.set_pipeline(march.select(shadows, self.scene_terrain_translucent));
+            cpass.set_pipeline(march.select(&self.device, shadows, self.scene_terrain_translucent));
             cpass.set_bind_group(0, &dda_bg, &[]);
             cpass.dispatch_workgroups(render_w.div_ceil(8), render_h.div_ceil(8), 1);
         }
@@ -2320,7 +2317,7 @@ impl GpuRenderer {
                 label: Some("roxlap-gpu sprite_model_dda"),
                 timestamp_writes: None,
             });
-            cpass.set_pipeline(smd.pipeline.select(shadows, false));
+            cpass.set_pipeline(smd.pipeline.select(&self.device, shadows, false));
             cpass.set_bind_group(0, bg, &[]);
             cpass.dispatch_workgroups(render_w.div_ceil(8), render_h.div_ceil(8), 1);
         }
@@ -3112,7 +3109,7 @@ impl GpuRenderer {
                 label: Some("roxlap-gpu sprite_model_dda.bgl"),
                 entries: &entries,
             });
-        let pipeline = MarchPipelines::new(&self.device, bgl, &shader, "march", capable);
+        let pipeline = MarchPipelines::new(&self.device, bgl, shader, "march", capable);
 
         let uniform_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("roxlap-gpu sprite_model_dda.uniform"),
@@ -3170,17 +3167,8 @@ impl GpuRenderer {
     ) {
         let (palette, _, _) = material_palette(table);
         self.scene_materials = palette;
-        self.scene_terrain_map = map
-            .iter()
-            .take(256)
-            .map(|&(c, m)| [c.0 & 0x00ff_ffff, u32::from(m)])
-            .collect();
-        // EV.2 — the material path also activates for emissive mappings
-        // (an opaque glowing palette must leave the first-hit fast path).
-        self.scene_terrain_translucent = map.iter().any(|&(_, m)| {
-            let mm = table.get(m);
-            !mm.is_opaque() || mm.emissive > 0
-        });
+        (self.scene_terrain_map, self.scene_terrain_translucent) =
+            march::terrain_mapping(table, map);
         if let Some(dda) = &self.scene_dda {
             self.queue.write_buffer(
                 &dda.materials_pal_buf,
@@ -3351,17 +3339,7 @@ impl HeadlessSceneRenderer {
     ) {
         let (palette, _, _) = material_palette(table);
         self.terrain_materials = palette;
-        self.terrain_map = map
-            .iter()
-            .take(256)
-            .map(|&(c, m)| [c.0 & 0x00ff_ffff, u32::from(m)])
-            .collect();
-        // EV.2 — the material path also activates for emissive mappings
-        // (an opaque glowing palette must leave the first-hit fast path).
-        self.terrain_translucent = map.iter().any(|&(_, m)| {
-            let mm = table.get(m);
-            !mm.is_opaque() || mm.emissive > 0
-        });
+        (self.terrain_map, self.terrain_translucent) = march::terrain_mapping(table, map);
     }
 
     /// Set per-face side-shades for subsequent [`Self::render`] calls —
@@ -3564,7 +3542,7 @@ impl HeadlessSceneRenderer {
             occ_page_words: scene.occupancy_page_words,
             occ_num_pages: scene.occupancy_num_pages,
             mip_scan_dist,
-            terrain_has_translucent: u32::from(self.terrain_translucent),
+            _pad_material: 0,
             terrain_map_count: u32::try_from(self.terrain_map.len()).unwrap_or(0),
             _pad4: 0,
             // Sky direction from the first grid camera (the world frame
@@ -3718,10 +3696,11 @@ impl HeadlessSceneRenderer {
                 label: Some("roxlap-gpu headless.pass"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(
-                self.pipeline
-                    .select(dl.needs_shadows(), self.terrain_translucent),
-            );
+            pass.set_pipeline(self.pipeline.select(
+                device,
+                dl.needs_shadows(),
+                self.terrain_translucent,
+            ));
             pass.set_bind_group(0, &bg, &[]);
             pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
         }

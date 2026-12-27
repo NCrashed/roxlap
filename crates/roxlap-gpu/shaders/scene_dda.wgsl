@@ -133,10 +133,7 @@ struct Uniforms {
     // to the grid's `mip_count`. `0` disables LOD (always mip-0).
     // Tunable for the axis-aligned-mip-beams mitigation (11.2).
     mip_scan_dist: f32,
-    // TV.6 — 1 if any mapped terrain material is translucent OR
-    // emissive (EV.2) — gates the material lookup + accumulate path;
-    // 0 ⇒ unchanged first-hit opaque march.
-    terrain_has_translucent: u32,
+    _pad_material: u32,
     // TV.6 — number of (rgb, material_id) entries in `terrain_map`.
     terrain_map_count: u32,
     _pad4: u32,
@@ -1174,10 +1171,66 @@ fn shade_lit(
     return lit;
 }
 
-// March one grid; return (hit, t, color). `best_t` is the world-t
-// threshold the caller already found in earlier grids; we early-out
-// once our outer t passes it.
+// Only live across the march in opaque pipelines. Keep the integer address
+// of the exact winning cell: reconstructing it from t can round across a face.
+struct Surface {
+    axis: i32,
+    voxel: vec3<i32>,
+    chunk_origin: vec3<f32>,
+    size: f32,
+    payload: u32,
+    mip: u32,
+    fow: FowV,
+};
+
+fn surface_color(
+    g: u32, ray_origin: vec3<f32>, ray_dir: vec3<f32>, world_dir: vec3<f32>,
+    t_hit: f32, surface: Surface, packed: u32, mm: Mat,
+) -> vec3<f32> {
+    let hit_axis = surface.axis;
+    let fow = surface.fow;
+    let vsize = surface.size;
+    let center = surface.chunk_origin + (vec3<f32>(surface.voxel) + 0.5) * vsize;
+    let shade = side_shade_for(hit_axis, ray_dir);
+    // DL — lit path (ambient + sun + point lights) when
+    // dynamic lighting is active (sun_flags bit 2); else the
+    // baked-only path, byte-identical to pre-DL. The hit
+    // position (grid-local) feeds point-light distance/dir.
+    // EV.2 — an emissive material outranks both: over-bright
+    // albedo, no face shade, no baked byte, no rig.
+    var base_color: vec3<f32>;
+    if (mm.emissive > 0.0) {
+        // FW.3 review #6 — emissive is intrinsic and wins
+        // even in memory (a remembered glowing crystal
+        // stays lit, dimmed below), never dark rock.
+        let albedo = vec3<f32>(
+            f32((packed >> 16u) & 0xffu),
+            f32((packed >> 8u) & 0xffu),
+            f32(packed & 0xffu),
+        ) * (1.0 / 255.0);
+        base_color = min(albedo * mm.emissive, vec3<f32>(1.0));
+    } else if ((u.sun_flags & 4u) != 0u && fow.dynamic) {
+        // FW.3 — memory (`dynamic == false`) suppresses the
+        // dynamic rig: a live light never relights a
+        // remembered room.
+        let hit_pos = ray_origin + t_hit * ray_dir;
+        base_color = shade_lit(g, packed, shade, hit_axis, ray_dir, hit_pos, center, vsize, t_hit);
+    } else {
+        base_color = voxel_color_in(packed, shade);
+    }
+    if (u.projected_sun[6].w > 0.0 && mm.emissive == 0.0 && fow.dynamic) {
+        base_color *= solar_light(grid_local_to_world(g, center));
+    }
+    // FW.3 — the memory / FOV-edge taper on the surface,
+    // before distance fog (identity for a full-visible cell).
+    base_color = fow_apply_style(base_color, fow.dim, fow.desat);
+    return apply_fog(base_color, t_hit, world_dir, u.sky_cam.pos.z);
+}
+
+// Layered hits are composited during traversal. An opaque hit returns its
+// cell instead so the lanes can start their lighting rays together.
 struct GridHit {
+    surface: Surface,
     hit: bool,
     t: f32,
     color: vec3<f32>,
@@ -1329,10 +1382,7 @@ fn march_grid(
     out.t = T_INF;
     out.color = vec3<f32>(0.0);
 
-    // TV.6 — front-to-back translucent accumulation (gated on
-    // `terrain_has_translucent`; while off, `touched` stays false and every
-    // return is the unchanged opaque result). `prev_*` drive per-span
-    // compositing; reset per chunk (a seam at chunk borders is acceptable).
+    // Layered pipeline only. Reset the solid span at chunk borders.
     var accum = vec3<f32>(0.0);
     var trans = 1.0;
     var touched = false;
@@ -1601,66 +1651,17 @@ fn march_grid(
                     if (t_hit >= best_t) {
                         return finalize_sky_grid(touched, accum, trans, ray_dir);
                     }
-                    let shade = side_shade_for(hit_axis, ray_dir);
-                    // PF.3 — ONE voxel fetch per hit (rank scan + 3 dependent
-                    // loads), shared by the shade paths and the material
-                    // lookup (previously fetched twice on translucent scenes).
-                    let packed = voxel_packed_in(g, u32(payload), mip, p_voxel);
-                    // EV.2 — material lookup FIRST (mirrors the CPU hit
-                    // order in dda.rs): an emissive material bypasses both
-                    // shade paths below. With the gate off the lookup is
-                    // skipped and everything is bit-identical to pre-EV.
-                    var mat_id = 0u;
-                    var mm = Mat(1.0, 0u, 0.0, 0u);
-                    if (!SIMPLE_MARCH && u.terrain_has_translucent != 0u) {
-                        mat_id = terrain_material_id(packed);
-                        mm = materials_pal[mat_id];
-                    }
-                    // DL — lit path (ambient + sun + point lights) when
-                    // dynamic lighting is active (sun_flags bit 2); else the
-                    // baked-only path, byte-identical to pre-DL. The hit
-                    // position (grid-local) feeds point-light distance/dir.
-                    // EV.2 — an emissive material outranks both: over-bright
-                    // albedo, no face shade, no baked byte, no rig.
-                    var base_color: vec3<f32>;
-                    if (mm.emissive > 0.0) {
-                        // FW.3 review #6 — emissive is intrinsic and wins
-                        // even in memory (a remembered glowing crystal
-                        // stays lit, dimmed below), never dark rock.
-                        let albedo = vec3<f32>(
-                            f32((packed >> 16u) & 0xffu),
-                            f32((packed >> 8u) & 0xffu),
-                            f32(packed & 0xffu),
-                        ) * (1.0 / 255.0);
-                        base_color = min(albedo * mm.emissive, vec3<f32>(1.0));
-                    } else if ((u.sun_flags & 4u) != 0u && fow.dynamic) {
-                        // FW.3 — memory (`dynamic == false`) suppresses the
-                        // dynamic rig: a live light never relights a
-                        // remembered room.
-                        let hit_pos = ray_origin + t_hit * ray_dir;
-                        // Voxel centre (grid-local) for flat per-voxel stylized
-                        // lighting; ignored by the smooth path.
-                        let vox_center = chunk_origin_world
-                            + (vec3<f32>(p_voxel) + vec3<f32>(0.5)) * vsize;
-                        base_color = shade_lit(g, packed, shade, hit_axis, ray_dir, hit_pos, vox_center, vsize, t_hit);
-                    } else {
-                        base_color = voxel_color_in(packed, shade);
-                    }
-                    if (u.projected_sun[6].w > 0.0 && mm.emissive == 0.0 && fow.dynamic) {
-                        let center = chunk_origin_world + (vec3<f32>(p_voxel) + 0.5) * vsize;
-                        base_color *= solar_light(grid_local_to_world(g, center));
-                    }
-                    // FW.3 — the memory / FOV-edge taper on the surface,
-                    // before distance fog (identity for a full-visible cell).
-                    base_color = fow_apply_style(base_color, fow.dim, fow.desat);
-                    let lit = apply_fog(base_color, t_hit, world_dir, u.sky_cam.pos.z);
-                    if (SIMPLE_MARCH || u.terrain_has_translucent == 0u) {
-                        // Opaque fast-path: unchanged first hit.
+                    let surface = Surface(hit_axis, p_voxel, chunk_origin_world, vsize, u32(payload), mip, fow);
+                    if (!LAYERED_MARCH) {
                         out.hit = true;
                         out.t = t_hit;
-                        out.color = lit;
+                        out.surface = surface;
                         return out;
                     }
+                    let packed = voxel_packed_in(g, u32(payload), mip, p_voxel);
+                    let mat_id = terrain_material_id(packed);
+                    let mm = materials_pal[mat_id];
+                    let lit = surface_color(g, ray_origin, ray_dir, world_dir, t_hit, surface, packed, mm);
                     if (mm.mode == 0u) {
                         // Opaque surface backs the translucent layers in front.
                         out.hit = true;
@@ -1816,7 +1817,20 @@ fn render_scene(@builtin(global_invocation_id) gid: vec3<u32>) {
         let hit = march_grid(g, cam.pos, ray_dir, best_t, sky_dir);
         if (hit.hit && hit.t < best_t) {
             best_t = hit.t;
-            best_color = hit.color;
+            if (LAYERED_MARCH) {
+                best_color = hit.color;
+            } else {
+                // A shadow march inside the voxel loop serializes neighbours
+                // hitting on different iterations. Fetch and shade after the
+                // primary rays reconverge, still within this one dispatch.
+                let cell = hit.surface;
+                let packed = voxel_packed_in(g, cell.payload, cell.mip, cell.voxel);
+                var mm = Mat(1.0, 0u, 0.0, 0u);
+                if (u.terrain_map_count != 0u) {
+                    mm = materials_pal[terrain_material_id(packed)];
+                }
+                best_color = surface_color(g, cam.pos, ray_dir, sky_dir, hit.t, cell, packed, mm);
+            }
             any_hit = true;
         }
     }

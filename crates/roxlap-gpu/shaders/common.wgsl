@@ -6,9 +6,10 @@
 // uniform fields both shaders declare identically (`fog_color`,
 // `fog_far`).
 
-// Selected per frame. The simple variant still shades dynamic lights,
-// but never casts shadow rays or needs a terrain material lookup.
+// Shadow rays and terrain compositing specialize independently. Opaque
+// glow still needs a material lookup in the shadowless pipeline.
 override SIMPLE_MARCH: bool = false;
+override LAYERED_MARCH: bool = false;
 
 const T_INF: f32 = 1.0e30;
 

@@ -1,22 +1,47 @@
-//! Compile both marchers up front. A uniform branch still leaves the
-//! shadow DDA's register footprint in every invocation on some drivers.
-//! Sharing the layout lets a light switch change just the pipeline.
+//! Compile only the terrain family in use. Opaque frames prewarm both
+//! light settings so toggling shadows never needs a new pipeline. A
+//! uniform branch alone can retain the shadow march's register footprint.
 
 use crate::{bgl_storage_entry, bgl_uniform_entry, shader_src::scene_shader_source};
+use std::sync::OnceLock;
+
+// Only mapped materials within the uploaded prefix can require compositing.
+// A glowing voxel still terminates its ray at the first occupied cell.
+pub(super) fn terrain_mapping(
+    table: &roxlap_formats::material::MaterialTable,
+    map: &[(roxlap_formats::Rgb, u8)],
+) -> (Vec<[u32; 2]>, bool) {
+    let rows = &map[..map.len().min(256)];
+    let layered = rows.iter().any(|&(_, m)| !table.get(m).is_opaque());
+    let packed = rows
+        .iter()
+        .map(|&(c, m)| [c.0 & 0x00ff_ffff, u32::from(m)])
+        .collect();
+    (packed, layered)
+}
+
+struct Opaque {
+    shadowed: wgpu::ComputePipeline,
+    simple: wgpu::ComputePipeline,
+}
 
 pub(super) struct MarchPipelines {
     pub(super) bgl: wgpu::BindGroupLayout,
-    pub(super) volume: std::sync::OnceLock<wgpu::ComputePipeline>,
-    full: wgpu::ComputePipeline,
-    simple: wgpu::ComputePipeline,
+    pub(super) volume: OnceLock<wgpu::ComputePipeline>,
+    layout: wgpu::PipelineLayout,
+    module: wgpu::ShaderModule,
+    entry: &'static str,
+    specialize: bool,
+    opaque: OnceLock<Opaque>,
+    layered: OnceLock<wgpu::ComputePipeline>,
 }
 
 impl MarchPipelines {
     pub(super) fn new(
         device: &wgpu::Device,
         bgl: wgpu::BindGroupLayout,
-        module: &wgpu::ShaderModule,
-        entry: &str,
+        module: wgpu::ShaderModule,
+        entry: &'static str,
         specialize: bool,
     ) -> Self {
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -24,33 +49,33 @@ impl MarchPipelines {
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
-        let build = |simple: bool| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&layout),
-                module,
-                entry_point: Some(entry),
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &[("SIMPLE_MARCH", f64::from(u8::from(simple)))],
-                    ..Default::default()
-                },
-                cache: None,
-            })
-        };
-        let full = build(false);
-        // The sprite shader on a lower-limit device already has a stub
-        // for the shadow march, so a second pipeline would be identical.
-        let simple = if specialize {
-            build(true)
-        } else {
-            full.clone()
-        };
         Self {
             bgl,
-            full,
-            simple,
-            volume: std::sync::OnceLock::new(),
+            module,
+            layout,
+            entry,
+            specialize,
+            opaque: OnceLock::new(),
+            layered: OnceLock::new(),
+            volume: OnceLock::new(),
         }
+    }
+
+    fn build(&self, device: &wgpu::Device, simple: bool, layered: bool) -> wgpu::ComputePipeline {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(self.entry),
+            layout: Some(&self.layout),
+            module: &self.module,
+            entry_point: Some(self.entry),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &[
+                    ("SIMPLE_MARCH", f64::from(u8::from(simple))),
+                    ("LAYERED_MARCH", f64::from(u8::from(layered))),
+                ],
+                ..Default::default()
+            },
+            cache: None,
+        })
     }
 
     pub(super) fn scene(device: &wgpu::Device, capable: bool) -> Self {
@@ -131,14 +156,32 @@ impl MarchPipelines {
             label: Some("roxlap-gpu scene_dda.bgl"),
             entries: &entries,
         });
-        Self::new(device, bgl, &shader, "render_scene", true)
+        Self::new(device, bgl, shader, "render_scene", true)
     }
 
-    pub(super) fn select(&self, shadows: bool, terrain_materials: bool) -> &wgpu::ComputePipeline {
-        if shadows || terrain_materials {
-            &self.full
+    pub(super) fn select(
+        &self,
+        device: &wgpu::Device,
+        shadows: bool,
+        layered: bool,
+    ) -> &wgpu::ComputePipeline {
+        if layered {
+            return self.layered.get_or_init(|| self.build(device, false, true));
+        }
+        let opaque = self.opaque.get_or_init(|| {
+            let shadowed = self.build(device, false, false);
+            // Lower-limit devices already use a stub for sprite shadows.
+            let simple = if self.specialize {
+                self.build(device, true, false)
+            } else {
+                shadowed.clone()
+            };
+            Opaque { shadowed, simple }
+        });
+        if shadows {
+            &opaque.shadowed
         } else {
-            &self.simple
+            &opaque.simple
         }
     }
 }
@@ -148,7 +191,26 @@ mod tests {
     use super::*;
     use crate::{GpuRendererSettings, HeadlessGpu};
 
-    // Both variants should normally draw identical pixels. Use a one-word
+    #[test]
+    fn only_uploaded_blend_modes_need_the_layered_march() {
+        use roxlap_formats::{
+            Rgb,
+            material::{Material, MaterialTable},
+        };
+        let mut table = MaterialTable::new();
+        table.set(1, Material::glow(175));
+        table.set(2, Material::alpha_blend(120));
+        let mut map = vec![(Rgb(0xab12_3456), 1); 256];
+        map.push((Rgb(0), 2));
+        let (packed, layered) = terrain_mapping(&table, &map);
+        assert_eq!(packed, vec![[0x12_3456, 1]; 256]);
+        assert!(!layered);
+        map.swap(255, 256);
+        assert!(terrain_mapping(&table, &map).1);
+        assert_eq!(terrain_mapping(&table, &[]), (vec![], false));
+    }
+
+    // All variants should normally draw identical pixels. Use a one-word
     // shader to make an accidental fallback to the expensive one observable.
     #[test]
     fn march_specialization_tracks_each_frame() {
@@ -160,16 +222,22 @@ mod tests {
             label: None,
             source: wgpu::ShaderSource::Wgsl(
                 "override SIMPLE_MARCH: bool = false;
+                 override LAYERED_MARCH: bool = false;
                  @group(0) @binding(0) var<storage, read_write> result: u32;
-                 @compute @workgroup_size(1) fn probe() { result = select(1u, 2u, SIMPLE_MARCH); }"
-                    .into(),
+                 @compute @workgroup_size(1) fn probe() {
+                     result = select(1u, 2u, SIMPLE_MARCH) + select(0u, 2u, LAYERED_MARCH);
+                 }"
+                .into(),
             ),
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &[bgl_storage_entry(0, false)],
         });
-        let pipelines = MarchPipelines::new(device, layout, &module, "probe", true);
+        let build = |specialize| {
+            MarchPipelines::new(device, layout.clone(), module.clone(), "probe", specialize)
+        };
+        let terrain = build(true);
         let result = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: 4,
@@ -178,18 +246,18 @@ mod tests {
         });
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
-            layout: &pipelines.bgl,
+            layout: &layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: result.as_entire_binding(),
             }],
         });
-        let run = |shadows, materials| {
+        let run = |pipelines: &MarchPipelines, shadows, layered| {
             let mut encoder =
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-                pass.set_pipeline(pipelines.select(shadows, materials));
+                pass.set_pipeline(pipelines.select(device, shadows, layered));
                 pass.set_bind_group(0, &bg, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
             }
@@ -207,10 +275,21 @@ mod tests {
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             rx.recv().unwrap()
         };
-        assert_eq!(run(false, false), 2);
-        assert_eq!(run(true, false), 1);
-        assert_eq!(run(false, true), 1);
-        assert_eq!(run(true, true), 1);
-        assert_eq!(run(false, false), 2);
+        assert_eq!(run(&terrain, false, false), 2);
+        assert_eq!(run(&terrain, true, false), 1);
+        assert!(terrain.layered.get().is_none());
+        assert_eq!(run(&terrain, false, true), 3);
+        assert_eq!(run(&terrain, true, true), 3);
+        assert!(terrain.layered.get().is_some());
+        assert_eq!(run(&terrain, false, false), 2);
+
+        let glass = build(true);
+        assert_eq!(run(&glass, false, true), 3);
+        assert!(glass.opaque.get().is_none());
+
+        // No shadow bindings means both choices share the same stub.
+        let stub = build(false);
+        assert_eq!(run(&stub, false, false), 1);
+        assert_eq!(run(&stub, true, false), 1);
     }
 }

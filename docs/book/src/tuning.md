@@ -34,6 +34,74 @@ distance: `RenderOptions::gpu_mip_scan_dist` — rays farther than this
 sample coarser chunk mips (2× frame-rate at the horizon in the GPU.11
 measurements).
 
+## Measuring a shadowed view
+
+Start with the intact colonnade. Keep the adapter, camera, shadows and
+internal resolution fixed across builds, then repeat with a cut.
+
+```sh
+cargo build --release -p roxlap-scene-demo --example foundry
+target/release/examples/foundry --colonnade --bench --intact --fixed-resolution
+target/release/examples/foundry --colonnade --bench --fixed-resolution --masonry-seed=1
+cargo test --release -p roxlap-gpu --test perf_probe -- --nocapture
+```
+
+Check the dimensions printed by the benchmark. Low-power adapters start
+at a smaller size. The window benchmark reports ten one-second samples.
+Compare the slowest intervals and p95 alongside FPS and physics ticks/s.
+The headless probe includes readback. It checks colour and depth equality
+on the same floor using an unused translucent mapping to force the layered
+pipeline. It also checks a visible glass surface and a switch back to opaque.
+
+### Why the position of lighting matters
+
+Neighbouring pixels often reach a column on different iterations of the
+voxel loop. Starting a second march towards the sun at each hit can leave
+most lanes waiting while each group of rays runs its own shadow test.
+See NVIDIA's [control flow guidance](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#control-flow).
+The GPU renderer now returns the exact cell address, face, distance and
+fog-of-war state from the opaque march. Neighbours finish the primary
+loop before fetching colours and tracing shadows, within the same dispatch.
+This works for moving cameras and freshly edited terrain without a history
+buffer or a cache invalidation rule.
+
+A mapped glow can still stop at the first voxel. A mapped alpha, additive
+or volume material needs the layered pipeline because more cells may
+contribute along the ray. Only mapped terrain materials count. Defining
+glass for sprites alone keeps the opaque terrain path available. WGSL
+[override constants](https://www.w3.org/TR/WGSL/#override-declarations)
+let the driver specialize these paths at pipeline creation. Each family
+compiles on its first use. A game that introduces translucent terrain
+mid-level can warm that palette during loading to avoid a compilation
+pause. Opaque frames prepare both shadow settings together.
+
+### Reference measurements
+
+The following paired release runs used Vulkan on an RTX 3070 Laptop
+with NVK, fixed 640×360 internal resolution and real sun shadows.
+Values are median **terrain pass** times from a temporary build with
+[wgpu timestamp queries](https://docs.rs/wgpu/latest/wgpu/enum.QueryType.html#variant.Timestamp).
+Each pair used three seconds per build after warm-up. Sprite rendering,
+presentation and physics are outside this timing.
+
+| View | Lighting inside the march | Opaque lighting after the march |
+|---|---:|---:|
+| Foundry workshop | 12.40 ms | 3.51 ms |
+| Aqueduct | 11.28 ms | 3.18 ms |
+| Temple | 25.37 ms | 6.44 ms |
+| Colonnade | 23.45 ms | 5.34 ms |
+| Colonnade, camera sweeping ±0.32 rad | 33.83 ms | 6.73 ms |
+
+Four stationary RGB captures matched byte for byte. In a separate
+ten-second release run without timestamp instrumentation, the intact
+colonnade averaged 30.6 FPS before and 128.4 FPS after the change. The
+median of the ten one-second p95 samples fell from 40.7 to 16.1 ms.
+Desktop load and driver clocks varied between runs. These are local
+observations, with no frame-rate guarantee.
+During a collapse, check ticks/s again. If they fall below 60 while
+reducing resolution has little effect, time the simulation and sprite
+updates separately before changing the lighting budget.
+
 ## Bounding the world
 
 - **Streaming radii** ([chapter 3](scene-graph.md)): `r_active` is
@@ -93,12 +161,9 @@ win over the corresponding `RenderOptions` fields.
 
 Feature parity is queryable — `supports()` and the [`Feature`
 rustdoc table](https://docs.rs/roxlap-render)
-([chapter 4](rendering.md)); the book doesn't copy it. The
-*performance* character is simple: the GPU backend is several times
-faster at the same pixel count and shrugs at resolution; the CPU
-backend's cost tracks pixels almost linearly — so on the CPU path,
-fixed logical resolution ([chapter 5](render-pipeline.md)) is not a
-styling choice, it *is* the perf model. Measure with `RequireGpu` on
+([chapter 4](rendering.md)). Both backends can be limited by pixel count.
+Check fixed logical resolution ([chapter 5](render-pipeline.md)) at two
+sizes on the same view to estimate the benefit of scaling. Measure with `RequireGpu` on
 rigs where a silent CPU fallback would corrupt the numbers.
 
 ## Further reading
