@@ -21,7 +21,7 @@
 //! the crate-internal `slab` module for the axis convention.
 
 use crate::slab::{self, Pivot};
-use crate::voxel_clip::{LoopMode, VoxelClip};
+use crate::voxel_clip::{LoopMode, VoxelClip, VoxelFrame};
 
 /// Options for the PNG importers.
 #[derive(Debug, Clone)]
@@ -105,30 +105,61 @@ impl core::fmt::Display for PngImportError {
 
 impl std::error::Error for PngImportError {}
 
-/// Decode one PNG image to RGBA8 + its `(width, height)`. `EXPAND` promotes
-/// palette / sub-8-bit grayscale / `tRNS` so we only have to widen the four
-/// 8-bit colour types to RGBA. 16-bit inputs are rejected (rare for sprites).
-fn decode_rgba(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
-    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
-    dec.set_transformations(png::Transformations::EXPAND);
-    let mut reader = dec.read_info().map_err(|e| e.to_string())?;
-    let size = reader.output_buffer_size().ok_or("image too large")?;
-    let mut buf = vec![0u8; size];
-    let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
+type Reader<'a> = png::Reader<std::io::Cursor<&'a [u8]>>;
+
+struct Image {
+    size: [u32; 2],
+    rgba: Vec<u8>,
+}
+
+/// Expand palettes, sub-8-bit grayscale and tRNS before widening to RGBA.
+fn open_png(bytes: &[u8]) -> Result<Reader<'_>, PngImportError> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    decoder
+        .read_info()
+        .map_err(|e| PngImportError::Decode(e.to_string()))
+}
+
+fn decode_png(bytes: &[u8]) -> Result<Image, PngImportError> {
+    next_image(&mut open_png(bytes)?)
+}
+
+fn next_image(reader: &mut Reader<'_>) -> Result<Image, PngImportError> {
+    let size = reader
+        .output_buffer_size()
+        .ok_or_else(|| PngImportError::Decode("image too large".into()))?;
+    let mut buf = vec![0; size];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| PngImportError::Decode(e.to_string()))?;
     if info.bit_depth != png::BitDepth::Eight {
-        return Err(format!(
+        return Err(PngImportError::Decode(format!(
             "unsupported bit depth {:?} (use 8-bit)",
             info.bit_depth
-        ));
+        )));
     }
-    let rgba = widen_to_rgba(&buf[..info.buffer_size()], info.color_type)?;
-    Ok((rgba, info.width, info.height))
+    // png 0.18 expands Adam7 passes with the canvas stride. Pack narrow
+    // subframes in place before discarding the unused part of the buffer.
+    let canvas = reader.info();
+    if canvas.interlaced && info.width < canvas.width {
+        let stride = size / canvas.height as usize;
+        for row in 1..info.height as usize {
+            let start = row * stride;
+            buf.copy_within(start..start + info.line_size, row * info.line_size);
+        }
+    }
+    buf.truncate(info.buffer_size());
+    Ok(Image {
+        size: [info.width, info.height],
+        rgba: widen_to_rgba(buf, info.color_type).map_err(PngImportError::Decode)?,
+    })
 }
 
 /// Widen an 8-bit decoded scanline buffer of `ct` to RGBA8.
-fn widen_to_rgba(src: &[u8], ct: png::ColorType) -> Result<Vec<u8>, String> {
+fn widen_to_rgba(src: Vec<u8>, ct: png::ColorType) -> Result<Vec<u8>, String> {
     let rgba = match ct {
-        png::ColorType::Rgba => src.to_vec(),
+        png::ColorType::Rgba => src,
         png::ColorType::Rgb => src
             .as_chunks::<3>()
             .0
@@ -167,54 +198,47 @@ pub fn voxel_clip_from_png_frames(
     durations_ms: &[u32],
     opts: &PngImportOpts,
 ) -> Result<VoxelClip, PngImportError> {
-    if frames.is_empty() {
-        return Err(PngImportError::Empty);
-    }
+    let (first, rest) = frames.split_first().ok_or(PngImportError::Empty)?;
     if !durations_ms.is_empty() && durations_ms.len() != frames.len() {
         return Err(PngImportError::DurationsLen);
     }
-    let thickness = opts.thickness.max(1);
-    let mut size: Option<(u32, u32)> = None;
-    let mut vframes = Vec::with_capacity(frames.len());
-    for &png in frames {
-        let (rgba, w, h) = decode_rgba(png).map_err(PngImportError::Decode)?;
-        match size {
-            None => {
-                let dims = [w, thickness, h];
-                if let Some(max) = opts.max_dims
-                    && (dims[0] > max[0] || dims[1] > max[1] || dims[2] > max[2])
-                {
-                    return Err(PngImportError::TooLarge { dims, max });
-                }
-                size = Some((w, h));
-            }
-            Some((ew, eh)) if (w, h) != (ew, eh) => {
-                return Err(PngImportError::SizeMismatch {
-                    expected: [ew, eh],
-                    got: [w, h],
-                });
-            }
-            Some(_) => {}
+
+    let first = decode_png(first)?;
+    let expected = first.size;
+    let dims = opts.checked_dims(expected)?;
+    let mut slabs = Vec::with_capacity(frames.len());
+    slabs.push(first.into_slab(dims, opts.alpha_cutoff));
+    for bytes in rest {
+        let image = decode_png(bytes)?;
+        if image.size != expected {
+            return Err(PngImportError::SizeMismatch {
+                expected,
+                got: image.size,
+            });
         }
-        vframes.push(slab::voxelize_rgba(
-            &rgba,
-            w as usize,
-            h as usize,
-            thickness,
-            opts.alpha_cutoff,
-        ));
+        slabs.push(image.into_slab(dims, opts.alpha_cutoff));
     }
-    let (w, h) = size.unwrap();
-    Ok(slab::assemble_clip(
-        [w, thickness, h],
-        opts.pivot,
-        opts.voxel_world_size,
-        opts.loop_mode,
-        &vframes,
-        durations_ms,
-        opts.default_frame_ms,
-        opts.keyframe_gap,
-    ))
+    Ok(opts.assemble(dims, &slabs, durations_ms))
+}
+
+impl PngImportOpts {
+    fn checked_dims(&self, size: [u32; 2]) -> Result<[u32; 3], PngImportError> {
+        slab::checked_dims(size, self.thickness, self.max_dims)
+            .map_err(|slab::TooLarge { dims, max }| PngImportError::TooLarge { dims, max })
+    }
+
+    fn assemble(&self, dims: [u32; 3], frames: &[VoxelFrame], durations: &[u32]) -> VoxelClip {
+        slab::assemble_clip(
+            dims,
+            self.pivot,
+            self.voxel_world_size,
+            self.loop_mode,
+            frames,
+            durations,
+            self.default_frame_ms,
+            self.keyframe_gap,
+        )
+    }
 }
 
 /// Import an animated PNG (APNG) into a clip — frames + per-frame delays, with
@@ -223,184 +247,66 @@ pub fn voxel_clip_from_png_frames(
 ///
 /// # Errors
 /// As [`voxel_clip_from_png_frames`] (minus the sequence-only variants).
-#[allow(clippy::cast_possible_truncation)]
 pub fn voxel_clip_from_apng(
     bytes: &[u8],
     opts: &PngImportOpts,
 ) -> Result<VoxelClip, PngImportError> {
-    let thickness = opts.thickness.max(1);
-    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
-    dec.set_transformations(png::Transformations::EXPAND);
-    let mut reader = dec
-        .read_info()
-        .map_err(|e| PngImportError::Decode(e.to_string()))?;
-
-    let (cw, ch) = (reader.info().width as usize, reader.info().height as usize);
-    if cw == 0 || ch == 0 {
-        return Err(PngImportError::Empty);
+    let mut reader = open_png(bytes)?;
+    let info = reader.info();
+    let dims = opts.checked_dims([info.width, info.height])?;
+    let count = info.animation_control().map_or(1, |a| a.num_frames);
+    let mut canvas = slab::Canvas::new(dims, opts.alpha_cutoff);
+    let mut frames = Vec::new();
+    let mut durations = Vec::new();
+    for _ in 0..count {
+        let image = next_image(&mut reader)?;
+        // A plain PNG replaces the full canvas and uses the caller's delay.
+        let control = reader
+            .info()
+            .frame_control()
+            .copied()
+            .unwrap_or(png::FrameControl {
+                delay_num: 0,
+                ..Default::default()
+            });
+        frames.push(canvas.render(&image.frame(&control)));
+        durations.push(delay_ms(&control, opts.default_frame_ms));
     }
-    let dims = [cw as u32, thickness, ch as u32];
-    if let Some(max) = opts.max_dims
-        && (dims[0] > max[0] || dims[1] > max[1] || dims[2] > max[2])
-    {
-        return Err(PngImportError::TooLarge { dims, max });
-    }
-    let num_frames = reader
-        .info()
-        .animation_control()
-        .map_or(1, |a| a.num_frames)
-        .max(1) as usize;
-
-    let mut canvas = vec![0u8; cw * ch * 4]; // RGBA, starts transparent
-    let mut vframes = Vec::with_capacity(num_frames);
-    let mut durations = Vec::with_capacity(num_frames);
-
-    for _ in 0..num_frames {
-        let size = reader
-            .output_buffer_size()
-            .ok_or_else(|| PngImportError::Decode("image too large".into()))?;
-        let mut buf = vec![0u8; size];
-        let info = reader
-            .next_frame(&mut buf)
-            .map_err(|e| PngImportError::Decode(e.to_string()))?;
-        if info.bit_depth != png::BitDepth::Eight {
-            return Err(PngImportError::Decode(format!(
-                "unsupported bit depth {:?} (use 8-bit)",
-                info.bit_depth
-            )));
-        }
-        let frame_rgba = widen_to_rgba(&buf[..info.buffer_size()], info.color_type)
-            .map_err(PngImportError::Decode)?;
-
-        // Per-frame control (sub-region + delay + dispose/blend). Absent for a
-        // plain PNG ⇒ a full-canvas Source frame with the default delay.
-        let fc = reader.info().frame_control();
-        let (fw, fh, fx, fy) = fc.map_or((cw, ch, 0usize, 0usize), |c| {
-            (
-                c.width as usize,
-                c.height as usize,
-                c.x_offset as usize,
-                c.y_offset as usize,
-            )
-        });
-        let blend = fc.map_or(png::BlendOp::Source, |c| c.blend_op);
-        let dispose = fc.map_or(png::DisposeOp::None, |c| c.dispose_op);
-
-        let restore = matches!(dispose, png::DisposeOp::Previous).then(|| canvas.clone());
-        composite(&mut canvas, cw, ch, &frame_rgba, fw, fh, fx, fy, blend);
-
-        vframes.push(slab::voxelize_rgba(
-            &canvas,
-            cw,
-            ch,
-            thickness,
-            opts.alpha_cutoff,
-        ));
-
-        let ms = fc.map_or(0u32, |c| {
-            let den = if c.delay_den == 0 {
-                100
-            } else {
-                u32::from(c.delay_den)
-            };
-            u32::from(c.delay_num) * 1000 / den
-        });
-        durations.push(if ms == 0 { opts.default_frame_ms } else { ms });
-
-        match dispose {
-            png::DisposeOp::None => {}
-            png::DisposeOp::Background => clear_rect(&mut canvas, cw, ch, fw, fh, fx, fy),
-            png::DisposeOp::Previous => {
-                if let Some(prev) = restore {
-                    canvas = prev;
-                }
-            }
-        }
-    }
-
-    if vframes.is_empty() {
-        return Err(PngImportError::Empty);
-    }
-    Ok(slab::assemble_clip(
-        dims,
-        opts.pivot,
-        opts.voxel_world_size,
-        opts.loop_mode,
-        &vframes,
-        &durations,
-        opts.default_frame_ms,
-        opts.keyframe_gap,
-    ))
+    Ok(opts.assemble(dims, &frames, &durations))
 }
 
-/// Composite an APNG frame's `fw×fh` RGBA sub-region onto `canvas` at
-/// `(fx, fy)` with the frame's blend op (`Source` replaces, `Over` alpha-blends).
-#[allow(clippy::too_many_arguments)]
-fn composite(
-    canvas: &mut [u8],
-    cw: usize,
-    ch: usize,
-    frame: &[u8],
-    fw: usize,
-    fh: usize,
-    fx: usize,
-    fy: usize,
-    blend: png::BlendOp,
-) {
-    for ry in 0..fh {
-        let cy = fy + ry;
-        if cy >= ch {
-            break;
-        }
-        for rx in 0..fw {
-            let cx = fx + rx;
-            if cx >= cw {
-                break;
-            }
-            let si = (ry * fw + rx) * 4;
-            let di = (cy * cw + cx) * 4;
-            match blend {
-                png::BlendOp::Source => canvas[di..di + 4].copy_from_slice(&frame[si..si + 4]),
-                png::BlendOp::Over => {
-                    let sa = u32::from(frame[si + 3]);
-                    if sa == 255 {
-                        canvas[di..di + 4].copy_from_slice(&frame[si..si + 4]);
-                    } else if sa > 0 {
-                        for k in 0..3 {
-                            let s = u32::from(frame[si + k]);
-                            let d = u32::from(canvas[di + k]);
-                            #[allow(clippy::cast_possible_truncation)]
-                            {
-                                canvas[di + k] = ((s * sa + d * (255 - sa)) / 255) as u8;
-                            }
-                        }
-                        let da = u32::from(canvas[di + 3]);
-                        #[allow(clippy::cast_possible_truncation)]
-                        {
-                            canvas[di + 3] = (sa + da * (255 - sa) / 255).min(255) as u8;
-                        }
-                    }
-                }
-            }
+impl Image {
+    fn into_slab(self, dims: [u32; 3], cutoff: u8) -> VoxelFrame {
+        slab::voxelize_rgba(&self.rgba, dims, cutoff)
+    }
+
+    fn frame(&self, control: &png::FrameControl) -> slab::Frame<'_> {
+        slab::Frame {
+            rgba: &self.rgba,
+            size: self.size,
+            offset: [control.x_offset, control.y_offset],
+            blend: match control.blend_op {
+                png::BlendOp::Source => slab::Blend::Source,
+                png::BlendOp::Over => slab::Blend::Over,
+            },
+            dispose: match control.dispose_op {
+                png::DisposeOp::None => slab::Disposal::Keep,
+                png::DisposeOp::Background => slab::Disposal::Background,
+                png::DisposeOp::Previous => slab::Disposal::Previous,
+            },
         }
     }
 }
 
-/// Clear an `fw×fh` sub-region of `canvas` at `(fx, fy)` to transparent.
-fn clear_rect(canvas: &mut [u8], cw: usize, ch: usize, fw: usize, fh: usize, fx: usize, fy: usize) {
-    for ry in 0..fh {
-        let cy = fy + ry;
-        if cy >= ch {
-            break;
-        }
-        for rx in 0..fw {
-            let cx = fx + rx;
-            if cx >= cw {
-                break;
-            }
-            let di = (cy * cw + cx) * 4;
-            canvas[di..di + 4].copy_from_slice(&[0, 0, 0, 0]);
-        }
+fn delay_ms(c: &png::FrameControl, default_ms: u32) -> u32 {
+    // APNG specifies hundredths of a second when the denominator is zero.
+    let denominator = match c.delay_den {
+        0 => 100,
+        n => u32::from(n),
+    };
+    match u32::from(c.delay_num) * 1000 / denominator {
+        0 => default_ms,
+        ms => ms,
     }
 }
 
@@ -416,13 +322,23 @@ mod tests {
         pixels.iter().flat_map(|p| p.iter().copied()).collect()
     }
     fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+        encode_pixels(w, h, png::ColorType::Rgba, png::BitDepth::Eight, rgba)
+    }
+
+    fn encode_pixels(
+        w: u32,
+        h: u32,
+        color: png::ColorType,
+        depth: png::BitDepth,
+        pixels: &[u8],
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         {
             let mut enc = png::Encoder::new(&mut out, w, h);
-            enc.set_color(png::ColorType::Rgba);
-            enc.set_depth(png::BitDepth::Eight);
+            enc.set_color(color);
+            enc.set_depth(depth);
             let mut writer = enc.write_header().unwrap();
-            writer.write_image_data(rgba).unwrap();
+            writer.write_image_data(pixels).unwrap();
         }
         out
     }
@@ -475,10 +391,181 @@ mod tests {
     fn png_sequence_size_mismatch_is_rejected() {
         let a = encode_png(2, 2, &make_rgba(2, 2, &[px(1, 2, 3, 255); 4]));
         let b = encode_png(3, 1, &make_rgba(3, 1, &[px(1, 2, 3, 255); 3]));
+        let opts = PngImportOpts {
+            max_dims: Some([2, 1, 2]),
+            ..Default::default()
+        };
+        let err = voxel_clip_from_png_frames(&[&a, &b], &[], &opts).unwrap_err();
         assert!(matches!(
-            voxel_clip_from_png_frames(&[&a, &b], &[], &PngImportOpts::default()),
-            Err(PngImportError::SizeMismatch { .. })
+            err,
+            PngImportError::SizeMismatch {
+                expected: [2, 2],
+                got: [3, 1]
+            }
         ));
+        assert_eq!(err.to_string(), "PNG frame size [3, 1] != expected [2, 2]");
+        for result in [
+            voxel_clip_from_png_frames(&[&b], &[], &opts),
+            voxel_clip_from_apng(&b, &opts),
+        ] {
+            let err = result.unwrap_err();
+            assert!(matches!(err, PngImportError::TooLarge { .. }));
+            assert_eq!(
+                err.to_string(),
+                "PNG slab [3, 1, 1] exceeds max_dims [2, 1, 2]"
+            );
+        }
+    }
+
+    #[test]
+    fn png_sequence_checks_count_before_decoding() {
+        let opts = PngImportOpts::default();
+        let err = voxel_clip_from_png_frames(&[], &[1], &opts).unwrap_err();
+        assert_eq!(err.to_string(), "no PNG frames");
+        let err = voxel_clip_from_png_frames(&[b"bad"], &[1, 2], &opts).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "durations length must match the frame count"
+        );
+        let err = voxel_clip_from_png_frames(&[b"bad"], &[], &opts).unwrap_err();
+        assert!(err.to_string().starts_with("PNG decode failed: "));
+    }
+
+    #[test]
+    fn single_png_matches_an_animation_with_default_timing() {
+        use png::ColorType::{Grayscale, GrayscaleAlpha, Rgb};
+        let opts = PngImportOpts {
+            thickness: 0,
+            default_frame_ms: 43,
+            ..Default::default()
+        };
+        for (color, pixels, expected) in [
+            (Rgb, &[1, 2, 3][..], 0x8001_0203),
+            (Grayscale, &[29], 0x801d_1d1d),
+            (GrayscaleAlpha, &[17, 128], 0x8011_1111),
+        ] {
+            let bytes = encode_pixels(1, 1, color, png::BitDepth::Eight, pixels);
+            let clip = voxel_clip_from_apng(&bytes, &opts).unwrap();
+            assert_eq!(clip.dims, [1, 1, 1]);
+            assert_eq!(clip.durations, [43]);
+            assert_eq!(clip.decode().unwrap().frames[0].colors, [expected]);
+            assert_eq!(
+                clip,
+                voxel_clip_from_png_frames(&[&bytes], &[43], &opts).unwrap()
+            );
+        }
+        let bytes = encode_pixels(1, 1, Grayscale, png::BitDepth::Sixteen, &[1, 2]);
+        for result in [
+            voxel_clip_from_apng(&bytes, &opts),
+            voxel_clip_from_png_frames(&[&bytes], &[], &opts),
+        ] {
+            assert!(
+                matches!(result, Err(PngImportError::Decode(msg)) if msg.contains("unsupported bit depth"))
+            );
+        }
+    }
+
+    #[test]
+    fn apng_blends_before_disposal_and_respects_frame_offsets() {
+        use png::BlendOp::{Over, Source};
+        use png::DisposeOp::{Background, Previous};
+        let mut bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut bytes, 2, 2);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_animated(5, 0).unwrap();
+            enc.set_frame_delay(1, 0).unwrap();
+            let mut writer = enc.write_header().unwrap();
+            writer
+                .write_image_data(&[255, 0, 0, 255].repeat(4))
+                .unwrap();
+            writer.set_frame_dimension(1, 1).unwrap();
+            for (x, y, delay, blend, dispose, pixel) in [
+                (1, 1, 1, Over, Previous, [0, 0, 255, 128]),
+                (0, 1, 0, Source, png::DisposeOp::None, [0; 4]),
+                (1, 0, 1, Over, Background, [0, 255, 0, 255]),
+                (0, 0, 0, Over, png::DisposeOp::None, [0; 4]),
+            ] {
+                writer.set_frame_position(x, y).unwrap();
+                writer.set_frame_delay(delay, 3).unwrap();
+                writer.set_blend_op(blend).unwrap();
+                writer.set_dispose_op(dispose).unwrap();
+                writer.write_image_data(&pixel).unwrap();
+            }
+        }
+        let opts = PngImportOpts {
+            default_frame_ms: 17,
+            ..Default::default()
+        };
+        let clip = voxel_clip_from_apng(&bytes, &opts).unwrap();
+        assert_eq!(clip.durations, [10, 333, 17, 333, 17]);
+        let frames = clip.decode().unwrap().frames;
+        let red = 0x80ff_0000;
+        assert_eq!(frames[0].colors, [red; 4]);
+        assert_eq!(frames[1].colors, [red, red, 0x807f_0080, red]);
+        assert_eq!(frames[2].colors, [red; 3]);
+        assert_eq!(frames[3].colors, [red, red, 0x8000_ff00]);
+        assert_eq!(frames[4].occupancy, [2, 1]);
+        assert_eq!(frames[4].colors, [red; 2]);
+    }
+
+    #[test]
+    fn apng_applies_cutoff_after_accumulating_partial_alpha() {
+        let mut bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut bytes, 2, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_animated(2, 0).unwrap();
+            let mut writer = enc.write_header().unwrap();
+            writer
+                .write_image_data(&[156, 109, 16, 100, 255, 0, 0, 255])
+                .unwrap();
+            writer.set_blend_op(png::BlendOp::Over).unwrap();
+            writer
+                .write_image_data(&[61, 99, 220, 61, 0, 0, 0, 1])
+                .unwrap();
+        }
+        // The first pixel reaches alpha 61 + floor(100 * 194 / 255) = 137.
+        let opts = PngImportOpts {
+            alpha_cutoff: 137,
+            ..Default::default()
+        };
+        let frames = voxel_clip_from_apng(&bytes, &opts)
+            .unwrap()
+            .decode()
+            .unwrap()
+            .frames;
+        assert_eq!(frames[0].colors, [0x80ff_0000]);
+        assert_eq!(frames[1].colors, [0x8085_6a40, 0x80fe_0000]);
+    }
+
+    #[test]
+    fn narrow_apng_frames_keep_every_row_with_and_without_interlacing() {
+        // The png encoder writes sequential rows. The Adam7 fixture encodes
+        // the same red canvas and the same green-over-blue right column.
+        let adam7 = include_bytes!("../tests/fixtures/adam7-subframe.png");
+        let mut sequential = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut sequential, 2, 2);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_animated(2, 0).unwrap();
+            let mut writer = enc.write_header().unwrap();
+            writer
+                .write_image_data(&[255, 0, 0, 255].repeat(4))
+                .unwrap();
+            writer.set_frame_dimension(1, 2).unwrap();
+            writer.set_frame_position(1, 0).unwrap();
+            writer
+                .write_image_data(&[0, 255, 0, 255, 0, 0, 255, 255])
+                .unwrap();
+        }
+        for bytes in [adam7.as_slice(), &sequential] {
+            let clip = voxel_clip_from_apng(bytes, &PngImportOpts::default()).unwrap();
+            let frames = clip.decode().unwrap().frames;
+            let red = 0x80ff_0000;
+            assert_eq!(frames[0].colors, [red; 4]);
+            assert_eq!(frames[1].colors, [red, red, 0x8000_00ff, 0x8000_ff00]);
+        }
     }
 
     #[test]

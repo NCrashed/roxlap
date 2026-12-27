@@ -14,6 +14,8 @@ pub(crate) mod cascade;
 mod demolition;
 mod presentation;
 pub use presentation::{Drawing, Models};
+mod rubble;
+mod save;
 mod shards;
 pub(crate) mod stonework;
 mod streaming;
@@ -56,7 +58,7 @@ struct Prop {
     kind: Kind,
     fragment: bool,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum OnCut {
     Release,
     FollowFragment,
@@ -65,6 +67,7 @@ enum OnCut {
 #[derive(Default)]
 pub struct Works {
     secondary: Option<usize>,
+    rubble: Option<rubble::Pile>,
     props: Vec<Prop>,
     demolition: Option<roxlap_physics::AsyncDemolition<stonework::PreparedChips>>,
     budget: streaming::Budget,

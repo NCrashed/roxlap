@@ -48,7 +48,7 @@ impl Works {
         let mut bodies = HashMap::new();
         let mut crate_model = None;
         for p in &mut self.props {
-            if p.kind == Kind::DEBRIS {
+            if p.volume.tiled() {
                 continue;
             }
             let model = if p.kind == Kind::CARGO {

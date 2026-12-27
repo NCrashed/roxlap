@@ -62,13 +62,23 @@ fn report_collapse(play: &Playground) {
     if play.experiment == Experiment::Collapse {
         let a = play.arcade.as_ref().unwrap();
         println!(
-            "Remaining supports: {} columns, {} galleries, {} gate piers. {} secondary hits, {} resident fragments",
+            "Remaining supports: {} columns, {} galleries, {} gate piers. {} secondary hits, {} resident fragments, {} merged, {} cached stones",
             a.columns().count(),
             a.standing(),
             a.gate_piers().count(),
             play.works.secondary_hits(),
-            play.works.fragments()
+            play.works.fragments(),
+            play.works.rubble_count(),
+            play.works.cached_stones()
         );
+    }
+}
+
+fn benchmark_ticks(experiment: Experiment) -> usize {
+    if std::env::args().any(|a| a == "--settle") {
+        2400
+    } else {
+        experiment.seconds() * 60
     }
 }
 
@@ -81,7 +91,7 @@ pub fn bench_demolition() -> io::Result<()> {
     }
     stalls = 0;
     play.trigger_demo(&mut input);
-    let ticks = play.experiment.seconds() * 60;
+    let ticks = benchmark_ticks(play.experiment);
     let mut times = Vec::with_capacity(ticks);
     let mut peak = 0;
     let mut standing = play.arcade.as_ref().map(|a| supported(&play, a).0);

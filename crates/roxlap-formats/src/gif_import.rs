@@ -29,7 +29,7 @@
 //! stays a pure geometry bridge.
 
 use crate::slab;
-use crate::voxel_clip::{LoopMode, VoxelClip, VoxelFrame};
+use crate::voxel_clip::{LoopMode, VoxelClip};
 
 /// Re-exported from `crate::slab` — where the clip's pivot sits in the slab.
 pub use crate::slab::Pivot;
@@ -114,113 +114,35 @@ impl std::error::Error for GifImportError {}
 /// [`GifImportError::Decode`] on a malformed GIF, [`GifImportError::Empty`]
 /// if no frames decode, or [`GifImportError::TooLarge`] if the slab exceeds
 /// `opts.max_dims`.
-#[allow(clippy::cast_possible_truncation, clippy::cast_lossless)]
 pub fn voxel_clip_from_gif(
     bytes: &[u8],
     opts: &GifImportOpts,
 ) -> Result<VoxelClip, GifImportError> {
-    let thickness = opts.thickness.max(1);
-
-    let mut decoder = {
-        let mut dopts = gif::DecodeOptions::new();
-        dopts.set_color_output(gif::ColorOutput::RGBA);
-        dopts
-            .read_info(bytes)
-            .map_err(|e| GifImportError::Decode(e.to_string()))?
-    };
-
-    let w = decoder.width() as u32;
-    let h = decoder.height() as u32;
-    if w == 0 || h == 0 {
+    let decode_error = |e: gif::DecodingError| GifImportError::Decode(e.to_string());
+    let mut decoder = gif::DecodeOptions::new();
+    decoder.set_color_output(gif::ColorOutput::RGBA);
+    let mut reader = decoder.read_info(bytes).map_err(decode_error)?;
+    let size = [u32::from(reader.width()), u32::from(reader.height())];
+    if size.contains(&0) {
         return Err(GifImportError::Empty);
     }
+    let dims = slab::checked_dims(size, opts.thickness, opts.max_dims)
+        .map_err(|slab::TooLarge { dims, max }| GifImportError::TooLarge { dims, max })?;
 
-    let dims = [w, thickness, h];
-    if let Some(max) = opts.max_dims
-        && (dims[0] > max[0] || dims[1] > max[1] || dims[2] > max[2])
-    {
-        return Err(GifImportError::TooLarge { dims, max });
-    }
-
-    // Composite each GIF frame onto a persistent RGBA canvas honouring the
-    // logical screen + disposal, then voxelize the composited canvas.
-    let (lw, lh) = (w as usize, h as usize);
-    let mut canvas = vec![0u8; lw * lh * 4]; // RGBA, starts fully transparent
-    let mut frames: Vec<VoxelFrame> = Vec::new();
-    let mut durations: Vec<u32> = Vec::new();
-
-    while let Some(frame) = decoder
-        .read_next_frame()
-        .map_err(|e| GifImportError::Decode(e.to_string()))?
-    {
-        // Snapshot for `Previous` disposal (restore the pre-draw canvas).
-        let restore =
-            matches!(frame.dispose, gif::DisposalMethod::Previous).then(|| canvas.clone());
-
-        // Draw the frame's sub-rect over the canvas. GIF transparency is
-        // 1-bit (alpha 0 ⇒ leave the canvas pixel), so only opaque pixels
-        // overwrite — exactly an "over" with binary alpha.
-        let (fl, ft) = (frame.left as usize, frame.top as usize);
-        let (fw, fh) = (frame.width as usize, frame.height as usize);
-        for ry in 0..fh {
-            let cy = ft + ry;
-            if cy >= lh {
-                break;
-            }
-            for rx in 0..fw {
-                let cx = fl + rx;
-                if cx >= lw {
-                    break;
-                }
-                let si = (ry * fw + rx) * 4;
-                if frame.buffer[si + 3] != 0 {
-                    let di = (cy * lw + cx) * 4;
-                    canvas[di..di + 4].copy_from_slice(&frame.buffer[si..si + 4]);
-                }
-            }
-        }
-
-        // GIF transparency is 1-bit (alpha 0 or 255), so cutoff 1 = "any
-        // non-transparent pixel is solid".
-        frames.push(slab::voxelize_rgba(&canvas, lw, lh, thickness, 1));
-        let delay_ms = (frame.delay as u32).saturating_mul(10);
-        durations.push(if delay_ms == 0 {
-            opts.default_frame_ms
-        } else {
-            delay_ms
+    // GIF has binary alpha. Any non-transparent pixel is solid.
+    let mut canvas = slab::Canvas::new(dims, 1);
+    let mut frames = Vec::new();
+    let mut durations = Vec::new();
+    while let Some(frame) = reader.read_next_frame().map_err(decode_error)? {
+        frames.push(canvas.render(&slab::Frame::from(frame)));
+        durations.push(match frame.delay {
+            0 => opts.default_frame_ms,
+            cs => u32::from(cs) * 10,
         });
-
-        // Apply this frame's disposal for the next iteration.
-        match frame.dispose {
-            gif::DisposalMethod::Background => {
-                for ry in 0..fh {
-                    let cy = ft + ry;
-                    if cy >= lh {
-                        break;
-                    }
-                    for rx in 0..fw {
-                        let cx = fl + rx;
-                        if cx >= lw {
-                            break;
-                        }
-                        let di = (cy * lw + cx) * 4;
-                        canvas[di..di + 4].copy_from_slice(&[0, 0, 0, 0]);
-                    }
-                }
-            }
-            gif::DisposalMethod::Previous => {
-                if let Some(prev) = restore {
-                    canvas = prev;
-                }
-            }
-            gif::DisposalMethod::Any | gif::DisposalMethod::Keep => {}
-        }
     }
-
     if frames.is_empty() {
         return Err(GifImportError::Empty);
     }
-
     Ok(slab::assemble_clip(
         dims,
         opts.pivot,
@@ -233,9 +155,26 @@ pub fn voxel_clip_from_gif(
     ))
 }
 
+impl<'a> From<&'a gif::Frame<'_>> for slab::Frame<'a> {
+    fn from(frame: &'a gif::Frame<'_>) -> Self {
+        Self {
+            rgba: &frame.buffer,
+            offset: [u32::from(frame.left), u32::from(frame.top)],
+            size: [u32::from(frame.width), u32::from(frame.height)],
+            blend: slab::Blend::Over,
+            dispose: match frame.dispose {
+                gif::DisposalMethod::Any | gif::DisposalMethod::Keep => slab::Disposal::Keep,
+                gif::DisposalMethod::Background => slab::Disposal::Background,
+                gif::DisposalMethod::Previous => slab::Disposal::Previous,
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::voxel_clip::VoxelFrame;
 
     /// Encode a sequence of RGBA frames into in-memory GIF bytes for tests.
     /// `frames` are `(rgba, delay_cs)`; each is `w×h` RGBA (alpha 0 = transparent).
@@ -290,6 +229,61 @@ mod tests {
     }
 
     #[test]
+    fn clipped_gif_frames_dispose_only_their_visible_rectangle() {
+        use gif::DisposalMethod::{Any, Background, Keep, Previous};
+        let mut bytes = Vec::new();
+        {
+            let palette = [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255];
+            let mut enc = gif::Encoder::new(&mut bytes, 3, 2, &palette).unwrap();
+            for (left, top, width, height, dispose, pixels) in [
+                (0, 0, 3, 1, Keep, &[1, 1, 1][..]),
+                (1, 0, 2, 1, Previous, &[2, 0]),
+                // The second row still starts at source column zero after clipping.
+                (2, 0, 3, 2, Background, &[2, 1, 1, 3, 1, 1]),
+                (1, 1, 1, 2, Any, &[3, 2]),
+                (4, 0, 1, 1, Background, &[2]),
+            ] {
+                let mut frame = gif::Frame::from_indexed_pixels(width, height, pixels, Some(0));
+                frame.left = left;
+                frame.top = top;
+                frame.dispose = dispose;
+                enc.write_frame(&frame).unwrap();
+            }
+        }
+        let opts = GifImportOpts {
+            default_frame_ms: 37,
+            thickness: 0,
+            max_dims: Some([3, 1, 2]),
+            ..Default::default()
+        };
+        let clip = voxel_clip_from_gif(&bytes, &opts).unwrap();
+        assert_eq!(clip.dims, [3, 1, 2]);
+        assert_eq!(clip.durations, [37; 5]);
+        let frames = clip.decode().unwrap().frames;
+        let (red, green, blue) = (0x80ff_0000, 0x8000_ff00, 0x8000_00ff);
+        assert_eq!(frames[0].colors, [red, red, red]);
+        assert_eq!(frames[1].colors, [red, green, red]);
+        assert_eq!(frames[2].colors, [red, red, blue, green]);
+        assert_eq!(frames[3].colors, [red, blue, red]);
+        assert_eq!(frames[4], frames[3]);
+    }
+
+    #[test]
+    fn gif_errors_distinguish_bad_input_and_empty_screens() {
+        let opts = GifImportOpts::default();
+        let err = voxel_clip_from_gif(b"bad", &opts).unwrap_err();
+        assert!(err.to_string().starts_with("GIF decode failed: "));
+        for axis in [6, 8] {
+            let mut bytes = encode_gif(1, 1, &[(vec![255; 4], 1)]);
+            bytes[axis] = 0;
+            assert_eq!(
+                voxel_clip_from_gif(&bytes, &opts).unwrap_err().to_string(),
+                "GIF has no frames"
+            );
+        }
+    }
+
+    #[test]
     fn thickness_extrudes_voxel_count() {
         let f0 = make_rgba(2, 1, &[px(10, 20, 30, 255), px(40, 50, 60, 255)]);
         let bytes = encode_gif(2, 1, &[(f0, 5)]);
@@ -322,10 +316,12 @@ mod tests {
             max_dims: Some([1, 1, 1]),
             ..Default::default()
         };
-        assert!(matches!(
-            voxel_clip_from_gif(&bytes, &opts),
-            Err(GifImportError::TooLarge { .. })
-        ));
+        let err = voxel_clip_from_gif(&bytes, &opts).unwrap_err();
+        assert!(matches!(err, GifImportError::TooLarge { .. }));
+        assert_eq!(
+            err.to_string(),
+            "GIF slab [2, 1, 2] exceeds max_dims [1, 1, 1]"
+        );
     }
 
     #[test]

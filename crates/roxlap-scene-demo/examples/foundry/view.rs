@@ -299,6 +299,7 @@ pub fn overlay(
     ctx: &egui::Context,
     renderer: &mut SceneRenderer,
     p: &Hud,
+    notice: Option<&str>,
     mouse: bool,
     size: [u32; 2],
 ) {
@@ -354,6 +355,9 @@ pub fn overlay(
             mint,
         );
     }
+    if let Some((y, text, color)) = save_hint(notice, mouse, area, mint, ivory) {
+        label(Pos2::new(center.x, y), text, color);
+    }
     let bottom = Pos2::new(center.x, area.bottom() - 29.);
     let (text, highlighted) = hint(p, target, mouse, area.width());
     label(bottom, &text, if highlighted { mint } else { ivory });
@@ -362,6 +366,19 @@ pub fn overlay(
     let jobs = ctx.tessellate(full.shapes, ppp);
     renderer.paint_egui(&jobs, &full.textures_delta, ppp);
     full.textures_delta.clear();
+}
+
+fn save_hint(
+    notice: Option<&str>,
+    mouse: bool,
+    area: Rect,
+    mint: Color32,
+    ivory: Color32,
+) -> Option<(f32, &str, Color32)> {
+    if let Some(text) = notice {
+        return Some((area.top() + 69., text, mint));
+    }
+    (!mouse).then_some((area.bottom() - 68., "F5  Save     F9  Load", ivory))
 }
 
 fn actions(kind: crate::props::Kind) -> &'static str {

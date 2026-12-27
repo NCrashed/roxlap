@@ -1,8 +1,7 @@
 //! Shared image → flat-voxel-**slab** voxelization for the billboard-sprite
 //! importers (stage BB). The axis convention + the [`VoxelFrame`] layout live
-//! here; the per-format decoders ([`crate::gif_import`], [`crate::png_import`])
-//! composite RGBA frames and feed them in. Always compiled (no image deps);
-//! the decoders behind their `gif` / `png` features call into it.
+//! here alongside the shared GIF and APNG canvas. Independent PNG frames
+//! can be voxelized directly.
 //!
 //! ## Axis convention
 //!
@@ -13,6 +12,29 @@
 //! is the engine's air/empty sentinel.
 
 use crate::voxel_clip::{LoopMode, VoxelClip, VoxelFrame, occ_words_per_col};
+
+mod canvas;
+pub(crate) use canvas::{Blend, Canvas, Disposal, Frame};
+
+pub(crate) struct TooLarge {
+    pub dims: [u32; 3],
+    pub max: [u32; 3],
+}
+
+/// Check all three axes before allocating the canvas or extruding any voxels.
+pub(crate) fn checked_dims(
+    [width, height]: [u32; 2],
+    thickness: u32,
+    max_dims: Option<[u32; 3]>,
+) -> Result<[u32; 3], TooLarge> {
+    let dims = [width, thickness.max(1), height];
+    if let Some(max) = max_dims
+        && dims.into_iter().zip(max).any(|(n, limit)| n > limit)
+    {
+        return Err(TooLarge { dims, max });
+    }
+    Ok(dims)
+}
 
 /// Where the clip's pivot sits in the slab (the point that maps to the
 /// instance's world position). `z = 0` is the bottom of the image.
@@ -44,14 +66,9 @@ impl Pivot {
 /// is not preserved, a `VoxelClip` is RGB-only). Column order is x-fastest then
 /// depth (`col = x + depth·lw`), z ascending within a column.
 #[allow(clippy::cast_possible_truncation)]
-pub(crate) fn voxelize_rgba(
-    canvas: &[u8],
-    lw: usize,
-    lh: usize,
-    thickness: u32,
-    alpha_cutoff: u8,
-) -> VoxelFrame {
-    let dims = [lw as u32, thickness, lh as u32];
+pub(crate) fn voxelize_rgba(canvas: &[u8], dims: [u32; 3], alpha_cutoff: u8) -> VoxelFrame {
+    let [width, thickness, height] = dims;
+    let (lw, lh) = (width as usize, height as usize);
     let owpc = occ_words_per_col(dims) as usize;
 
     // Per image column x: ascending-z (z, colour) runs. The same content is

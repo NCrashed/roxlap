@@ -1,5 +1,6 @@
 //! The window never borrows the running Playground. Mouse look is local,
 //! while clicks carry the aim at the instant they were issued.
+use crate::slots::Save;
 use crate::{
     play::{Controls, Location, Playground, Strike},
     props::{Drawing, Models},
@@ -11,7 +12,11 @@ use roxlap_formats::vxl::Vxl;
 use roxlap_physics::{BodyId, DT, Simulation, SimulationThread};
 use roxlap_render::SceneRenderer;
 use roxlap_scene::{DirtyExtent, GridId, Scene};
-use std::{io, time::Instant};
+use std::{
+    io,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Copy)]
 struct Aim {
@@ -52,11 +57,13 @@ pub enum Action {
 
 #[derive(Default)]
 struct Input {
+    save: Option<Save>,
     actions: Vec<(Aim, Action)>,
     movement: Option<(Aim, Controls)>,
 }
 
 struct World {
+    save: Option<Save>,
     play: Playground,
     controls: Controls,
 }
@@ -84,6 +91,9 @@ impl World {
     }
 
     fn receive(&mut self, input: Input) -> io::Result<()> {
+        if let Some(save) = input.save {
+            self.save = Some(save);
+        }
         for (aim, action) in input.actions {
             aim.apply(&mut self.play);
             self.command(action)?;
@@ -115,11 +125,11 @@ struct Chunk {
     grid: GridId,
     at: IVec3,
     extent: DirtyExtent,
-    data: Vxl,
+    data: Option<Vxl>,
 }
 
-// Foundry locations have fixed, resident grids. Only their voxel columns
-// change. Preserve the renderer's scene identity and partial upload bounds.
+// Grid IDs stay fixed. Chunks can appear and disappear as rubble streams.
+// Preserve the renderer's scene identity and partial upload bounds.
 fn mirror(scene: &mut Scene) -> Scene {
     let mut copy = Scene::new();
     let mut grids: Vec<_> = scene.grids_mut().collect();
@@ -140,15 +150,13 @@ fn mirror(scene: &mut Scene) -> Scene {
 fn terrain(scene: &mut Scene) -> Vec<Chunk> {
     let mut changed = Vec::new();
     for (grid, g) in scene.grids_mut() {
-        for at in g.chunks.keys().copied().collect::<Vec<_>>() {
-            if let Some(extent) = g.take_chunk_dirty(at) {
-                changed.push(Chunk {
-                    grid,
-                    at,
-                    extent,
-                    data: g.chunks[&at].packed_base(),
-                });
-            }
+        for (at, extent) in g.take_dirty_chunks() {
+            changed.push(Chunk {
+                grid,
+                at,
+                extent,
+                data: g.chunks.get(&at).map(Vxl::packed_base),
+            });
         }
     }
     changed
@@ -157,7 +165,12 @@ fn terrain(scene: &mut Scene) -> Vec<Chunk> {
 impl Chunk {
     fn install(self, scene: &mut Scene) {
         let g = scene.grid_mut(self.grid).unwrap();
-        g.chunks.insert(self.at, self.data);
+        let Some(data) = self.data else {
+            g.chunks.remove(&self.at);
+            g.bump_chunk_version(self.at);
+            return;
+        };
+        g.chunks.insert(self.at, data);
         match self.extent {
             DirtyExtent::Full => g.bump_chunk_version(self.at),
             DirtyExtent::Bbox(lo, hi) => g.bump_chunk_version_bbox(self.at, lo, hi),
@@ -183,7 +196,11 @@ impl Simulation for World {
 
     fn step(&mut self, input: Input) -> io::Result<bool> {
         self.receive(input)?;
-        self.play.tick(&mut self.controls)
+        let advanced = self.play.tick(&mut self.controls)?;
+        if advanced && let Some(save) = self.save.take() {
+            save.run(&mut self.play);
+        }
+        Ok(advanced)
     }
 
     fn snapshot(&mut self) -> Frame {
@@ -248,6 +265,7 @@ impl CameraTrack {
 }
 
 pub struct Live {
+    saving: Option<mpsc::Receiver<io::Result<()>>>,
     thread: SimulationThread<World>,
     camera: CameraTrack,
     pub location: Location,
@@ -269,6 +287,7 @@ impl Live {
         let location = play.location;
         let editing = play.editing;
         let mut world = World {
+            save: None,
             play,
             controls: Controls::default(),
         };
@@ -276,6 +295,7 @@ impl Live {
         models.accept(frame.drawing, r);
         Ok(Self {
             thread: SimulationThread::spawn(world)?,
+            saving: None,
             camera: CameraTrack::new(frame.aim, frame.eye),
             location,
             editing,
@@ -285,6 +305,28 @@ impl Live {
             fragments: frame.fragments,
             particles: frame.particles,
         })
+    }
+
+    pub fn save(&mut self, path: std::path::PathBuf) {
+        if !self.saving() {
+            let (request, ack) = Save::new(path);
+            self.thread.submit(|input| input.save = Some(request));
+            self.saving = Some(ack);
+        }
+    }
+
+    pub fn saving(&self) -> bool {
+        self.saving.is_some()
+    }
+
+    pub fn saved(&mut self) -> Option<io::Result<()>> {
+        let result = match self.saving.as_ref()?.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => Err(io::Error::other("save interrupted")),
+        };
+        self.saving = None;
+        Some(result)
     }
 
     pub fn look(&mut self, dx: f64, dy: f64) {
@@ -336,6 +378,22 @@ impl Live {
         self.hud.camera = camera;
         models.pose(alpha, r);
         Ok(result)
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        // A close immediately after F5 must not abandon the queued request.
+        // Consume any last frame only here, when the renderer is going away.
+        if let Some(ack) = self.saving.take() {
+            while let Err(mpsc::RecvTimeoutError::Timeout) =
+                ack.recv_timeout(Duration::from_millis(100))
+            {
+                if self.thread.try_take().is_err() {
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -416,6 +474,32 @@ mod tests {
     }
 
     #[test]
+    fn a_streamed_chunk_leaves_the_render_mirror_and_can_return_at_the_same_key() {
+        let mut scene = Scene::new();
+        let id = scene.add_grid(GridTransform::identity());
+        let at = IVec3::new(1, 2, 3);
+        scene.grid_mut(id).unwrap().set_voxel(at, Some(paint(JADE)));
+        let mut render = mirror(&mut scene);
+        let grid = scene.grid_mut(id).unwrap();
+        let data = grid.chunks.remove(&IVec3::ZERO).unwrap();
+        grid.bump_chunk_version(IVec3::ZERO);
+        for update in terrain(&mut scene) {
+            update.install(&mut render);
+        }
+        assert_eq!(render.grid(id).unwrap().chunk_count(), 0);
+        let grid = scene.grid_mut(id).unwrap();
+        grid.chunks.insert(IVec3::ZERO, data);
+        grid.bump_chunk_version(IVec3::ZERO);
+        for update in terrain(&mut scene) {
+            update.install(&mut render);
+        }
+        let g = render.grid(id).unwrap();
+        assert_eq!(g.voxel_color(at), Some(paint(JADE)));
+        assert!(g.chunk_version(IVec3::ZERO) >= 3);
+        assert!(terrain(&mut scene).is_empty());
+    }
+
+    #[test]
     fn held_axes_replace_but_button_edges_survive_a_fast_renderer() {
         let mut input = Controls::default();
         input.merge(Controls {
@@ -442,6 +526,7 @@ mod tests {
     #[test]
     fn commands_keep_their_aim_and_order_and_blur_stops_motion() {
         let mut sim = World {
+            save: None,
             play: Playground::open(Location::Foundry).unwrap(),
             controls: Controls::default(),
         };
@@ -452,6 +537,7 @@ mod tests {
             ..old
         };
         sim.receive(Input {
+            save: None,
             actions: vec![
                 (old, Action::Editing(true)),
                 (old, Action::Scroll(1.)),

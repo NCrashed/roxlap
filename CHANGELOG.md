@@ -66,6 +66,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- APNG import now keeps every row of interlaced frames narrower than the canvas.
 - CPU shadow rays that only touch the outside of a grid are no longer blocked,
   and a shadow at a voxel edge no longer changes with outdated brick maps.
 - GPU sprites are lit the same at any scale. Small particles and debris

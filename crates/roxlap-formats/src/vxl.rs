@@ -31,7 +31,7 @@
 //! Walker semantics, copied from `loadvxl`:
 //!
 //! - Non-last slab: total bytes = `nextptr * 4`. Advance by `nextptr * 4`.
-//! - Last slab (`nextptr == 0`): total bytes = `4 + (z1c - z1 + 1) * 4`
+//! - Last slab (`nextptr == 0`): total bytes = `4 + max(0, z1c - z1 + 1) * 4`
 //!   (header + floor colours; no ceiling colours).
 //!
 //! ## The empty-column sentinel (CT — carve-through-floor)
@@ -81,8 +81,8 @@ use crate::edit::{SpanOp, Vspan, set_spans, set_spans_with_colfunc};
 const MAGIC: u32 = 0x0907_2000;
 const HEADER_LEN: usize = 4 + 4 + 4 + 4 * 24;
 
-/// Parsed `.vxl` map. Round-trips byte-equally via [`parse`] +
-/// [`serialize`].
+/// Parsed `.vxl` map. [`parse`] and [`serialize`] preserve the header and
+/// the declared column bytes exactly.
 #[derive(Debug, Clone)]
 pub struct Vxl {
     /// Square map dimension. xdim and ydim are both equal to this in
@@ -832,7 +832,7 @@ impl Vxl {
 /// Slab-chain length helper. Voxlap's `slng` (``). Walks
 /// the next-slab pointer chain rooted at `slab[0]` until the
 /// terminator (`v[0] == 0`), then adds the last slab's floor-colour
-/// bytes (`(z1c - z1 + 1) * 4`) plus the terminating slab's 4-byte
+/// bytes (`max(0, z1c - z1 + 1) * 4`) plus the terminating slab's 4-byte
 /// header. Returns total bytes used by the column.
 ///
 /// # Panics
@@ -843,14 +843,23 @@ impl Vxl {
 /// chain originating at `slab[0]`.
 #[must_use]
 pub fn slng(slab: &[u8]) -> usize {
-    let mut i = 0usize;
-    while slab[i] != 0 {
-        i += usize::from(slab[i]) * 4;
+    let (words, _) = slab.as_chunks::<4>();
+    terminal_slab(words, 0).expect("missing slab header").end * 4
+}
+
+/// Walk in dwords, the unit of a slab's next pointer. Return the range
+/// declared by the terminal slab, or the index of a missing header.
+/// Only the file parser needs to check that the final colours are present.
+fn terminal_slab(words: &[[u8; 4]], mut at: usize) -> Result<core::ops::Range<usize>, usize> {
+    loop {
+        let &[next, first, last, _] = words.get(at).ok_or(at)?;
+        if next == 0 {
+            // Both a buried floor and an air terminal can have no colours.
+            let colours = (usize::from(last) + 1).saturating_sub(usize::from(first));
+            return Ok(at..at + 1 + colours);
+        }
+        at += usize::from(next);
     }
-    let z1 = i32::from(slab[i + 1]);
-    let z1c = i32::from(slab[i + 2]);
-    let n_floor = usize::try_from((z1c - z1 + 1).max(0)).expect("n_floor non-negative");
-    i + n_floor * 4 + 4
 }
 
 /// CT.0/CT.1 — canonical slab bytes of a column with **no solid
@@ -1020,21 +1029,66 @@ impl std::error::Error for ParseError {}
 
 crate::bytes::impl_truncated!(ParseError);
 
+fn check_file_size(len: usize) -> Result<(), ParseError> {
+    if len < HEADER_LEN {
+        return Err(ParseError::TooSmall { got: len });
+    }
+    if u32::try_from(len).is_err() {
+        return Err(ParseError::FileTooLarge { got: len });
+    }
+    Ok(())
+}
+
+fn read_vsid(cur: &mut Cursor<'_>) -> Result<u32, ParseError> {
+    let magic = cur.read_u32()?;
+    if magic != MAGIC {
+        return Err(ParseError::BadMagic { got: magic });
+    }
+    let x = cur.read_u32()?;
+    let y = cur.read_u32()?;
+    if x != y {
+        return Err(ParseError::NonSquareVsid { x, y });
+    }
+    Ok(x)
+}
+
+fn column_offsets(vsid: u32, data: &[u8]) -> Result<Box<[u32]>, ParseError> {
+    let (words, _) = data.as_chunks::<4>();
+    // Every column needs at least one header. Bound the allocation before
+    // trusting the declared side, even when its square overflows.
+    let count = vsid
+        .checked_mul(vsid)
+        .filter(|&n| n != 0 && n as usize <= words.len())
+        .ok_or(ParseError::BadVsid {
+            vsid,
+            data_len: data.len(),
+        })?;
+
+    let mut offsets = Vec::with_capacity(count as usize + 1);
+    offsets.push(0);
+    let mut at = 0;
+    for idx in 0..count {
+        let bad_column = |word| ParseError::BadColumn { idx, at: word * 4 };
+        let last = terminal_slab(words, at).map_err(bad_column)?;
+        if last.end > words.len() {
+            return Err(bad_column(last.start));
+        }
+        at = last.end;
+        offsets.push(u32::try_from(at * 4).expect("file size checked before indexing"));
+    }
+    Ok(offsets.into_boxed_slice())
+}
+
 /// Parse a `.vxl` file's bytes into a [`Vxl`].
+///
+/// Unused trailing bytes remain in [`Vxl::data`]. [`serialize`] writes
+/// only the declared columns.
 ///
 /// # Errors
 ///
-/// Returns [`ParseError`] if `bytes` is shorter than the 108-byte
-/// header, if the magic mismatches, if xdim ≠ ydim, if the file size
-/// exceeds `u32::MAX` bytes, if a header field would run past EOF, or
-/// if any column's slab chain runs off the end of the data region.
-///
-/// # Panics
-///
-/// Cannot panic on valid input: `pos` is bounded by `data.len()` which
-/// the [`ParseError::FileTooLarge`] gate at the top of the function
-/// proves fits in `u32`. The internal `expect` calls would only fire
-/// on a logic bug in the walker.
+/// Returns [`ParseError`] for an incomplete header, a bad magic number,
+/// invalid dimensions, a file larger than `u32::MAX` bytes or a slab chain
+/// that runs past the end of the data.
 ///
 /// # Examples
 ///
@@ -1053,107 +1107,32 @@ crate::bytes::impl_truncated!(ParseError);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn parse(bytes: &[u8]) -> Result<Vxl, ParseError> {
-    if bytes.len() < HEADER_LEN {
-        return Err(ParseError::TooSmall { got: bytes.len() });
-    }
-    if u32::try_from(bytes.len()).is_err() {
-        return Err(ParseError::FileTooLarge { got: bytes.len() });
-    }
-
+    check_file_size(bytes.len())?;
     let mut cur = Cursor::new(bytes);
-    let magic = cur.read_u32()?;
-    if magic != MAGIC {
-        return Err(ParseError::BadMagic { got: magic });
-    }
-    let xdim = cur.read_u32()?;
-    let ydim = cur.read_u32()?;
-    if xdim != ydim {
-        return Err(ParseError::NonSquareVsid { x: xdim, y: ydim });
-    }
-    let vsid = xdim;
-
+    let vsid = read_vsid(&mut cur)?;
     let ipo = read_dpoint3d(&mut cur)?;
     let ist = read_dpoint3d(&mut cur)?;
     let ihe = read_dpoint3d(&mut cur)?;
     let ifo = read_dpoint3d(&mut cur)?;
 
-    // Column data begins immediately after the header and runs to EOF.
-    let data_start = cur.pos;
-    let data: Box<[u8]> = bytes[data_start..].to_vec().into_boxed_slice();
-
-    // Fuzz hardening: bound `vsid` by the data actually present —
-    // every column consumes at least one 4-byte slab header — before
-    // reserving the `vsid² + 1`-entry offset table.
-    let n_cols = (vsid as usize)
-        .checked_mul(vsid as usize)
-        .filter(|&n| n != 0 && n <= data.len() / 4)
-        .ok_or(ParseError::BadVsid {
-            vsid,
-            data_len: data.len(),
-        })?;
-    let mut column_offset = Vec::with_capacity(n_cols + 1);
-    let mut pos = 0usize;
-    for i in 0..n_cols {
-        column_offset.push(u32::try_from(pos).expect("data offset within u32"));
-        loop {
-            if pos + 4 > data.len() {
-                return Err(ParseError::BadColumn {
-                    idx: u32::try_from(i).unwrap_or(u32::MAX),
-                    at: pos,
-                });
-            }
-            let nextptr = data[pos];
-            if nextptr == 0 {
-                // Last slab. Length = 4 + n_floor * 4 where
-                //   n_floor = max(0, z1c - z1 + 1).
-                let z1 = data[pos + 1];
-                let z1c = data[pos + 2];
-                // n_floor = max(0, z1c - z1 + 1). Promote to i32 to
-                // avoid u8 underflow when z1c == z1 - 1 (the "no floor
-                // colours" case voxlap allows).
-                let n_floor_signed = i32::from(z1c) - i32::from(z1) + 1;
-                let n_floor = usize::try_from(n_floor_signed.max(0))
-                    .expect("n_floor non-negative after .max(0)");
-                let last_size = 4 + n_floor * 4;
-                if pos + last_size > data.len() {
-                    return Err(ParseError::BadColumn {
-                        idx: u32::try_from(i).unwrap_or(u32::MAX),
-                        at: pos,
-                    });
-                }
-                pos += last_size;
-                break;
-            }
-            let advance = usize::from(nextptr) * 4;
-            // Guard against `nextptr * 4 < 4` which would loop forever.
-            if advance < 4 {
-                return Err(ParseError::BadColumn {
-                    idx: u32::try_from(i).unwrap_or(u32::MAX),
-                    at: pos,
-                });
-            }
-            pos += advance;
-        }
-    }
-    column_offset.push(u32::try_from(pos).expect("data offset within u32"));
-
-    let mip_base_offsets = Box::new([0usize, n_cols + 1]);
+    // Index the borrowed input before copying the potentially large map.
+    let data = cur.rest();
+    let column_offset = column_offsets(vsid, data)?;
     Ok(Vxl {
         vsid,
         ipo,
         ist,
         ihe,
         ifo,
-        data,
-        column_offset: column_offset.into_boxed_slice(),
-        mip_base_offsets,
+        data: data.into(),
+        mip_base_offsets: Box::new([0, column_offset.len()]),
+        column_offset,
         vbit: Box::new([]),
         vbiti: 0,
     })
 }
 
-/// Serialise a [`Vxl`] back to bytes. Round-trips byte-equally with
-/// the input that produced this `Vxl` via [`parse`].
+/// Serialise the header and mip-0 columns in file order.
 #[must_use]
 pub fn serialize(vxl: &Vxl) -> Vec<u8> {
     let n_cols = (vxl.vsid as usize) * (vxl.vsid as usize);
@@ -1161,10 +1140,11 @@ pub fn serialize(vxl: &Vxl) -> Vec<u8> {
     out.extend_from_slice(&MAGIC.to_le_bytes());
     out.extend_from_slice(&vxl.vsid.to_le_bytes());
     out.extend_from_slice(&vxl.vsid.to_le_bytes());
-    write_dpoint3d(&mut out, &vxl.ipo);
-    write_dpoint3d(&mut out, &vxl.ist);
-    write_dpoint3d(&mut out, &vxl.ihe);
-    write_dpoint3d(&mut out, &vxl.ifo);
+    for vector in [vxl.ipo, vxl.ist, vxl.ihe, vxl.ifo] {
+        for value in vector {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
     // Emit each column's slab bytes in column-index order. For a
     // freshly-parsed world the columns are already contiguous and
     // in order, so this is byte-identical to dumping `data`. For a
@@ -1181,21 +1161,15 @@ pub fn serialize(vxl: &Vxl) -> Vec<u8> {
 fn read_dpoint3d(cur: &mut Cursor<'_>) -> Result<[f64; 3], OutOfBounds> {
     let mut out = [0.0f64; 3];
     for v in &mut out {
-        let buf = cur.read_bytes(8)?;
-        *v = f64::from_bits(u64::from_le_bytes([
-            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
-        ]));
+        *v = f64::from_le_bytes(cur.read_array()?);
     }
     Ok(out)
 }
 
-fn write_dpoint3d(out: &mut Vec<u8>, p: &[f64; 3]) {
-    for v in p {
-        out.extend_from_slice(&v.to_bits().to_le_bytes());
-    }
-}
-
 // --- tests --------------------------------------------------------------
+
+#[cfg(test)]
+mod parse_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1204,33 +1178,6 @@ mod tests {
     use flate2::read::GzDecoder;
 
     use super::*;
-
-    /// Fuzz regression (2026-07-06): a crafted header with
-    /// `vsid = 0xa5a5a5a5` reserved a `vsid² + 1`-entry offset table
-    /// before validating anything — a capacity-overflow panic /
-    /// allocation bomb. Must fail as `BadVsid`, and `vsid == 0` too.
-    #[test]
-    fn crafted_vsid_is_rejected_not_alloced() {
-        let mut bytes = MAGIC.to_le_bytes().to_vec();
-        bytes.extend_from_slice(&0xa5a5_a5a5u32.to_le_bytes()); // xdim
-        bytes.extend_from_slice(&0xa5a5_a5a5u32.to_le_bytes()); // ydim
-        bytes.extend_from_slice(&[0u8; 96]); // camera doubles
-        bytes.extend_from_slice(&[0xff; 43]); // "column data"
-        assert!(matches!(
-            parse(&bytes),
-            Err(ParseError::BadVsid {
-                vsid: 0xa5a5_a5a5,
-                ..
-            })
-        ));
-
-        let mut zero = MAGIC.to_le_bytes().to_vec();
-        zero.extend_from_slice(&[0u8; 104]);
-        assert!(matches!(
-            parse(&zero),
-            Err(ParseError::BadVsid { vsid: 0, .. })
-        ));
-    }
 
     /// Gzipped `oracle.vxl` produced by voxlaptest's oracle binary
     /// (run with `ROXLAP_SAVE_VXL=oracle.vxl`). At VSID = 2048 the raw
@@ -1309,20 +1256,6 @@ mod tests {
         let out = serialize(&vxl);
         assert_eq!(out.len(), bytes.len(), "length differs");
         assert_eq!(out, bytes, "byte content differs");
-    }
-
-    #[test]
-    fn parse_truncated_header_fails() {
-        let r = parse(&[0u8; 32]);
-        assert!(matches!(r, Err(ParseError::TooSmall { .. })));
-    }
-
-    #[test]
-    fn parse_bad_magic_fails() {
-        let mut bad = decode_oracle();
-        bad[0] ^= 0xff;
-        let r = parse(&bad);
-        assert!(matches!(r, Err(ParseError::BadMagic { .. })));
     }
 
     /// Minimal valid Vxl with `vsid = 2`, four columns, each one slab

@@ -901,6 +901,14 @@ impl Grid {
         self.chunk_dirty.remove(&chunk_idx)
     }
 
+    /// Drain all changed addresses since the last sync, including explicit
+    /// version bumps for chunks a host removed from `chunks`. A render mirror
+    /// can distinguish removal from replacement by checking current residency.
+    /// This consumes the same extents as [Self::take_chunk_dirty].
+    pub fn take_dirty_chunks(&mut self) -> HashMap<IVec3, DirtyExtent> {
+        std::mem::take(&mut self.chunk_dirty)
+    }
+
     /// The full per-chunk edit-version map (QE.3b — the read half of
     /// the previously `pub` field). Consumers seeding a sync tracker
     /// iterate this; per-chunk reads go through
@@ -1724,6 +1732,21 @@ fn dispatch_grid_async(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draining_changes_includes_removals_and_preserves_partial_extents() {
+        let mut grid = Grid::new(GridTransform::identity());
+        let gone = -IVec3::X;
+        let edited = IVec3::Y;
+        grid.bump_chunk_version(gone);
+        grid.bump_chunk_version_bbox(edited, IVec3::ZERO, IVec3::ONE);
+        let changes = grid.take_dirty_chunks();
+        assert_eq!(changes[&gone], DirtyExtent::Full);
+        assert_eq!(changes[&edited], DirtyExtent::Bbox(IVec3::ZERO, IVec3::ONE));
+        assert!(grid.take_chunk_dirty(edited).is_none());
+        assert!(grid.take_dirty_chunks().is_empty());
+        assert_eq!(grid.chunk_version(gone), 1);
+    }
 
     #[test]
     fn empty_scene_has_no_grids() {

@@ -17,8 +17,10 @@ cargo run --release -p roxlap-scene-demo --example foundry
 
 Press **F2** for the [Solar Aqueduct](#cascading-failure-at-the-solar-aqueduct)
 or **F3** for the [Court of the Sun](#secondary-impacts-in-the-court-of-the-sun).
-Press the same key again to return to the Foundry. Switching rebuilds the
-destination scene. **R** restarts the current one.
+Press the same key again to return to the Foundry. Switching opens the
+destination's own save, or its original scene if you have never saved there.
+**F5** saves your work. **F9** reloads it. **R** restarts the current scene
+and leaves its file alone. [Save locations and controls](#saving-destruction).
 
 Click to look around. Aim at the bell on the left and press **Q**.
 The clapper swings inside the hollow shell. Each impact produces a
@@ -54,7 +56,9 @@ comes from the same collision world, including the 72 kg walker.
 | Left / right mouse in edit mode | Carve / build one layer. Building applies to props only. Hold to repeat |
 | Wheel in edit mode | Select a 1×1, 3×3 or 5×5 brush. The aqueduct also offers 7×7 |
 | B | Blast the Foundry supports or notch the centre pier of the aqueduct |
-| F, R | Release the weight in the rear courtyard, reset all mechanisms |
+| F | Release the weight in the rear courtyard |
+| F5, F9 | Save the current scene, load its last save |
+| R | Reset the scene in memory. Press F5 afterwards to replace its save |
 | − / +, 0 | Choose and hold a render resolution, resume automatic adjustment |
 | L | Toggle sun shadows |
 | H, Tab, Esc | Toggle HUD, toggle pointer capture, quit |
@@ -86,6 +90,67 @@ window resolution, or `-- --no-shadows` to skip direct sun shadows.
 `-- --cpu` forces software rendering, initially fixed at 180p with shadows off.
 Manual **−** and **+** also allow 450p, 540p and native resolution.
 Press **0** to resume Auto.
+
+### Saving destruction
+
+Press **F5** after making a cut or during a collapse. Wait for **Saved** in
+the HUD. Close the window and run Foundry again with no scene flag to resume
+the most recently saved location. **F9** discards current changes and reloads
+the slot for the scene you are in. Closing the window or switching scenes
+does not save unsaved changes. Closing just after **F5** waits for the write.
+
+Each location has one file. Use `--foundry` for `workshop.rxsave`, `--cascade`
+for `aqueduct.rxsave`, or `--temple` for `temple.rxsave`. The `--colonnade`,
+`--gate` and `--collapse` starting views share the temple file. Automatic resume
+keeps the saved temple preset. A scene flag selects the respawn preset
+while the camera resumes at the saved position. Add `--fresh`
+to skip automatic loading at launch. **F9** still works. Benchmarks, captures
+and tours always start from the original scene.
+
+The directory is `$XDG_DATA_HOME/roxlap/foundry` on Linux (by default
+`~/.local/share/roxlap/foundry`), `%LOCALAPPDATA%/roxlap/foundry` on Windows
+and `~/Library/Application Support/roxlap/foundry` on macOS. To isolate
+a test run, choose a directory and use it again on the next launch.
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --temple --fresh --save-dir=./court-test
+cargo run --release -p roxlap-scene-demo --example foundry -- --save-dir=./court-test
+```
+
+A save includes the player's position and view, terrain cuts, damage to
+masonry, pending temple cuts, edited props, surviving mechanisms, moving
+fragments and settled piles. The simulation rebuilds support paths and
+colliders on load. Shots, mouse springs, dust, transient contact forces
+and unfinished fracture jobs are discarded. The next impacts may differ
+from a continuous run. Leave rubble enabled for saves with a pile layer.
+
+Saving takes place on the simulation thread after a completed tick.
+The window can keep drawing while the simulation pauses for the write.
+The old file is replaced only after the new one has been written and synced.
+A failed **F9** keeps the current scene. At launch a failed load starts a
+clean scene and leaves the original file in place. Check stderr for the
+path and error before saving over it.
+
+#### Checkpoints in a host
+
+See [Foundry's save order](../roxlap-scene-demo/examples/foundry/play/save.rs)
+and [body and link mapping](../roxlap-scene-demo/examples/foundry/props/save.rs).
+
+1. At a tick boundary, create a [checkpoint writer](src/checkpoint.rs).
+   Write a host version, scene identity and terrain snapshot. Use
+   `Masonry::save_damage` for each structural model in a stable order.
+2. Finish releasing cut stones. Save the [rubble layer](src/chips/rubble/streaming/save.rs)
+   and the [editable bodies](src/debris/save.rs) with `PhysicsWorld::save_voxels`.
+   Pass the same ordered body IDs to [`save_joints`](src/joint/save.rs).
+   Encode gameplay roles as indices into the returned joint list.
+3. Save the cold `DebrisStream` with stable tags. Call `Writer::commit` only
+   on success. Each record has a CRC and a 256 MiB limit. Export visits
+   archived stones and bodies one group at a time without waking them.
+4. Build a fresh world and read the records in order. Rebuild masonry from
+   the saved terrain before calling `load_damage`. Enable streaming on the
+   empty layer before loading to keep far deposits on disk. Use fresh body
+   IDs in file order for `load_joints`. Publish the candidate only after
+   `Reader::finish` succeeds. Discard it on any error.
 
 ### Running physics on a separate thread
 
@@ -651,7 +716,8 @@ rendered frames.
 Use `--collapse --bench` for a 20-second run of **X** or
 `--collapse --bench-demolition` for 1,200 physics ticks without rendering.
 The latter reports the surviving columns, galleries and gate piers, the
-secondary hit count and the peak and final number of resident fragments.
+secondary hit count, the peak and final number of resident fragments and
+the number of stones merged into the terrain.
 Record the same scenario with `--collapse --tour collapse-frames`. The
 camera stays on the steps for 600 frames, with one second before the cut.
 
@@ -676,6 +742,124 @@ run the same two 600-step paths in the intact temple.
 
 ```sh
 cargo test --release -p roxlap-scene-demo --example foundry benchmark_moving_loads_on_the_colonnade -- --ignored --nocapture
+```
+
+### Settled rubble
+
+After **X**, wait for the fallen masonry to stop moving. The `merged`
+counter in the title counts stones that now share the courtyard's static
+collision pages. Grab one with **LMB**, push it with **Q/E**, shoot it or
+carve the paving underneath. The selected stone becomes a body again.
+If a cut splits a stone, each surviving island gets its own body. Removing
+a lower stone wakes those that rested on it over subsequent ticks.
+
+The temple tries one prop per completed physics tick. Only sleeping,
+unattached sandstone and granite fragments up to 8,192 cells resting on
+the paving or earlier deposits qualify. A stone on a suspended gallery
+stays dynamic so its weight still reaches the gallery. The pile has a
+separate editable grid aligned to the paving. It cannot repair a broken
+column or become a new support in the temple's masonry graph.
+
+To give the pile 40 seconds of simulated time, run
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --collapse --bench-demolition --settle
+```
+
+Append `--no-rubble` to disable deposits. Compare the number of merged
+stones, resident fragments and surviving supports. Worker timing can
+change the sequence of impacts between runs.
+
+#### Integrating a pile
+
+1. Create [`RubbleLayer::new(&mut scene, ground)`](src/chips/rubble.rs)
+   before creating the render mirror. Use a resident foundation, a single
+   scene and the same `TerrainChipping::materials` throughout. The grid
+   returned by `layer.grid()` accepts ordinary terrain cuts. Let the layer
+   handle all additions. Set `chips.limits.loose = 0` for the layer so the
+   ordinary island search does not detach a whole pile.
+2. After edits and impacts, call `layer.release(&mut world, &mut scene,
+   &mut chips.materials)` each tick. Spawn the returned pieces with the
+   layer transform and your material densities. It processes one disturbed
+   stone per call, including stones that were completely destroyed.
+3. When release returns `None`, offer a disposable `Debris` to
+   `layer.try_settle`. Its predicate selects fixed foundation cells in
+   grid-local coordinates, with +Z pointing down. On `Ok(true)` the body
+   is gone. Retire the corresponding prop and render instance. On
+   `Ok(false)` keep the body and its usual streaming policy.
+4. To interact with an intact deposit, raycast against the scene and pass
+   the hit voxel to `layer.lift` only if the grid matches. The
+   [Foundry integration](../roxlap-scene-demo/examples/foundry/props/rubble.rs)
+   shows how to respawn it before applying a spring or impulse.
+
+A resting body's pose is resampled at the centres of terrain voxels.
+This can shift an oblique edge slightly. The layer rejects scale mismatches,
+overlaps, passable colours, disconnected projections, more than 5% volume
+change and sampling boxes above 65,536 cells. The sampled colours and
+material IDs survive later cuts, including buried cells. Deposits and
+their support contacts stay resident until you enable streaming.
+
+Collision baking merges adjacent boxes with identical shared faces.
+For irregular pages it tries both horizontal orders and keeps the smaller
+cover, preserving openings and the original order on ties. The same
+routine applies to moving voxel parts and static pages. With
+`PhysicsWorld::with_paged_terrain`, a deposit patches affected 16³ pages
+in installed chunks. New chunks use the usual asynchronous load path.
+
+#### Streaming settled rubble
+
+Foundry enables streaming when it creates the temple pile. To see it
+within the compact courtyard, run
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --temple --physics-radius=32
+```
+
+Chip a nearby stone column, wait for the **merged** count to rise,
+then walk to the far side of the court. **Cached stones** counts deposits
+outside the scene, including transfers. Return, grab a stone or dig under
+it. At the default radius of 230 most of the court can stay resident.
+**X** and **G** keep an extra anchor in the court until reset.
+
+1. Call [`layer.enable_streaming(config)`](src/chips/rubble/streaming.rs)
+   once with a `DebrisConfig`. Use `enable_streaming_in(config, dir)` for a
+   disk-backed directory if the system temp directory lives in RAM.
+   Each layer has its own worker and transfer limit, independent of the
+   [free fragment stream](#streaming-debris).
+2. Restore free fragments and apply input first, then call
+   `layer.pump(&world, &mut scene, &mut chips.materials, &anchors)`
+   before each physics step. Use the same anchors for both. Retry while
+   `status.blocking > 0` without stepping or repeating impulses. The
+   predicted travel of active bodies also counts, including fast shots.
+   To prepare a teleport, include both ends and wait for `status.is_ready()`.
+3. Continue calling `release` after edits and impacts. It checks restored
+   stones against the current foundation, including cuts made while away.
+   Pending edits keep the pile resident until processed.
+
+Foundry prefetches 32 scene units beyond each radius and unloads beyond
+64. These margins are in world units even for scaled or rotated grids.
+The worker rebuilds packed voxel columns, buried colours, material IDs
+and original supports. A stone crossing a chunk boundary links both
+chunks into one transfer. Such links can join several chunks, so the
+four concurrent transfers per stream can vary in size. Each poll
+starts at most one new write per layer. Archived chunks stay reserved
+against overlapping deposits. `DebrisStatus` counts groups of chunks.
+`layer.len()` and `layer.archived()` count resident and cached stones.
+
+Keep the foundation resident. In a separate render scene, mirror removals
+as well as insertions (see [Foundry](../roxlap-scene-demo/examples/foundry/live.rs)).
+A failed write keeps the group in memory and pauses further writes.
+Failed reads leave the record available for retry. The cache lasts only
+for this session. Dropping the layer deletes its temporary files.
+A [checkpoint](#saving-destruction) contains an independent copy of the
+deposits, including their original supports and buried materials.
+
+To stress the cache without a window, visit 32 piles four times. Each
+visit checks that only the local 240 of 7,680 stones are in the scene
+and that the worker retires the previous temporary file.
+
+```sh
+cargo test --release -p roxlap-physics --lib travel_across_settled_rubble -- --ignored
 ```
 
 ### Applying live loads
@@ -1044,8 +1228,9 @@ The admission budget applies to new free chips. Existing pieces, manual
 splits, unsupported structures and mounted fragments can exceed it. The
 stream keeps an index, pose and small host metadata for each cold body.
 The worker owns temporary files for this session and removes them on
-restore or shutdown. Resetting the demo discards them. Save games need
-their own storage for world edits, materials and mechanisms.
+restore or shutdown. Resetting the demo discards them. Use a
+[checkpoint](#saving-destruction) to keep archived fragments, materials
+and mechanisms across runs.
 
 On a failed write the worker retains the volume in RAM. The stream
 reports `memory_fallbacks` and pauses further stores until those pieces

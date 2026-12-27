@@ -13,8 +13,10 @@
 //! Use [`LoadGraph`] for sustained overload and redistribution between supports.
 //! Use [`TerrainDemolition`] for scripted cuts through several supports at once.
 //! Pass free fragments to [`DebrisStream`] for reversible sleep and disk paging.
+//! [`RubbleLayer`] merges sleeping stones into editable terrain on resident ground.
 //! See the `foundry`, `physics_lab` and `newtons_cradle` examples.
 
+pub mod checkpoint;
 mod debris;
 mod simulation;
 mod worker;
@@ -24,8 +26,8 @@ mod geometry;
 pub use geometry::{VoxelHit, VoxelPiece, VoxelShape, VoxelVolume};
 mod chips;
 pub use chips::{
-    AsyncDemolition, ChipLimits, ChipMaterial, FractureAction, TerrainChipping, TerrainCut,
-    TerrainDemolition, TerrainFragments, TerrainMaterials, TerrainPiece, TerrainVoxel,
+    AsyncDemolition, ChipLimits, ChipMaterial, FractureAction, RubbleLayer, TerrainChipping,
+    TerrainCut, TerrainDemolition, TerrainFragments, TerrainMaterials, TerrainPiece, TerrainVoxel,
 };
 mod masonry;
 pub use masonry::{AsyncMasonry, Bearing, Masonry, MasonryMaterial};
@@ -96,7 +98,7 @@ impl Default for Config {
 pub struct BodyId(rp::RigidBodyHandle);
 
 /// Shape dimensions in world units.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Shape {
     /// Half extents along the three local axes.
     Cuboid(DVec3),

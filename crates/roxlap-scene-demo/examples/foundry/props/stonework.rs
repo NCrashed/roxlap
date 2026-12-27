@@ -353,6 +353,14 @@ impl Works {
             || (self.secondary.is_some() && h.energy() >= 10. && self.structural_hit(h))
     }
 
+    fn record_secondary_hit(&mut self, body: BodyId) {
+        if self.kind(body) == Some(Kind::DEBRIS)
+            && let Some(n) = &mut self.secondary
+        {
+            *n += 1;
+        }
+    }
+
     pub fn strike_terrain(
         &mut self,
         world: &mut PhysicsWorld,
@@ -374,14 +382,13 @@ impl Works {
             .filter(|h| h.body != walker && self.damaging_hit(h))
             .collect();
         if let Some(cut) = chips.apply(world, scene, &sources, rule)? {
-            if self.kind(cut.hit.body) == Some(Kind::DEBRIS)
-                && let Some(n) = &mut self.secondary
-            {
-                *n += 1;
-            }
+            self.record_secondary_hit(cut.hit.body);
             let g = scene.grid(cut.hit.grid).unwrap();
+            let rubble = self.is_rubble(cut.hit.grid);
             self.spawn_chips(world, g, cut)?;
-            self.release_mounts(world, g);
+            if !rubble {
+                self.release_mounts(world, g);
+            }
         }
         Ok(())
     }

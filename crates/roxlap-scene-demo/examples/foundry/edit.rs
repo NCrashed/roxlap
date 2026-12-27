@@ -169,6 +169,10 @@ impl Volume {
         fragments
     }
 
+    pub fn tiled(&self) -> bool {
+        self.half == [0; 3]
+    }
+
     pub fn register(&self, r: &mut SceneRenderer) -> SpriteModelId {
         r.add_sprite_model_with_materials(&crop(&self.grid, self.half), &materials())
     }

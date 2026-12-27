@@ -35,28 +35,34 @@ struct Probe<'a> {
     support: fn(IVec3) -> bool,
 }
 
+/// Match collision baking, including the implicit floor and passable surfaces.
+/// Callers are responsible for making archived cells resident first.
+pub(super) fn blocks(grid: &Grid, p: IVec3, solidity: Solidity) -> bool {
+    if !solidity.bedrock_blocks && voxel_split(p).1.z == CHUNK_SIZE_Z - 1 {
+        return false;
+    }
+    grid.voxel_solid(p)
+        && !solidity
+            .passable
+            .is_some_and(|pass| grid.voxel_color(p).is_some_and(pass))
+}
+
 impl Probe<'_> {
     fn solid(&mut self, p: IVec3) -> Read<bool> {
-        let (chunk, local) = voxel_split(p);
+        let (chunk, _) = voxel_split(p);
         let grid = self.grid;
         if let Some(page) = self.reads.observe(grid, chunk)
             && !page.is_loaded()
         {
             return Err(page.clone());
         }
-        if local.z == CHUNK_SIZE_Z - 1 && !self.solidity.bedrock_blocks {
-            return Ok(false);
-        }
-        if !grid.voxel_solid(p) {
-            return Ok(false);
-        }
-        Ok(!self
-            .solidity
-            .passable
-            .is_some_and(|pass| grid.voxel_color(p).is_some_and(pass)))
+        Ok(blocks(grid, p, self.solidity))
     }
 
     fn voxel(&self, at: IVec3) -> TerrainVoxel {
+        if let Some(v) = self.materials.deposited(self.id, at) {
+            return v;
+        }
         let material = self.materials.at(self.id, at);
         let color = self.grid.voxel_color(at).unwrap_or_else(|| {
             let face = self
@@ -122,7 +128,7 @@ impl Probe<'_> {
             self.boundary(&cells)?
         };
         Ok(Plan {
-            fragments: partition(self, removed),
+            fragments: partition(removed, |p| self.voxel(p)),
             links: HashMap::new(),
             rim,
             removed: cells,
@@ -243,14 +249,17 @@ impl Plan {
     }
 }
 
-fn partition(probe: &Probe<'_>, removed: &[(IVec3, FractureAction)]) -> TerrainFragments {
+pub(super) fn partition(
+    removed: &[(IVec3, FractureAction)],
+    voxel: impl Fn(IVec3) -> TerrainVoxel,
+) -> TerrainFragments {
     let mut dust = Vec::new();
     let mut labels = HashMap::new();
     for &(p, action) in removed {
         if let FractureAction::Detach(label) = action {
             labels.insert(p, label);
         } else {
-            dust.push(probe.voxel(p));
+            dust.push(voxel(p));
         }
     }
     let mut pieces = Vec::new();
@@ -258,13 +267,13 @@ fn partition(probe: &Probe<'_>, removed: &[(IVec3, FractureAction)]) -> TerrainF
         let Some(label) = labels.remove(&seed) else {
             continue;
         };
-        let mut cells = vec![probe.voxel(seed)];
+        let mut cells = vec![voxel(seed)];
         let mut cursor = 0;
         while cursor < cells.len() {
             for p in neighbors(cells[cursor].at) {
                 if labels.get(&p) == Some(&label) {
                     labels.remove(&p);
-                    cells.push(probe.voxel(p));
+                    cells.push(voxel(p));
                 }
             }
             cursor += 1;

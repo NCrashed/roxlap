@@ -7,6 +7,7 @@ mod play;
 mod props;
 mod quality;
 mod quarry;
+mod slots;
 mod sound;
 mod tiles;
 mod view;
@@ -105,6 +106,8 @@ struct Viewer<S = Playground> {
 }
 
 struct Screen {
+    slots: slots::Slots,
+    notice: slots::Notice,
     models: props::Models,
     renderer: SceneRenderer,
     sky: roxlap_core::sky::Sky,
@@ -171,7 +174,8 @@ impl Viewer {
             renderer.adapter_info()
         );
         let sky = view::setup(&mut renderer);
-        let mut play = or_exit(Playground::new());
+        let slots = slots::Slots::new();
+        let (mut play, notice) = or_exit(slots.start(interactive));
         let models = play.works.register(&mut renderer);
         let cpu = renderer.backend() == roxlap_render::Backend::Cpu;
         let quality = Quality::new(
@@ -182,6 +186,8 @@ impl Viewer {
         Self {
             play,
             screen: Screen {
+                slots,
+                notice: slots::Notice::new(notice),
                 models,
                 quality,
                 shadows: !cpu && !std::env::args().any(|a| a == "--no-shadows"),
@@ -477,22 +483,28 @@ impl Viewer<Live> {
             self.play.command(Action::Cut(cut));
             return;
         }
+        if key == KeyCode::KeyV {
+            self.screen.painting = None;
+            self.play.editing = !self.play.editing;
+            self.play.command(Action::Editing(self.play.editing));
+        } else {
+            self.scene_key(key);
+        }
+    }
+
+    fn scene_key(&mut self, key: KeyCode) {
         match key {
-            KeyCode::KeyV => {
-                self.screen.painting = None;
-                self.play.editing = !self.play.editing;
-                self.play.command(Action::Editing(self.play.editing));
-            }
-            KeyCode::KeyR | KeyCode::F2 | KeyCode::F3 => {
-                self.reset(destination(key, self.play.location));
-            }
+            KeyCode::F5 => self.save(),
+            KeyCode::F9 => self.restore(self.play.location, true),
+            KeyCode::KeyR => self.replace_playground(or_exit(Playground::open(self.play.location))),
+            KeyCode::F2 | KeyCode::F3 => self.restore(destination(key, self.play.location), false),
             _ => self.view_key(key),
         }
     }
 
-    fn reset(&mut self, location: play::Location) {
+    fn replace_playground(&mut self, mut next: Playground) {
         self.screen.painting = None;
-        let mut next = or_exit(Playground::open(location));
+        self.screen.notice = slots::Notice::new("");
         self.screen.renderer.clear_sprites();
         self.screen.models = next.works.register(&mut self.screen.renderer);
         self.play = or_exit(Live::start(
@@ -617,11 +629,13 @@ impl Viewer<Live> {
             self.screen.quality.automatic(),
             &self.play.summary,
         );
+        let notice = self.save_notice();
         if self.screen.hud {
             view::overlay(
                 &self.screen.gui,
                 &mut self.screen.renderer,
                 &self.play.hud,
+                notice,
                 self.screen.mouse,
                 [size.width, size.height],
             );

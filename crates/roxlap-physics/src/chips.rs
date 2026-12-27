@@ -1,10 +1,12 @@
 //! Material-aware, bounded terrain cuts. Read a complete plan before making
 //! any edits. Cold archive pages are loaded off the simulation thread.
 mod plan;
+mod rubble;
 use crate::{PhysicsWorld, TerrainImpact, geometry::PAGE, positive};
 use glam::IVec3;
 pub use plan::{AsyncDemolition, TerrainDemolition};
 use roxlap_scene::{Grid, GridId, Scene, VoxColor, archive::ArchivedChunk, voxel_split};
+pub use rubble::RubbleLayer;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     io, thread,
@@ -61,6 +63,8 @@ struct Region {
 #[derive(Default)]
 pub struct TerrainMaterials {
     interiors: HashMap<u8, VoxColor>,
+    // Only opt-in rubble grids pay for individual, removable overrides.
+    rubble: HashMap<GridId, rubble::Paint>,
     defaults: HashMap<GridId, u8>,
     regions: HashMap<(GridId, IVec3), Vec<Region>>,
 }
@@ -102,9 +106,16 @@ impl TerrainMaterials {
         }
     }
 
+    fn deposited(&self, grid: GridId, p: IVec3) -> Option<TerrainVoxel> {
+        self.rubble.get(&grid)?.voxel(p)
+    }
+
     /// Query the material without touching the geometry or the disk.
     #[must_use]
     pub fn at(&self, grid: GridId, p: IVec3) -> u8 {
+        if let Some(cell) = self.deposited(grid, p) {
+            return cell.material;
+        }
         self.regions
             .get(&(grid, voxel_split(p).0))
             .and_then(|v| {
@@ -211,7 +222,10 @@ impl TerrainFragments {
         let grid = scene.grid_mut(id).unwrap();
         let (cells, changes) = self.pages(grid, world.terrain.policy.passable.is_some());
         grid.carve_cells_with_colfunc(&cells, |p| {
-            materials.interior(materials.at(id, p), fallback)
+            materials.deposited(id, p).map_or_else(
+                || materials.interior(materials.at(id, p), fallback),
+                |cell| cell.color,
+            )
         });
         self.rebuilt_pages = world.terrain.patch(&mut world.sim, scene, id, &changes);
     }
@@ -223,26 +237,31 @@ impl TerrainFragments {
             .chain(self.pieces.iter().flat_map(|p| &p.cells))
             .map(|v| v.at)
             .collect();
-        let mut changes = Changes::new();
-        for &p in &cells {
-            let (chunk, local) = voxel_split(p);
-            let (_, pages) = changes
-                .entry(chunk.to_array())
-                .or_insert_with(|| (grid.chunk_version(chunk), BTreeSet::new()));
-            pages.insert((local.as_ivec3() / PAGE * PAGE).to_array());
-            // Revealing a previously buried face can change collision when
-            // the solidity policy tests the colour of visible voxels.
-            if color_sensitive {
-                for q in plan::neighbors(p) {
-                    let (other, pos) = voxel_split(q);
-                    if other == chunk {
-                        pages.insert((pos.as_ivec3() / PAGE * PAGE).to_array());
-                    }
+        let changes = changed_pages(grid, &cells, color_sensitive);
+        (cells, changes)
+    }
+}
+
+fn changed_pages(grid: &Grid, cells: &[IVec3], color_sensitive: bool) -> Changes {
+    let mut changes = Changes::new();
+    for &p in cells {
+        let (chunk, local) = voxel_split(p);
+        let (_, pages) = changes
+            .entry(chunk.to_array())
+            .or_insert_with(|| (grid.chunk_version(chunk), BTreeSet::new()));
+        pages.insert((local.as_ivec3() / PAGE * PAGE).to_array());
+        // Revealing a previously buried face can change collision when
+        // the solidity policy tests the colour of visible voxels.
+        if color_sensitive {
+            for q in plan::neighbors(p) {
+                let (other, pos) = voxel_split(q);
+                if other == chunk {
+                    pages.insert((pos.as_ivec3() / PAGE * PAGE).to_array());
                 }
             }
         }
-        (cells, changes)
     }
+    changes
 }
 
 // Pin all observed disk pages across retries, including the cold one.

@@ -1,0 +1,401 @@
+use super::*;
+use crate::{Anchor, Attachment, BodyId, Config, Joint, VoxelVolume};
+use glam::{DQuat, DVec3, IVec3};
+use roxlap_scene::{GridTransform, VoxColor};
+
+const RED: VoxColor = VoxColor(0x80e0_4030);
+const GOLD: VoxColor = VoxColor(0x80ff_c000);
+
+struct Court {
+    world: PhysicsWorld,
+    scene: Scene,
+    materials: TerrainMaterials,
+    pile: RubbleLayer,
+}
+
+impl Court {
+    fn new() -> Self {
+        let mut scene = Scene::new();
+        let base = scene.add_grid(GridTransform::identity());
+        scene
+            .grid_mut(base)
+            .unwrap()
+            .set_rect([-8, -8, 12].into(), [8, 8, 13].into(), Some(RED));
+        let pile = RubbleLayer::new(&mut scene, base).unwrap();
+        Self {
+            scene,
+            pile,
+            materials: TerrainMaterials::default(),
+            world: PhysicsWorld::with_paged_terrain(Config::default()).unwrap(),
+        }
+    }
+
+    fn stone(&mut self, pos: DVec3, rotation: DQuat) -> (BodyId, VoxelVolume) {
+        let mut volume = VoxelVolume::default();
+        for x in 0..3 {
+            let at = IVec3::new(x, 0, 0);
+            volume.set_voxel(at, Some(if x == 2 { GOLD } else { RED }));
+            volume.set_material(at, 2 + x as u8);
+        }
+        let shape = volume.bake(DVec3::ZERO, 1.).unwrap().unwrap();
+        let id = self
+            .world
+            .spawn_voxels(pos, rotation, DVec3::ZERO, &shape, 1.)
+            .unwrap();
+        self.world.sim.bodies[id.0].sleep();
+        (id, volume)
+    }
+
+    fn settle(&mut self, (body, volume): &mut (BodyId, VoxelVolume)) -> bool {
+        let shape = volume.bake(DVec3::ZERO, 1.).unwrap().unwrap();
+        let fragment = Debris {
+            body: *body,
+            volume,
+            shape: &shape,
+            kg_per_cell: 1.,
+            tag: (),
+        };
+        self.pile
+            .try_settle(
+                &mut self.world,
+                &mut self.scene,
+                &mut self.materials,
+                &fragment,
+                |p| p.z == 12,
+            )
+            .unwrap()
+    }
+
+    fn wake(&mut self) -> Option<TerrainFragments> {
+        self.pile
+            .release(&mut self.world, &mut self.scene, &mut self.materials)
+            .unwrap()
+    }
+
+    fn load(&mut self) {
+        let start = std::time::Instant::now();
+        let anchor = Anchor {
+            center: DVec3::ZERO,
+            radius: 40.,
+        };
+        while !self.world.pump(&self.scene, &[anchor]).unwrap().is_ready() {
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
+
+#[test]
+fn eighty_stones_share_one_static_box_and_reopen_individually() {
+    let mut c = Court::new();
+    c.scene.grid_mut(c.pile.base).unwrap().set_rect(
+        [0, 0, 12].into(),
+        [14, 15, 12].into(),
+        Some(RED),
+    );
+    c.load();
+    let bodies = c.world.sim.bodies.len();
+    let colliders = c.world.sim.colliders.len();
+    let mut stones = Vec::new();
+    for x in (0..15).step_by(3) {
+        for y in 0..16 {
+            stones.push(c.stone([f64::from(x), f64::from(y), 11.].into(), DQuat::IDENTITY));
+        }
+    }
+    assert_eq!(c.world.sim.bodies.len(), bodies + 80);
+    assert_eq!(c.world.sim.colliders.len(), colliders + 80);
+    for stone in &mut stones {
+        // Model the same resting poses every time. Collider insertion can wake neighbours.
+        c.world.sim.bodies[stone.0.0].sleep();
+        assert!(c.settle(stone));
+        if c.pile.len() == 1 {
+            c.load();
+        }
+    }
+    c.load();
+    assert_eq!(c.world.sim.bodies.len(), bodies);
+    assert_eq!(c.world.sim.colliders.len(), colliders + 1);
+    assert_eq!(c.pile.len(), 80);
+    let id = c.pile.grid();
+    let layer = c.scene.grid(id).unwrap();
+    let cell = IVec3::new(5, 1, 11);
+    assert_eq!(layer.voxel_color(cell), Some(GOLD));
+    assert_eq!(c.materials.at(id, cell), 4);
+    assert!(!c.scene.grid(c.pile.base).unwrap().voxel_solid(cell));
+    let shapes: Vec<_> = c
+        .world
+        .sim
+        .colliders
+        .iter()
+        .filter(|(h, _)| c.world.terrain.owner(*h).is_some_and(|o| o.0 == id))
+        .collect();
+    assert_eq!(shapes.len(), 1);
+    assert_eq!(shapes[0].1.shape().as_compound().unwrap().shapes().len(), 1);
+    let bounds = shapes[0].1.compute_aabb();
+    assert_eq!(
+        bounds.maxs - bounds.mins,
+        crate::raw(DVec3::new(15., 16., 1.))
+    );
+    assert!(c.wake().is_none());
+    c.scene
+        .grid_mut(c.pile.base)
+        .unwrap()
+        .set_voxel(cell + IVec3::Z, None);
+    let cut = c.wake().unwrap();
+    assert_eq!(cut.rebuilt_pages, 1);
+    assert_eq!(cut.pieces.len(), 1);
+    assert_eq!(cut.pieces[0].cells.len(), 3);
+    assert_eq!(c.pile.len(), 79);
+    let layer = c.scene.grid(id).unwrap();
+    assert!(!layer.voxel_solid(cell));
+    assert!(layer.voxel_solid(cell + IVec3::X));
+    assert!(c.wake().is_none());
+}
+
+#[test]
+fn cutting_a_rotated_deposit_across_a_seam_restores_only_the_surviving_islands() {
+    let mut c = Court::new();
+    let mut stone = c.stone(
+        [0., -1., 11.].into(),
+        DQuat::from_rotation_z(std::f64::consts::FRAC_PI_2),
+    );
+    assert!(c.settle(&mut stone));
+    let id = c.pile.grid();
+    let at = IVec3::new(-1, 0, 11);
+    assert_eq!(
+        c.scene.grid(id).unwrap().voxel_color(at + IVec3::Y),
+        Some(GOLD)
+    );
+    let mut chips = crate::TerrainChipping::default();
+    chips.limits.loose = 0;
+    chips.materials = std::mem::take(&mut c.materials);
+    let g = c.scene.grid(id).unwrap();
+    let chunk = voxel_split(at).0;
+    let impact = crate::TerrainImpact {
+        body: c
+            .world
+            .spawn(crate::Body::ball([0., 0., 4.].into(), 1., 1.))
+            .unwrap(),
+        grid: id,
+        chunk,
+        cell: at,
+        normal: IVec3::NEG_Z,
+        point: at.as_dvec3(),
+        impulse: 50.,
+        speed: 10.,
+        scene: c.scene.instance(),
+        version: g.chunk_version(chunk),
+        transform: g.transform,
+    };
+    let cut = chips
+        .apply(&mut c.world, &mut c.scene, &[impact], |material| {
+            (material == 3).then_some(crate::ChipMaterial {
+                threshold: 1.,
+                radius: 0,
+                joules_per_cell: 1.,
+                pattern: &|_, _| FractureAction::Crush,
+            })
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(cut.dust.len(), 1);
+    assert_eq!((cut.dust[0].at, cut.dust[0].material), (at, 3));
+    c.materials = chips.materials;
+    let cut = c.wake().unwrap();
+    assert_eq!(cut.pieces.len(), 2);
+    assert!(cut.pieces.iter().all(|p| p.loose && p.cells.len() == 1));
+    let tip = cut
+        .pieces
+        .iter()
+        .map(|p| &p.cells[0])
+        .find(|c| c.at == at + IVec3::Y)
+        .unwrap();
+    assert_eq!((tip.color, tip.material), (GOLD, 4));
+    for y in -1..=1 {
+        assert!(!c.scene.grid(id).unwrap().voxel_solid(at.with_y(y)));
+        assert_eq!(c.materials.at(id, at.with_y(y)), 0);
+    }
+    assert!(c.wake().is_none());
+}
+
+#[test]
+fn undermining_the_paving_releases_a_stack_from_the_bottom_up() {
+    let mut c = Court::new();
+    for z in [11., 10.] {
+        let mut stone = c.stone([1., 1., z].into(), DQuat::IDENTITY);
+        assert!(c.settle(&mut stone));
+    }
+    c.scene
+        .grid_mut(c.pile.base)
+        .unwrap()
+        .set_rect([1, 1, 12].into(), [3, 1, 13].into(), None);
+    for z in [11, 10] {
+        let cut = c.wake().unwrap();
+        assert_eq!(cut.pieces[0].cells.len(), 3);
+        assert_eq!(cut.pieces[0].cells[0].at.z, z);
+    }
+    assert!(c.pile.is_empty());
+    assert!(c.wake().is_none());
+}
+
+#[test]
+fn moving_pinned_unsupported_and_overlapping_bodies_are_left_alone() {
+    let mut c = Court::new();
+    let mut stone = c.stone([1., 1., 11.].into(), DQuat::IDENTITY);
+    let id = stone.0;
+    c.world.sim.bodies[id.0].wake_up(true);
+    assert!(!c.settle(&mut stone));
+    c.world.sim.bodies[id.0].sleep();
+    c.world.sim.bodies[id.0].set_enabled(false);
+    assert!(!c.settle(&mut stone));
+    c.world.sim.bodies[id.0].set_enabled(true);
+    let link = c
+        .world
+        .connect(
+            Attachment::Local(id, DVec3::ZERO),
+            Attachment::World([1., 1., 11.].into()),
+            Joint::Ball,
+        )
+        .unwrap();
+    c.world.sim.bodies[id.0].sleep();
+    assert!(!c.settle(&mut stone));
+    c.world.disconnect(link);
+    c.world.sim.bodies[id.0].sleep();
+    assert!(c.settle(&mut stone));
+    for z in [11., 12., 6.] {
+        let mut other = c.stone([2., 1., z].into(), DQuat::IDENTITY);
+        assert!(!c.settle(&mut other));
+        assert!(c.world.body(other.0).is_some());
+    }
+    assert_eq!(c.pile.len(), 1);
+}
+
+#[test]
+fn demolition_of_an_entire_stone_never_duplicates_its_cells_or_its_neighbour() {
+    use crate::{ChipLimits, TerrainDemolition};
+    let mut c = Court::new();
+    for x in [1., 4.] {
+        let mut stone = c.stone([x, 1., 11.].into(), DQuat::IDENTITY);
+        assert!(c.settle(&mut stone));
+    }
+    let grid = c.pile.grid();
+    let line = (1..=3).map(|x| (IVec3::new(x, 1, 11), FractureAction::Detach(1)));
+    let mut task = TerrainDemolition::new(
+        &c.scene,
+        grid,
+        line,
+        ChipLimits {
+            loose: 0,
+            ..ChipLimits::default()
+        },
+    )
+    .unwrap();
+    let cut = task
+        .poll(&mut c.world, &mut c.scene, &c.materials, 32)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cut.pieces.len(), 1);
+    let cells = &cut.pieces[0].cells;
+    assert_eq!(cells.len(), 3);
+    let end = cells.iter().find(|p| p.at.x == 3).unwrap();
+    assert_eq!((end.material, end.color), (4, GOLD));
+    assert!(c.wake().unwrap().pieces.is_empty());
+    assert!(c.wake().is_none());
+    assert_eq!(c.pile.len(), 1);
+    assert_eq!(c.materials.at(grid, IVec3::new(1, 1, 11)), 0);
+    assert_eq!(c.materials.at(grid, IVec3::new(4, 1, 11)), 2);
+}
+
+#[test]
+fn replacing_the_material_map_rejects_edits_before_losing_any_stone() {
+    let mut c = Court::new();
+    let mut stone = c.stone([1., 1., 11.].into(), DQuat::IDENTITY);
+    assert!(c.settle(&mut stone));
+    let mut wrong = TerrainMaterials::default();
+    assert!(
+        c.pile
+            .release(&mut c.world, &mut c.scene, &mut wrong)
+            .is_err()
+    );
+    c.scene
+        .grid_mut(c.pile.base)
+        .unwrap()
+        .set_voxel(IVec3::new(2, 1, 12), None);
+    assert_eq!(c.wake().unwrap().pieces[0].cells.len(), 3);
+}
+
+#[test]
+fn picking_a_buried_stone_frees_it_and_the_one_above() {
+    let mut c = Court::new();
+    for z in [11., 10.] {
+        let mut stone = c.stone([1., 1., z].into(), DQuat::IDENTITY);
+        assert!(c.settle(&mut stone));
+    }
+    let at = IVec3::new(1, 1, 11);
+    let picked = c
+        .pile
+        .lift(&mut c.world, &mut c.scene, &mut c.materials, at)
+        .unwrap()
+        .unwrap();
+    assert_eq!(picked.cells.len(), 3);
+    assert!(picked.cells.iter().all(|v| v.at.z == 11));
+    assert!(
+        c.pile
+            .lift(&mut c.world, &mut c.scene, &mut c.materials, at)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(c.wake().unwrap().pieces[0].cells[0].at.z, 10);
+    assert!(c.wake().is_none());
+}
+
+#[test]
+fn oblique_projection_rejects_a_thin_diagonal_but_handles_a_block() {
+    let mut c = Court::new();
+    let angle = DQuat::from_rotation_z(std::f64::consts::FRAC_PI_4);
+    let mut thin = c.stone([0., 0., 11.].into(), angle);
+    assert!(!c.settle(&mut thin));
+    assert!(c.world.body(thin.0).is_some());
+    let mut volume = VoxelVolume::default();
+    for x in 0..10 {
+        for y in 0..10 {
+            volume.set_voxel([x, y, 0].into(), Some(GOLD));
+        }
+    }
+    let pos = DVec3::new(0., -7., 11.);
+    let shape = volume.bake(DVec3::ZERO, 1.).unwrap().unwrap();
+    let id = c
+        .world
+        .spawn_voxels(pos, angle, DVec3::ZERO, &shape, 1.)
+        .unwrap();
+    c.world.sim.bodies[id.0].sleep();
+    assert!(c.settle(&mut (id, volume)));
+    let layer = c.scene.grid(c.pile.grid()).unwrap();
+    assert!(layer.voxel_solid([0, 0, 11].into()));
+    assert!(!layer.voxel_solid([6, 6, 11].into()));
+}
+
+#[test]
+fn passable_colours_cannot_replace_a_solid_or_hold_it_up() {
+    let mut c = Court::new();
+    let mut stone = c.stone([1., 1., 11.].into(), DQuat::IDENTITY);
+    c.world.terrain.policy.passable = Some(|color| color == GOLD);
+    assert!(!c.settle(&mut stone));
+    stone.1.set_voxel(IVec3::new(2, 0, 0), Some(RED));
+    let replace = |c: &mut Court, color| {
+        let grid = c.scene.grid_mut(c.pile.base).unwrap();
+        let lo = IVec3::new(1, 1, 12);
+        let hi = IVec3::new(3, 1, 12);
+        grid.set_rect(lo, hi, None);
+        grid.set_rect(lo, hi, Some(color));
+        assert_eq!(grid.voxel_color(lo), Some(color));
+    };
+    replace(&mut c, GOLD);
+    assert!(!c.settle(&mut stone));
+    replace(&mut c, RED);
+    assert!(c.settle(&mut stone));
+    replace(&mut c, GOLD);
+    assert_eq!(c.wake().unwrap().pieces[0].cells.len(), 3);
+}
+
+mod streaming;

@@ -19,7 +19,8 @@ use glam::{DVec3, IVec3};
 use roxlap_physics::Body;
 use std::io;
 
-pub(super) const PAVING: [IVec3; 2] = [IVec3::new(-203, -119, 160), IVec3::new(54, 119, 167)];
+pub(in super::super) const PAVING: [IVec3; 2] =
+    [IVec3::new(-203, -119, 160), IVec3::new(54, 119, 167)];
 pub(crate) const BRAZIERS: [IVec3; 4] = [
     IVec3::new(-101, -42, 143),
     IVec3::new(-101, 42, 143),
@@ -127,7 +128,7 @@ fn label(p: IVec3) -> Member {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Cut {
     Brackets,
     Column,
@@ -294,6 +295,19 @@ impl Works {
     }
 }
 
+pub(super) fn temple_patches(g: &Grid) -> io::Result<Vec<super::Patch>> {
+    let mut patches = Vec::new();
+    for zone in frame::Zone::ALL {
+        let mut snapshot = Snapshot::capture(g, zone);
+        let model = Masonry::solve(snapshot.expand(), foundation)?;
+        let remaining = snapshot.release(model.loose());
+        let mut patch = super::Patch::new(super::Site::Temple(snapshot), model);
+        patch.remaining = remaining;
+        patches.push(patch);
+    }
+    Ok(patches)
+}
+
 impl Arcade {
     pub fn columns(&self) -> impl Iterator<Item = (DVec3, &Bearing)> {
         self.is_temple()
@@ -337,7 +351,7 @@ impl Arcade {
     pub fn build_temple(
         world: &mut PhysicsWorld,
     ) -> io::Result<(Scene, TerrainChipping, Works, Self)> {
-        let (scene, ornaments) = courtyard::build();
+        let (mut scene, ornaments) = courtyard::build();
         let (grid, g) = scene.grids().next().unwrap();
         let mut chips = TerrainChipping::default();
         chips.limits.loose = 0;
@@ -345,18 +359,16 @@ impl Arcade {
         chips.materials.set_interior(SANDSTONE, paint(0xd2_81_47));
         chips.materials.paint(grid, PAVING[0], PAVING[1], SANDSTONE);
         frame::parts(|lo, hi, id, _| chips.materials.paint(grid, lo, hi, id));
-        let mut patches = Vec::new();
-        for zone in frame::Zone::ALL {
-            let snapshot = Snapshot::capture(g, zone);
-            let model = Masonry::solve(snapshot.expand(), foundation)?;
-            patches.push(super::Patch::new(super::Site::Temple(snapshot), model));
-        }
+        let patches = temple_patches(g)?;
         let mut arcade = Self::new(grid, g, patches);
         arcade.ornaments = ornaments;
         let mut works = Works {
             secondary: Some(0),
             ..Works::default()
         };
+        if !std::env::args().any(|arg| arg == "--no-rubble") {
+            works.enable_rubble(&mut scene, grid)?;
+        }
         // A short drop transfers weight gently, below the impact threshold.
         let centre = DVec3::new(-40., 0., f64::from(LEVELS[0]) - 9.12);
         let id = works.prop(
