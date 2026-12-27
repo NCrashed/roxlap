@@ -55,7 +55,8 @@ comes from the same collision world, including the 72 kg walker.
 | Wheel in edit mode | Select a 1×1, 3×3 or 5×5 brush. The aqueduct also offers 7×7 |
 | B | Blast the Foundry supports or notch the centre pier of the aqueduct |
 | F, R | Release the weight in the rear courtyard, reset all mechanisms |
-| − / +, L | Change render resolution, toggle sun shadows |
+| − / +, 0 | Choose and hold a render resolution, resume automatic adjustment |
+| L | Toggle sun shadows |
 | H, Tab, Esc | Toggle HUD, toggle pointer capture, quit |
 
 Foundry enables spatial playback by default. Linux builds need ALSA
@@ -73,14 +74,23 @@ device connects. Impacts during an outage are discarded.
 The [interactive host](../roxlap-scene-demo/examples/foundry/) keeps the window
 and renderer dependencies out of the physics crate. It renders moving parts as
 posed KV6 instances. One collision grid holds the masonry. The title shows
-measured FPS and the internal resolution. The default height is 360 pixels
-on discrete GPUs and 180 on low-power GPUs and CPU. Add `-- --cpu`
-to force software rendering, `-- --native` for window resolution, or
-`-- --no-shadows` to skip direct sun shadows. CPU starts with shadows off.
+measured FPS, internal resolution and **Auto** or **Fixed** mode. GPU rendering
+starts at 360 pixels high on discrete GPUs and 180 on low-power GPUs.
+After two slow half-second samples, Auto reduces the scene resolution to
+fit the measured frame time. It raises detail one step at a time after at
+least 2.5 seconds of spare capacity. The automatic steps are 180, 216, 270
+and 360 pixels high. The HUD stays at window resolution and shadows stay on.
+
+Use `-- --fixed-resolution` to hold the starting preset, `-- --native` for
+window resolution, or `-- --no-shadows` to skip direct sun shadows.
+`-- --cpu` forces software rendering, initially fixed at 180p with shadows off.
+Manual **−** and **+** also allow 450p, 540p and native resolution.
+Press **0** to resume Auto.
 
 From a graphical session, append `-- --bench` for 300 fixed ticks with the
-bell in motion, then a short window benchmark with five warm-up and 24 timed
-frames. Physics timings include movement, queries and terrain selection.
+bell in motion, then a window benchmark with five warm-up frames, an extra
+1.3 seconds of warm-up in Auto mode and 24 timed frames. Physics timings
+include movement, queries and terrain selection.
 Frame timing includes the HUD, presentation and a final GPU wait. For a
 full-resolution still use `-- --capture` (`foundry.png`). The optional
 `-- --tour NEW_DIRECTORY` records a reproducible 30 fps sequence of PNGs.
@@ -410,9 +420,10 @@ cargo run --release -p roxlap-scene-demo --example foundry -- --cascade --bench 
 ```
 
 The hidden window warms up, triggers the same cut as **B**, and prints ten
-one-second samples of FPS, p95 frame time and peak counts of resident
-fragments and live particles. Check the reported backend and internal
-resolution. Try `--no-shadows` or `--cpu` on the same display.
+one-second samples of FPS, p95 frame time, peak fragment and particle counts,
+internal resolution and completed physics ticks per second. Add `--intact`
+to skip the cut and measure the same view at rest. Compare `--fixed-resolution`
+and Auto on the same backend before trying `--no-shadows` or `--cpu`.
 Use `--min-shard-cells=0` for a comparison with all secondary
 pieces kept solid. Audio stays off during benchmarks.
 
@@ -553,6 +564,8 @@ Use `--temple --tour court-frames` with a new directory to record a
 30 fps image sequence following the fall down the courtyard steps.
 Replace `--temple` with `--colonnade` in either command to run the column
 cut instead. `--colonnade --bench` measures rendered frames for ten seconds.
+For two runs with identical lighting and no collapse, compare
+`--colonnade --bench --intact --fixed-resolution` with `--colonnade --bench --intact`.
 
 ### Applying live loads
 

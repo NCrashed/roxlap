@@ -4,12 +4,14 @@ mod architecture;
 mod edit;
 mod play;
 mod props;
+mod quality;
 mod quarry;
 mod sound;
 mod tiles;
 mod view;
 
 use play::{Controls, Playground};
+use quality::Quality;
 use roxlap_physics::DT;
 use roxlap_render::{BackendPreference, RenderOptions, SceneRenderer};
 use std::{
@@ -26,19 +28,6 @@ use winit::{
     window::{CursorGrabMode, Window, WindowId},
 };
 
-// Keep the physical window and HUD at native size, even on a large desktop.
-const HEIGHTS: [u32; 7] = [180, 216, 270, 360, 450, 540, u32::MAX];
-
-fn startup_quality(cpu: bool, low_power: bool, native: bool) -> usize {
-    if native {
-        HEIGHTS.len() - 1
-    } else if cpu || low_power {
-        0
-    } else {
-        3
-    }
-}
-
 struct Meter {
     since: Instant,
     frames: u32,
@@ -49,6 +38,7 @@ impl Meter {
         window: &Window,
         renderer: &SceneRenderer,
         shadows: bool,
+        automatic: bool,
         play: &Playground,
     ) {
         self.frames += 1;
@@ -57,7 +47,8 @@ impl Meter {
             let (w, h) = renderer.logical_dims();
             let fps = f64::from(self.frames) / elapsed;
             let sun = if shadows { "on" } else { "off" };
-            window.set_title(&format!("The Sun Foundry   |   {:?}   {fps:.0} FPS   |   {w} × {h}  [− / +]    Shadows {sun}  [L]{}",renderer.backend(), play.debris_summary()));
+            let mode = if automatic { "Auto" } else { "Fixed" };
+            window.set_title(&format!("The Sun Foundry   |   {:?}   {fps:.0} FPS   |   {w} × {h} {mode}  [− / + / 0]    Shadows {sun}  [L]{}",renderer.backend(), play.debris_summary()));
             self.frames = 0;
             self.since = Instant::now();
         }
@@ -103,7 +94,7 @@ struct Viewer {
     hud: bool,
     last: Instant,
     budget: f64,
-    quality: usize,
+    quality: Quality,
     shadows: bool,
     meter: Meter,
 }
@@ -159,10 +150,10 @@ impl Viewer {
         let mut play = or_exit(Playground::new());
         play.works.register(&mut renderer);
         let cpu = renderer.backend() == roxlap_render::Backend::Cpu;
-        let quality = startup_quality(
-            cpu,
+        let quality = Quality::new(
             renderer.is_low_power(),
             std::env::args().any(|a| a == "--native"),
+            cpu || std::env::args().any(|a| a == "--fixed-resolution"),
         );
         Self {
             quality,
@@ -241,6 +232,7 @@ impl Viewer {
                 self.play.works.register(&mut self.renderer);
                 self.controls = Controls::default();
                 self.budget = DT;
+                self.quality.reset_timing();
                 self.last = Instant::now();
             }
             _ => self.view_key(key),
@@ -249,13 +241,13 @@ impl Viewer {
 
     fn view_key(&mut self, key: KeyCode) {
         match key {
-            KeyCode::Minus | KeyCode::NumpadSubtract => {
-                self.quality = self.quality.saturating_sub(1);
+            KeyCode::Minus | KeyCode::NumpadSubtract => self.quality.manual(-1),
+            KeyCode::Equal | KeyCode::NumpadAdd => self.quality.manual(1),
+            KeyCode::Digit0 | KeyCode::Numpad0 => self.quality.resume(),
+            KeyCode::KeyL => {
+                self.shadows = !self.shadows;
+                self.quality.reset_timing();
             }
-            KeyCode::Equal | KeyCode::NumpadAdd => {
-                self.quality = (self.quality + 1).min(HEIGHTS.len() - 1);
-            }
-            KeyCode::KeyL => self.shadows = !self.shadows,
             KeyCode::KeyH => self.hud = !self.hud,
             KeyCode::Tab => self.grab(!self.mouse),
             _ => {}
@@ -304,8 +296,9 @@ impl Viewer {
         }
     }
 
-    fn draw(&mut self) {
+    fn draw(&mut self) -> u32 {
         let now = Instant::now();
+        self.quality.observe(now - self.last);
         let elapsed = (now - self.last).as_secs_f64().min(0.1);
         self.last = now;
         let axis = |a, b| f64::from(self.keys.contains(&a)) - f64::from(self.keys.contains(&b));
@@ -323,12 +316,14 @@ impl Viewer {
                 .expect("edit prop");
             *next = now + Duration::from_millis(115);
         }
+        let mut ticks = 0;
         self.budget = (self.budget + elapsed).min(6. * DT);
         while self.budget >= DT {
             if !self.play.tick(&mut self.controls).expect("advance physics") {
                 break;
             }
             self.budget -= DT;
+            ticks += 1;
         }
         #[cfg(feature = "foundry-audio")]
         if let Some(playback) = &mut self.playback {
@@ -337,12 +332,17 @@ impl Viewer {
         }
         self.play.sync(&mut self.renderer);
         let size = self.window.inner_size();
-        let scale = (HEIGHTS[self.quality] as f32 / size.height.max(1) as f32).min(1.);
+        let scale = (self.quality.height() as f32 / size.height.max(1) as f32).min(1.);
         self.renderer
             .set_render_resolution(roxlap_render::RenderResolution::Scale(scale));
         view::render(&mut self.renderer, &self.sky, &mut self.play, self.shadows);
-        self.meter
-            .update(&self.window, &self.renderer, self.shadows, &self.play);
+        self.meter.update(
+            &self.window,
+            &self.renderer,
+            self.shadows,
+            self.quality.automatic(),
+            &self.play,
+        );
         if self.hud {
             view::overlay(
                 &self.gui,
@@ -354,6 +354,7 @@ impl Viewer {
         } else {
             self.renderer.present();
         }
+        ticks
     }
 
     // Keep rendering and device waits outside the host publication timer.
@@ -406,16 +407,30 @@ impl Viewer {
 
     // Use the ordinary elapsed-time accumulator, including physics catch-up,
     // uploads, the HUD and presentation. A single tick is not a window frame.
-    fn bench_cascade(&mut self) {
+    fn warm_up_window(&mut self) {
         for _ in 0..5 {
             self.draw();
         }
+        if self.quality.automatic() {
+            // Let the two initial timing windows settle before triggering the cut.
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(1300) {
+                self.draw();
+            }
+        }
         self.renderer.wait_idle();
+    }
+
+    fn bench_cascade(&mut self) {
+        self.warm_up_window();
         self.budget = 0.;
         self.last = Instant::now();
-        self.play.trigger_demo(&mut self.controls);
+        let intact = std::env::args().any(|a| a == "--intact");
+        if !intact {
+            self.play.trigger_demo(&mut self.controls);
+        }
         eprintln!(
-            "Foundry cascade {:?}, shadows={}",
+            "Foundry cascade {:?}, shadows={}, intact={intact}",
             self.renderer.logical_dims(),
             self.shadows
         );
@@ -424,10 +439,11 @@ impl Viewer {
             let start = Instant::now();
             let mut peak = 0;
             let mut particles = 0;
+            let mut ticks = 0;
             frames.clear();
             loop {
                 let t = Instant::now();
-                self.draw();
+                ticks += self.draw();
                 frames.push(t.elapsed());
                 peak = peak.max(self.play.works.fragments());
                 particles = particles.max(self.play.works.particles());
@@ -436,11 +452,14 @@ impl Viewer {
                 }
             }
             self.renderer.wait_idle();
-            let fps = frames.len() as f64 / start.elapsed().as_secs_f64();
+            let duration = start.elapsed().as_secs_f64();
+            let fps = frames.len() as f64 / duration;
+            let hz = f64::from(ticks) / duration;
+            let (w, h) = self.renderer.logical_dims();
             frames.sort_unstable();
             let p95 = frames[(frames.len() * 95).div_ceil(100) - 1];
             eprintln!(
-                "sample {second:2}, {fps:.1} fps, p95 {p95:?}, peak {peak} fragments, {particles} particles"
+                "sample {second:2}, {fps:.1} fps, p95 {p95:?}, peak {peak} fragments, {particles} particles, {w}×{h}, {hz:.1} ticks/s"
             );
         }
     }
@@ -464,10 +483,7 @@ impl Viewer {
         }
         times.sort_unstable();
         eprintln!("physics median {:?}, p95 {:?}", times[149], times[284]);
-        for _ in 0..5 {
-            self.draw();
-        }
-        self.renderer.wait_idle();
+        self.warm_up_window();
         let start = Instant::now();
         for _ in 0..24 {
             self.draw();
@@ -648,9 +664,11 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => events.exit(),
             WindowEvent::Resized(size) => {
+                v.quality.reset_timing();
                 v.renderer.resize(size.width.max(1), size.height.max(1));
             }
             WindowEvent::Focused(false) => {
+                v.quality.reset_timing();
                 v.grab(false);
                 v.keys.clear();
                 v.controls = Controls::default();
@@ -695,16 +713,14 @@ fn main() {
 }
 
 #[test]
-fn startup_resolution_is_two_minus_presses_lower_unless_native() {
-    for (cpu, low_power, old) in [
-        (false, false, 5_usize),
-        (false, true, 2),
-        (true, false, 1),
-        (true, true, 1),
-    ] {
-        let expected = old.saturating_sub(1).saturating_sub(1);
-        assert_eq!(startup_quality(cpu, low_power, false), expected);
-        assert_eq!(HEIGHTS[startup_quality(cpu, low_power, true)], u32::MAX);
+fn startup_resolution_respects_the_backend_and_explicit_native_mode() {
+    for (cpu, low_power, expected) in [(false, false, 360), (false, true, 180), (true, true, 180)] {
+        let q = Quality::new(low_power, false, cpu);
+        assert_eq!(q.height(), expected);
+        assert_eq!(q.automatic(), !cpu);
+        let native = Quality::new(low_power, true, cpu);
+        assert_eq!(native.height(), u32::MAX);
+        assert!(!native.automatic());
     }
 }
 
