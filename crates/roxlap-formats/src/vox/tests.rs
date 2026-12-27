@@ -415,3 +415,62 @@ fn quantized_palette_keeps_frequent_colours_and_breaks_ties_by_rgb() {
     assert_eq!(file.models[0].voxels[255].3, 1);
     assert_eq!(file.models[0].voxels[256].3, 1);
 }
+
+#[test]
+fn diagnostics_include_the_offending_values() {
+    let truncated = ParseError::from(OutOfBounds { at: 20, need: 4 });
+    assert_eq!(truncated.to_string(), "vox: truncated (need 4 bytes at 20)");
+    for (bytes, detail) in [
+        (b"VOX".to_vec(), "3 bytes"),
+        (b"ABCDxxxx".to_vec(), "[65, 66, 67, 68]"),
+        (
+            vox_bytes(&[size_chunk(1, 257, 3)]),
+            "1x257x3 outside 1..=256",
+        ),
+        (vox_bytes(&[xyzi_chunk(&[])]), "XYZI at 20 without a SIZE"),
+        (
+            vox_bytes(&[
+                size_chunk(1, 1, 1),
+                chunk(*b"XYZI", &[2, 0, 0, 0, 0, 0, 0, 1]),
+            ]),
+            "declares 2 voxels, room for 1",
+        ),
+    ] {
+        let message = parse(&bytes).unwrap_err().to_string();
+        assert!(message.contains(detail), "{message}");
+    }
+}
+
+#[test]
+fn converting_a_hand_built_model_skips_empty_and_out_of_bounds_voxels() {
+    let model = VoxModel {
+        size_x: 2,
+        size_y: 2,
+        size_z: 2,
+        voxels: vec![
+            (0, 0, 0, 1),
+            (0, 0, 0, 0),
+            (2, 0, 0, 3),
+            (0, 2, 0, 3),
+            (0, 0, 2, 3),
+        ],
+    };
+    let kv6 = model.to_kv6(&DEFAULT_PALETTE);
+    assert_eq!(kv6.voxels.len(), 1);
+    let v = kv6.voxels[0];
+    assert_eq!((v.z, v.col), (1, 0x80ff_ffff));
+}
+
+#[test]
+fn quantisation_can_merge_256_colours_into_fewer_than_255_slots() {
+    let mut kv6 = Kv6::from_fn(256, 1, 1, |x, _, _| Some(VoxColor::rgb(7, 9, x as u8)));
+    // A trailing voxel outside the column runs must not affect the palette.
+    kv6.voxels.push(kv6.voxels[255]);
+    let file = VoxFile::from_kv6(&kv6);
+    assert_eq!(file.models[0].voxels.len(), 256);
+    assert_eq!(file.palette[64].to_le_bytes(), [4, 8, 252, 255]);
+    assert!(file.palette[65..].iter().all(|&entry| entry == 0));
+    for (i, &(_, _, _, slot)) in file.models[0].voxels.iter().enumerate() {
+        assert_eq!(usize::from(slot), i / 4 + 1);
+    }
+}

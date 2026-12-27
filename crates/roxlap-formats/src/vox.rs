@@ -25,9 +25,13 @@
 //! let models = file.to_kv6_models(); // ready for add_sprite_model
 //! ```
 
+mod chunks;
+
 use std::fmt;
 
-use crate::bytes::{Cursor, OutOfBounds};
+pub use chunks::{parse, serialize};
+
+use crate::bytes::OutOfBounds;
 use crate::color::VoxColor;
 use crate::kv6::Kv6;
 
@@ -58,7 +62,7 @@ pub enum ParseError {
         /// Number of bytes the read required.
         need: usize,
     },
-    /// A chunk header declares more content/children bytes than the
+    /// A chunk header declares more content bytes than the
     /// file has left.
     BadChunkSize {
         /// The chunk's 4-byte tag (e.g. `b"XYZI"`).
@@ -118,11 +122,8 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 impl From<OutOfBounds> for ParseError {
-    fn from(e: OutOfBounds) -> Self {
-        Self::Truncated {
-            at: e.at,
-            need: e.need,
-        }
+    fn from(OutOfBounds { at, need }: OutOfBounds) -> Self {
+        Self::Truncated { at, need }
     }
 }
 
@@ -137,8 +138,8 @@ pub struct VoxModel {
     /// Model extent along MagicaVoxel z (**up** — flipped by
     /// [`Self::to_kv6`]).
     pub size_z: u32,
-    /// Voxels as `(x, y, z, colour_index)`. Indices are 1..=255 into
-    /// [`VoxFile::palette`]; out-of-size voxels are dropped at parse.
+    /// Voxels as `(x, y, z, colour_index)`. Out-of-size voxels are dropped
+    /// at parse. Index 0 is preserved here and treated as empty by [`Self::to_kv6`].
     pub voxels: Vec<(u8, u8, u8, u8)>,
 }
 
@@ -168,16 +169,15 @@ impl VoxModel {
             if idx == 0 {
                 return None;
             }
-            let abgr = palette[idx as usize];
-            let (r, g, b) = (abgr & 0xff, (abgr >> 8) & 0xff, (abgr >> 16) & 0xff);
-            Some(VoxColor(0x8000_0000 | (r << 16) | (g << 8) | b))
+            let [r, g, b, _] = palette[idx as usize].to_le_bytes();
+            Some(VoxColor::rgb(r, g, b))
         })
     }
 }
 
 /// A parsed `.vox` file: every model plus the palette (the file's
 /// `RGBA` chunk, or the official default when absent). Palette slot 0
-/// is "empty" and never referenced by a stored voxel.
+/// is reserved for empty cells.
 #[derive(Debug, Clone)]
 pub struct VoxFile {
     /// Models in file order (multi-model files: the scene-graph
@@ -197,104 +197,6 @@ impl VoxFile {
             .map(|m| m.to_kv6(&self.palette))
             .collect()
     }
-}
-
-/// Parse a `.vox` byte buffer. See the module docs for scope.
-///
-/// # Errors
-/// [`ParseError`] on truncation, bad magic, overrunning chunk sizes,
-/// out-of-spec model dimensions, or inconsistent voxel counts —
-/// malformed input can never panic, hang, or allocation-bomb (QE.6b).
-pub fn parse(bytes: &[u8]) -> Result<VoxFile, ParseError> {
-    if bytes.len() < 8 {
-        return Err(ParseError::TooSmall { got: bytes.len() });
-    }
-    let mut c = Cursor::new(bytes);
-    let magic = c.read_bytes(4)?;
-    if magic != b"VOX " {
-        return Err(ParseError::BadMagic {
-            got: [magic[0], magic[1], magic[2], magic[3]],
-        });
-    }
-    let _version = c.read_u32()?; // 150 / 200; chunk-tagged, no dispatch needed
-
-    let mut models: Vec<VoxModel> = Vec::new();
-    let mut palette = DEFAULT_PALETTE;
-    let mut pending_size: Option<(u32, u32, u32)> = None;
-
-    // Chunk walk. The MAIN wrapper carries everything in its children;
-    // walking the byte stream linearly and skipping unknown chunks by
-    // their declared size handles that without recursion (child chunks
-    // simply follow their parent's 12-byte header).
-    while c.remaining() >= 12 {
-        let at = c.pos;
-        let id_bytes = c.read_bytes(4)?;
-        let id = [id_bytes[0], id_bytes[1], id_bytes[2], id_bytes[3]];
-        let content = c.read_u32()? as usize;
-        let _children = c.read_u32()? as usize;
-        if content > c.remaining() {
-            return Err(ParseError::BadChunkSize { id, at });
-        }
-        match &id {
-            b"SIZE" if content >= 12 => {
-                let mut sc = Cursor::new(c.read_bytes(content)?);
-                let (x, y, z) = (sc.read_u32()?, sc.read_u32()?, sc.read_u32()?);
-                if x == 0
-                    || y == 0
-                    || z == 0
-                    || x > MAX_MODEL_DIM
-                    || y > MAX_MODEL_DIM
-                    || z > MAX_MODEL_DIM
-                {
-                    return Err(ParseError::BadModelSize { x, y, z });
-                }
-                pending_size = Some((x, y, z));
-            }
-            b"XYZI" if content >= 4 => {
-                let Some((sx, sy, sz)) = pending_size.take() else {
-                    return Err(ParseError::OrphanXyzi { at });
-                };
-                let mut xc = Cursor::new(c.read_bytes(content)?);
-                let declared = xc.read_u32()?;
-                // Every voxel is 4 bytes; the count must fit the chunk
-                // (QE.6b — a crafted count can't drive a huge
-                // with_capacity).
-                let room_for = u32::try_from((content - 4) / 4).unwrap_or(u32::MAX);
-                if declared > room_for {
-                    return Err(ParseError::BadVoxelCount { declared, room_for });
-                }
-                let mut voxels = Vec::with_capacity(declared as usize);
-                for _ in 0..declared {
-                    let v = xc.read_bytes(4)?;
-                    // Out-of-size voxels are dropped (defensive; the
-                    // editor never writes them).
-                    if u32::from(v[0]) < sx && u32::from(v[1]) < sy && u32::from(v[2]) < sz {
-                        voxels.push((v[0], v[1], v[2], v[3]));
-                    }
-                }
-                models.push(VoxModel {
-                    size_x: sx,
-                    size_y: sy,
-                    size_z: sz,
-                    voxels,
-                });
-            }
-            b"RGBA" if content >= 256 * 4 => {
-                let mut pc = Cursor::new(c.read_bytes(content)?);
-                // File entry i maps to palette index i+1 (index 0 is
-                // "empty"); entry 255 is unreachable and dropped.
-                for i in 0..255 {
-                    palette[i + 1] = pc.read_u32()?;
-                }
-            }
-            _ => {
-                // Unknown / undersized chunk: skip its content (its
-                // children follow linearly and get walked normally).
-                let _ = c.read_bytes(content)?;
-            }
-        }
-    }
-    Ok(VoxFile { models, palette })
 }
 
 // ---- export (kv6 → vox) ---------------------------------------------------
@@ -411,64 +313,6 @@ fn colour_dist2(a: u32, b: u32) -> u32 {
         x.abs_diff(y).pow(2)
     };
     d(16) + d(8) + d(0)
-}
-
-/// Serialise a [`VoxFile`] to `.vox` bytes (VOX version 150: `SIZE` +
-/// `XYZI` per model and the `RGBA` palette — the exact subset
-/// [`parse`] reads, so files round-trip; MagicaVoxel opens them).
-#[must_use]
-pub fn serialize(file: &VoxFile) -> Vec<u8> {
-    fn chunk(out: &mut Vec<u8>, id: [u8; 4], content: &[u8]) {
-        out.extend_from_slice(&id);
-        out.extend_from_slice(
-            &u32::try_from(content.len())
-                .expect("chunk fits u32")
-                .to_le_bytes(),
-        );
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(content);
-    }
-
-    let mut body = Vec::new();
-    for m in &file.models {
-        let mut size = Vec::with_capacity(12);
-        size.extend_from_slice(&m.size_x.to_le_bytes());
-        size.extend_from_slice(&m.size_y.to_le_bytes());
-        size.extend_from_slice(&m.size_z.to_le_bytes());
-        chunk(&mut body, *b"SIZE", &size);
-        let mut xyzi = Vec::with_capacity(4 + m.voxels.len() * 4);
-        xyzi.extend_from_slice(
-            &u32::try_from(m.voxels.len())
-                .expect("voxel count fits u32")
-                .to_le_bytes(),
-        );
-        for &(x, y, z, i) in &m.voxels {
-            xyzi.extend_from_slice(&[x, y, z, i]);
-        }
-        chunk(&mut body, *b"XYZI", &xyzi);
-    }
-    // RGBA: file entry i = internal palette slot i + 1 (the parse
-    // convention, and the spec's off-by-one); the last entry is the
-    // unreachable slot and writes as zero.
-    let mut rgba = Vec::with_capacity(1024);
-    for i in 0..255 {
-        rgba.extend_from_slice(&file.palette[i + 1].to_le_bytes());
-    }
-    rgba.extend_from_slice(&0u32.to_le_bytes());
-    chunk(&mut body, *b"RGBA", &rgba);
-
-    let mut out = Vec::with_capacity(20 + body.len());
-    out.extend_from_slice(b"VOX ");
-    out.extend_from_slice(&150u32.to_le_bytes());
-    out.extend_from_slice(b"MAIN");
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(
-        &u32::try_from(body.len())
-            .expect("body fits u32")
-            .to_le_bytes(),
-    );
-    out.extend_from_slice(&body);
-    out
 }
 
 /// The official default palette (ABGR), applied when a file has no
