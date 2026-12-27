@@ -146,12 +146,32 @@ pub(super) fn build(v: &Vxl, policy: Solidity, scale: f64) -> Option<rp::SharedS
     compound(runs(v, policy), scale, DVec3::ZERO)
 }
 
-fn compound(mut blocks: Vec<Block>, scale: f64, pivot: DVec3) -> Option<rp::SharedShape> {
+// Try both horizontal orders on irregular voxel pages. Only full matching
+// faces merge, so neither order bridges cavities. Keep ties stable. Avoid
+// copying unbounded inputs from a full, unpaged terrain bake.
+fn compact(mut runs: Vec<Block>) -> Vec<Block> {
+    let alternate = (4..=PAGE.pow(3) as usize)
+        .contains(&runs.len())
+        .then(|| runs.clone());
+    merge(&mut runs, 0);
+    merge(&mut runs, 1);
+    if runs.len() > 2
+        && let Some(mut yx) = alternate
+    {
+        merge(&mut yx, 1);
+        merge(&mut yx, 0);
+        if yx.len() < runs.len() {
+            return yx;
+        }
+    }
+    runs
+}
+
+fn compound(blocks: Vec<Block>, scale: f64, pivot: DVec3) -> Option<rp::SharedShape> {
     if blocks.is_empty() {
         return None;
     }
-    merge(&mut blocks, 0);
-    merge(&mut blocks, 1);
+    let blocks = compact(blocks);
     let parts = blocks.into_iter().map(|b| b.part(scale, pivot)).collect();
     Some(rp::SharedShape::compound(parts))
 }
@@ -286,6 +306,64 @@ impl VoxelShape {
 mod tests {
     use super::*;
     use roxlap_scene::{Grid, GridTransform};
+
+    #[test]
+    fn page_uses_the_smaller_exact_cover_for_a_t_junction_on_either_axis() {
+        for (long, side) in [(IVec3::X, IVec3::Y), (IVec3::Y, IVec3::X)] {
+            let mut grid = Grid::new(GridTransform::identity());
+            let center = IVec3::splat(4);
+            let color = Some(VoxColor(0x80aa_9933));
+            grid.set_rect(center - long, center + long, color);
+            grid.set_voxel(center + side, color);
+            let chunk = grid.chunk(IVec3::ZERO).unwrap();
+            let shape = page(chunk, Solidity::default(), 1., IVec3::ZERO).unwrap();
+            let baked = terrain_shapes(chunk, Solidity::default(), 1., true);
+            let prop = VoxelVolume::from_grid(&grid)
+                .bake(DVec3::ZERO, 1.)
+                .unwrap()
+                .unwrap();
+            for collider in [&shape, &baked[0].1, &prop.parts[0].shape] {
+                let boxes = collider.as_compound().unwrap().shapes();
+                assert_eq!(boxes.len(), 2);
+                for i in -1..=1 {
+                    for j in -1..=1 {
+                        let p = center + long * i + side * j;
+                        let point = crate::raw(p.as_dvec3() + 0.5);
+                        let covered = boxes
+                            .iter()
+                            .filter(|(pose, b)| {
+                                let aabb = b.compute_aabb(pose);
+                                point.cmpge(aabb.mins).all() && point.cmple(aabb.maxs).all()
+                            })
+                            .count();
+                        assert_eq!(covered, usize::from(grid.voxel_solid(p)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn equal_box_counts_keep_the_original_horizontal_contact_seam() {
+        let mut grid = Grid::new(GridTransform::identity());
+        let p = IVec3::splat(4);
+        for d in [IVec3::X, IVec3::Y] {
+            grid.set_rect(p - d, p + d, Some(VoxColor(0x80aa_9933)));
+        }
+        let shape = page(
+            grid.chunk(IVec3::ZERO).unwrap(),
+            Solidity::default(),
+            1.,
+            IVec3::ZERO,
+        )
+        .unwrap();
+        let parts = shape.as_compound().unwrap().shapes();
+        assert_eq!(parts.len(), 3);
+        assert!(parts.iter().any(|(pose, part)| {
+            let b = part.compute_aabb(pose);
+            b.maxs - b.mins == crate::raw(DVec3::new(3., 1., 1.))
+        }));
+    }
 
     #[test]
     fn exact_boxes_keep_a_gap_and_merge_rectangles_touching_the_chunk_edges() {
