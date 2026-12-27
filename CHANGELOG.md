@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`to_euler` returns yaw, pitch, roll). Unlike the old type,
   `normalize` gives NaN for a zero quaternion and `from_axis_angle` needs
   a unit axis. This also fixes `to_euler` at a pitch of ±90°.
+- **Breaking:** `FromSnapshotError` gained `ChunkIndex` and `GridIdsUsedUp`
+  and is now `#[non_exhaustive]`, so a `match` on it needs a `_` arm.
+- `CharacterBody` can end up somewhere else for the same inputs on scaled,
+  rotated or fractionally placed grids, because of the collision fix below.
+  Recorded movement replays on such grids can diverge.
 
 ### Fixed
 
@@ -32,9 +37,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   editable voxels. Read-only chunks keep their original ownership.
 - Loading a damaged or hostile scene snapshot no longer overflows, hangs or
   runs out of memory. Chunk indices outside `i32` voxel space are rejected
-  with `FromSnapshotError::ChunkIndex`, and an unusable `stream_radius` turns
-  streaming off for that grid. A grid whose chunks are spread too far apart
-  to fit one table (`chunks::MAX_BACKING_CHUNKS`) is not drawn.
+  with `FromSnapshotError::ChunkIndex`, a snapshot with no grid ids left is
+  rejected with `FromSnapshotError::GridIdsUsedUp`, and an unusable
+  `stream_radius` turns streaming off for that grid. A grid whose chunks are
+  spread too far apart to fit one table (`chunks::MAX_BACKING_CHUNKS`) is not
+  drawn.
 - `billboard_blit_into` no longer overflows on very large impostors, and
   visits only the pixels on screen.
 - The CPU renderer no longer drops grids near the screen edges that are still

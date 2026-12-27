@@ -257,6 +257,7 @@ fn default_render_sky() -> bool {
 /// [`ParseError`] with a tag identifying which grid + chunk
 /// failed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum FromSnapshotError {
     /// One chunk's bytes failed to round-trip through
     /// [`roxlap_formats::vxl::parse`].
@@ -285,6 +286,9 @@ pub enum FromSnapshotError {
         /// The chunk's index within `grid`.
         chunk: IVec3,
     },
+    /// The saved id counter or a grid's id is so high that
+    /// [`Scene::add_grid`] would have no id left to give.
+    GridIdsUsedUp,
 }
 
 impl std::fmt::Display for FromSnapshotError {
@@ -311,6 +315,7 @@ impl std::fmt::Display for FromSnapshotError {
                 "scene snapshot: grid {} chunk {chunk:?} is out of range",
                 grid.raw()
             ),
+            Self::GridIdsUsedUp => write!(f, "scene snapshot: no grid ids left"),
         }
     }
 }
@@ -396,6 +401,9 @@ impl Scene {
     /// length is not [`CHUNK_SIZE_XY`], and
     /// [`FromSnapshotError::ChunkIndex`] if its voxel coordinates don't fit
     /// in an `i32`.
+    ///
+    /// [`FromSnapshotError::GridIdsUsedUp`] if no grid could be added to the
+    /// restored scene.
     pub fn from_snapshot(snap: &SceneSnapshot) -> Result<Self, FromSnapshotError> {
         Self::restore(snap, true)
     }
@@ -460,6 +468,9 @@ impl Scene {
             // Keep new ids clear of the restored ones even if the saved
             // counter is wrong.
             scene.next_grid_id = scene.next_grid_id.max(id.0.saturating_add(1));
+        }
+        if scene.next_grid_id == u32::MAX {
+            return Err(FromSnapshotError::GridIdsUsedUp);
         }
         Ok(scene)
     }
@@ -913,6 +924,28 @@ mod tests {
             restored.add_grid(GridTransform::identity());
         }
         assert_eq!(restored.grid_count(), count + 3);
+    }
+
+    /// Otherwise the first `add_grid` after loading would panic.
+    #[test]
+    fn rejects_a_snapshot_without_free_grid_ids() {
+        let mut counter = Scene::new().to_snapshot();
+        counter.next_grid_id = u32::MAX;
+        let (scene, _) = build_two_grid_scene();
+        let mut grid = scene.to_snapshot();
+        grid.grids[0].0 = GridId::from_raw_for_test(u32::MAX);
+        for snap in [counter, grid] {
+            let err = Scene::from_snapshot(&snap).err();
+            assert!(matches!(err, Some(FromSnapshotError::GridIdsUsedUp)));
+        }
+
+        let mut last = Scene::new().to_snapshot();
+        last.next_grid_id = u32::MAX - 1;
+        let mut scene = Scene::from_snapshot(&last).expect("one id left");
+        assert_eq!(
+            scene.add_grid(GridTransform::identity()).raw(),
+            u32::MAX - 1
+        );
     }
 
     #[test]
