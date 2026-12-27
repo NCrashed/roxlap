@@ -32,6 +32,7 @@ pub use storage::GridAllocation;
 use storage::Storage;
 use wgpu::util::DeviceExt;
 
+use crate::decompress::edits::{EditCache, EditedChunk};
 use crate::decompress::{ChunkUpload, gpu_mip_count, occ_words_per_column_for_mip};
 use crate::grid::GridUpload;
 
@@ -407,6 +408,7 @@ pub struct GpuSceneResident {
     /// recompute the grid's [`GridStaticMeta::vox_z_lo`]/`vox_z_hi`
     /// marcher clamp (same maintenance path as the chunk AABB).
     pub(crate) slot_z_ext_shadow: Vec<Vec<[i32; 2]>>,
+    edits: EditCache,
 }
 
 // The initial pack and later streaming writes share the same empty slot sentinel.
@@ -473,15 +475,9 @@ fn partial_rows(
                 let col_idx = row_col0 + i;
                 let slab = vxl.column_data_for_mip(m, col_idx);
                 let before = colors.len();
-                // vsid=1 / (0,0) → the column scratch windows index
-                // from word 0 of the per-column slices.
                 crate::decompress::decompress_column(
                     slab,
-                    0,
-                    0,
-                    1,
                     cz_m,
-                    wpc as u32,
                     &mut occ[i * wpc..(i + 1) * wpc],
                     &mut solid[i * wpc..(i + 1) * wpc],
                     &mut colors,
@@ -823,6 +819,7 @@ impl GpuSceneResident {
             chunk_occ_pyramid_shadow,
             slot_chunk_idx_shadow,
             color_offsets_shadow,
+            edits: EditCache::default(),
             storage,
             slot_z_ext_shadow,
         }
@@ -920,6 +917,7 @@ impl GpuSceneResident {
             let coff = layout.mip_coff_rel[m] as usize;
             window[coff..coff + mip.color_offsets.len()].copy_from_slice(&mip.color_offsets);
         }
+        self.edits.take((scene_idx, slot_idx));
         self.color_offsets_shadow[scene_idx].insert(slot_idx, window);
 
         // CA perf — the slot's in-chunk solid z-extent (the grid clamp
@@ -929,6 +927,41 @@ impl GpuSceneResident {
         // ---- GPU.13.0 grid-AABB early-out box ----
         self.sync_aabb(queue, scene_idx);
 
+        outcome
+    }
+
+    /// Update a non-streamed chunk from editable mip-zero data. The inclusive
+    /// local XY rectangle must cover all changed columns, including neighbours
+    /// with newly exposed faces. Use [`Self::refresh_chunk`] for replacements.
+    /// On a cache hit only the changed columns are decoded. The GPU receives
+    /// the complete packed result, so even colour count changes are supported.
+    pub fn refresh_chunk_edit(
+        &mut self,
+        queue: &wgpu::Queue,
+        scene_idx: usize,
+        chunk_idx: [i32; 3],
+        vxl: &roxlap_formats::vxl::Vxl,
+        rect: [i32; 4],
+    ) -> RefreshOutcome {
+        let Some(meta) = self.static_meta.get(scene_idx) else {
+            return RefreshOutcome::SceneIdxOob;
+        };
+        if meta.detail_stride != 0 || meta.vsid != vxl.vsid {
+            return RefreshOutcome::ChunkOutOfBbox;
+        }
+        let slot = modular_slot_idx(chunk_idx, meta.pool_dims);
+        let key = (scene_idx, slot);
+        let edit = match self.edits.take(key) {
+            Some(mut cached) if self.slot_chunk_idx_shadow[scene_idx][slot][..3] == chunk_idx => {
+                cached.patch(vxl, rect);
+                cached
+            }
+            _ => EditedChunk::new(vxl),
+        };
+        let outcome = self.refresh_chunk(queue, scene_idx, chunk_idx, &edit.upload);
+        if outcome == RefreshOutcome::Ok {
+            self.edits.remember(key, edit);
+        }
         outcome
     }
 
@@ -985,6 +1018,7 @@ impl GpuSceneResident {
             return false;
         };
 
+        self.edits.take((scene_idx, slot_idx));
         // Write the verified row runs at the physical payload offsets.
         let occ_words_per_slot = layout.occ_words_per_slot as usize;
         let slot_occ_base = meta.occupancy_offset as usize + payload * occ_words_per_slot;
@@ -1001,18 +1035,13 @@ impl GpuSceneResident {
                 );
             }
         }
-        // Counts unchanged ⇒ offsets, chunk-occupancy bit, AABB and the
-        // mirrors all stay valid untouched.
-        // CA perf — widen the slot's solid z-extent by the re-derived
-        // columns (never narrows; see `dirty_z`'s comment).
-        if dirty_z[0] <= dirty_z[1] {
-            let e = &mut self.slot_z_ext_shadow[scene_idx][slot_idx];
-            let widened = dirty_z[0] < e[0] || dirty_z[1] > e[1];
-            e[0] = e[0].min(dirty_z[0]);
-            e[1] = e[1].max(dirty_z[1]);
-            if widened {
-                self.sync_aabb(queue, scene_idx);
-            }
+        // Counts are stable. Only widen the solid bounds. Empty dirty rows
+        // carry [MAX, MIN], the identity for this union.
+        let extent = &mut self.slot_z_ext_shadow[scene_idx][slot_idx];
+        let union = [extent[0].min(dirty_z[0]), extent[1].max(dirty_z[1])];
+        if union != *extent {
+            *extent = union;
+            self.sync_aabb(queue, scene_idx);
         }
         true
     }
@@ -1054,6 +1083,7 @@ impl GpuSceneResident {
             payload,
         );
         // PF.12.c — drop the evicted slot's offsets mirror.
+        self.edits.take((scene_idx, slot_idx));
         self.color_offsets_shadow[scene_idx].remove(&slot_idx);
         // CA perf — the slot no longer contributes to the z-extent.
         self.slot_z_ext_shadow[scene_idx][slot_idx] = [i32::MAX, i32::MIN];

@@ -46,6 +46,8 @@
     clippy::verbose_bit_mask
 )]
 
+pub(crate) mod edits;
+mod floor;
 use roxlap_formats::vxl::Vxl;
 
 /// Z-extent of every voxlap column — matches `roxlap_formats`'
@@ -257,7 +259,8 @@ fn decode_levels(vxl: &Vxl, first: u32) -> ChunkUpload {
     let src: &Vxl = if vxl.mip_count() >= target {
         vxl
     } else {
-        let mut c = vxl.clone();
+        // Do not clone the mutable pool or append every mip to its unused tail.
+        let mut c = vxl.packed_base();
         c.generate_mips(GPU_MAX_MIPS);
         owned = c;
         &owned
@@ -301,17 +304,7 @@ fn backdrop_bounds(vxl: &Vxl) -> Option<(u32, u32)> {
         }
         let mut solid = [0; 8];
         colors.clear();
-        decompress_column(
-            slab,
-            0,
-            0,
-            1,
-            CHUNK_Z,
-            8,
-            &mut [0; 8],
-            &mut solid,
-            &mut colors,
-        );
+        decompress_column(slab, CHUNK_Z, &mut [0; 8], &mut solid, &mut colors);
         for (i, bits) in solid.into_iter().enumerate().filter(|(_, bits)| *bits != 0) {
             let z = i as u32 * 32;
             lo = lo.min(z + bits.trailing_zeros());
@@ -339,25 +332,17 @@ fn decompress_mip(src: &Vxl, mip: u32, color_base: u32) -> MipUpload {
     let mut color_offsets = vec![0u32; n_cols + 1];
     let mut colors: Vec<u32> = Vec::with_capacity(n_cols * 4);
 
-    for y in 0..vsid {
-        for x in 0..vsid {
-            let col_idx = (y as usize) * vsid_usize + (x as usize);
-            color_offsets[col_idx] =
-                color_base + u32::try_from(colors.len()).expect("colours fit in u32");
-
-            let slab = src.column_data_for_mip(mip, col_idx);
-            decompress_column(
-                slab,
-                x,
-                y,
-                vsid,
-                cz,
-                occ_words_per_col,
-                &mut occupancy,
-                &mut solid_occupancy,
-                &mut colors,
-            );
-        }
+    let words = occ_words_per_col as usize;
+    for (col, offset) in color_offsets[..n_cols].iter_mut().enumerate() {
+        *offset = color_base + u32::try_from(colors.len()).expect("colours fit in u32");
+        let range = col * words..(col + 1) * words;
+        decompress_column(
+            src.column_data_for_mip(mip, col),
+            cz,
+            &mut occupancy[range.clone()],
+            &mut solid_occupancy[range],
+            &mut colors,
+        );
     }
     color_offsets[n_cols] = color_base + u32::try_from(colors.len()).expect("colours fit in u32");
 
@@ -386,64 +371,53 @@ fn decompress_mip(src: &Vxl, mip: u32, color_base: u32) -> MipUpload {
 /// all-zero placeholder columns stay fully air (no spurious black
 /// floor/ceiling). `cz` is the column z-extent at this mip; the runs
 /// from [`expand_solid_runs`] already exclude overhang air gaps.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn decompress_column(
     slab: &[u8],
-    x: u32,
-    y: u32,
-    vsid: u32,
     cz: u32,
-    occ_words_per_col: u32,
+    occ: &mut [u32],
+    solid: &mut [u32],
+    colors: &mut Vec<u32>,
+) {
+    if slab[0] == 0 {
+        floor::decode(slab, cz, occ, solid, colors);
+    } else {
+        decode_chain(slab, cz, occ, solid, colors);
+    }
+}
+
+fn decode_chain(
+    slab: &[u8],
+    cz: u32,
     occupancy: &mut [u32],
     solid_occupancy: &mut [u32],
     colors: &mut Vec<u32>,
 ) {
-    let vsid_usize = vsid as usize;
     let runs = expand_solid_runs(slab, cz);
     let ranges = build_color_ranges(slab);
-
-    let col_idx = (x as usize) + (y as usize) * vsid_usize;
-    let col_word_base = col_idx * (occ_words_per_col as usize);
     // Once a column has a real textured surface, everything solid
     // below it is bedrock to fill (opaque). Before the first surface
     // the run voxels are placeholder/air — leave them clear.
     let mut have_surface = false;
 
-    let mut range_cursor = 0usize;
+    let mut remaining = ranges.as_slice();
     for (top, bot) in runs {
         for z in top..bot {
-            while range_cursor < ranges.len() && z >= ranges[range_cursor].z_end {
-                range_cursor += 1;
+            while remaining.first().is_some_and(|r| z >= r.z_end) {
+                remaining = &remaining[1..];
             }
-            let in_range = range_cursor < ranges.len() && z >= ranges[range_cursor].z_start;
-            // A textured voxel has a non-zero RGB inside a colour
-            // range. `empty_chunk_vxl`'s placeholder keeps RGB 0
-            // ([0,0,0,0]); treat it as untextured so unbaked columns
-            // don't paint a black surface.
-            let mut rgb = 0u32;
-            if in_range {
-                let off = ((z - ranges[range_cursor].z_start) as usize) * 4;
-                let bytes = &ranges[range_cursor].colours[off..off + 4];
-                rgb = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-            }
-            let z_word = (z as usize) / 32;
-            let z_bit = (z as u32) & 31;
-
-            if in_range && (rgb & 0x00ff_ffff) != 0 {
-                // Textured surface voxel: solid + coloured.
-                occupancy[col_word_base + z_word] |= 1u32 << z_bit;
-                solid_occupancy[col_word_base + z_word] |= 1u32 << z_bit;
-                colors.push(rgb);
-                have_surface = true;
-            } else if !in_range && have_surface {
-                // GENUINE bedrock — uncoloured solid below a surface
-                // (no colour range covers it). Mark solid; it inherits
-                // the surface colour above at render time. A voxel that
-                // IS in a colour range but reads RGB 0 is the
-                // `empty_chunk_vxl` placeholder (the column's z=255
-                // air filler) — leave it air, else floating objects
-                // grow a spurious floor plane below them.
-                solid_occupancy[col_word_base + z_word] |= 1u32 << z_bit;
+            let word = z as usize / 32;
+            let bit = 1 << (z as u32 & 31);
+            match remaining.first().and_then(|r| r.at(z)) {
+                Some(rgb) if rgb & 0x00ff_ffff != 0 => {
+                    occupancy[word] |= bit;
+                    solid_occupancy[word] |= bit;
+                    colors.push(rgb);
+                    have_surface = true;
+                }
+                // A missing colour below a real surface denotes bedrock.
+                // An explicit zero-RGB record is an air placeholder.
+                None if have_surface => solid_occupancy[word] |= bit,
+                _ => {}
             }
         }
     }
@@ -504,6 +478,18 @@ struct ColorRange<'s> {
     z_start: i32,
     z_end: i32,
     colours: &'s [u8],
+}
+
+impl ColorRange<'_> {
+    fn at(&self, z: i32) -> Option<u32> {
+        let index = usize::try_from(z - self.z_start).ok()?;
+        self.colours
+            .as_chunks::<4>()
+            .0
+            .get(index)
+            .copied()
+            .map(u32::from_le_bytes)
+    }
 }
 
 /// Build the per-column colour lookup table — port of voxlap's
