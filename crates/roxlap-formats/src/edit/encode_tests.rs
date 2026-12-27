@@ -15,18 +15,7 @@ fn encode(
         assert_eq!((x, y), (4, 9));
         colour(z)
     };
-    let written = compilerle(
-        spans,
-        neighbours[0],
-        neighbours[1],
-        neighbours[2],
-        neighbours[3],
-        &mut buf,
-        original,
-        4,
-        9,
-        &mut callback,
-    );
+    let written = compilerle(spans, neighbours, &mut buf, original, [4, 9], &mut callback);
     assert_eq!(
         slng(&buf[..written]),
         written,
@@ -151,4 +140,32 @@ fn original_records_win_and_unpainted_edits_inherit_the_nearest_rgb() {
         |_| i32::MIN,
     );
     assert_eq!(blank[1], i32::MIN.to_le_bytes());
+}
+
+#[test]
+fn a_run_ending_above_air_keeps_its_last_colour_even_when_buried() {
+    let spans = [10, 20, MAXZDIM, MAXZDIM];
+    let words = encode(&spans, [SOLID; 4], &EMPTY_COLUMN_SLAB, |z| z);
+    assert_eq!(
+        words,
+        [
+            [3, 10, 10, 0],
+            [10, 0, 0, 0],
+            [19, 0, 0, 0],
+            [0, 255, 253, 20]
+        ]
+    );
+
+    // A neighbouring run ending at 11 exposes z=11 itself.
+    let neighbours: [&[i32]; 4] = [&[0, 11, MAXZDIM, MAXZDIM]; 4];
+    let words = encode(&spans, neighbours, &EMPTY_COLUMN_SLAB, |z| z);
+    assert_eq!(words[0], [11, 10, 19, 0]);
+}
+
+#[test]
+fn split_limit_counts_words_in_the_current_slab_only() {
+    let words = encode(&[0, 1, 2, MAXZDIM], [AIR; 4], &EMPTY_COLUMN_SLAB, |z| z + 1);
+    assert_eq!(words[0], [2, 0, 0, 0]);
+    assert_eq!(words[2], [0, 2, 255, 1]);
+    assert_eq!(words.len(), 257);
 }
