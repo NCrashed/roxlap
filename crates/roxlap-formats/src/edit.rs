@@ -31,6 +31,8 @@ mod spans;
 pub use spans::{delslab, insslab};
 
 #[cfg(test)]
+mod encode_tests;
+#[cfg(test)]
 mod span_tests;
 
 /// World z is one byte → at most 256 voxels tall.
