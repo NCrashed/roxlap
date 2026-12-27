@@ -1,7 +1,13 @@
 use super::*;
 
 fn frame(g: &Grid) -> Masonry {
-    Masonry::solve(Snapshot::capture(g).expand(), foundation).unwrap()
+    Masonry::solve(
+        frame::Zone::ALL
+            .into_iter()
+            .flat_map(|zone| Snapshot::capture(g, zone).expand()),
+        foundation,
+    )
+    .unwrap()
 }
 
 fn shaft(m: &Masonry, x: i32, y: i32, z: i32) -> Option<&Bearing> {
@@ -20,7 +26,7 @@ fn landing_follows_a_chip_but_never_skips_an_empty_storey() {
         g.set_voxel(cell, Some(paint(0x84_b1_ad)));
     }
     let impulses = [(a.to_array(), 2.), (b.to_array(), 3.), (c.to_array(), 7.)];
-    let loads: Vec<_> = reactions(&g, impulses.into()).collect();
+    let loads: Vec<_> = reactions(&g, &impulses.into()).collect();
     assert_eq!(loads, [(a, 120.), (b + (DEPTH - 1) * IVec3::Z, 180.)]);
 }
 
@@ -31,8 +37,23 @@ fn colonnade_carries_the_upper_floors_and_redistributes_a_cut() {
     let g = scene.grid_mut(id).unwrap();
     let m = frame(g);
     assert_eq!(columns(&m).count(), 20);
-    assert!(m.loose().is_empty(), "{} loose cells", m.loose().len());
-    assert!(m.bearings().iter().all(|b| b.utilization < 1.));
+    assert!(
+        m.loose().is_empty(),
+        "{} loose cells {:?}",
+        m.loose().len(),
+        m.loose().first()
+    );
+    let peak = m
+        .bearings()
+        .iter()
+        .max_by(|a, b| a.utilization.total_cmp(&b.utilization))
+        .unwrap();
+    assert!(
+        peak.utilization < 1.,
+        "overloaded intact masonry at {:?}, ratio {}",
+        peak.peak,
+        peak.utilization
+    );
     let before = shaft(&m, -118, 73, 146).unwrap().force_n;
     assert!(before > shaft(&m, -118, 73, 73).unwrap().force_n);
     g.set_rect([-85, 70, 145].into(), [-79, 76, 147].into(), None);
@@ -71,13 +92,13 @@ fn colonnade_transmits_a_live_load_from_crossing_to_ground() {
 fn colonnade_releases_whole_bays_bottom_first_and_removes_hanging_vines() {
     let scene = courtyard::build();
     let g = scene.grids().next().unwrap().1;
-    let loose: Vec<_> = Snapshot::capture(g)
+    let loose: Vec<_> = Snapshot::capture(g, frame::Zone::Arcade)
         .expand()
         .into_iter()
         .map(|(p, _)| p)
         .filter(|p| p.y >= 60)
         .collect();
-    let queue = batches(&loose, g);
+    let queue = batches::spans(&loose, g);
     assert!(queue.len() > 10);
     let mut seen = std::collections::HashMap::new();
     for (i, batch) in queue.iter().enumerate() {
@@ -115,7 +136,7 @@ fn colonnade_crown_and_banners_leave_with_their_anchors() {
         IVec3::new(-62, 51, 13),
         IVec3::new(-62, -51, 90),
     ];
-    let queue = batches(&pins, g);
+    let queue = batches::spans(&pins, g);
     for p in [
         IVec3::new(-54, 0, 10),
         IVec3::new(-65, 51, 25),
@@ -149,4 +170,183 @@ fn benchmark_moving_loads_on_the_colonnade() {
         eprintln!("600 moving loads near {p:?} took {:?}", start.elapsed());
         m.set_loads([]).unwrap();
     }
+}
+
+#[test]
+fn the_approach_both_stairs_and_sanctuary_carry_load_and_take_hits() {
+    let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
+    let (scene, chips, _, arcade) = Arcade::build_temple(&mut world).unwrap();
+    let (id, g) = scene.grids().next().unwrap();
+    let mut arcade = arcade;
+    for cell in [
+        [-150, 0, 148],
+        [-99, -97, 67],
+        [-99, 112, 107],
+        [-148, 103, 140],
+        [32, 0, 84],
+        [38, 42, 123],
+        [38, -42, 123],
+        [36, 0, 40],
+    ]
+    .map(IVec3::from_array)
+    {
+        assert!(g.voxel_solid(cell), "expected stone at {cell}");
+        assert_ne!(
+            chips.materials.at(id, cell),
+            0,
+            "missing material at {cell}"
+        );
+        for patch in &mut arcade.patches {
+            patch.model.set_loads([(cell, 20.)]).unwrap();
+        }
+        assert_eq!(arcade.live_newtons(), 20., "no bearing at {cell}");
+    }
+}
+
+#[test]
+fn cutting_through_a_flight_releases_its_upper_end_only() {
+    let mut scene = courtyard::build();
+    let id = scene.grids().next().unwrap().0;
+    let g = scene.grid_mut(id).unwrap();
+    let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
+    let mut works = Works::default();
+    // Saw from the courtyard side using the same two adjacent brush
+    // strokes at each depth as the interactive terrain editor.
+    for y in 90..=104 {
+        for z in [70, 77] {
+            let hit = roxlap_physics::VoxelHit {
+                cell: IVec3::new(-101, y, z),
+                normal: IVec3::NEG_Y,
+                distance: 1.,
+            };
+            assert!(works.carve_masonry(&mut world, g, hit, 3));
+        }
+    }
+    let cut = frame(g);
+    assert!(cut.loose().contains(&IVec3::new(-95, 97, 65)));
+    assert!(
+        cut.loose()
+            .iter()
+            .all(|p| p.y >= 88 && p.x > -98 && p.z < 85)
+    );
+    assert!(!cut.loose().contains(&IVec3::new(-52, 103, 48)));
+}
+
+#[test]
+fn solid_gate_resists_chips_but_a_deep_undercut_overloads_the_remaining_toe() {
+    let mut scene = courtyard::build();
+    let id = scene.grids().next().unwrap().0;
+    let g = scene.grid_mut(id).unwrap();
+    g.set_rect([31, 39, 139].into(), [33, 45, 141].into(), None);
+    let shallow = frame(g);
+    assert!(shallow.loose().is_empty());
+    assert!(shallow.bearings().iter().all(|b| b.utilization < 1.));
+    g.set_rect([20, 1, 139].into(), [43, 66, 141].into(), None);
+    let deep = frame(g);
+    assert!(
+        deep.bearings()
+            .iter()
+            .any(|b| b.peak.x >= 44 && b.peak.y > 0 && b.utilization > 1.)
+    );
+    g.set_rect([44, 1, 139].into(), [45, 66, 141].into(), None);
+    let severed = frame(g);
+    assert!(severed.loose().contains(&IVec3::new(38, 43, 115)));
+    assert!(!severed.loose().contains(&IVec3::new(38, -43, 115)));
+    assert!(!severed.loose().contains(&IVec3::new(38, 43, 147)));
+    assert!(
+        severed
+            .bearings()
+            .iter()
+            .any(|b| b.peak.x >= 20 && b.peak.y < 0 && b.utilization > 1.)
+    );
+    let chunks = batches::stone(severed.loose());
+    let mut seen = std::collections::HashSet::new();
+    for mask in chunks {
+        assert!(mask.len() <= 4800, "oversize piece of {} cells", mask.len());
+        for (p, action) in mask {
+            if matches!(action, FractureAction::Detach(_)) {
+                assert!(seen.insert(p));
+            }
+        }
+    }
+    assert_eq!(seen.len(), severed.loose().len());
+    assert!(severed.loose().iter().all(|p| seen.contains(p)));
+}
+
+#[test]
+fn a_small_solid_flake_crosses_storey_and_centre_lines_in_one_piece() {
+    let flake: Vec<_> = (45..55)
+        .flat_map(|z| (-5..=5).map(move |y| IVec3::new(34, y, z)))
+        .collect();
+    let queue = batches::stone(&flake);
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].len(), flake.len());
+    assert!(queue[0].iter().all(|(_, action)| *action == queue[0][0].1));
+}
+
+#[test]
+fn the_batch_limit_keeps_a_whole_block_and_splits_the_next_larger_one() {
+    let mut stone = Vec::new();
+    for x in 31..41 {
+        for y in 25..49 {
+            for z in 100..120 {
+                stone.push(IVec3::new(x, y, z));
+            }
+        }
+    }
+    assert_eq!(stone.len(), 4800);
+    assert_eq!(batches::stone(&stone).len(), 1);
+    stone.push(IVec3::new(41, 25, 100));
+    assert_eq!(batches::stone(&stone).len(), 2);
+}
+
+#[test]
+fn the_vault_is_continuous_through_the_wall_around_the_open_passage() {
+    let scene = courtyard::build();
+    let g = scene.grids().next().unwrap().1;
+    for x in 31..=45 {
+        for z in 59..=94 {
+            assert!(g.voxel_solid(IVec3::new(x, 0, z)));
+        }
+        assert!(!g.voxel_solid(IVec3::new(x, 0, 96)));
+        for side in [-1, 1] {
+            assert!(g.voxel_solid(IVec3::new(x, side * 17, 100)));
+            assert!(!g.voxel_solid(IVec3::new(x, side * 12, 114)));
+        }
+    }
+}
+
+#[test]
+fn replacing_a_pending_gate_cut_keeps_the_stair_analysis_and_drops_stale_debris() {
+    let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
+    let (mut scene, _, _, mut arcade) = Arcade::build_temple(&mut world).unwrap();
+    let g = scene.grid_mut(arcade.grid).unwrap();
+    let lo = IVec3::new(20, 14, 139);
+    let hi = IVec3::new(45, 66, 141);
+    g.set_rect(lo, hi, None);
+    g.set_rect([-103, 90, 60].into(), [-100, 104, 85].into(), None);
+    assert!(!arcade.update(&mut world, g, &[]).unwrap());
+    assert_eq!(
+        arcade
+            .patches
+            .iter()
+            .filter(|p| p.analysis.is_some())
+            .count(),
+        2
+    );
+    // Refill the gate footing before the old worker result can publish.
+    g.set_rect(lo, hi, Some(paint(0xb9_64_46)));
+    let start = std::time::Instant::now();
+    while !arcade.update(&mut world, g, &[]).unwrap() {
+        assert!(start.elapsed().as_secs() < 30);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(arcade.gate_piers().count(), 2);
+    let mut loose = arcade
+        .patches
+        .iter()
+        .flat_map(|p| p.model.loose())
+        .peekable();
+    assert!(loose.peek().is_some());
+    assert!(loose.all(|p| p.y >= 89 && p.x < 0));
 }

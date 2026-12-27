@@ -4,6 +4,7 @@ mod crushing;
 mod masonry;
 mod sandstone;
 mod temple;
+pub(crate) use temple::Cut;
 
 use super::{
     Works,
@@ -114,10 +115,60 @@ fn spall<'a>(
 
 enum Site {
     Aqueduct(Sandstone),
-    Temple {
-        request: Option<temple::Cut>,
-        snapshot: temple::Snapshot,
-    },
+    Temple(temple::Snapshot),
+}
+
+// Independent footings share the same demolition queue. Keep a finished
+// replacement until all touched patches can consume the same tick's loads.
+struct Patch {
+    site: Site,
+    model: Masonry,
+    analysis: Option<AsyncMasonry>,
+    ready: Option<Masonry>,
+}
+
+impl Patch {
+    fn new(site: Site, model: Masonry) -> Self {
+        Self {
+            site,
+            model,
+            analysis: None,
+            ready: None,
+        }
+    }
+
+    fn refresh(&mut self, g: &Grid) {
+        let next = match &mut self.site {
+            Site::Temple(snap) => snap.prepare(g),
+            Site::Aqueduct(stone) => Some(Masonry::prepare(snapshot(g, *stone), foundation)),
+        };
+        if next.is_some() {
+            self.analysis = next;
+            self.ready = None;
+        }
+    }
+
+    fn poll(&mut self, world: &mut PhysicsWorld) -> io::Result<bool> {
+        if let Some(task) = &mut self.analysis {
+            let Some(model) = task.poll(world)? else {
+                return Ok(false);
+            };
+            self.analysis = None;
+            self.ready = Some(model);
+        }
+        Ok(true)
+    }
+
+    fn load(&mut self, forces: impl Iterator<Item = (IVec3, f64)>) -> io::Result<()> {
+        if let Some(mut model) = self.ready.take() {
+            model.set_loads(forces)?;
+            model.resume(&self.model);
+            self.model = model;
+        } else if matches!(self.site, Site::Temple(_)) {
+            self.model.set_loads(forces)?;
+        }
+        Ok(())
+    }
 }
 
 type CutMask = Vec<(IVec3, FractureAction)>;
@@ -126,12 +177,11 @@ pub(crate) struct Arcade {
     // Vertical impulses (N·s) accumulated while a chipped course is being rebuilt.
     shocks: std::collections::BTreeMap<[i32; 3], f64>,
     remaining: std::collections::VecDeque<CutMask>,
-    site: Site,
+    patches: Vec<Patch>,
+    request: Option<temple::Cut>,
     grid: GridId,
     pub crushing: Crushing,
-    model: Masonry,
     revision: u64,
-    analysis: Option<AsyncMasonry>,
     job: Option<AsyncDemolition<PreparedChips>>,
 }
 
@@ -158,27 +208,35 @@ impl Arcade {
             );
         }
         let g = scene.grid(grid).unwrap();
-        let arcade = Self {
+        let model = Masonry::solve(snapshot(g, stone), foundation)?;
+        let arcade = Self::new(grid, g, vec![Patch::new(Site::Aqueduct(stone), model)]);
+        Ok((scene, chips, arcade))
+    }
+
+    fn new(grid: GridId, g: &Grid, patches: Vec<Patch>) -> Self {
+        Self {
             shocks: std::collections::BTreeMap::new(),
-            site: Site::Aqueduct(stone),
+            patches,
+            request: None,
             grid,
             crushing: Crushing::default(),
-            model: Masonry::solve(snapshot(g, stone), foundation)?,
             revision: g.mutation_counter(),
             remaining: std::collections::VecDeque::new(),
-            analysis: None,
             job: None,
-        };
-        Ok((scene, chips, arcade))
+        }
+    }
+
+    fn is_temple(&self) -> bool {
+        matches!(self.patches[0].site, Site::Temple(_))
     }
 
     // Only the readout uses the original column locations. A pier is still
     // standing if its capital retains a load path to the plinth.
     fn gauge(&self, i: usize) -> Option<&Bearing> {
-        let shaft = self.model.bearings().iter().filter(|b| {
+        let shaft = self.patches[0].model.bearings().iter().filter(|b| {
             (b.peak.y - center(i)).abs() <= 5 && (CAP + 4..FOOT + 1).contains(&b.peak.z)
         });
-        if !self
+        if !self.patches[0]
             .model
             .bearings()
             .iter()
@@ -191,8 +249,8 @@ impl Arcade {
 
     pub fn piers(&self) -> impl Iterator<Item = (DVec3, &Bearing)> {
         (0..PIERS).filter_map(|i| {
-            if matches!(self.site, Site::Temple { .. }) {
-                return temple::gauge(&self.model, i);
+            if self.is_temple() {
+                return temple::gauge(&self.patches[0].model, i);
             }
             let b = self.gauge(i)?;
             Some((
@@ -207,12 +265,14 @@ impl Arcade {
     }
 
     pub fn pending(&self) -> bool {
-        self.job.is_some() || self.analysis.is_some() || !self.remaining.is_empty()
+        self.job.is_some()
+            || self.patches.iter().any(|p| p.analysis.is_some())
+            || !self.remaining.is_empty()
     }
 
     fn fracture(&self, grid: &Grid) -> Vec<(IVec3, FractureAction)> {
-        if !self.model.loose().is_empty() {
-            return self
+        if !self.patches[0].model.loose().is_empty() {
+            return self.patches[0]
                 .model
                 .loose()
                 .iter()
@@ -220,12 +280,12 @@ impl Arcade {
                 .collect();
         }
         let mut failed: Vec<_> = self
-            .model
-            .bearings()
+            .patches
             .iter()
-            .filter(|b| b.damage() >= 1.)
+            .flat_map(|p| p.model.bearings().iter().map(|b| (&p.site, b)))
+            .filter(|(_, b)| b.damage() >= 1.)
             .collect();
-        failed.sort_by(|a, b| b.utilization.total_cmp(&a.utilization));
+        failed.sort_by(|(_, a), (_, b)| b.utilization.total_cmp(&a.utilization));
         let Some(first) = failed.first() else {
             return Vec::new();
         };
@@ -233,23 +293,23 @@ impl Arcade {
         // sections of the same column must see the previous edit first.
         let other = failed
             .iter()
-            .find(|b| (b.peak - first.peak).truncate().length_squared() > 144);
+            .find(|(_, b)| (b.peak - first.1.peak).truncate().length_squared() > 144);
         let mut mask = Vec::new();
-        for b in [Some(first), other].into_iter().flatten() {
-            match self.site {
-                Site::Temple { .. } => mask.extend(temple::failure(b, grid)),
-                Site::Aqueduct(stone) => mask.extend(spall(b, grid, stone)),
+        for (site, b) in [Some(first), other].into_iter().flatten() {
+            match site {
+                Site::Temple(snap) => mask.extend(temple::failure(b, grid, snap)),
+                Site::Aqueduct(stone) => mask.extend(spall(b, grid, *stone)),
             }
         }
         mask
     }
 
     pub fn live_newtons(&self) -> f64 {
-        self.model.live_load_n()
+        self.patches.iter().map(|p| p.model.live_load_n()).sum()
     }
 
     pub fn landings(&mut self, works: &Works, hits: &[roxlap_physics::TerrainImpact]) {
-        if !matches!(self.site, Site::Temple { .. }) {
+        if !self.is_temple() {
             return;
         }
         // Slow contacts already supply TerrainLoad. Capture the solved
@@ -266,10 +326,9 @@ impl Arcade {
             self.job = None;
             self.remaining.clear();
             self.revision = g.mutation_counter();
-            self.analysis = Some(match &mut self.site {
-                Site::Temple { snapshot, .. } => snapshot.prepare(g),
-                Site::Aqueduct(stone) => Masonry::prepare(snapshot(g, *stone), foundation),
-            });
+            for patch in &mut self.patches {
+                patch.refresh(g);
+            }
         }
     }
 
@@ -280,27 +339,19 @@ impl Arcade {
         loads: &[TerrainLoad],
     ) -> io::Result<bool> {
         self.refresh_geometry(g);
-        let replacement = if let Some(task) = &mut self.analysis {
-            let Some(model) = task.poll(world)? else {
+        for patch in &mut self.patches {
+            if !patch.poll(world)? {
                 return Ok(false);
-            };
-            self.analysis = None;
-            Some(model)
-        } else {
-            None
-        };
+            }
+        }
+        let shocks = std::mem::take(&mut self.shocks);
         let forces = loads
             .iter()
             .filter(|l| l.grid == self.grid)
-            .map(|l| (l.cell, l.force_n));
-        let shocks = std::mem::take(&mut self.shocks);
-        let forces = forces.chain(temple::reactions(g, shocks));
-        if let Some(mut model) = replacement {
-            model.set_loads(forces)?;
-            model.resume(&self.model);
-            self.model = model;
-        } else if matches!(self.site, Site::Temple { .. }) {
-            self.model.set_loads(forces)?;
+            .map(|l| (l.cell, l.force_n))
+            .chain(temple::reactions(g, &shocks));
+        for patch in &mut self.patches {
+            patch.load(forces.clone())?;
         }
         Ok(true)
     }
@@ -312,12 +363,15 @@ impl Arcade {
         let grid = scene.grid(self.grid).unwrap();
         let mask = if let Some(next) = self.remaining.pop_front() {
             next
-        } else if let Site::Temple { request, .. } = &mut self.site
-            && let Some(cut) = request.take()
-        {
+        } else if let Some(cut) = self.request.take() {
             temple::notch(grid, cut)
-        } else if matches!(self.site, Site::Temple { .. }) && !self.model.loose().is_empty() {
-            self.remaining = temple::batches(self.model.loose(), grid);
+        } else if let Some(patch) = self
+            .patches
+            .iter_mut()
+            .find(|p| !p.model.loose().is_empty())
+            && let Site::Temple(snap) = &mut patch.site
+        {
+            self.remaining = snap.release(patch.model.loose(), grid);
             self.remaining.pop_front().unwrap()
         } else {
             self.fracture(grid)
@@ -348,16 +402,18 @@ impl Arcade {
         trigger: bool,
     ) -> io::Result<()> {
         if trigger {
-            match &mut self.site {
+            match self.patches[0].site {
                 Site::Aqueduct(_) => notch(scene.grid_mut(self.grid).unwrap()),
                 // Retain a press while an earlier edit is being analysed.
-                Site::Temple { request, .. } => *request = Some(temple::Cut::Brackets),
+                Site::Temple(_) => self.request = Some(temple::Cut::Brackets),
             }
         }
         if !self.update(world, scene.grid(self.grid).unwrap(), loads)? {
             return Ok(());
         }
-        self.model.step(OVERLOAD_SECONDS)?;
+        for patch in &mut self.patches {
+            patch.model.step(OVERLOAD_SECONDS)?;
+        }
         self.schedule(scene, works)?;
         self.poll_cut(world, scene, works, chips, loads)
     }

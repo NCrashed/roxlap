@@ -161,6 +161,11 @@ impl Hud {
                 arcade
                     .piers()
                     .chain(posts)
+                    .chain(arcade.gate_piers().filter(|(_, b)| {
+                        p.experiment == crate::play::Experiment::Gate
+                            || b.utilization >= 1.
+                            || b.damage() > 0.
+                    }))
                     .map(|(at, b)| (at, b.utilization, b.damage())),
             );
             structure_title(p, arcade)
@@ -354,9 +359,9 @@ fn actions(kind: crate::props::Kind) -> &'static str {
 
 fn temple_hint(hanging: bool) -> &'static str {
     if hanging {
-        "B  Cut brackets     C  Cut column     F  Release weight     V  Edit     R  Reset     F3  Foundry"
+        "B  Cut brackets     C  Cut column     G  Undercut gate     F  Release weight     V  Edit     R  Reset     F3  Foundry"
     } else {
-        "B  Cut brackets     C  Cut column     V  Edit     R  Reset     F3  Foundry"
+        "B  Cut brackets     C  Cut column     G  Undercut gate     V  Edit     R  Reset     F3  Foundry"
     }
 }
 

@@ -1,7 +1,6 @@
 //! Both wings and the central crossings bear on the courtyard paving.
 //! Each tier passes static weight and live reactions into the tier below.
 mod batches;
-pub(super) use batches::batches;
 mod courtyard;
 mod frame;
 mod snapshot;
@@ -53,9 +52,9 @@ fn regions(mut visit: impl FnMut(IVec3, IVec3, u8)) {
 // floor. Integrate the impulse over exactly one successful masonry step.
 pub(super) fn reactions(
     grid: &Grid,
-    shocks: std::collections::BTreeMap<[i32; 3], f64>,
-) -> impl Iterator<Item = (IVec3, f64)> {
-    shocks.into_iter().filter_map(|(point, impulse)| {
+    shocks: &std::collections::BTreeMap<[i32; 3], f64>,
+) -> impl Iterator<Item = (IVec3, f64)> + Clone {
+    shocks.iter().filter_map(move |(&point, &impulse)| {
         let at = IVec3::from_array(point);
         let contact = (0..DEPTH)
             .map(|d| at + IVec3::Z * d)
@@ -121,43 +120,42 @@ fn label(p: IVec3) -> Member {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Cut {
+pub(crate) enum Cut {
     Brackets,
     Column,
+    Gate,
 }
 
 // Use the same staged cut as a failure. Only the touched 16³ collision
 // pages need patching, even when the courtyard covers several chunks.
 pub(super) fn notch(g: &Grid, cut: Cut) -> Vec<(IVec3, FractureAction)> {
     let mut mask = Vec::new();
-    if matches!(cut, Cut::Column) {
-        return cut_column(g);
+    match cut {
+        Cut::Column => {
+            let at = IVec3::new(frame::COLUMNS[2], frame::AXIS, 146);
+            let half = IVec3::new(3, 3, 1);
+            return cut_box(g, at - half, at + half);
+        }
+        // Leave the two back rows intact. Their contact stress decides
+        // whether the wall can carry the arch after this cut.
+        Cut::Gate => return cut_box(g, [20, 14, 139].into(), [43, 66, 141].into()),
+        Cut::Brackets => {}
     }
     let z = LEVELS[0] + DEPTH;
     for x in RIBS {
-        for u in x..x + 8 {
-            for y in 20..SEAT {
-                for v in [-y, y] {
-                    for h in z..=z + 1 {
-                        let p = IVec3::new(u, v, h);
-                        if g.voxel_solid(p) {
-                            mask.push((p, FractureAction::Crush));
-                        }
-                    }
-                }
-            }
+        for (lo, hi) in [(1 - SEAT, -20), (20, SEAT - 1)] {
+            mask.extend(cut_box(g, [x, lo, z].into(), [x + 7, hi, z + 1].into()));
         }
     }
     mask
 }
 
-fn cut_column(g: &Grid) -> super::CutMask {
+fn cut_box(g: &Grid, lo: IVec3, hi: IVec3) -> super::CutMask {
     let mut mask = Vec::new();
-    let centre = IVec3::new(frame::COLUMNS[2], frame::AXIS, 146);
-    for x in -3..=3 {
-        for y in -3..=3 {
-            for z in -1..=1 {
-                let p = centre + IVec3::new(x, y, z);
+    for x in lo.x..=hi.x {
+        for y in lo.y..=hi.y {
+            for z in lo.z..=hi.z {
+                let p = IVec3::new(x, y, z);
                 if g.voxel_solid(p) {
                     mask.push((p, FractureAction::Crush));
                 }
@@ -189,7 +187,7 @@ pub(super) fn gauge(model: &Masonry, i: usize) -> Option<(DVec3, &Bearing)> {
     ))
 }
 
-pub(super) fn failure(b: &Bearing, g: &Grid) -> Vec<(IVec3, FractureAction)> {
+pub(super) fn failure(b: &Bearing, g: &Grid, snap: &Snapshot) -> Vec<(IVec3, FractureAction)> {
     let mut mask = Vec::new();
     if let Some((x, z)) = bracket(b.peak) {
         return shear(g, x, z, b.peak.y.signum());
@@ -202,7 +200,7 @@ pub(super) fn failure(b: &Bearing, g: &Grid) -> Vec<(IVec3, FractureAction)> {
         };
         for d in 0..depth {
             let q = p - IVec3::Z * d;
-            if label(q) != label(p) || !g.voxel_solid(q) {
+            if !g.voxel_solid(q) || (snap.zone == frame::Zone::Arcade && label(q) != label(p)) {
                 break;
             }
             mask.push((q, FractureAction::Crush));
@@ -279,15 +277,37 @@ impl Works {
 
 impl Arcade {
     pub fn columns(&self) -> impl Iterator<Item = (DVec3, &Bearing)> {
-        matches!(self.site, super::Site::Temple { .. })
-            .then_some(&self.model)
+        self.is_temple()
+            .then_some(&self.patches[0].model)
             .into_iter()
             .flat_map(columns)
     }
 
-    pub fn cut_column(&mut self) {
-        if let super::Site::Temple { request, .. } = &mut self.site {
-            *request = Some(Cut::Column);
+    pub fn gate_piers(&self) -> impl Iterator<Item = (DVec3, &Bearing)> {
+        let gate = self
+            .patches
+            .iter()
+            .find(|p| matches!(&p.site, super::Site::Temple(s) if s.zone == frame::Zone::Gate));
+        [-1, 1].into_iter().filter_map(move |side| {
+            let joints = gate?.model.bearings();
+            // Ignore the stump after the course below the arch loses support.
+            if !joints
+                .iter()
+                .any(|b| b.peak.z == 115 && b.peak.y.signum() == side)
+            {
+                return None;
+            }
+            let worst = joints
+                .iter()
+                .filter(|b| b.peak.y.signum() == side && b.peak.z >= 96)
+                .max_by(|a, b| a.utilization.total_cmp(&b.utilization))?;
+            Some((DVec3::new(19., 43. * f64::from(side), 125.), worst))
+        })
+    }
+
+    pub fn request_cut(&mut self, cut: Cut) {
+        if self.is_temple() {
+            self.request = Some(cut);
         }
     }
 
@@ -301,22 +321,13 @@ impl Arcade {
         chips.materials.set_interior(GRANITE, paint(0x84_b1_ad));
         chips.materials.set_interior(SANDSTONE, paint(0xd2_81_47));
         frame::parts(|lo, hi, id, _| chips.materials.paint(grid, lo, hi, id));
-        let snapshot = Snapshot::capture(g);
-        let model = Masonry::solve(snapshot.expand(), foundation)?;
-        let arcade = Self {
-            shocks: std::collections::BTreeMap::new(),
-            site: super::Site::Temple {
-                request: None,
-                snapshot,
-            },
-            grid,
-            crushing: super::Crushing::default(),
-            model,
-            revision: g.mutation_counter(),
-            remaining: std::collections::VecDeque::new(),
-            analysis: None,
-            job: None,
-        };
+        let mut patches = Vec::new();
+        for zone in frame::Zone::ALL {
+            let snapshot = Snapshot::capture(g, zone);
+            let model = Masonry::solve(snapshot.expand(), foundation)?;
+            patches.push(super::Patch::new(super::Site::Temple(snapshot), model));
+        }
+        let arcade = Self::new(grid, g, patches);
         let mut works = Works {
             secondary: Some(0),
             ..Works::default()

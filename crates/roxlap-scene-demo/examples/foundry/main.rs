@@ -70,6 +70,14 @@ impl Controls {
     }
 }
 
+fn benchmark_key(experiment: play::Experiment, blast: bool) -> KeyCode {
+    match experiment {
+        play::Experiment::Colonnade if !blast => KeyCode::KeyC,
+        play::Experiment::Gate => KeyCode::KeyG,
+        _ => KeyCode::KeyB,
+    }
+}
+
 fn destination(key: KeyCode, current: play::Location) -> play::Location {
     use play::Location;
     match (key, current) {
@@ -269,8 +277,8 @@ impl Viewer {
     fn bench(mut self) {
         self.advance(180);
         if self.play.arcade.is_some() {
-            let colonnade = self.play.colonnade();
-            self.start().bench_cascade(colonnade);
+            let experiment = self.play.experiment;
+            self.start().bench_cascade(experiment);
             return;
         }
         let mut times = Vec::new();
@@ -316,7 +324,9 @@ impl Viewer {
     fn cascade_tour(&mut self, dir: &std::path::Path) {
         let mut settled = 0;
         for index in 0..300 {
-            if self.play.location == play::Location::Temple && !self.play.colonnade() {
+            if self.play.location == play::Location::Temple
+                && self.play.experiment == play::Experiment::Default
+            {
                 self.follow_galleries(index);
             }
             if index == 30 {
@@ -451,29 +461,33 @@ impl Viewer<Live> {
             return;
         }
         match key {
-            KeyCode::KeyC => self.play.command(Action::CutColumn),
+            KeyCode::KeyC => self.play.command(Action::Cut(props::cascade::Cut::Column)),
+            KeyCode::KeyG => self.play.command(Action::Cut(props::cascade::Cut::Gate)),
             KeyCode::KeyV => {
                 self.screen.painting = None;
                 self.play.editing = !self.play.editing;
                 self.play.command(Action::Editing(self.play.editing));
             }
             KeyCode::KeyR | KeyCode::F2 | KeyCode::F3 => {
-                self.screen.painting = None;
-                let location = destination(key, self.play.location);
-                let mut next = or_exit(Playground::open(location));
-                self.screen.renderer.clear_sprites();
-                self.screen.models = next.works.register(&mut self.screen.renderer);
-                self.play = or_exit(Live::start(
-                    next,
-                    &mut self.screen.models,
-                    &mut self.screen.renderer,
-                ));
-                self.screen.controls = Controls::default();
-                self.screen.quality.reset_timing();
-                self.screen.last = Instant::now();
+                self.reset(destination(key, self.play.location));
             }
             _ => self.view_key(key),
         }
+    }
+
+    fn reset(&mut self, location: play::Location) {
+        self.screen.painting = None;
+        let mut next = or_exit(Playground::open(location));
+        self.screen.renderer.clear_sprites();
+        self.screen.models = next.works.register(&mut self.screen.renderer);
+        self.play = or_exit(Live::start(
+            next,
+            &mut self.screen.models,
+            &mut self.screen.renderer,
+        ));
+        self.screen.controls = Controls::default();
+        self.screen.quality.reset_timing();
+        self.screen.last = Instant::now();
     }
 
     fn view_key(&mut self, key: KeyCode) {
@@ -615,18 +629,14 @@ impl Viewer<Live> {
         self.screen.renderer.wait_idle();
     }
 
-    fn bench_cascade(&mut self, colonnade: bool) {
+    fn bench_cascade(&mut self, experiment: play::Experiment) {
         self.warm_up_window();
         self.screen.last = Instant::now();
         let intact = std::env::args().any(|a| a == "--intact");
-        let blast = colonnade && std::env::args().any(|a| a == "--bench-blast");
+        let blast = experiment == play::Experiment::Colonnade
+            && std::env::args().any(|a| a == "--bench-blast");
         if !intact {
-            let key = if colonnade && !blast {
-                KeyCode::KeyC
-            } else {
-                KeyCode::KeyB
-            };
-            self.press(key);
+            self.press(benchmark_key(experiment, blast));
         }
         eprintln!(
             "Foundry cascade {:?}, shadows={}, intact={intact}, blast={blast}",
@@ -810,4 +820,13 @@ fn reset_keeps_the_court_and_the_scene_keys_toggle_independently() {
     assert!(destination(KeyCode::F3, Aqueduct) == Temple);
     assert!(destination(KeyCode::F3, Temple) == Foundry);
     assert!(destination(KeyCode::F2, Aqueduct) == Foundry);
+}
+
+#[test]
+fn the_window_bench_uses_the_selected_demolition_key() {
+    use play::Experiment::{Colonnade, Default, Gate};
+    assert_eq!(benchmark_key(Gate, false), KeyCode::KeyG);
+    assert_eq!(benchmark_key(Default, false), KeyCode::KeyB);
+    assert_eq!(benchmark_key(Colonnade, false), KeyCode::KeyC);
+    assert_eq!(benchmark_key(Colonnade, true), KeyCode::KeyB);
 }

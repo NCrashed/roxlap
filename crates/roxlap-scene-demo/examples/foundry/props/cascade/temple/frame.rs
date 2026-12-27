@@ -8,7 +8,7 @@ pub(super) const BAYS: [[i32; 2]; 5] =
 pub(super) const PORTALS: [i32; 2] = [-58, -23];
 pub(super) const TOWERS: [i32; 2] = [31, 51];
 
-const BRACKET: MasonryMaterial = MasonryMaterial {
+const DRESSED_STONE: MasonryMaterial = MasonryMaterial {
     compression_n: 60.,
     tension_n: 48.,
     ..STONE
@@ -26,7 +26,7 @@ const BEAM: MasonryMaterial = MasonryMaterial {
 
 // Disjoint envelopes. Gaps, cuts and the actual profile of a capital all
 // come from the grid. The stairs and rear sanctuary have their own footings.
-pub(super) fn parts(mut emit: impl FnMut(IVec3, IVec3, u8, MasonryMaterial)) {
+fn arcade(mut emit: impl FnMut(IVec3, IVec3, u8, MasonryMaterial)) {
     regions(|lo, hi, id| {
         emit(
             lo,
@@ -35,7 +35,7 @@ pub(super) fn parts(mut emit: impl FnMut(IVec3, IVec3, u8, MasonryMaterial)) {
             if id == GRANITE {
                 GRANITE_BLOCK
             } else {
-                BRACKET
+                DRESSED_STONE
             },
         );
     });
@@ -106,5 +106,67 @@ fn storey(side: i32, z: i32, mut visit: impl FnMut(IVec3, IVec3, u8)) {
                 SANDSTONE,
             );
         }
+    }
+}
+
+// Each of these stands on its own footing, separated from the neighbouring
+// stone by an expansion joint. The two sides of the arch must share a solve.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in super::super) enum Zone {
+    Arcade,
+    Approach,
+    Gate,
+    Stairs(i32),
+}
+
+impl Zone {
+    pub(super) const ALL: [Self; 5] = [
+        Self::Arcade,
+        Self::Approach,
+        Self::Gate,
+        Self::Stairs(-1),
+        Self::Stairs(1),
+    ];
+
+    pub(super) fn parts(self, mut emit: impl FnMut(IVec3, IVec3, u8, MasonryMaterial)) {
+        match self {
+            Self::Arcade => arcade(emit),
+            Self::Approach => emit(
+                [-202, -56, 142].into(),
+                [-127, 56, 159].into(),
+                SANDSTONE,
+                STONE,
+            ),
+            Self::Gate => {
+                // Leave a gap between the front pilasters and the last bay.
+                emit(
+                    [20, -58, 40].into(),
+                    [24, 58, 159].into(),
+                    SANDSTONE,
+                    DRESSED_STONE,
+                );
+                emit(
+                    [25, -66, 40].into(),
+                    [48, 66, 159].into(),
+                    SANDSTONE,
+                    DRESSED_STONE,
+                );
+            }
+            Self::Stairs(side) => {
+                let y = side * 104;
+                emit(
+                    [-156, y - 15, 48].into(),
+                    [-43, y + 15, 159].into(),
+                    GRANITE,
+                    BEAM,
+                );
+            }
+        }
+    }
+}
+
+pub(super) fn parts(mut emit: impl FnMut(IVec3, IVec3, u8, MasonryMaterial)) {
+    for zone in Zone::ALL {
+        zone.parts(&mut emit);
     }
 }

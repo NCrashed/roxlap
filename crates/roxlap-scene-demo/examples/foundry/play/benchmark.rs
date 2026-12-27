@@ -1,5 +1,5 @@
 //! Run the actual fixed-step host without an event loop, renderer or audio.
-use super::{Controls, Playground, io};
+use super::{Controls, Experiment, Playground, io};
 use std::time::{Duration, Instant};
 
 fn step(play: &mut Playground, input: &mut Controls, stalls: &mut usize) -> io::Result<Duration> {
@@ -14,11 +14,11 @@ fn step(play: &mut Playground, input: &mut Controls, stalls: &mut usize) -> io::
     Ok(start.elapsed())
 }
 
-fn supported(play: &Playground, arcade: &super::Arcade) -> usize {
-    if play.colonnade() {
-        arcade.columns().count()
-    } else {
-        arcade.standing()
+fn supported(play: &Playground, arcade: &super::Arcade) -> (usize, &'static str) {
+    match play.experiment {
+        Experiment::Gate => (arcade.gate_piers().count(), "gate piers"),
+        Experiment::Colonnade => (arcade.columns().count(), "columns"),
+        Experiment::Default => (arcade.standing(), "galleries"),
     }
 }
 
@@ -34,15 +34,10 @@ fn report_commit(
     let Some(arcade) = &play.arcade else {
         return count > 0;
     };
-    let n = supported(play, arcade);
+    let (n, member) = supported(play, arcade);
     let changed = *standing != Some(n);
     if changed {
         if play.location == super::Location::Temple {
-            let member = if play.colonnade() {
-                "columns"
-            } else {
-                "galleries"
-            };
             println!(
                 "Tick {tick}, {n} {member} left, {count} fragments, {} secondary hits, {:.1} N, step {elapsed:?}",
                 play.works.secondary_hits(),
@@ -70,7 +65,7 @@ pub fn bench_demolition() -> io::Result<()> {
     play.trigger_demo(&mut input);
     let mut times = Vec::with_capacity(600);
     let mut peak = 0;
-    let mut standing = play.arcade.as_ref().map(|a| supported(&play, a));
+    let mut standing = play.arcade.as_ref().map(|a| supported(&play, a).0);
     let mut commit = None;
     let (mut attempts, mut peak_attempts, mut backlog) = (0, 0, 0);
     let trigger = Instant::now();

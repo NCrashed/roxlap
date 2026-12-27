@@ -1,10 +1,14 @@
 //! A temple stays resident for the lifetime of its structural model.
 //! Each cut invalidates only the touched chunks. Queued solves keep an
 //! immutable copy of the old intervals until the worker releases them.
-use super::{Grid, IVec3, Masonry, MasonryMaterial, foundation, frame::parts};
+use super::{super::CutMask, batches};
+use super::{Grid, IVec3, Masonry, MasonryMaterial, foundation, frame::Zone};
 use roxlap_core::GridView;
 use roxlap_scene::{voxel_global, voxel_split};
-use std::sync::Arc;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, OnceLock},
+};
 
 struct Section {
     stone: MasonryMaterial,
@@ -24,7 +28,7 @@ impl Section {
         for y in lo.y..=hi.y {
             for x in lo.x..=hi.x {
                 let local = (IVec3::new(x, y, 0) - base).as_uvec3();
-                // The rear sanctuary has its own footing.
+                // The solar relief projects beyond the crown.
                 let start = if x <= -48 && y.abs() <= 21 {
                     lo.z.max(17)
                 } else {
@@ -51,7 +55,7 @@ struct Chunk {
 }
 
 impl Chunk {
-    fn refresh(&mut self, g: &Grid) -> bool {
+    fn refresh(&mut self, g: &Grid, zone: Zone) -> bool {
         let chunk = g.chunk(self.key);
         let version = chunk.map(|_| g.chunk_version(self.key));
         if self.version == version {
@@ -63,7 +67,7 @@ impl Chunk {
             let base = voxel_global(self.key, glam::UVec3::ZERO);
             let end = voxel_global(self.key + IVec3::ONE, glam::UVec3::ZERO) - IVec3::ONE;
             let view = GridView::from_single_vxl(chunk);
-            parts(|lo, hi, _, stone| {
+            zone.parts(|lo, hi, _, stone| {
                 let lo = lo.max(base);
                 let hi = hi.min(end);
                 if lo.cmple(hi).all() {
@@ -71,18 +75,32 @@ impl Chunk {
                 }
             });
         }
+        // The layout and materials of a zone are constant. Another structure
+        // in this chunk can change without altering any of these intervals.
+        if self
+            .sections
+            .iter()
+            .map(|s| &s.runs)
+            .eq(sections.iter().map(|s| &s.runs))
+        {
+            return false;
+        }
         self.sections = Arc::new(sections);
         true
     }
 }
 
 #[derive(Clone)]
-pub(in super::super) struct Snapshot(Vec<Chunk>);
+pub(in super::super) struct Snapshot {
+    pub(super) zone: Zone,
+    chunks: Vec<Chunk>,
+    pieces: Arc<OnceLock<VecDeque<CutMask>>>,
+}
 
 impl Snapshot {
-    pub(super) fn capture(g: &Grid) -> Self {
+    pub(super) fn capture(g: &Grid, zone: Zone) -> Self {
         let mut keys = std::collections::BTreeSet::new();
-        parts(|lo, hi, _, _| {
+        zone.parts(|lo, hi, _, _| {
             let a = voxel_split(lo).0;
             let b = voxel_split(hi).0;
             debug_assert_eq!((a.z, b.z), (0, 0));
@@ -92,28 +110,31 @@ impl Snapshot {
                 }
             }
         });
-        let mut result = Self(
-            keys.into_iter()
+        let mut result = Self {
+            zone,
+            pieces: Arc::default(),
+            chunks: keys
+                .into_iter()
                 .map(|key| Chunk {
                     key: IVec3::from_array(key),
                     version: None,
                     sections: Arc::default(),
                 })
                 .collect(),
-        );
+        };
         result.refresh(g);
         result
     }
 
     fn refresh(&mut self, g: &Grid) -> usize {
-        self.0
+        self.chunks
             .iter_mut()
-            .map(|chunk| usize::from(chunk.refresh(g)))
+            .map(|chunk| usize::from(chunk.refresh(g, self.zone)))
             .sum()
     }
 
     fn sections(&self) -> impl Iterator<Item = &Section> {
-        self.0.iter().flat_map(|c| c.sections.iter())
+        self.chunks.iter().flat_map(|c| c.sections.iter())
     }
 
     pub(super) fn expand(&self) -> Vec<(IVec3, MasonryMaterial)> {
@@ -131,17 +152,48 @@ impl Snapshot {
         cells
     }
 
-    pub(in super::super) fn prepare(&mut self, g: &Grid) -> roxlap_physics::AsyncMasonry {
-        self.refresh(g);
+    pub(in super::super) fn prepare(&mut self, g: &Grid) -> Option<roxlap_physics::AsyncMasonry> {
+        if self.refresh(g) == 0 {
+            return None;
+        }
+        // The worker can partition a whole wall before the simulation
+        // publishes its bearings. A later edit owns a different result.
+        self.pieces = Arc::default();
         let copy = self.clone();
-        Masonry::prepare_with(move || Masonry::solve(copy.expand(), foundation))
+        Some(Masonry::prepare_with(move || {
+            let model = Masonry::solve(copy.expand(), foundation)?;
+            if copy.zone != Zone::Arcade {
+                copy.pieces.get_or_init(|| batches::stone(model.loose()));
+            }
+            Ok(model)
+        }))
+    }
+
+    pub(in super::super) fn release(&mut self, loose: &[IVec3], g: &Grid) -> VecDeque<CutMask> {
+        if self.zone == Zone::Arcade {
+            return batches::spans(loose, g);
+        }
+        // An unrelated edit may have cancelled the previous queue without
+        // changing this patch. In that case the same loose set is still valid.
+        let ready = Arc::unwrap_or_clone(std::mem::take(&mut self.pieces));
+        let mut queue = ready.into_inner().unwrap_or_else(|| batches::stone(loose));
+        if self.zone == Zone::Gate {
+            for mask in &mut queue {
+                let mut trim = Vec::new();
+                for &(p, _) in mask.iter() {
+                    super::courtyard::trim(g, p, &mut trim);
+                }
+                mask.append(&mut trim);
+            }
+        }
+        queue
     }
 
     #[cfg(test)]
     fn bytes(&self) -> usize {
-        self.0.capacity() * size_of::<Chunk>()
+        self.chunks.capacity() * size_of::<Chunk>()
             + self
-                .0
+                .chunks
                 .iter()
                 .map(|c| c.sections.capacity() * size_of::<Section>())
                 .sum::<usize>()
@@ -157,11 +209,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_gate_cut_leaves_the_other_models_in_the_same_chunk_current() {
+        let mut scene = super::super::courtyard::build();
+        let id = scene.grids().next().unwrap().0;
+        let g = scene.grid_mut(id).unwrap();
+        let mut snap = Snapshot::capture(g, Zone::Arcade);
+        let mut arch = Snapshot::capture(g, Zone::Gate);
+        let gate = IVec3::new(37, 43, 130);
+        assert!(g.voxel_solid(gate));
+        g.set_rect(gate, gate, None);
+        assert_eq!(snap.refresh(g), 0);
+        assert_eq!(arch.refresh(g), 1);
+    }
+
+    #[test]
     fn one_cut_only_recaptures_the_edited_chunk() {
         let mut scene = super::super::courtyard::build();
         let id = scene.grids().next().unwrap().0;
         let g = scene.grid_mut(id).unwrap();
-        let mut snap = Snapshot::capture(g);
+        let mut snap = Snapshot::capture(g, Zone::Arcade);
         assert_eq!(snap.refresh(g), 0);
         let old = snap.clone();
         let before = old.expand().len();
@@ -183,10 +249,11 @@ mod tests {
             g.set_rect([x, -72, 49].into(), [x, -70, 50].into(), None);
         }
         let expected = reference(g);
-        let snap = Snapshot::capture(g);
+        let snaps = Zone::ALL.map(|zone| Snapshot::capture(g, zone));
         g.set_rect([-165, -87, 48].into(), [24, -60, 51].into(), None);
-        assert!(snap.bytes() < 2 * 1024 * 1024, "{} bytes", snap.bytes());
-        let mut actual = snap.expand();
+        let bytes: usize = snaps.iter().map(Snapshot::bytes).sum();
+        assert!(bytes < 2 * 1024 * 1024, "{bytes} bytes");
+        let mut actual: Vec<_> = snaps.iter().flat_map(Snapshot::expand).collect();
         actual.sort_unstable_by_key(|(p, _)| p.to_array());
         assert_eq!(actual.len(), expected.len());
         for ((p, a), (q, b)) in actual.into_iter().zip(expected) {
@@ -199,7 +266,7 @@ mod tests {
 
     fn reference(g: &Grid) -> Vec<(IVec3, MasonryMaterial)> {
         let mut cells = Vec::new();
-        parts(|lo, hi, _, stone| {
+        super::super::frame::parts(|lo, hi, _, stone| {
             for x in lo.x..=hi.x {
                 for y in lo.y..=hi.y {
                     for z in lo.z..=hi.z {

@@ -40,7 +40,7 @@ impl Aim {
 
 #[derive(Clone, Copy)]
 pub enum Action {
-    CutColumn,
+    Cut(crate::props::cascade::Cut),
     Editing(bool),
     Edit(bool),
     Scroll(f64),
@@ -65,7 +65,7 @@ impl World {
     fn command(&mut self, action: Action) -> io::Result<()> {
         let p = &mut self.play;
         match action {
-            Action::CutColumn => p.cut_column(),
+            Action::Cut(cut) => p.cut(cut),
             Action::Editing(editing) => {
                 p.end_drag();
                 p.editing = editing;

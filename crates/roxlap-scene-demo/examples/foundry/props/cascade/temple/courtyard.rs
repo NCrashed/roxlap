@@ -121,6 +121,8 @@ fn stairs(g: &mut Grid, side: i32) {
     for (x, z) in [(-148, 91), (-52, 52)] {
         column(g, x, side * 103, z, 160);
     }
+    let spine = 107 * side;
+    block(g, [-148, spine - 2, 91], [-140, spine + 2, 159], CLAY);
     for (n, top) in LEVELS.into_iter().rev().enumerate() {
         let rise = if n == 0 { 160 - top } else { 39 };
         let (y, end, dir) = if n == 1 {
@@ -128,21 +130,40 @@ fn stairs(g: &mut Grid, side: i32) {
         } else {
             (side * 97, -61, 1)
         };
-        for i in 0..rise {
-            let x = end - dir * i * 2;
-            let z = top + i;
-            block(
-                g,
-                [x, y - 7, z],
-                [x + 1, y + 7, z + 3],
-                if i % 6 == 0 { GOLD } else { LIME },
-            );
-        }
+        flight(g, y, top, rise, end, dir, spine);
         let a = if dir == 1 { end + 2 } else { end - 17 };
         block(
             g,
-            [a, side * 103 - 17, top],
-            [a + 16, side * 103 + 17, top + 3],
+            [a, side * 104 - 15, top],
+            [a + 16, side * 104 + 15, top + 3],
+            TEAL,
+        );
+    }
+}
+
+fn flight(g: &mut Grid, y: i32, top: i32, rise: i32, end: i32, dir: i32, spine: i32) {
+    // The last tread reaches the lower landing. A continuous stone
+    // stringer carries the load through the overlap between treads.
+    for i in 0..rise {
+        let x = end - dir * i * 2;
+        let z = top + i;
+        // A central wall under the return flight buttresses both turns.
+        if dir < 0 {
+            block(g, [x, spine - 2, z + 10], [x + 1, spine + 2, 159], CLAY);
+        }
+        block(
+            g,
+            [x, y - 7, z],
+            [x + 1, y + 7, (z + 9).min(159)],
+            if i % 6 == 0 { GOLD } else { LIME },
+        );
+    }
+    if top + rise < 160 {
+        let foot = end - dir * rise * 2;
+        block(
+            g,
+            [foot, y - 7, top + rise],
+            [foot + 1, y + 7, top + rise + 3],
             TEAL,
         );
     }
@@ -353,26 +374,45 @@ fn gate_wall(g: &mut Grid, side: i32) {
     );
 }
 
+// A single barrel vault cut out of the full wall thickness. The bands
+// and the sun are surface colour, with no joints through the stone.
+fn vault(g: &mut Grid) {
+    for y in -19_i32..=19 {
+        let rise = (400 - y * y).isqrt();
+        g.set_rect_with_colfunc(
+            IVec3::new(27, y, 60),
+            IVec3::new(45, y, 114 - rise),
+            SpanOp::Insert,
+            |x, _, z| {
+                let r2 = y * y + (115 - z).pow(2);
+                let stone = match r2 {
+                    ..=462 | 577..=625 => GOLD,
+                    463..=576 => TEAL,
+                    _ if x == 27 => sun_disc(y, z - 76).unwrap_or(CLAY),
+                    _ => LIME,
+                };
+                paint(stone)
+            },
+        );
+    }
+}
+
 // Recessed gateway across the far side of the court. The opening frames
 // the mountains and lets sunlight reach the lowest passage.
 fn sanctuary(g: &mut Grid) {
     for side in [-1, 1] {
         gate_wall(g, side);
-        for v in [21, 53] {
+        for v in [21, 51] {
+            // Bond the pilaster to the wall along its full height, including
+            // the recessed shaft between capitals.
+            let y = side * v;
+            block(g, [29, y - 3, 60], [31, y + 3, 159], CLAY);
             for z in [59, 93, 127] {
                 column(g, 26, side * v, z, z + 34);
             }
         }
-        for i in 0..9 {
-            block(
-                g,
-                [26, side * (19 - i) - 1, 94],
-                [37, side * (19 - i) + 1, 112 - i * 2],
-                if i % 2 == 0 { CLAY } else { GOLD },
-            );
-        }
     }
-    block(g, [27, -21, 84], [43, 21, 95], IRON);
+    vault(g);
     for (z, w, rgb) in [
         (56, 58, GOLD),
         (52, 57, TEAL),
@@ -382,8 +422,8 @@ fn sanctuary(g: &mut Grid) {
     ] {
         block(g, [26, -w, z], [48, w, z + 3], rgb);
     }
-    for y in [-49, -27, 27, 49] {
-        banner(g, 23, y, 61);
+    for y in [-51, -21, 21, 51] {
+        banner(g, 17, y, 61);
     }
 }
 
@@ -397,7 +437,7 @@ pub(super) fn build() -> Scene {
     for side in [-1, 1] {
         colonnade(g, side);
         brazier(g, -101, side * 42);
-        brazier(g, 14, side * 36);
+        brazier(g, 12, side * 36);
     }
     crown(g);
     crossings(g);
@@ -425,16 +465,22 @@ pub(super) fn trim(g: &Grid, p: IVec3, mask: &mut super::super::CutMask) {
     }
 }
 
-fn trim_banner(p: IVec3, mut drop: impl FnMut(IVec3)) {
-    if p.x == -62 && p.y.abs() == 51 && [13, 51, 90].contains(&p.z) {
+fn trim_banner(p: IVec3, drop: impl FnMut(IVec3)) {
+    if p.x == 20 && p.z == 61 && [21, 51].contains(&p.y.abs()) {
+        remove_banner(17, p.y, 61, drop);
+    } else if p.x == -62 && p.y.abs() == 51 && [13, 51, 90].contains(&p.z) {
         let z = if p.z == 13 { 13 } else { p.z + 1 };
-        for y in p.y - 6..=p.y + 6 {
-            for x in -65..=-63 {
-                drop(IVec3::new(x, y, z));
-            }
-            for h in 1..=24 {
-                drop(IVec3::new(-65, y, z + h));
-            }
+        remove_banner(-65, p.y, z, drop);
+    }
+}
+
+fn remove_banner(x: i32, centre: i32, z: i32, mut drop: impl FnMut(IVec3)) {
+    for y in centre - 6..=centre + 6 {
+        for u in x..=x + 2 {
+            drop(IVec3::new(u, y, z));
+        }
+        for h in 1..=24 {
+            drop(IVec3::new(x, y, z + h));
         }
     }
 }

@@ -467,9 +467,11 @@ The largest piece normally keeps its handle. In the temple, once more than
 32 detached bodies are present, another impact that meets the fracture
 threshold can turn a free stone remnant smaller than half the cutoff into
 particles (under 512 voxels by default). This avoids repeated fracture and
-contact work on the same small block. `--min-shard-cells=0` disables both
-conversions. Initial structural releases, manual cuts, mounted pieces and
-grabbed pieces keep their colliders. Both the synchronous and background
+contact work on the same small block. During initial structural release in
+the temple, unmounted islands smaller than 96 voxels turn directly into
+particles. A lower explicit cutoff applies here too. Use
+`--min-shard-cells=0` to keep even the smallest islands. Mounted pieces
+and grabbed pieces keep their colliders. Both the synchronous and background
 paths check attachments at publication. To use
 the same policy in another host, call `world.remove_if_unattached(id)` on
 each disposable child after the split. Only drop its geometry when the call
@@ -547,11 +549,14 @@ Once detached, pieces use ordinary rigid-body dynamics.
 ```sh
 cargo run --release -p roxlap-scene-demo --example foundry -- --temple
 cargo run --release -p roxlap-scene-demo --example foundry -- --colonnade
+cargo run --release -p roxlap-scene-demo --example foundry -- --gate
 ```
 
 Climb the stairs outside either colonnade to reach the three crossings.
-Both commands open the same court. `--colonnade` starts facing the right
-wing and shows its ground-floor gauges. The HUD counts three crossings
+All three views open the same court. `--colonnade` starts facing the right
+wing and shows its ground-floor gauges. `--gate` starts on the paving facing
+the far arch and shows the load on each side of the opening.
+The HUD counts three crossings
 and 20 ground-floor columns, then shows the live load in newtons and the
 number of secondary hits. A gauge shows the most stressed joint as a
 percentage of its strength. Above 100% the bar fills until the stone fails.
@@ -567,25 +572,34 @@ Reset with **R** between experiments.
   there keeps loading the surviving supports. The lower floors have no
   scripted cuts or timers.
 - **F** releases a 180 kg weight just above the top floor. The small gap
-  keeps the landing below the impact threshold. Watch the load rise to
-  about 1,766 N and the overload bars fill before the brackets break.
-- **V** lets you cut a column or bracket of your choice. Try a shallow
-  notch first and watch which side of the joint carries the extra load.
+  keeps the landing below the impact threshold. The live load rises by
+  about 1,766 N. It already includes about 706 N from the player when
+  standing on the approach or a gallery.
+- **G** undercuts one side of the far gate, leaving two rows of stone at
+  the back. Watch the stress rise in this narrow strip and then on the
+  opposite side of the arch. Only the initial notch is scripted.
+- **V** enters edit mode. Use the wheel to size the brush and hold **LMB**
+  to cut. Try chipping a few steps on the approach, then cut across the
+  full width and depth of an upper stair flight. The lower flights, the
+  wall behind the return flight and the landings can still carry weight.
 
 The [frame](../roxlap-scene-demo/examples/foundry/props/cascade/temple/frame.rs)
-includes the two colonnades, the portals under the crown, and the beams
-carrying the brackets. Only their bottom course at the paving is fixed.
-The stairs, rear sanctuary and decorative relief have no part in the load
-calculation. Gaps between bays are expansion joints. Each bay can transfer
-weight across the remaining contact faces of a shared capital.
+uses five independently founded regions. The two colonnades, portals and
+crossings share one model. Each switchback stair has its own model, as do
+the broad entrance steps and the gate. Both sides of the gate and the
+full thickness of the vault transmit load together. Only the bottom course
+at the paving is fixed. The same horizontal-course approximation applies
+to the vault. It accounts for vertical loads and bending at the remaining
+contacts, without modelling horizontal arch thrust.
 
-The temple records vertical runs of solid voxels inside the structural
-regions. After an edit it refreshes only changed chunks and shares the
-other runs with the demolition worker. The worker expands the runs and
-solves the new structure. A later edit invalidates stale work.
-The demo groups large releases into batches of whole members, starting
-at the bottom. The batch size is a target, so a single long beam can
-exceed it.
+After a cut the temple resamples vertical runs in changed chunks. The
+worker rebuilds only the regions whose solid intervals changed. A later
+edit invalidates stale work. The colonnades release whole members in
+batches, starting at the bottom. The stairs and gate have no prescribed
+floor or column seams. Once stone loses support, the worker splits large
+releases along inclined, uneven planes until each batch holds at most
+4,800 stone voxels. Face connectivity within each batch determines the
+individual bodies.
 
 The [temple host](../roxlap-scene-demo/examples/foundry/props/cascade/temple.rs)
 allows a debris body to chip marked terrain if it still has at least 96
@@ -595,8 +609,9 @@ still apply. Dust and smaller chips cannot start a cascade. Use
 `--temple --bench-demolition` to inspect the sequence without a window.
 Use `--temple --tour court-frames` with a new directory to record a
 30 fps image sequence following the fall down the courtyard steps.
-Replace `--temple` with `--colonnade` in either command to run the column
-cut instead. `--colonnade --bench` measures rendered frames for ten seconds.
+Replace `--temple` with `--colonnade` for the column cut or `--gate` for
+the gate undercut. Both accept `--bench` to measure ten seconds of
+rendered frames.
 To measure **B** from the colonnade viewpoint, use the 20-second bracket
 collapse benchmark. This gives delayed failures time to reach the lower floor.
 

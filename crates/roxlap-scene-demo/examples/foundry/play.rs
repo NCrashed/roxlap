@@ -4,7 +4,10 @@ pub use benchmark::bench_demolition;
 
 use crate::{
     architecture,
-    props::{Kind, Works, cascade::Arcade},
+    props::{
+        Kind, Works,
+        cascade::{Arcade, Cut},
+    },
     quarry::Selection,
 };
 use glam::DVec3;
@@ -70,32 +73,38 @@ impl Location {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Experiment {
+pub enum Experiment {
     Default,
     Colonnade,
+    Gate,
 }
 
 impl Experiment {
     fn selected(location: Location) -> Self {
-        if location == Location::Temple && std::env::args().any(|a| a == "--colonnade") {
-            Self::Colonnade
-        } else {
-            Self::Default
+        if location == Location::Temple {
+            for arg in std::env::args() {
+                match arg.as_str() {
+                    "--gate" => return Self::Gate,
+                    "--colonnade" => return Self::Colonnade,
+                    _ => {}
+                }
+            }
         }
+        Self::Default
     }
 
     fn spawn(self, location: Location) -> (DVec3, f64, f64) {
-        if self == Self::Colonnade {
-            (DVec3::new(-191., -32., 128.), 0.77, -0.16)
-        } else {
-            (location.start(), 0., location.pitch())
+        match self {
+            Self::Colonnade => (DVec3::new(-191., -32., 128.), 0.77, -0.16),
+            Self::Gate => (DVec3::new(-32., 0., 146.), 0., -0.355),
+            Self::Default => (location.start(), 0., location.pitch()),
         }
     }
 }
 
 pub struct Playground {
     pub location: Location,
-    experiment: Experiment,
+    pub experiment: Experiment,
     strike: Option<Strike>,
     impacts: Impacts,
     chips: TerrainChipping,
@@ -199,7 +208,8 @@ fn apply_budgets(works: &mut Works) -> io::Result<()> {
 impl Playground {
     pub fn new() -> io::Result<Self> {
         Self::open(
-            if std::env::args().any(|a| matches!(a.as_str(), "--temple" | "--colonnade")) {
+            if std::env::args().any(|a| matches!(a.as_str(), "--temple" | "--colonnade" | "--gate"))
+            {
                 Location::Temple
             } else if std::env::args().any(|a| a == "--cascade") {
                 Location::Aqueduct
@@ -257,17 +267,17 @@ impl Playground {
         self.experiment == Experiment::Colonnade
     }
 
-    pub fn cut_column(&mut self) {
+    pub fn cut(&mut self, cut: Cut) {
         if let Some(arcade) = &mut self.arcade {
-            arcade.cut_column();
+            arcade.request_cut(cut);
         }
     }
 
     pub fn trigger_demo(&mut self, input: &mut Controls) {
-        if self.colonnade() {
-            self.cut_column();
-        } else {
-            input.demolish = true;
+        match self.experiment {
+            Experiment::Colonnade => self.cut(Cut::Column),
+            Experiment::Gate => self.cut(Cut::Gate),
+            Experiment::Default => input.demolish = true,
         }
     }
 
@@ -651,6 +661,51 @@ mod tests {
         assert_eq!(arcade.standing(), 3);
     }
 
+    fn at_gate() -> Playground {
+        let mut p = Playground::open(Location::Temple).unwrap();
+        p.experiment = Experiment::Gate;
+        let (at, yaw, pitch) = p.experiment.spawn(p.location);
+        p.world.remove(p.walker);
+        p.walker = walker(&mut p.world, at).unwrap();
+        p.yaw = yaw;
+        p.pitch = pitch;
+        p
+    }
+
+    #[test]
+    fn observing_the_gate_does_not_break_the_gallery() {
+        let mut p = at_gate();
+        let mut c = Controls::default();
+        court_steps(&mut p, &mut c, 600, |a, _| a.standing() < 3);
+        assert_eq!(
+            p.arcade.as_ref().unwrap().standing(),
+            3,
+            "observer {:?}",
+            p.centre()
+        );
+        assert_eq!(p.works.fragments(), 0);
+        assert!((p.centre().z - 146.).abs() < 0.5);
+    }
+
+    #[test]
+    fn gate_notch_releases_stone_through_the_live_demolition_pipeline() {
+        let mut p = at_gate();
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 5);
+        assert_eq!(p.arcade.as_ref().unwrap().gate_piers().count(), 2);
+        let id = p.scene.grids().next().unwrap().0;
+        let pier = glam::IVec3::new(37, 43, 139);
+        assert!(p.scene.grid(id).unwrap().voxel_solid(pier));
+        p.trigger_demo(&mut c);
+        court_steps(&mut p, &mut c, 180, |_, works| works.fragments() > 0);
+        let gate = p.scene.grid(id).unwrap();
+        assert!(!gate.voxel_solid(pier));
+        assert!(gate.voxel_solid(pier.with_z(150)));
+        assert!(gate.voxel_solid(pier.with_y(-43)));
+        assert!(p.works.fragments() > 0);
+        assert_eq!(p.arcade.as_ref().unwrap().standing(), 3);
+    }
+
     #[test]
     fn temple_stairs_reach_all_three_storeys() {
         let mut p = Playground::open(Location::Temple).unwrap();
@@ -739,7 +794,8 @@ mod tests {
         assert_eq!(arcade.standing(), 2);
         assert!(p.works.fragments() > 0);
         assert_eq!(p.works.secondary_hits(), 0);
-        assert_eq!(arcade.live_newtons(), 0.);
+        // The player is still standing on the independently founded approach.
+        assert!((arcade.live_newtons() - MASS * 9.81).abs() < 0.01);
         assert!(arcade.piers().all(|(_, b)| b.damage() == 0.));
     }
 
@@ -749,16 +805,17 @@ mod tests {
         let mut c = Controls::default();
         run(&mut p, &mut c, 120);
         assert!(p.can_release());
-        assert_eq!(p.arcade.as_ref().unwrap().live_newtons(), 0.);
+        let baseline = p.arcade.as_ref().unwrap().live_newtons();
+        assert!((baseline - MASS * 9.81).abs() < 0.01);
         c.release = true;
         let mut loaded = false;
         let mut stress_ticks = 0;
         court_steps(&mut p, &mut c, 420, |arcade, _| {
-            if arcade.live_newtons() > 1000. {
+            if arcade.live_newtons() - baseline > 1000. {
                 stress_ticks += 1;
             }
-            loaded |=
-                arcade.live_newtons() > 1000. && arcade.piers().any(|(_, b)| b.utilization > 1.);
+            loaded |= arcade.live_newtons() - baseline > 1000.
+                && arcade.piers().any(|(_, b)| b.utilization > 1.);
             arcade.standing() < 3
         });
         assert!(loaded && stress_ticks > 5);
