@@ -1,6 +1,6 @@
 //! Exercise the actual swapchain and capture path on an X11 display (Xvfb works).
 use super::*;
-use roxlap_formats::{VoxColor, kv6::Kv6, vxl::Vxl};
+use roxlap_formats::kv6::Kv6;
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
@@ -11,14 +11,6 @@ use winit::{
 };
 
 const SIZE: (u32, u32) = (48, 32);
-const CAMERA: Camera = Camera {
-    position: [16., 16., 4.],
-    right: [1., 0., 0.],
-    down: [0., 1., 0.],
-    forward: [0., 0., 1.],
-    fov_y_rad: 1.0,
-};
-
 struct Host;
 
 impl ApplicationHandler for Host {
@@ -55,16 +47,34 @@ fn surface_frame() {
         .unwrap();
 }
 
-fn floor(device: &wgpu::Device) -> GpuSceneResident {
-    let vxl = Vxl::from_dense(32, |_, _, z| (z >= 20).then_some(VoxColor(0x80_b0_50_18)));
-    let grid = GridUpload {
-        vsid: 32,
-        origin_chunk: [0; 3],
-        chunks_dims: [1; 3],
-        pool_dims: [1; 3],
-        chunks: vec![([0; 3], decompress_chunk(&vxl))],
-    };
-    GpuSceneResident::upload(device, &SceneUpload { grids: vec![grid] })
+/// Check the blit itself. The public capture API reads the logical image
+/// before it has been drawn to the swapchain.
+fn check_surface_pixel(gpu: &GpuRenderer) {
+    let (frame, _) = gpu.pending_frame.as_ref().unwrap();
+    let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test surface pixel"),
+        size: 4,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    encoder.copy_texture_to_buffer(
+        frame.texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout::default(),
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    gpu.queue.submit([encoder.finish()]);
+    let pixel = readback::read_pixels(&gpu.device, &buffer, u32::from_le_bytes).unwrap()[0];
+    assert_ne!(pixel & 0x00ff_ffff, 0, "blit left the surface clear");
 }
 
 fn draw(gpu: &mut GpuRenderer, scene: &GpuSceneResident) -> Vec<u32> {
@@ -74,6 +84,9 @@ fn draw(gpu: &mut GpuRenderer, scene: &GpuSceneResident) -> Vec<u32> {
     assert_eq!(gpu.frame_count, count + 1);
     assert!(gpu.dirty.scene_depth_valid);
     assert!(gpu.pending_frame.is_some());
+    if count == 0 {
+        check_surface_pixel(gpu);
+    }
     let (frame, w, h) = gpu.read_frame_pixels().unwrap();
     assert_eq!((w, h), gpu.logical_dims());
     gpu.present();
@@ -81,13 +94,16 @@ fn draw(gpu: &mut GpuRenderer, scene: &GpuSceneResident) -> Vec<u32> {
 }
 
 fn exercise_frame(gpu: &mut GpuRenderer) {
+    gpu.surface_config.usage |= wgpu::TextureUsages::COPY_SRC;
+    gpu.surface.configure(&gpu.device, &gpu.surface_config);
     let scene = floor(gpu.device());
     assert!(gpu.read_frame_pixels().is_none());
     let plain = draw(gpu, &scene);
     let center = (SIZE.1 / 2 * SIZE.0 + SIZE.0 / 2) as usize;
     assert_eq!(plain[center], 0xb0_50_18);
+    assert!(!gpu.scene_dda.as_ref().unwrap().resolved);
     assert_eq!(gpu.scene_dda_generation(), 1);
-    assert!(gpu.read_depth_pixel(24, 16).unwrap().is_finite());
+    assert!((gpu.read_depth_pixel(24, 16).unwrap() - 16.).abs() < 0.02);
     gpu.set_tint(Some((0x12_34_56, 255)));
     let tinted = draw(gpu, &scene);
     assert!(tinted.iter().all(|&pixel| pixel == 0x12_34_56));
@@ -108,6 +124,7 @@ fn exercise_frame(gpu: &mut GpuRenderer) {
     gpu.set_posterize(None);
     gpu.set_ssaa(2);
     let ssaa = draw(gpu, &scene);
+    assert!(gpu.scene_dda.as_ref().unwrap().resolved);
     assert_eq!(ssaa[center], plain[center]);
     assert_eq!(gpu.scene_dda_generation(), 2);
     gpu.set_render_resolution(RenderResolution::Fixed { w: 24, h: 16 });
@@ -162,7 +179,23 @@ fn exercise_frame(gpu: &mut GpuRenderer) {
             max_scale: 1.,
         },
     );
-    gpu.set_sprite_instances(&models, &[sprite]);
+    // A registry with models and no instances is legal before the first append.
+    gpu.add_sprite_models(&models);
+    gpu.render_scene(&empty, &[], &[], &CAMERA, CAMERA.fov_y_rad, 64, None, 0);
+    assert_eq!(gpu.read_frame_pixels().unwrap().0, sky);
+    gpu.present();
+    gpu.append_sprite_instances(&models, &[sprite]);
+    // A visible sprite needs a caster tree only for shadowed passes.
+    let view = SceneView {
+        camera: &CAMERA,
+        size: gpu.render_dims(),
+        fov_y_rad: CAMERA.fov_y_rad,
+        max_outer_steps: 64,
+    };
+    let unlit = gpu.visible_sprites(&view, &[], None, 0, false).unwrap();
+    assert!(unlit.casters.is_none());
+    let lit_pass = gpu.visible_sprites(&view, &[], None, 0, true).unwrap();
+    assert_eq!(lit_pass.casters.is_some(), gpu.sprite_shadows_capable());
     let with_sprite = draw(gpu, &empty);
     assert_ne!(with_sprite, sky);
     assert!(!gpu.dirty.sprite_lights);

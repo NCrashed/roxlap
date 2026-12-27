@@ -1,7 +1,7 @@
 //! Exercise the real sprite compute pass without a window or a terrain draw.
 use crate::{
     HeadlessGpu, SpriteInstance, SpriteInstanceTransform, SpriteModelRegistry, SpriteModelUniform,
-    SpriteRegistryResident, build_sprite_model_with_materials, cached_bind_group,
+    SpriteRegistryResident, build_sprite_model_with_materials, frame::SpriteBindings,
     lights::GpuPointLight, material_palette, sprite_model::ViewFrustum,
 };
 use bytemuck::Zeroable;
@@ -93,33 +93,16 @@ fn sample_lit(
     };
     let storage = BufferUsages::STORAGE;
     let output = buf(&[0, 0, 0, 255], storage | BufferUsages::COPY_SRC);
-    let buffers = vec![
-        (0, buf(bytemuck::bytes_of(&uni), BufferUsages::UNIFORM)),
-        (1, reg.occupancy),
-        (2, reg.colors),
-        (3, reg.color_offsets),
-        (4, reg.model_meta),
-        (5, reg.instances),
-        (6, buf(&terrain.to_ne_bytes(), storage)),
-        (7, output.clone()),
-        (8, reg.tile_ranges),
-        (9, reg.tile_instances),
-        (10, reg.dirs),
-        (11, reg.colmul),
-        (12, buf(bytemuck::cast_slice(materials.as_slice()), storage)),
-        (13, reg.materials_vox),
-        (15, buf(bytemuck::bytes_of(&point), storage)),
-    ];
-    let mut slot = None;
-    let bg = cached_bind_group(
-        &mut slot,
-        device,
-        "depth test",
-        &pipeline.get_bind_group_layout(0),
-        buffers,
-        vec![],
-        &[],
-    );
+    let mut slot = crate::frame::BindGroupCache::default();
+    let bg = SpriteBindings {
+        uniform: &buf(bytemuck::bytes_of(&uni), BufferUsages::UNIFORM),
+        registry: &reg,
+        depth: &buf(&terrain.to_ne_bytes(), storage),
+        color: &output,
+        materials: &buf(bytemuck::cast_slice(materials.as_slice()), storage),
+        points: &buf(bytemuck::bytes_of(&point), storage),
+    }
+    .bind(&mut slot, device, &pipeline.get_bind_group_layout(0), None);
     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     {
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());

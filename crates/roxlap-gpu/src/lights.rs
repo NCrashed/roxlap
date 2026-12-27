@@ -120,6 +120,18 @@ pub struct SceneLights {
 }
 
 impl SceneLights {
+    pub(super) fn sprite_points(&self) -> &[GpuLight] {
+        &self.world_points[..self.world_points.len().min(MAX_POINT_LIGHTS)]
+    }
+
+    /// The grid shadow budget doesn't apply to world-space sprite lights.
+    pub(super) fn pack_sprite_lights(&self) -> Vec<GpuPointLight> {
+        self.sprite_points()
+            .iter()
+            .map(|p| p.packed(true))
+            .collect()
+    }
+
     /// The scene packer grants shadow slots from the first grid's row.
     /// Sprites use a separate world-space list, even in a gridless scene.
     pub(super) fn needs_shadows(&self) -> bool {
@@ -156,23 +168,6 @@ pub(crate) struct GpuPointLight {
 // `vec4<f32>`); a mismatch silently corrupts every light past the first.
 const _: () = assert!(core::mem::size_of::<GpuPointLight>() == 64);
 
-/// Build the per-grid point-light storage buffer (binding 18), grid-major:
-/// grid `g`'s lights occupy `[g*count .. (g+1)*count]`. Pads to one zeroed
-/// element when empty (wgpu rejects a zero-sized storage binding).
-pub(crate) fn upload_grid_point_lights(
-    device: &wgpu::Device,
-    lights: &[GpuPointLight],
-) -> wgpu::Buffer {
-    use wgpu::util::DeviceExt;
-    let one = [GpuPointLight::zeroed()];
-    let src: &[GpuPointLight] = if lights.is_empty() { &one } else { lights };
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("roxlap-gpu scene_dda.grid_point_lights"),
-        contents: bytemuck::cast_slice(src),
-        usage: wgpu::BufferUsages::STORAGE,
-    })
-}
-
 /// DL — inject each grid's sun direction into `cam_vec[g].sun_dir`
 /// (binding 15). PF.5 — split from [`pack_scene_lights`]: the camera
 /// vector is rebuilt every frame, so the injection must run every frame,
@@ -187,82 +182,82 @@ pub(crate) fn inject_grid_sun_dirs(lights: &SceneLights, cam_vec: &mut [SceneDda
     }
 }
 
-/// DL — pack `lights` for the scene-DDA pass, shared by the surface and
-/// headless paths: the grid-major point-light rows (binding 18), returned
-/// as `(packed_lights, sun_flags, point_count)`. PF.4 — packing only; the
-/// caller uploads (the surface path into a persistent buffer, headless via
-/// `create_buffer_init`). PF.5 — the surface path calls this only when the
-/// lights changed (so the over-cap warnings below also fire once per
-/// change, not per frame). `sun_flags`: bit0 = sun enabled, bit1 = sun
-/// casts shadow, bit2 = dynamic lighting active. Over-cap point lights are
-/// dropped with a warning (never silently truncated).
-pub(crate) fn pack_scene_lights(
-    lights: &SceneLights,
-    grid_count: usize,
-) -> (Vec<GpuPointLight>, u32, u32) {
-    let sun_enabled = !lights.grid_sun_dirs.is_empty();
-    // Point-light count per grid (same across grids); capped + warned.
-    let mut point_count = lights
-        .grid_point_lights
-        .first()
-        .map_or(0, std::vec::Vec::len);
-    if point_count > MAX_POINT_LIGHTS {
-        eprintln!(
-            "roxlap-gpu: {point_count} point lights > MAX_POINT_LIGHTS ({MAX_POINT_LIGHTS}); dropping the excess"
-        );
-        point_count = MAX_POINT_LIGHTS;
-    }
-    // MAX_SHADOW_CASTERS cap (locked decision #5): the sun (if it casts) is
-    // the first caster; keep at most MAX_SHADOW_CASTERS shadow casters total
-    // and demote the rest to shadowless — never silently. The point list is
-    // identical across grids (only positions differ), so decide per index
-    // once from the representative (grid-0) row.
-    let mut budget = MAX_SHADOW_CASTERS;
-    if sun_enabled && lights.sun_casts_shadow {
-        budget = budget.saturating_sub(1);
-    }
-    let mut allow_shadow = vec![false; point_count];
-    let mut demoted = 0usize;
-    if let Some(rep) = lights.grid_point_lights.first() {
-        for (i, slot) in allow_shadow.iter_mut().enumerate() {
-            if rep.get(i).is_some_and(|l| l.casts_shadow) {
-                if budget > 0 {
-                    *slot = true;
-                    budget -= 1;
-                } else {
-                    demoted += 1;
-                }
-            }
+impl GpuLight {
+    pub(super) fn packed(&self, allow_shadow: bool) -> GpuPointLight {
+        GpuPointLight {
+            pos: self.position,
+            radius: self.radius,
+            color: self.color,
+            intensity: self.intensity,
+            spot_dir: self.spot_dir,
+            cos_outer: self.cos_outer,
+            cos_inner: self.cos_inner,
+            casts_shadow: u32::from(self.casts_shadow && allow_shadow),
+            _pad: [0; 2],
         }
     }
+}
+
+/// Both shaders use the same bit layout. Their sun directions are in
+/// different coordinate systems, so the caller supplies the two sun bits.
+pub(super) fn sun_flags(sun: bool, casts: bool, enabled: bool) -> u32 {
+    u32::from(sun) | (u32::from(casts) << 1) | (u32::from(enabled) << 2)
+}
+
+/// Grant slots by index in the first grid. The same light has different
+/// positions in other grids, but consumes just one shadow slot.
+fn shadow_slots(row: &[GpuLight], sun_casts: bool) -> Vec<bool> {
+    let budget = MAX_SHADOW_CASTERS - usize::from(sun_casts);
+    let mut casters = 0;
+    let slots = row
+        .iter()
+        .map(|light| {
+            casters += usize::from(light.casts_shadow);
+            light.casts_shadow && casters <= budget
+        })
+        .collect();
+    let demoted = casters.saturating_sub(budget);
     if demoted > 0 {
         eprintln!(
             "roxlap-gpu: {demoted} shadow-casting point lights > MAX_SHADOW_CASTERS ({MAX_SHADOW_CASTERS}); demoting the excess to shadowless"
         );
     }
-    // Grid-major point-light buffer: grid g at [g*count .. (g+1)*count].
-    let mut packed: Vec<GpuPointLight> = Vec::with_capacity(grid_count * point_count);
+    slots
+}
+
+/// Binding 18 is grid-major. Every row has the width of the capped first
+/// row, with missing entries padded to keep the shader's stride constant.
+pub(crate) fn pack_scene_lights(
+    lights: &SceneLights,
+    grid_count: usize,
+) -> (Vec<GpuPointLight>, u32, u32) {
+    let sun = !lights.grid_sun_dirs.is_empty();
+    let sun_casts = sun && lights.sun_casts_shadow;
+    let first = lights
+        .grid_point_lights
+        .first()
+        .map_or(&[][..], Vec::as_slice);
+    let point_count = first.len();
+    if point_count > MAX_POINT_LIGHTS {
+        eprintln!(
+            "roxlap-gpu: {point_count} point lights > MAX_POINT_LIGHTS ({MAX_POINT_LIGHTS}); dropping the excess"
+        );
+    }
+    let count = point_count.min(MAX_POINT_LIGHTS);
+    let slots = shadow_slots(&first[..count], sun_casts);
+    let mut packed = Vec::with_capacity(grid_count * count);
     for g in 0..grid_count {
         let row = lights.grid_point_lights.get(g);
-        for (i, &allow) in allow_shadow.iter().enumerate() {
-            let p = row.and_then(|r| r.get(i));
-            packed.push(p.map_or(GpuPointLight::zeroed(), |l| GpuPointLight {
-                pos: l.position,
-                radius: l.radius,
-                color: l.color,
-                intensity: l.intensity,
-                spot_dir: l.spot_dir,
-                cos_outer: l.cos_outer,
-                cos_inner: l.cos_inner,
-                casts_shadow: u32::from(l.casts_shadow && allow),
-                _pad: [0; 2],
-            }));
+        for (i, &allow) in slots.iter().enumerate() {
+            let light = row.and_then(|r| r.get(i));
+            packed.push(light.map_or_else(GpuPointLight::zeroed, |l| l.packed(allow)));
         }
     }
-    let sun_flags = u32::from(sun_enabled)
-        | (u32::from(sun_enabled && lights.sun_casts_shadow) << 1)
-        | (u32::from(lights.enabled) << 2);
-    (packed, sun_flags, point_count as u32)
+    (
+        packed,
+        sun_flags(sun, sun_casts, lights.enabled),
+        count as u32,
+    )
 }
 
 impl GpuRenderer {
@@ -292,21 +287,100 @@ impl HeadlessSceneRenderer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn point(casts_shadow: bool) -> GpuLight {
+        GpuLight {
+            position: [1., 2., 3.],
+            radius: 5.,
+            color: [0.2, 0.4, 0.6],
+            intensity: 1.,
+            casts_shadow,
+            spot_dir: [0.; 3],
+            cos_inner: 1.,
+            cos_outer: -1.,
+        }
+    }
+
+    #[test]
+    fn sprite_points_keep_world_shadow_flags_up_to_the_light_cap() {
+        let mut rig = SceneLights {
+            world_points: vec![point(true); MAX_POINT_LIGHTS + 1],
+            ..Default::default()
+        };
+        rig.world_points[0].casts_shadow = false;
+        let points = rig.pack_sprite_lights();
+        assert_eq!(points.len(), MAX_POINT_LIGHTS);
+        assert_eq!(points[0].casts_shadow, 0);
+        assert!(points[1..].iter().all(|p| p.casts_shadow == 1));
+    }
+
+    #[test]
+    fn unlit_and_sun_only_grids_need_no_point_storage() {
+        let mut rig = SceneLights::default();
+        for flags in [0, 3] {
+            let (packed, bits, count) = pack_scene_lights(&rig, 2);
+            assert!(packed.is_empty());
+            assert_eq!((bits, count), (flags, 0));
+            rig.grid_sun_dirs = vec![[0., 0., -1.]; 2];
+            rig.sun_casts_shadow = true;
+        }
+    }
+
+    #[test]
+    fn the_sun_takes_the_first_shadow_slot() {
+        let rig = SceneLights {
+            grid_sun_dirs: vec![[0., 0., -1.]],
+            sun_casts_shadow: true,
+            grid_point_lights: vec![vec![point(true); MAX_SHADOW_CASTERS]],
+            ..Default::default()
+        };
+        let (packed, _, _) = pack_scene_lights(&rig, 1);
+        assert_eq!(packed.last().unwrap().casts_shadow, 0);
+        assert_eq!(packed[0].casts_shadow, 1);
+    }
+
+    #[test]
+    fn shadow_slots_follow_grid_zero_even_for_short_or_missing_rows() {
+        let mut row = vec![point(true); MAX_POINT_LIGHTS + 1];
+        row[1].casts_shadow = false;
+        let mut rig = SceneLights {
+            enabled: true,
+            sun_casts_shadow: true,
+            grid_sun_dirs: vec![[0., 0., -1.]],
+            grid_point_lights: vec![row, vec![point(false), point(true)]],
+            ..Default::default()
+        };
+        let (packed, flags, count) = pack_scene_lights(&rig, 3);
+        assert_eq!(flags, 0b111);
+        assert_eq!(count as usize, MAX_POINT_LIGHTS);
+        assert_eq!(packed.len(), 3 * MAX_POINT_LIGHTS);
+        let shadows =
+            |row: &[GpuPointLight]| row.iter().map(|p| p.casts_shadow).collect::<Vec<_>>();
+        assert_eq!(shadows(&packed[..6]), [1, 0, 1, 1, 0, 0]);
+        assert_eq!(shadows(&packed[MAX_POINT_LIGHTS..][..2]), [0, 0]);
+        assert!(
+            bytemuck::cast_slice::<_, u8>(&packed[MAX_POINT_LIGHTS + 2..])
+                .iter()
+                .all(|&b| b == 0)
+        );
+
+        rig.grid_sun_dirs.clear();
+        let (packed, flags, _) = pack_scene_lights(&rig, 1);
+        assert_eq!(flags, 0b100);
+        assert_eq!(shadows(&packed[..6]), [1, 0, 1, 1, 1, 0]);
+        rig.grid_sun_dirs.push([1., 0., 0.]);
+        rig.sun_casts_shadow = false;
+        rig.enabled = false;
+        let (packed, flags, _) = pack_scene_lights(&rig, 1);
+        assert_eq!(flags, 0b001);
+        assert_eq!(shadows(&packed[..6]), [1, 0, 1, 1, 1, 0]);
+    }
 
     #[test]
     fn shadow_march_follows_the_rig_in_both_coordinate_systems() {
-        let point = GpuLight {
-            position: [1.0; 3],
-            radius: 5.0,
-            color: [1.0; 3],
-            intensity: 1.0,
-            casts_shadow: false,
-            spot_dir: [0.0; 3],
-            cos_inner: 1.0,
-            cos_outer: -1.0,
-        };
+        let point = point(false);
         let mut rig = SceneLights {
             enabled: true,
             grid_sun_dirs: vec![[0.0, 0.0, -1.0]],

@@ -2614,20 +2614,6 @@ fn storage_dst_pod_cap<T: Pod + Zeroable>(
     buf
 }
 
-/// Create a STORAGE buffer of Pod records; pads empty input with one
-/// zeroed `T`.
-#[allow(dead_code)]
-fn storage_pod<T: Pod + Zeroable>(device: &wgpu::Device, label: &str, data: &[T]) -> wgpu::Buffer {
-    use wgpu::util::DeviceExt;
-    let one = [T::zeroed()];
-    let src: &[T] = if data.is_empty() { &one } else { data };
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some(label),
-        contents: bytemuck::cast_slice(src),
-        usage: wgpu::BufferUsages::STORAGE,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

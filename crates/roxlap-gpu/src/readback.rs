@@ -6,6 +6,32 @@
 use crate::GpuRenderer;
 use glam::DVec3;
 
+/// Decode tightly packed four-byte pixels from a submitted staging copy.
+pub(super) fn read_pixels<T>(
+    device: &wgpu::Device,
+    buffer: &wgpu::Buffer,
+    decode: fn([u8; 4]) -> T,
+) -> Option<Vec<T>> {
+    let slice = buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    device.poll(wgpu::PollType::wait_indefinitely()).ok();
+    rx.recv().ok()?.ok()?;
+    let pixels = {
+        let data = slice.get_mapped_range().expect("buffer is mapped");
+        data.as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(decode)
+            .collect()
+    };
+    buffer.unmap();
+    Some(pixels)
+}
+
 impl GpuRenderer {
     /// Read back the per-pixel world-t depth at window pixel `(x, y)`
     /// from the last rendered frame, for screen→world picking. Returns
@@ -191,29 +217,10 @@ impl GpuRenderer {
         enc.copy_buffer_to_buffer(src, 0, &staging, 0, size);
         self.queue.submit(std::iter::once(enc.finish()));
 
-        let slice = staging.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
-        rx.recv().ok()?.ok()?;
-
-        let pixels = {
-            let data = slice.get_mapped_range().expect("buffer is mapped");
-            // The shaders store `pack4x8unorm(r, g, b, a)` — r in the
-            // low byte. Repack to the facade's `0x00RRGGBB`.
-            data.as_chunks::<4>()
-                .0
-                .iter()
-                .map(|px| {
-                    let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
-                    let (r, g, b) = (v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff);
-                    (r << 16) | (g << 8) | b
-                })
-                .collect()
-        };
-        staging.unmap();
+        // pack4x8unorm stores red in the low byte. Capture uses 0x00RRGGBB.
+        let pixels = read_pixels(&self.device, &staging, |[r, g, b, _]| {
+            u32::from_be_bytes([0, r, g, b])
+        })?;
         Some((pixels, w, h))
     }
 

@@ -168,6 +168,12 @@ impl MarchPipelines {
         if layered {
             return self.layered.get_or_init(|| self.build(device, false, true));
         }
+        self.unlayered(device, shadows)
+    }
+
+    /// The sprite shader only specializes shadow reception. It never uses
+    /// the terrain shader's translucent-layer traversal.
+    pub(super) fn unlayered(&self, device: &wgpu::Device, shadows: bool) -> &wgpu::ComputePipeline {
         let opaque = self.opaque.get_or_init(|| {
             let shadowed = self.build(device, false, false);
             // Lower-limit devices already use a stub for sprite shadows.
