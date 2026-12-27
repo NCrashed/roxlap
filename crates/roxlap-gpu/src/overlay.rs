@@ -392,6 +392,17 @@ pub(crate) struct Overlays {
     images: Vec<Option<Image>>,
 }
 
+impl Overlays {
+    /// Let go of the depth buffer. Otherwise an image that isn't drawn again
+    /// would keep the old one in memory.
+    pub(crate) fn release_depth(&mut self) {
+        self.line_bind_group = BindGroupCache::default();
+        for image in self.images.iter_mut().flatten() {
+            image.bind_group = BindGroupCache::default();
+        }
+    }
+}
+
 impl GpuRenderer {
     /// `None` before any scene has set the field of view.
     fn overlay_projection<'a>(&self, cam: &'a GpuLineCamera) -> Option<Projection<'a>> {

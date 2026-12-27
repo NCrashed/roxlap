@@ -1,6 +1,6 @@
 //! How much buffer space grids need, and how much a device has.
 
-use super::occupancy::ChunkOccupancy;
+use super::occupancy::{ChunkOccupancy, slot_count};
 use super::storage::capacities;
 use super::{GridAllocation, MAX_OCC_PAGES, MipLayout};
 use crate::grid::GridUpload;
@@ -18,10 +18,7 @@ pub(super) struct Totals {
 
 impl Totals {
     pub(super) fn of(grid: &GridUpload, allocation: GridAllocation) -> Self {
-        let slots = grid
-            .pool_dims
-            .into_iter()
-            .fold(1usize, |n, dim| n.saturating_mul(dim as usize));
+        let slots = slot_count(grid.pool_dims);
         let streamed = matches!(allocation, GridAllocation::Streamed { .. });
         let layout = MipLayout::resident(grid.vsid, streamed);
         let (mut payloads, mut colors) = (0usize, 0usize);
@@ -34,7 +31,7 @@ impl Totals {
             offsets: payloads.saturating_mul(layout.offsets_words_per_slot as usize),
             colors,
             color_bases: payloads,
-            occupancy: ChunkOccupancy::empty(grid.pool_dims).word_count(),
+            occupancy: ChunkOccupancy::words_for(grid.pool_dims),
             slots: slots.saturating_mul(4),
         }
     }
@@ -61,6 +58,7 @@ pub(super) fn binding_words(limits: &wgpu::Limits) -> u64 {
 
 /// Tells which grids fit into one scene on a device. This covers the buffer
 /// limits and the shader's 32-bit addresses, not how much memory is free.
+#[derive(Clone)]
 pub struct SceneBudget {
     binding_words: u64,
     /// Masks of the largest chunk so far; mask pages hold whole chunks.
@@ -83,13 +81,18 @@ impl SceneBudget {
     /// it was, if the grid doesn't fit next to the ones already accepted.
     #[must_use]
     pub fn reserve(&mut self, grid: &GridUpload, allocation: GridAllocation) -> bool {
+        let fits = |words: usize, limit: u64| words as u64 <= limit.min(u32::MAX.into());
+        // Counting the rest takes a step per slot in some pools.
+        let slots = slot_count(grid.pool_dims).saturating_mul(4);
+        if !fits(slots, self.binding_words) {
+            return false;
+        }
         let chunk_masks = MipLayout::for_vsid(grid.vsid).occ_words_per_slot;
         let chunk_masks = self.chunk_masks.max(chunk_masks.into());
         let used = self.used.plus(Totals::of(grid, allocation));
 
         let page = self.binding_words / chunk_masks * chunk_masks;
         let masks = page.saturating_mul(MAX_OCC_PAGES as u64);
-        let fits = |words: usize, limit: u64| words as u64 <= limit.min(u32::MAX.into());
         let fits = fits(used.masks, masks)
             && [
                 used.offsets,
@@ -156,6 +159,20 @@ mod tests {
         );
         let mut budget = SceneBudget::new(&limits(u64::MAX));
         assert!(!budget.reserve(&grid, GridAllocation::Full));
+    }
+
+    #[test]
+    fn chunks_too_far_apart_for_a_slot_table_do_not_fit() {
+        let dims = [32769, 32769, 1];
+        let far = grid(GridUpload::default_pool_dims(dims));
+        assert_eq!(far.pool_dims, [65536, 65536, 1]);
+        let mut budget = SceneBudget::new(&limits(u64::MAX));
+        for pool in [far, grid([1 << 31; 3])] {
+            for allocation in [GridAllocation::Compact { spare: 1 }, GridAllocation::Full] {
+                assert!(!budget.reserve(&pool, allocation));
+            }
+        }
+        assert!(budget.reserve(&grid([1; 3]), GridAllocation::Full));
     }
 
     #[test]

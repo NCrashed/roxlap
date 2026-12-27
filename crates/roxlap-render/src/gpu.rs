@@ -91,6 +91,7 @@ pub(crate) struct GpuBackend {
     /// two parallel vectors whose update rules lived only in comments).
     /// Parallel to [`grid_ids`](Self::grid_ids).
     sync: Vec<GridSync>,
+    skipped: upload::Skipped,
     detail: detail::Cache,
     /// Instanced sprite registry + the uploaded instance list; `None`
     /// until [`set_sprites`](Self::set_sprites).
@@ -250,6 +251,7 @@ impl GpuBackend {
             resident_scene_grids: Vec::new(),
             resident_scene: None,
             sync: Vec::new(),
+            skipped: upload::Skipped::default(),
             detail: detail::Cache::default(),
             sprite_registry: None,
             sprite_instances: Vec::new(),
@@ -1226,7 +1228,7 @@ impl GpuBackend {
             self.resident = None;
         }
 
-        if self.resident.is_some() && !self.refresh_dirty(scene) {
+        if self.resident.is_some() && (self.skipped.may_fit(scene) || !self.refresh_dirty(scene)) {
             // Repack with the new chunk bounds and colour capacities.
             self.resident = None;
         }
@@ -1565,6 +1567,7 @@ impl GpuBackend {
         self.resident = prepared.resident;
         self.grid_ids = prepared.grid_ids;
         self.sync = prepared.sync;
+        self.skipped = prepared.skipped;
         self.detail = prepared.detail;
         // The mask names a grid by its slot, which may now be another grid.
         self.clear_fog_mask();

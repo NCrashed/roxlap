@@ -338,6 +338,7 @@ impl GpuRenderer {
         self.pending_frame = None;
         self.surface.configure(&self.device, &self.surface_config);
         self.targets = None;
+        self.overlays.release_depth();
     }
 
     /// Set the logical render resolution, from the next
@@ -596,6 +597,7 @@ impl GpuRenderer {
         {
             let targets = FrameTargets::new(&self.device, post, march, logical, surface);
             self.targets = Some(targets);
+            self.overlays.release_depth();
         }
     }
 

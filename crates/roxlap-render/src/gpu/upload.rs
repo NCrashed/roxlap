@@ -4,7 +4,7 @@ use glam::DVec3;
 use roxlap_gpu::scene::{GridAllocation, SceneBudget};
 use roxlap_gpu::{GpuSceneResident, GridUpload, SceneUpload, SceneUploadProgress};
 use roxlap_scene::chunks::MAX_BACKING_CHUNKS;
-use roxlap_scene::{GridId, Scene, SceneInstance};
+use roxlap_scene::{Grid, GridId, Scene, SceneInstance};
 use std::collections::HashSet;
 
 /// A surface-independent handle to the renderer's device. On native
@@ -27,6 +27,61 @@ pub struct PreparedScene {
     pub(super) resident: Option<GpuSceneResident>,
     pub(super) sync: Vec<GridSync>,
     pub(super) detail: Cache,
+    pub(super) skipped: Skipped,
+}
+
+/// The grids too big to draw, to try again once they shrink.
+#[derive(Default)]
+pub(super) struct Skipped {
+    grids: Vec<SkippedGrid>,
+    /// What the grids that are drawn leave free.
+    budget: Option<SceneBudget>,
+}
+
+struct SkippedGrid {
+    id: GridId,
+    chunks: Vec<glam::IVec3>,
+    /// The grid's mutation counter as of `chunks`.
+    seen: u64,
+}
+
+impl SkippedGrid {
+    fn new(id: GridId, grid: &Grid) -> Self {
+        Self {
+            id,
+            chunks: grid.chunk_indices().copied().collect(),
+            seen: grid.mutation_counter(),
+        }
+    }
+}
+
+impl Skipped {
+    /// Whether one of the grids may fit by now. A rebuild decodes the whole
+    /// scene, so only ask for one after a chunk is gone, which is the only
+    /// change that frees much space, and if the grid's tables would fit.
+    pub(super) fn may_fit(&mut self, scene: &Scene) -> bool {
+        let Some(budget) = &self.budget else {
+            return false;
+        };
+        let mut retry = false;
+        for skipped in &mut self.grids {
+            let Some(grid) = scene.grid(skipped.id) else {
+                continue;
+            };
+            if skipped.seen == grid.mutation_counter() {
+                continue;
+            }
+            let shrunk = skipped.chunks.iter().any(|&at| !grid.has_chunk(at));
+            *skipped = SkippedGrid::new(skipped.id, grid);
+            retry |= shrunk && {
+                let policy = allocation(grid);
+                Region::of(grid, policy).is_some_and(|region| {
+                    budget.clone().reserve(&region.upload(Vec::new()), policy)
+                })
+            };
+        }
+        retry
+    }
 }
 
 pub(super) fn rendered_ids(scene: &Scene) -> Vec<u32> {
@@ -75,7 +130,7 @@ impl SceneLoader {
         let mut streamed = Vec::new();
         let mut info = SceneUpload { grids: Vec::new() };
         let mut budget = SceneBudget::new(&self.device.limits());
-        let mut skipped = false;
+        let mut skipped = Vec::new();
         for (id, grid) in grids {
             // Reserve empty streaming grids and fog-of-war twins too.
             if grid.chunk_count() == 0
@@ -87,7 +142,7 @@ impl SceneLoader {
             let policy = allocation(grid);
             let Some(region) = Region::of(grid, policy) else {
                 log::warn!("grid {id:?} spans too many chunks to draw");
-                skipped = true;
+                skipped.push(SkippedGrid::new(id, grid));
                 continue;
             };
             let paged = matches!(policy, GridAllocation::Streamed { .. });
@@ -97,7 +152,7 @@ impl SceneLoader {
             });
             if !budget.reserve(&upload, policy) {
                 log::warn!("grid {id:?} needs larger buffers than the GPU allows, not drawn");
-                skipped = true;
+                skipped.push(SkippedGrid::new(id, grid));
                 continue;
             }
             if paged {
@@ -118,7 +173,7 @@ impl SceneLoader {
         }
         // Without a resident the renderer would prepare the scene again every
         // frame, so make one even if no grid can be drawn.
-        let mut resident = (skipped || !grid_ids.is_empty()).then(|| {
+        let mut resident = (!skipped.is_empty() || !grid_ids.is_empty()).then(|| {
             let resident = GpuSceneResident::upload_with_allocation(
                 &self.device,
                 &info,
@@ -152,6 +207,10 @@ impl SceneLoader {
             grid_ids,
             resident,
             sync,
+            skipped: Skipped {
+                grids: skipped,
+                budget: Some(budget),
+            },
         }
     }
 }
@@ -284,6 +343,16 @@ impl Region {
         };
         Some(Self { origin, dims, pool })
     }
+
+    fn upload(&self, chunks: Vec<([i32; 3], roxlap_gpu::ChunkUpload)>) -> GridUpload {
+        GridUpload {
+            vsid: roxlap_scene::CHUNK_SIZE_XY,
+            origin_chunk: self.origin,
+            chunks_dims: self.dims,
+            pool_dims: self.pool,
+            chunks,
+        }
+    }
 }
 
 /// Every way to cut a table that is too big down to [`MAX_BACKING_CHUNKS`]
@@ -328,13 +397,7 @@ fn decode(
             (at.to_array(), chunk)
         })
         .collect();
-    GridUpload {
-        vsid: roxlap_scene::CHUNK_SIZE_XY,
-        origin_chunk: region.origin,
-        chunks_dims: region.dims,
-        pool_dims: region.pool,
-        chunks,
-    }
+    region.upload(chunks)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -464,6 +527,49 @@ mod tests {
         assert_eq!(prepared.grid_ids, [small]);
         assert_eq!(prepared.sync.len(), 1);
         assert_eq!(prepared.resident.unwrap().grid_count, 1);
+    }
+
+    #[test]
+    fn a_skipped_grid_is_tried_again_once_it_shrinks() {
+        let Ok(gpu) =
+            roxlap_gpu::HeadlessGpu::new_blocking(roxlap_gpu::GpuRendererSettings::default())
+        else {
+            eprintln!("No headless GPU, skipping resident upload");
+            return;
+        };
+        let loader = SceneLoader {
+            device: gpu.device,
+            queue: gpu.queue,
+            scan: 140.,
+        };
+        let color = Some(VoxColor(0x8077_7777));
+        // Too much memory for the first distance, too many slots for the second.
+        for far in [255, 4000] {
+            let mut scene = Scene::new();
+            let id = scene.add_grid(GridTransform::identity());
+            let grid = scene.grid_mut(id).unwrap();
+            grid.stream_radius = roxlap_scene::StreamRadius::new(64., 1000.);
+            for at in [0, 1, far] {
+                grid.set_voxel(IVec3::new(at, at, 0) * 128, color);
+            }
+            let mut prepared = loader.prepare(&scene, |_| {});
+            assert!(prepared.grid_ids.is_empty());
+            let skipped = &mut prepared.skipped;
+            assert!(!skipped.may_fit(&scene), "nothing changed");
+            // Growing, or losing a chunk that isn't the problem, won't help.
+            let grid = scene.grid_mut(id).unwrap();
+            grid.set_voxel(IVec3::new(0, 128, 0), color);
+            assert!(!skipped.may_fit(&scene), "grew");
+            let grid = scene.grid_mut(id).unwrap();
+            assert!(grid.chunks.remove(&IVec3::new(1, 1, 0)).is_some());
+            grid.bump_chunk_version(IVec3::ZERO);
+            assert!(!skipped.may_fit(&scene), "still too wide");
+            // The far chunk is out of reach and gets evicted.
+            scene.pump_streaming_sync(DVec3::ZERO);
+            assert!(skipped.may_fit(&scene));
+            let prepared = loader.prepare(&scene, |_| {});
+            assert_eq!(prepared.grid_ids, [id]);
+        }
     }
 
     #[test]
