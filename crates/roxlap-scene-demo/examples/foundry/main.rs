@@ -843,12 +843,12 @@ fn blast_input_is_independent_of_movement_and_reset() {
 #[test]
 fn reset_keeps_the_court_and_the_scene_keys_toggle_independently() {
     use play::Location::{Aqueduct, Foundry, Temple};
-    assert!(destination(KeyCode::F3, Foundry) == Temple);
-    assert!(destination(KeyCode::KeyR, Temple) == Temple);
-    assert!(destination(KeyCode::F2, Temple) == Aqueduct);
-    assert!(destination(KeyCode::F3, Aqueduct) == Temple);
-    assert!(destination(KeyCode::F3, Temple) == Foundry);
-    assert!(destination(KeyCode::F2, Aqueduct) == Foundry);
+    assert_eq!(destination(KeyCode::F3, Foundry), Temple);
+    assert_eq!(destination(KeyCode::KeyR, Temple), Temple);
+    assert_eq!(destination(KeyCode::F2, Temple), Aqueduct);
+    assert_eq!(destination(KeyCode::F3, Aqueduct), Temple);
+    assert_eq!(destination(KeyCode::F3, Temple), Foundry);
+    assert_eq!(destination(KeyCode::F2, Aqueduct), Foundry);
 }
 
 #[test]
