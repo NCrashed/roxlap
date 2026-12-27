@@ -45,6 +45,9 @@ pub mod resident;
 pub mod scene;
 pub mod sprite_model;
 
+#[cfg(all(test, target_os = "linux"))]
+mod frame_tests;
+
 mod aerial;
 pub use aerial::AerialFog;
 mod lights;
@@ -454,6 +457,8 @@ struct SceneDdaResources {
     /// QE.7a - retained so `read_frame_pixels` (capture) can stage it;
     /// the resolve/blit bind groups hold their own references.
     resolve_buf: wgpu::Buffer,
+    /// Which buffer was blitted on the last submitted scene frame.
+    resolved: bool,
     /// Framebuffer as a packed-`rgba8unorm` storage **buffer** (row
     /// stride = march width), written by the scene + sprite compute passes
     /// and read by the resolve pass. A buffer (not a storage texture) dodges
@@ -1916,7 +1921,7 @@ impl GpuRenderer {
         let march = self.scene_march.get_or_insert_with(|| {
             MarchPipelines::scene(&self.device, self.sprite_shadows_capable)
         });
-        let dda = self.scene_dda.as_ref().expect("just built");
+        let dda = self.scene_dda.as_mut().expect("just built");
 
         // Refresh the blit's flip flag each frame (offset 16, after the
         // src + dst vec2 sizes), so toggling the flip applies without a
@@ -2376,6 +2381,7 @@ impl GpuRenderer {
             rpass.draw(0..3, 0..1);
         }
         self.queue.submit(std::iter::once(encoder.finish()));
+        dda.resolved = !identity_resolve;
         // This frame wrote `scene_dda.depth_buffer`, so depth-tested
         // overlays may test against it.
         self.dirty.scene_depth_valid = true;
@@ -2774,6 +2780,7 @@ impl GpuRenderer {
             logical_size: (logical_w, logical_h),
             framebuffer,
             resolve_buf,
+            resolved: false,
             uniform_buf,
             pipeline_resolve,
             resolve_bg,
