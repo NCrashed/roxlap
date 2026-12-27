@@ -114,7 +114,8 @@ impl Works {
             let batch = self.chip_batch(self.backend);
             self.demolition = Some(
                 prepare(scene, id, chips.limits)?
-                    .prepare_async(move |cut, t| batch.prepare(&cut.pieces, t, 3.)),
+                    .prepare_async(move |cut, t| batch.prepare(&cut.pieces, t, 3.))
+                    .prioritized(),
             );
         }
         let job = self.demolition.as_mut().unwrap();

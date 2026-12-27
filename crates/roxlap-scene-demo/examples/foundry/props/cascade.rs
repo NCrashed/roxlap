@@ -197,7 +197,7 @@ pub(crate) struct Arcade {
     grid: GridId,
     pub crushing: Crushing,
     revision: u64,
-    job: Option<Job>,
+    jobs: VecDeque<Job>,
 }
 
 impl Arcade {
@@ -237,7 +237,7 @@ impl Arcade {
             grid,
             crushing: Crushing::default(),
             revision: g.mutation_counter(),
-            job: None,
+            jobs: VecDeque::new(),
         }
     }
 
@@ -324,8 +324,12 @@ impl Arcade {
         self.piers().count()
     }
 
+    pub fn cuts_in_flight(&self) -> usize {
+        self.jobs.len()
+    }
+
     pub fn pending(&self) -> bool {
-        self.job.is_some()
+        !self.jobs.is_empty()
             || !self.requests.is_empty()
             || self
                 .patches

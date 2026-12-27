@@ -520,7 +520,7 @@ fn command_in_flight_survives_an_unrelated_floor_chip() {
     arcade
         .step(&mut world, &mut scene, &mut works, &chips, &[], false)
         .unwrap();
-    assert!(arcade.job.is_some());
+    assert!(!arcade.jobs.is_empty());
     // Same VXL chunk, no change to any load-bearing cells.
     scene
         .grid_mut(arcade.grid)
@@ -653,4 +653,138 @@ fn ready_stairs_take_turns_and_never_repeat_a_released_batch() {
             .set_voxel(IVec3::new(-95, n as i32, 160), None);
     }
     assert!(works.fragments() > 0);
+}
+
+#[test]
+fn parallel_stairs_publish_both_ready_cuts_in_one_tick() {
+    let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
+    world.set_destruction_workers(2).unwrap();
+    world.set_destruction_commit_limit(0);
+    let (mut scene, chips, mut works, mut arcade) = Arcade::build_temple(&mut world).unwrap();
+    let g = scene.grid_mut(arcade.grid).unwrap();
+    let mut cells = Vec::new();
+    for patch in &mut arcade.patches {
+        let super::super::Site::Temple(snap) = &patch.site else {
+            unreachable!()
+        };
+        if let frame::Zone::Stairs(_) = snap.zone {
+            let at = snap
+                .expand()
+                .into_iter()
+                .map(|(p, _)| p)
+                .find(|p| p.z < 155)
+                .unwrap();
+            assert!(g.voxel_solid(at));
+            cells.push(at);
+            patch.remaining.push_back(vec![(at, FractureAction::Crush)]);
+        }
+    }
+    assert_eq!(cells.len(), 2);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while world.destruction_stats().completed < 2 {
+        arcade
+            .step(&mut world, &mut scene, &mut works, &chips, &[], false)
+            .unwrap();
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(
+        cells
+            .iter()
+            .all(|&p| scene.grid(arcade.grid).unwrap().voxel_solid(p))
+    );
+    world.set_destruction_commit_limit(2);
+    arcade
+        .step(&mut world, &mut scene, &mut works, &chips, &[], false)
+        .unwrap();
+    assert_eq!(world.destruction_stats().commits, 2);
+    assert!(
+        cells
+            .iter()
+            .all(|&p| !scene.grid(arcade.grid).unwrap().voxel_solid(p))
+    );
+    assert!(!arcade.pending());
+}
+
+#[test]
+fn parallel_regions_sharing_a_chunk_wait_and_yield_to_the_player() {
+    let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
+    world.set_destruction_workers(4).unwrap();
+    world.set_destruction_commit_limit(0);
+    let (mut scene, chips, mut works, mut arcade) = Arcade::build_temple(&mut world).unwrap();
+    let column = IVec3::new(-82, 73, 146);
+    let adjacent = column + IVec3::X;
+    let [first, other, ..] = &mut arcade.patches[..] else {
+        unreachable!()
+    };
+    first
+        .remaining
+        .push_back(vec![(column, FractureAction::Crush)]);
+    other
+        .remaining
+        .push_back(vec![(adjacent, FractureAction::Crush)]);
+    arcade
+        .step(&mut world, &mut scene, &mut works, &chips, &[], false)
+        .unwrap();
+    assert_eq!(arcade.cuts_in_flight(), 1);
+    arcade.request_cut(Cut::Column);
+    arcade
+        .step(&mut world, &mut scene, &mut works, &chips, &[], false)
+        .unwrap();
+    assert_eq!(arcade.cuts_in_flight(), 1);
+    assert_eq!(arcade.patches[0].remaining.len(), 1);
+    assert_eq!(arcade.patches[1].remaining.len(), 1);
+    world.set_destruction_commit_limit(1);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while !arcade.requests.is_empty() {
+        arcade
+            .step(&mut world, &mut scene, &mut works, &chips, &[], false)
+            .unwrap();
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(world.destruction_stats().commits, 1);
+    assert!(!scene.grid(arcade.grid).unwrap().voxel_solid(column));
+}
+
+#[test]
+#[ignore = "release throughput measurement for independent structures"]
+fn benchmark_parallel_colonnades() {
+    use std::time::{Duration, Instant};
+    let (scene, _) = courtyard::build();
+    let g = scene.grids().next().unwrap().1;
+    let source = Snapshot::capture(g, frame::Zone::Arcade);
+    let mut reference = None;
+    for width in [1, 4, 4, 1] {
+        let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
+        world.set_destruction_workers(width).unwrap();
+        let mut jobs: Vec<_> = (0..8)
+            .map(|_| {
+                let cells = source.clone();
+                Masonry::prepare_with(move || Masonry::solve(cells.expand(), foundation))
+            })
+            .collect();
+        let start = Instant::now();
+        let mut finished = 0;
+        while !jobs.is_empty() {
+            jobs.retain_mut(|job| {
+                let Some(model) = job.poll(&mut world).unwrap() else {
+                    return true;
+                };
+                let counts = (model.bearings().len(), model.loose().len());
+                assert_eq!(counts, *reference.get_or_insert(counts));
+                finished += 1;
+                false
+            });
+            assert!(start.elapsed() < Duration::from_secs(45));
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        assert_eq!(finished, 8);
+        let stats = world.destruction_stats();
+        eprintln!(
+            "Eight colonnades, {width} workers, peak {}, elapsed {:?}",
+            stats.peak_running,
+            start.elapsed()
+        );
+    }
 }

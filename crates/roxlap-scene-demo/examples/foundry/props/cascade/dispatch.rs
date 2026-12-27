@@ -1,10 +1,10 @@
-//! One commit per tick across all footings. Keep a batch at the front
-//! until it commits. A stale background read can then retry on fresh voxels
-//! without losing a command or duplicating already published fragments.
+//! Keep each region's front batch until commit. Independent chunks can
+//! prepare together, but only the simulation thread publishes an edit.
+//! An obsolete result leaves the source queue intact for a fresh attempt.
 use super::{
-    Arcade, AsyncDemolition, ChipLimits, CutMask, FractureAction, Grid, Patch, PhysicsWorld,
+    Arcade, AsyncDemolition, ChipLimits, CutMask, FractureAction, Grid, IVec3, Patch, PhysicsWorld,
     PreparedChips, Scene, Site, TerrainChipping, TerrainDemolition, Works, io, material, spall,
-    temple,
+    temple, voxel_split,
 };
 
 #[derive(Clone, Copy)]
@@ -16,6 +16,7 @@ enum Source {
 pub(super) struct Job {
     source: Source,
     work: AsyncDemolition<PreparedChips>,
+    chunks: Vec<IVec3>,
 }
 
 impl Patch {
@@ -60,38 +61,53 @@ impl Patch {
     }
 }
 
-impl Arcade {
-    fn next_cut(&mut self, grid: &Grid) -> Option<(Source, CutMask)> {
-        if !self.requests.is_empty() {
-            let mask: CutMask = self
-                .requests
-                .iter()
-                .flat_map(|&cut| temple::notch(grid, cut))
-                .collect();
-            if !mask.is_empty() {
-                return Some((Source::Commands(self.requests.len()), mask));
-            }
-            self.requests.clear();
-        }
-        for _ in 0..self.patches.len() {
-            let i = self.next_patch;
-            self.next_patch = (i + 1) % self.patches.len();
-            let mask = self.patches[i].cut(grid);
-            if !mask.is_empty() {
-                return Some((Source::Region(i), mask));
-            }
-        }
-        None
+impl Job {
+    fn current(&self, scene: &Scene, patches: &[Patch]) -> bool {
+        // A missing support may be in a different chunk from the cut.
+        let valid = match self.source {
+            Source::Commands(_) => true,
+            Source::Region(i) => patches[i].analysis.is_none(),
+        };
+        valid && self.work.is_current(scene)
     }
 
-    fn schedule(&mut self, scene: &Scene, works: &Works) -> io::Result<()> {
-        let grid = scene.grid(self.grid).unwrap();
-        let Some((source, mut mask)) = self.next_cut(grid) else {
+    fn overlaps(&self, chunks: &[IVec3]) -> bool {
+        chunks.iter().any(|at| self.chunks.contains(at))
+    }
+}
+
+fn footprint(mask: &CutMask) -> Vec<IVec3> {
+    // Structural batches have no support flood. Only mask chunks are read.
+    let mut chunks = Vec::new();
+    for &(p, _) in mask {
+        let at = voxel_split(p).0;
+        if !chunks.contains(&at) {
+            chunks.push(at);
+        }
+    }
+    chunks
+}
+
+impl Arcade {
+    fn enqueue(
+        &mut self,
+        scene: &Scene,
+        works: &Works,
+        source: Source,
+        mut mask: CutMask,
+    ) -> io::Result<()> {
+        self.ornaments
+            .include(scene.grid(self.grid).unwrap(), &mut mask);
+        let chunks = footprint(&mask);
+        let player = matches!(source, Source::Commands(_));
+        if player {
+            // A user cut takes precedence. The displaced batches stay at
+            // the front of their own queues until geometry is re-evaluated.
+            self.jobs.retain(|job| !job.overlaps(&chunks));
+        } else if self.jobs.iter().any(|job| job.overlaps(&chunks)) {
             return Ok(());
-        };
-        self.ornaments.include(grid, &mut mask);
-        // The solver already classified detached cells. A terrain flood here
-        // would weld them to adjacent pieces hanging from the course above.
+        }
+        // The solver has already classified the unsupported cells.
         let limits = ChipLimits {
             cells: mask.len(),
             loose: 0,
@@ -100,17 +116,73 @@ impl Arcade {
         let plan = TerrainDemolition::new(scene, self.grid, mask, limits)?;
         let batch = works.chip_batch(works.backend);
         let work = plan.prepare_async(move |cut, t| batch.falling(&cut.pieces, t));
-        self.job = Some(Job { source, work });
+        if player {
+            self.jobs.push_front(Job {
+                source,
+                work: work.prioritized(),
+                chunks,
+            });
+        } else {
+            self.jobs.push_back(Job {
+                source,
+                work,
+                chunks,
+            });
+        }
         Ok(())
     }
 
-    fn current(&self, job: &Job, scene: &Scene) -> bool {
-        // A changed support can be in a different chunk from the fracture.
-        let valid = match job.source {
-            Source::Commands(_) => true,
-            Source::Region(i) => self.patches[i].analysis.is_none(),
-        };
-        valid && job.work.is_current(scene)
+    fn commands(&mut self, scene: &Scene, works: &Works) -> io::Result<()> {
+        if self.requests.is_empty()
+            || self
+                .jobs
+                .iter()
+                .any(|j| matches!(j.source, Source::Commands(_)))
+        {
+            return Ok(());
+        }
+        let grid = scene.grid(self.grid).unwrap();
+        let mask: CutMask = self
+            .requests
+            .iter()
+            .flat_map(|&cut| temple::notch(grid, cut))
+            .collect();
+        if mask.is_empty() {
+            self.requests.clear();
+            return Ok(());
+        }
+        self.enqueue(scene, works, Source::Commands(self.requests.len()), mask)
+    }
+
+    fn schedule(&mut self, scene: &Scene, works: &Works, width: usize) -> io::Result<()> {
+        self.jobs.retain(|j| j.current(scene, &self.patches));
+        self.commands(scene, works)?;
+        // Building each direct mask also costs simulation time. Admit at
+        // most two new regional masks per tick, even on a wide worker pool.
+        let limit = width.min(self.jobs.len() + 2);
+        let start = self.next_patch;
+        for offset in 0..self.patches.len() {
+            if self.jobs.len() >= limit {
+                break;
+            }
+            let i = (start + offset) % self.patches.len();
+            if self
+                .jobs
+                .iter()
+                .any(|j| matches!(j.source, Source::Region(r) if r == i))
+            {
+                continue;
+            }
+            let mask = self.patches[i].cut(scene.grid(self.grid).unwrap());
+            if !mask.is_empty() {
+                let previous = self.jobs.len();
+                self.enqueue(scene, works, Source::Region(i), mask)?;
+                if self.jobs.len() > previous {
+                    self.next_patch = (i + 1) % self.patches.len();
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn dispatch(
@@ -120,24 +192,21 @@ impl Arcade {
         works: &mut Works,
         chips: &TerrainChipping,
     ) -> io::Result<()> {
-        if !self
-            .job
-            .as_ref()
-            .is_some_and(|job| self.current(job, scene))
-        {
-            self.job = None;
-            self.schedule(scene, works)?;
+        self.schedule(scene, works, world.destruction_workers())?;
+        for _ in 0..self.jobs.len() {
+            let mut job = self.jobs.pop_front().unwrap();
+            // The previous commit may have removed a remote support.
+            if !job.current(scene, &self.patches) {
+                continue;
+            }
+            let Some((cut, prepared)) = job.work.poll(world, scene, &chips.materials, 2048)? else {
+                self.jobs.push_back(job);
+                continue;
+            };
+            let grid = scene.grid_mut(self.grid).unwrap();
+            Self::publish(world, works, grid, cut, prepared)?;
+            self.committed(job.source, grid);
         }
-        let Some(job) = &mut self.job else {
-            return Ok(());
-        };
-        let Some((cut, prepared)) = job.work.poll(world, scene, &chips.materials, 2048)? else {
-            return Ok(());
-        };
-        let source = self.job.take().unwrap().source;
-        let grid = scene.grid_mut(self.grid).unwrap();
-        Self::publish(world, works, grid, cut, prepared)?;
-        self.committed(source, grid);
         Ok(())
     }
 

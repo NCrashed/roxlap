@@ -152,6 +152,53 @@ and [body and link mapping](../roxlap-scene-demo/examples/foundry/props/save.rs)
    IDs in file order for `load_joints`. Publish the candidate only after
    `Reader::finish` succeeds. Discard it on any error.
 
+### Parallel destruction
+
+Foundry prepares independent structural calculations, terrain cuts and large
+body fractures on a shared pool. It chooses one to four workers, leaving two
+logical CPUs available for simulation and drawing when possible. To tune
+the pool and the shared limit on published edits, run
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --collapse --fresh --destruction-workers=4 --destruction-commits=2
+```
+
+Press **X**. Use `--bench-demolition` for the same collapse without the
+window. The report includes peak simultaneous jobs, the largest queue and
+number of outstanding cuts seen at a tick boundary, and peak commits per
+tick. Compare with `--destruction-workers=1 --destruction-commits=1`.
+Changing preparation order can change later collisions. For a fixed amount
+of work, the following measurement solves eight copies of the same colonnade
+on one and four workers, verifying the bearing and loose cell counts.
+
+```sh
+cargo test --release -p roxlap-scene-demo --example foundry benchmark_parallel_colonnades -- --ignored --nocapture
+```
+
+In a host, configure the [pool](src/worker.rs) before submitting work.
+
+```rust,ignore
+world.set_destruction_workers(4)?;
+world.set_destruction_commit_limit(2);
+let load = world.destruction_stats();
+```
+
+The library defaults to one worker and unlimited commits for compatibility.
+The lazy pool accepts 1–32 threads. Ordinary work, including running jobs,
+has a capacity of twice the worker count. One extra queued slot is reserved
+for `prepare_async(...).prioritized()`. Player and ordinary queues alternate
+when both are occupied. Overflow stays with its handle. Continue polling
+every handle, including on quiet ticks. Keep the number of handles bounded
+to control snapshot memory.
+
+The simulation thread publishes complete cuts. `AsyncDemolition` and
+`AsyncFracture` share the limit, renewed on each successful `step` or
+`step_with_impacts`. Ready results wait in their channels when the allowance
+runs out. Geometry and handle validity are checked again before installation.
+A limit of zero in the library pauses publication. Masonry analysis consumes
+no edit slots. Synchronous impact attempts still use `FractureBudget`.
+Count limits cannot bound the duration of a single very large edit.
+
 ### Running physics on a separate thread
 
 Interactive Foundry runs Rapier, terrain edits, fracture and structural loads
@@ -447,12 +494,12 @@ match job.poll(&mut world, &prop.grid, &prop.shape)? {
   collider, unloaded body or newer job on the same body invalidates the
   result. Drop the handle when its prop disappears. A failed callback
   leaves the live geometry alone.
-- The worker is shared with terrain demolition. One task runs and one can
-  wait in the channel. Keep polling if the channel was full. Foundry keeps
-  one moving-body job, ignores further hits on that source until publication
-  and uses `next_batch_with_limit` to let small bodies pass other large ones.
-  Pending counts include the active job. Completion time can affect later
-  contacts.
+- The [destruction pool](#parallel-destruction) is shared with terrain cuts.
+  Foundry keeps up to one large moving-body job per worker, excludes all
+  busy sources from new hits and uses `next_batch_with_limit` to let small
+  bodies pass when full. It installs at most one large split per tick,
+  leaving room for terrain cuts under the default budget. Pending counts
+  include all active jobs.
 
 The [async tests](tests/async_fracture.rs) cover cancellation, motion and
 live joint transfer. To compare peak time on the simulation thread with
@@ -691,8 +738,12 @@ worker rebuilds only the regions whose solid intervals changed. Each
 region has its own release queue. While one region is being solved, the
 others keep taking loads and accumulating damage. A landing impulse waits
 for the first valid tick in each region. Ready regions take turns releasing
-stone, with at most one structural commit per tick. The host retries stale
-cuts against fresh geometry and advances a queue only after commit.
+stone. The host admits at most two new regional masks per tick, keeping
+one cut per region and reserving all affected chunks until completion.
+An overlapping player cut displaces the background attempt. The host
+rechecks remote supports and chunk versions after each commit and advances
+a region's release queue only on success. A stale batch can retry on fresh
+geometry. By default up to two asynchronous edits can commit per tick.
 
 The colonnades release whole members in batches, starting at the bottom.
 The stairs and gate have no prescribed
@@ -1113,8 +1164,8 @@ if let Some((cut, shapes)) = pending.poll(&mut world, &mut scene, &chips.materia
 The callback runs once for the batch. It sees the planned pieces before
 the edit, so `rebuilt_pages` is still zero there. It must return owned,
 thread-safe data and should have no external effects. A world starts its
-worker on demand. One batch runs and one can wait in its queue. Further
-jobs retain their data at the caller until polled again. Bound the number
+[worker pool](#parallel-destruction) on demand. Independent callbacks may
+finish out of order. Excess jobs retain their data until polled again. Bound the number
 of handles your game keeps pending. Dropping a handle skips queued work or
 discards a running callback's result. It cannot interrupt the callback.
 A failed preparation or stale read leaves the terrain untouched.

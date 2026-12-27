@@ -117,7 +117,7 @@ fn a_repair_cancels_both_stale_measurements_and_uncommitted_cuts() {
         assert!(arcade.patches[0].analysis.is_some());
         if !cancel_during_analysis {
             let start = std::time::Instant::now();
-            while arcade.job.is_none() {
+            while arcade.jobs.is_empty() {
                 assert!(start.elapsed().as_secs() < 30);
                 tick(&mut arcade, &mut scene, false);
             }

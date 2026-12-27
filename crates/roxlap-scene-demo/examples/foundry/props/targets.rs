@@ -95,7 +95,7 @@ impl Works {
     pub fn fracture_load(&self) -> (usize, usize) {
         (
             self.attempts,
-            self.fractures.pending() + usize::from(self.splitting.is_some()),
+            self.fractures.pending() + self.splitting.len(),
         )
     }
 
@@ -104,23 +104,26 @@ impl Works {
         world: &mut PhysicsWorld,
         targets: &HashMap<BodyId, usize>,
     ) -> io::Result<()> {
-        let Some(mut job) = self.splitting.take() else {
-            return Ok(());
-        };
-        let Some(&index) = targets.get(&job.body()) else {
-            return Ok(()); // Streamed out or cut below the shard limit.
-        };
-        let prop = &mut self.props[index];
-        match job.poll(world, &prop.volume.grid, &prop.volume.shape)? {
-            Poll::Pending => self.splitting = Some(job),
-            Poll::Ready(None) => {}
-            Poll::Ready(Some(cut)) => {
-                let mut pieces = cut.pieces.into_iter();
-                let (_, main) = pieces.next().unwrap();
-                prop.volume = main;
-                prop.fragment |= pieces.len() > 0;
-                let kind = prop.kind;
-                self.add_shards(world, kind, pieces);
+        // A terrain edit gets the other slot of the default tick budget.
+        // Skip slow or removed bodies instead of blocking the ready ones.
+        for _ in 0..self.splitting.len() {
+            let mut job = self.splitting.pop_front().unwrap();
+            let Some(&index) = targets.get(&job.body()) else {
+                continue;
+            };
+            let prop = &mut self.props[index];
+            match job.poll(world, &prop.volume.grid, &prop.volume.shape)? {
+                Poll::Pending => self.splitting.push_back(job),
+                Poll::Ready(None) => {}
+                Poll::Ready(Some(cut)) => {
+                    let mut pieces = cut.pieces.into_iter();
+                    let (_, main) = pieces.next().unwrap();
+                    prop.volume = main;
+                    prop.fragment |= pieces.len() > 0;
+                    let kind = prop.kind;
+                    self.add_shards(world, kind, pieces);
+                    break;
+                }
             }
         }
         Ok(())
@@ -145,20 +148,16 @@ impl Works {
             return Ok(());
         }
         let mut targets = self.fracture_targets();
-        let busy = self
-            .splitting
-            .as_ref()
-            .map(roxlap_physics::AsyncFracture::body);
         let lookup = |id| {
             // These contacts were solved on the intact collider. Never replay
             // them on a newly committed piece, even on the publication tick.
-            if Some(id) == busy {
+            if self.splitting.iter().any(|job| job.body() == id) {
                 return None;
             }
             let v = &self.props[*targets.get(&id)?].volume;
             Some((&v.grid, &v.shape))
         };
-        let batch = if busy.is_some() {
+        let batch = if self.splitting.len() >= world.destruction_workers() {
             self.fractures.next_batch_with_limit(
                 hits,
                 lookup,
@@ -211,7 +210,7 @@ impl Works {
         if v.shape.count() as usize > self.fracture_budget.cells {
             let (scale, density, backend) = (v.scale, v.kg_per_cell, self.backend);
             let kind = p.kind;
-            self.splitting = Some(world.fracture_async(
+            self.splitting.push_back(world.fracture_async(
                 hit,
                 &v.grid,
                 &v.shape,
@@ -306,6 +305,37 @@ mod tests {
             assert!((world.body(p.id).unwrap().velocity.x - 1.).abs() < 1e-8);
             assert_eq!(p.volume.grid.cells().len(), p.volume.shape.count() as usize);
         }
+    }
+
+    #[test]
+    fn parallel_splits_keep_distinct_targets_and_share_the_publication_limit() {
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        world.set_destruction_workers(2).unwrap();
+        world.set_destruction_commit_limit(0);
+        let mut works = Works::default();
+        let hits = [11, 12].map(|x| strike_stone(&mut works, &mut world, IVec3::new(x, 4, 14)));
+        works.fractures(&mut world, &hits).unwrap();
+        works.fractures(&mut world, &hits).unwrap();
+        assert_eq!(works.fracture_load(), (1, 2));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while world.destruction_stats().completed < 2 {
+            works.fractures(&mut world, &hits).unwrap();
+            assert!(std::time::Instant::now() < end);
+            std::thread::yield_now();
+        }
+        works.props.reverse();
+        assert_eq!(works.props.len(), 2);
+        world.set_destruction_commit_limit(1);
+        works.fractures(&mut world, &hits).unwrap();
+        assert_eq!(works.fracture_load(), (0, 1));
+        assert_eq!(world.destruction_stats().commits, 1);
+        works.fractures(&mut world, &[]).unwrap();
+        assert_eq!(works.fracture_load(), (0, 1));
+        world.step(&roxlap_scene::Scene::new(), &[]).unwrap();
+        works.fractures(&mut world, &[]).unwrap();
+        assert_eq!(works.fracture_load(), (0, 0));
+        assert!(works.count(hits[0].body) < 4928);
+        assert!(works.count(hits[1].body) < 5376);
     }
 
     #[test]

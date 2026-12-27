@@ -210,6 +210,42 @@ fn build_scene(
     }
 }
 
+fn destruction_options(
+    args: impl IntoIterator<Item = impl AsRef<str>>,
+    cores: usize,
+) -> io::Result<(usize, usize)> {
+    let mut workers = cores.saturating_sub(2).clamp(1, 4);
+    let mut commits = 2;
+    for arg in args {
+        let Some((flag, value)) = arg.as_ref().split_once('=') else {
+            continue;
+        };
+        let slot = match flag {
+            "--destruction-workers" => &mut workers,
+            "--destruction-commits" => &mut commits,
+            _ => continue,
+        };
+        *slot = value
+            .parse::<std::num::NonZeroUsize>()
+            .map_err(|_| io::Error::other(format!("expected a positive integer for {flag}")))?
+            .get();
+    }
+    Ok((workers, commits))
+}
+
+fn physics_world() -> io::Result<PhysicsWorld> {
+    let mut world = PhysicsWorld::with_paged_terrain(Config {
+        units_per_meter: SCALE,
+        max_in_flight: 4,
+        ..Config::default()
+    })?;
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let (workers, commits) = destruction_options(std::env::args(), cores)?;
+    world.set_destruction_workers(workers)?;
+    world.set_destruction_commit_limit(commits);
+    Ok(world)
+}
+
 fn apply_budgets(works: &mut Works) -> io::Result<()> {
     works.fracture_budget = fracture_budget(std::env::args())?;
     if let Some(min) =
@@ -234,11 +270,7 @@ impl Playground {
 
     pub fn open(location: Location) -> io::Result<Self> {
         let physics_radius = physics_radius(std::env::args())?;
-        let mut world = PhysicsWorld::with_paged_terrain(Config {
-            units_per_meter: SCALE,
-            max_in_flight: 4,
-            ..Config::default()
-        })?;
+        let mut world = physics_world()?;
         let (scene, chips, mut works, arcade) = build_scene(location, &mut world)?;
         apply_budgets(&mut works)?;
         let experiment = Experiment::selected(location);
@@ -674,6 +706,20 @@ mod tests {
                 steps -= 1;
             }
         }
+    }
+
+    #[test]
+    fn parallel_destruction_defaults_leave_room_for_the_window_and_simulation() {
+        for (cores, width) in [(1, 1), (3, 1), (4, 2), (6, 4), (24, 4)] {
+            assert_eq!(destruction_options(["--fresh"], cores).unwrap(), (width, 2));
+        }
+        assert_eq!(
+            destruction_options(["--destruction-workers=1", "--destruction-commits=3"], 24)
+                .unwrap(),
+            (1, 3)
+        );
+        assert!(destruction_options(["--destruction-workers=0"], 4).is_err());
+        assert!(destruction_options(["--destruction-commits=bad"], 4).is_err());
     }
 
     #[test]

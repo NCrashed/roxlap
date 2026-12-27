@@ -73,7 +73,7 @@ pub struct Works {
     budget: streaming::Budget,
     pub fracture_budget: roxlap_physics::FractureBudget,
     fractures: roxlap_physics::FractureQueue,
-    splitting: Option<roxlap_physics::AsyncFracture<Volume>>,
+    splitting: std::collections::VecDeque<roxlap_physics::AsyncFracture<Volume>>,
     attempts: usize,
     fixed: usize,
     backend: Option<roxlap_render::Backend>,

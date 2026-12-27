@@ -82,6 +82,39 @@ fn benchmark_ticks(experiment: Experiment) -> usize {
     }
 }
 
+#[derive(Default)]
+struct DestructionPeaks {
+    commits: usize,
+    queued: usize,
+    regions: usize,
+}
+
+impl DestructionPeaks {
+    fn sample(&mut self, play: &Playground) {
+        let stats = play.world.destruction_stats();
+        self.commits = self.commits.max(stats.commits);
+        self.queued = self.queued.max(stats.queued);
+        self.regions = self.regions.max(
+            play.arcade
+                .as_ref()
+                .map_or(0, super::Arcade::cuts_in_flight),
+        );
+    }
+
+    fn report(&self, play: &Playground) {
+        let stats = play.world.destruction_stats();
+        println!(
+            "Destruction workers {}, peak running {}, peak queued {}, peak regional jobs {}, peak commits/tick {}, finished jobs {}",
+            stats.workers,
+            stats.peak_running,
+            self.queued,
+            self.regions,
+            self.commits,
+            stats.completed
+        );
+    }
+}
+
 pub fn bench_demolition() -> io::Result<()> {
     let mut play = Playground::new()?;
     let mut input = Controls::default();
@@ -97,10 +130,12 @@ pub fn bench_demolition() -> io::Result<()> {
     let mut standing = play.arcade.as_ref().map(|a| supported(&play, a).0);
     let mut commit = None;
     let (mut attempts, mut peak_attempts, mut backlog) = (0, 0, 0);
+    let mut peaks = DestructionPeaks::default();
     let trigger = Instant::now();
     for tick in 1..=ticks {
         let elapsed = step(&mut play, &mut input, &mut stalls)?;
         times.push(elapsed);
+        peaks.sample(&play);
         let (processed, waiting) = play.works.fracture_load();
         attempts += processed;
         peak_attempts = peak_attempts.max(processed);
@@ -122,6 +157,7 @@ pub fn bench_demolition() -> io::Result<()> {
         commit.ok_or_else(|| io::Error::other("no demolition committed"))?;
     times.sort_unstable();
     report_collapse(&play);
+    peaks.report(&play);
     println!(
         "Foundry demolition, {ticks} ticks at radius {} (headless)",
         play.anchors[0].radius
