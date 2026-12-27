@@ -23,194 +23,25 @@
 //!
 //! The buffer is owned by the caller; the helpers run in place and
 //! assume it was sized with enough tail capacity for the worst-case
-//! growth (one extra run pair per [`delslab`] split; [`insslab`] only
-//! ever collapses). The [`ScumCtx`] driver sizes its row cache at
-//! `SPAN_STRIDE * 3` ints per column to honour that.
+//! growth. Either a split or an insertion into air can add one pair.
+//! [`ScumCtx`] reserves space for 128 runs and a final terminator.
 
-#![allow(dead_code)]
+mod spans;
+
+pub use spans::{delslab, insslab};
+
+#[cfg(test)]
+mod span_tests;
 
 /// World z is one byte → at most 256 voxels tall.
 pub const MAXZDIM: i32 = 256;
-
-/// Carve voxels in `[y0, y1)` to air on the span list `spans`,
-/// mutated in place.
-///
-/// - `y0 >= y1` is a no-op.
-/// - `y1 > MAXZDIM` is clamped to `MAXZDIM`.
-/// - an empty `spans` returns early.
-///
-/// CT.1 — `y1 == MAXZDIM` carves **through the world bottom**
-/// (voxlap clamped it to `MAXZDIM - 1`, which made chunk-local z=255
-/// uncarvable — the digger "invisible walls" root cause). A carve
-/// that consumes every run leaves the pure terminator
-/// `[MAXZDIM, MAXZDIM]` — the spans image of the empty-column
-/// sentinel ([`crate::vxl::EMPTY_COLUMN_SLAB`]).
-///
-/// In the worst case the carve splits one solid run in two (or
-/// truncates the last run and appends the pure terminator), growing
-/// the list by one pair; the caller must have sized `spans` to absorb
-/// it. Does not allocate.
-pub fn delslab(spans: &mut [i32], y0: i32, mut y1: i32) {
-    if y1 > MAXZDIM {
-        y1 = MAXZDIM;
-    }
-    if y0 >= y1 || spans.is_empty() {
-        return;
-    }
-    let mut z = 0usize;
-    while y0 >= spans[z + 1] {
-        z += 2;
-    }
-    // CT.1 — bottom-reaching carve: every run from y0 down goes. Run z
-    // either survives truncated to `[top, y0)` followed by a fresh
-    // pure terminator, or is consumed and becomes the terminator
-    // itself. (The historical clamp made this branch unreachable.)
-    if y1 >= MAXZDIM {
-        if y0 > spans[z] {
-            spans[z + 1] = y0;
-            spans[z + 2] = MAXZDIM;
-            spans[z + 3] = MAXZDIM;
-        } else {
-            spans[z] = MAXZDIM;
-            spans[z + 1] = MAXZDIM;
-        }
-        return;
-    }
-    if y0 > spans[z] {
-        if y1 < spans[z + 1] {
-            // Carve sits strictly inside slab z: split it in two and
-            // shift the rest of the list right by one pair to make
-            // room.
-            let mut i = z;
-            while spans[i + 1] < MAXZDIM {
-                i += 2;
-            }
-            while i > z {
-                spans[i + 3] = spans[i + 1];
-                spans[i + 2] = spans[i];
-                i -= 2;
-            }
-            spans[z + 3] = spans[z + 1];
-            spans[z + 1] = y0;
-            spans[z + 2] = y1;
-            return;
-        }
-        // y1 reaches into (or past) the bottom of slab z: shrink slab
-        // z's bot to y0, then move on to handle slabs below.
-        spans[z + 1] = y0;
-        z += 2;
-    }
-    if y1 >= spans[z + 1] {
-        // y1 spans through slab z (and possibly further). Find the
-        // slab i that y1 lands in (above its bottom), adopt it as
-        // the new slab z, and shift the tail back to close the gap.
-        let mut i = z + 2;
-        while y1 >= spans[i + 1] {
-            i += 2;
-        }
-        let delta = i - z;
-        spans[z] = spans[i];
-        spans[z + 1] = spans[i + 1];
-        while spans[i + 1] < MAXZDIM {
-            i += 2;
-            spans[i - delta] = spans[i];
-            spans[i - delta + 1] = spans[i + 1];
-        }
-    }
-    if y1 > spans[z] {
-        // y1 falls inside slab z: clamp top.
-        spans[z] = y1;
-    }
-}
-
-/// Insert solid voxels in `[y0, y1)` on the column `spans`.
-///
-/// Mirrors the shape of
-/// [`delslab`]: walks `spans` to find where `[y0, y1)` lands and either
-/// inserts a fresh slab into an air gap or merges with adjacent
-/// slabs.
-///
-/// - `y0 >= y1` is a no-op.
-/// - `spans.is_empty()` returns early (matches the C null-pointer
-///   guard).
-/// - Unlike `delslab`, `insslab` does **not** clamp `y1` against
-///   `MAXZDIM`; the algorithm relies on the caller for that. A `y1` value
-///   `>= MAXZDIM` collapses the column into a single solid slab
-///   that acts as the sentinel.
-pub fn insslab(spans: &mut [i32], y0: i32, y1: i32) {
-    if y0 >= y1 || spans.is_empty() {
-        return;
-    }
-    let mut z = 0usize;
-    while y0 > spans[z + 1] {
-        z += 2;
-    }
-    if y1 < spans[z] {
-        // [y0, y1) lives entirely in the air gap above slab z.
-        // Shift slabs [z..=last] right by one pair, then drop the
-        // new slab into slot z.
-        let mut i = z;
-        while spans[i + 1] < MAXZDIM {
-            i += 2;
-        }
-        loop {
-            spans[i + 3] = spans[i + 1];
-            spans[i + 2] = spans[i];
-            if i == z {
-                break;
-            }
-            i -= 2;
-        }
-        spans[z + 1] = y1;
-        spans[z] = y0;
-        return;
-    }
-    if y0 < spans[z] {
-        // [y0, y1) overlaps the top of slab z: extend the top up.
-        spans[z] = y0;
-    }
-    if y1 >= spans[z + 2] && spans[z + 1] < MAXZDIM {
-        // The insert reaches into slab z+2 (or further); merge slabs
-        // z..i into a single slab, where i is the last slab whose
-        // top is at or below y1.
-        let mut i = z + 2;
-        while y1 >= spans[i + 2] && spans[i + 1] < MAXZDIM {
-            i += 2;
-        }
-        let delta = i - z;
-        spans[z + 1] = spans[i + 1];
-        while spans[i + 1] < MAXZDIM {
-            i += 2;
-            spans[i - delta] = spans[i];
-            spans[i - delta + 1] = spans[i + 1];
-        }
-        // Stamp a sentinel at the now-vacated `i+2-delta` slot.
-        // The shift loop above exits with `spans[i+1] >= MAXZDIM`
-        // (slab `i` is the sentinel) WITHOUT copying it forward —
-        // so the merged slabs' old top/bot values are left in
-        // place between `spans[z+2]` and `spans[i+1]`. Walkers using
-        // `spans[i] < MAXZDIM` (top-check, e.g. `voxel_is_solid`)
-        // and the subsequent compilerle re-emit then see phantom
-        // overlapping runs that corrupt the column.
-        //
-        // Writing both top and bot ensures BOTH walker conventions
-        // (top-check and bot-check `< MAXZDIM`) terminate here.
-        spans[i + 2 - delta] = MAXZDIM;
-        spans[i + 3 - delta] = MAXZDIM;
-    }
-    if y1 > spans[z + 1] {
-        // y1 reaches past the bottom of slab z: extend the bot down.
-        spans[z + 1] = y1;
-    }
-}
 
 /// Decode a column's slab bytes into the `spans` z-range buffer.
 ///
 /// Decode a `.vxl` slab column into a per-z solid-run list. Walks the slab chain, writes
 /// `[top0, bot0, top1, bot1, ..., MAXZDIM_sentinel]` into `uind`.
 /// `uind` MUST be sized to hold every solid run plus the sentinel pair
-/// — we allocate `MAXZDIM` slots, which is the worst-case bound
-/// (one slab per z value).
+/// — at most 128 alternating solid runs and a terminator (258 slots).
 ///
 /// The `if (v[3] >= v[1]) continue` branch handles a degenerate slab
 /// where ceiling-z is at or below floor-z (no air gap above this
@@ -654,7 +485,9 @@ use crate::vxl::Vxl;
 /// (in i32 units) inside the row_cache buffer. spans buffer for column X
 /// in a row whose base offset in row_cache is R lives at
 /// `row_cache[R + X * SPAN_STRIDE * 3 .. R + X * SPAN_STRIDE * 3 + SPAN_STRIDE]`.
-pub(crate) const SPAN_STRIDE: usize = 256;
+/// An alternating solid/air column needs one pair for every two
+/// heights plus a separate terminator when the bottom is air.
+pub(crate) const SPAN_STRIDE: usize = MAXZDIM as usize + 2;
 
 /// Maximum bytes a single
 /// column can occupy after re-encoding through [`compilerle`].
