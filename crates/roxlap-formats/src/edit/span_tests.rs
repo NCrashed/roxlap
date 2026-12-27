@@ -74,3 +74,41 @@ fn span_edits_match_a_dense_column_at_both_ends_of_the_world() {
         }
     }
 }
+
+#[test]
+fn scattered_edits_preserve_pending_columns_across_row_gaps_and_wraps() {
+    let mut world = Vxl::empty(8);
+    world.reserve_edit_capacity(64 * MAXCSIZ);
+    let points = [(0, 0), (7, 0), (7, 1), (0, 2), (6, 5), (1, 7)];
+    let spans = points.map(|(x, y)| Vspan {
+        x,
+        y,
+        z0: 42,
+        z1: 42,
+    });
+    set_spans_with_colfunc(&mut world, &spans, SpanOp::Insert, |x, y, _| {
+        VoxColor::rgb(x as u8, y as u8, 1)
+    });
+    for y in 0..8 {
+        for x in 0..8 {
+            let expected = points
+                .contains(&(x, y))
+                .then_some(VoxColor::rgb(x as u8, y as u8, 1));
+            assert_eq!(world.voxel_color(x, y, 42), expected, "column ({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn carving_exposes_all_four_neighbours_and_preserves_a_nearby_hole() {
+    let rock = VoxColor::rgb(20, 40, 60);
+    let mut world = Vxl::from_dense(8, |x, y, z| ((x, y, z) != (3, 1, 42)).then_some(rock));
+    assert_eq!(world.voxel_color(3, 2, 42), Some(rock));
+
+    set_cube(&mut world, 3, 3, 50, None);
+    for (x, y) in [(2, 3), (4, 3), (3, 2), (3, 4)] {
+        assert_eq!(world.voxel_color(x, y, 50), Some(rock), "side ({x}, {y})");
+    }
+    // Re-encoding y = 2 still has to look up the original hole at y = 1.
+    assert_eq!(world.voxel_color(3, 2, 42), Some(rock));
+}

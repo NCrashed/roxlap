@@ -413,6 +413,15 @@ impl<'v> ScumCtx<'v> {
         true
     }
 
+    /// The public shapes use inclusive heights. Span edits take a half-open range.
+    fn edit_span(&mut self, x: i32, y: i32, z0: i32, z1: i32, op: SpanOp) {
+        let end = z1 + 1;
+        self.with_column(x, y, |spans| match op {
+            SpanOp::Insert => insslab(spans, z0, end),
+            SpanOp::Carve => delslab(spans, z0, end),
+        });
+    }
+
     /// Drain the last 2 rows and consume the context. MUST be called
     /// — Drop does not auto-finish (by contract).
     pub fn finish(mut self) {
@@ -472,9 +481,24 @@ impl<'v> ScumCtx<'v> {
         );
     }
 
+    /// Fill the missing columns without overwriting pending edits in the cache.
+    fn load_missing(
+        &mut self,
+        y: i32,
+        row_base: usize,
+        (first, last): (i32, i32),
+        (lo, hi): (i32, i32),
+    ) {
+        let load = |x| self.expand_column_into_row(x, y, row_base);
+        let (lo, hi) = (lo.max(first), hi.min(last));
+        if lo > hi {
+            (first..=last).for_each(load);
+        } else {
+            (first..lo).chain(hi + 1..=last).for_each(load);
+        }
+    }
+
     /// Flush row `scoy - 1` (the middle of the rolling 3-row window).
-    ///
-    #[allow(clippy::too_many_lines)]
     fn scum2_line(&mut self) {
         let vsid = self.vxl.vsid as i32;
 
@@ -489,74 +513,18 @@ impl<'v> ScumCtx<'v> {
         let uptr = wrap_radar(self.cur_row_base + SPAN_STRIDE);
         let mptr = wrap_radar(uptr + SPAN_STRIDE);
 
-        // Load row scoy-2 (uptr) for [x0, x1] minus [sceox0, sceox1].
-        let scoy_2 = self.scoy - 2;
-        if x1 < self.sceox0 || x0 > self.sceox1 {
-            for x in x0..=x1 {
-                self.expand_column_into_row(x, scoy_2, uptr);
-            }
-        } else {
-            for x in x0..self.sceox0 {
-                self.expand_column_into_row(x, scoy_2, uptr);
-            }
-            let mut x = x1;
-            while x > self.sceox1 {
-                self.expand_column_into_row(x, scoy_2, uptr);
-                x -= 1;
-            }
-        }
+        let target = (x0, x1);
+        self.load_missing(self.scoy - 2, uptr, target, (self.sceox0, self.sceox1));
 
-        // Load row scoy-1 (mptr) for [x0-1, x1+1].
-        let scoy_1 = self.scoy - 1;
-        if (self.scex1 | x1) >= 0 {
-            for x in (x1 + 2)..self.scex0 {
-                self.expand_column_into_row(x, scoy_1, mptr);
-            }
-            let mut x = x0 - 2;
-            while x > self.scex1 {
-                self.expand_column_into_row(x, scoy_1, mptr);
-                x -= 1;
-            }
-        }
-        if x1 + 1 < self.scex0 || x0 - 1 > self.scex1 {
-            for x in (x0 - 1)..=(x1 + 1) {
-                self.expand_column_into_row(x, scoy_1, mptr);
-            }
-        } else {
-            for x in (x0 - 1)..self.scex0 {
-                self.expand_column_into_row(x, scoy_1, mptr);
-            }
-            let mut x = x1 + 1;
-            while x > self.scex1 {
-                self.expand_column_into_row(x, scoy_1, mptr);
-                x -= 1;
-            }
-        }
-        self.sceox0 = (x0 - 1).min(self.scex0);
-        self.sceox1 = (x1 + 1).max(self.scex1);
+        // The middle row also needs the left and right neighbours. Fill
+        // any gap so the next flush can reuse one continuous cached range.
+        let middle = ((x0 - 1).min(self.scex0), (x1 + 1).max(self.scex1));
+        self.load_missing(self.scoy - 1, mptr, middle, (self.scex0, self.scex1));
+        (self.sceox0, self.sceox1) = middle;
 
-        // Load row scoy (cur_row_base) for [x0, x1] minus [scx0, scx1].
-        let scoy_0 = self.scoy;
-        let cur_row_base = self.cur_row_base;
-        if x1 < self.scx0 || x0 > self.scx1 {
-            for x in x0..=x1 {
-                self.expand_column_into_row(x, scoy_0, cur_row_base);
-            }
-        } else {
-            for x in x0..self.scx0 {
-                self.expand_column_into_row(x, scoy_0, cur_row_base);
-            }
-            let mut x = x1;
-            while x > self.scx1 {
-                self.expand_column_into_row(x, scoy_0, cur_row_base);
-                x -= 1;
-            }
-        }
-        self.scex0 = x0;
-        self.scex1 = x1;
+        self.load_missing(self.scoy, self.cur_row_base, target, (self.scx0, self.scx1));
+        (self.scex0, self.scex1) = target;
 
-        // Flush row scoy-1: re-encode each column in [x0, x1] within
-        // [0, vsid).
         let y = self.scoy - 1;
         if !(0..vsid).contains(&y) {
             return;
@@ -565,7 +533,7 @@ impl<'v> ScumCtx<'v> {
         let x1_clamped = x1.min(vsid - 1);
 
         for x in x0_clamped..=x1_clamped {
-            self.flush_column(x, y, mptr, uptr, cur_row_base);
+            self.flush_column(x, y, mptr, uptr);
         }
     }
 
@@ -573,21 +541,18 @@ impl<'v> ScumCtx<'v> {
     /// neighbor b2s in mptr (left/right) + uptr (above) + cur_row_base
     /// (below). Commits the new bytes to the slab pool.
     #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-    fn flush_column(&mut self, x: i32, y: i32, mptr: usize, uptr: usize, cur_row_base: usize) {
+    fn flush_column(&mut self, x: i32, y: i32, mptr: usize, uptr: usize) {
         let vsid = self.vxl.vsid as usize;
-        let k = (x as usize) * SPAN_STRIDE * 3;
-        let n0_pos = mptr + k;
-        let n1_pos_signed = (mptr as isize) + (k as isize) - (SPAN_STRIDE as isize) * 3;
-        let n2_pos = mptr + k + SPAN_STRIDE * 3;
-        let n3_pos = uptr + k;
-        let n4_pos = cur_row_base + k;
-
-        // n1_pos may be at a negative offset for x = 0; we rely
-        // on row_cache prefix slack. Skip if the slot is outside our row_cache.
-        if n1_pos_signed < 0 {
-            return;
-        }
-        let n1_pos = n1_pos_signed as usize;
+        let stride = SPAN_STRIDE * 3;
+        let offset = x as usize * stride;
+        // ROW_BASE_INITIAL reserves two columns to the left of x = 0.
+        let pos = mptr + offset;
+        let neighbours = [
+            pos - stride,
+            pos + stride,
+            uptr + offset,
+            self.cur_row_base + offset,
+        ];
 
         let idx = (y as usize) * vsid + (x as usize);
 
@@ -595,8 +560,8 @@ impl<'v> ScumCtx<'v> {
         // bytes can be borrowed until encoding finishes.
         let column = |pos| &self.row_cache[pos..pos + SPAN_STRIDE];
         let written = compilerle(
-            column(n0_pos),
-            [n1_pos, n2_pos, n3_pos, n4_pos].map(column),
+            column(pos),
+            neighbours.map(column),
             &mut self.cbuf,
             self.vxl.column_data(idx),
             [x, y],
@@ -674,6 +639,14 @@ pub enum SpanOp {
     Insert,
 }
 
+fn constant_edit(color: Option<VoxColor>) -> (SpanOp, impl Fn(i32, i32, i32) -> VoxColor) {
+    let (op, fill) = match color {
+        Some(c) => (SpanOp::Insert, c),
+        None => (SpanOp::Carve, VoxColor(0)),
+    };
+    (op, move |_, _, _| fill)
+}
+
 /// Apply a list of column-aligned vertical spans with a custom colour
 /// callback — the closure can capture arbitrary state to implement
 /// flat, jittered, textured, or otherwise procedural colour patterns.
@@ -702,21 +675,12 @@ where
     if spans.is_empty() {
         return;
     }
-    let inserting = op == SpanOp::Insert;
     let mut ctx = ScumCtx::new(world);
     ctx.set_colfunc(colfunc);
     for span in spans {
         let x = span.x as i32;
         let y = span.y as i32;
-        let z0 = i32::from(span.z0);
-        let z1 = i32::from(span.z1) + 1; // inclusive → half-open exclusive
-        ctx.with_column(x, y, |spans| {
-            if inserting {
-                insslab(spans, z0, z1);
-            } else {
-                delslab(spans, z0, z1);
-            }
-        });
+        ctx.edit_span(x, y, i32::from(span.z0), i32::from(span.z1), op);
     }
     ctx.finish();
 }
@@ -737,14 +701,8 @@ where
 /// See [`set_spans_with_colfunc`] for the sort-order contract and
 /// panic semantics.
 pub fn set_spans(world: &mut Vxl, spans: &[Vspan], color: Option<VoxColor>) {
-    let op = if color.is_some() {
-        SpanOp::Insert
-    } else {
-        SpanOp::Carve
-    };
-    #[allow(clippy::cast_possible_wrap)]
-    let c = color.unwrap_or(VoxColor(0));
-    set_spans_with_colfunc(world, spans, op, move |_, _, _| c);
+    let (op, paint) = constant_edit(color);
+    set_spans_with_colfunc(world, spans, op, paint);
 }
 
 // ====================================================================
@@ -767,14 +725,8 @@ pub fn set_spans(world: &mut Vxl, spans: &[Vspan], color: Option<VoxColor>) {
 /// Panics if `world.vbit` is empty — call
 /// [`Vxl::reserve_edit_capacity`] first.
 pub fn set_cube(world: &mut Vxl, x: i32, y: i32, z: i32, color: Option<VoxColor>) {
-    let op = if color.is_some() {
-        SpanOp::Insert
-    } else {
-        SpanOp::Carve
-    };
-    #[allow(clippy::cast_possible_wrap)]
-    let c = color.unwrap_or(VoxColor(0));
-    set_cube_with_colfunc(world, x, y, z, op, move |_, _, _| c);
+    let (op, paint) = constant_edit(color);
+    set_cube_with_colfunc(world, x, y, z, op, paint);
 }
 
 /// [`set_cube`] with a custom colour callback.
@@ -813,14 +765,8 @@ where
 /// Panics if `world.vbit` is empty — call
 /// [`Vxl::reserve_edit_capacity`] first.
 pub fn set_rect(world: &mut Vxl, lo: [i32; 3], hi: [i32; 3], color: Option<VoxColor>) {
-    let op = if color.is_some() {
-        SpanOp::Insert
-    } else {
-        SpanOp::Carve
-    };
-    #[allow(clippy::cast_possible_wrap)]
-    let c = color.unwrap_or(VoxColor(0));
-    set_rect_with_colfunc(world, lo, hi, op, move |_, _, _| c);
+    let (op, paint) = constant_edit(color);
+    set_rect_with_colfunc(world, lo, hi, op, paint);
 }
 
 /// [`set_rect`] with a custom colour callback.
@@ -843,18 +789,11 @@ where
     if xs > xe || ys > ye || zs > ze {
         return;
     }
-    let inserting = op == SpanOp::Insert;
     let mut ctx = ScumCtx::new(world);
     ctx.set_colfunc(colfunc);
     for y in ys..=ye {
         for x in xs..=xe {
-            ctx.with_column(x, y, |spans| {
-                if inserting {
-                    insslab(spans, zs, ze + 1);
-                } else {
-                    delslab(spans, zs, ze + 1);
-                }
-            });
+            ctx.edit_span(x, y, zs, ze, op);
         }
     }
     ctx.finish();
@@ -878,14 +817,8 @@ where
 /// Panics if `world.vbit` is empty — call
 /// [`Vxl::reserve_edit_capacity`] first.
 pub fn set_sphere(world: &mut Vxl, center: [i32; 3], radius: u32, color: Option<VoxColor>) {
-    let op = if color.is_some() {
-        SpanOp::Insert
-    } else {
-        SpanOp::Carve
-    };
-    #[allow(clippy::cast_possible_wrap)]
-    let c = color.unwrap_or(VoxColor(0));
-    set_sphere_with_colfunc(world, center, radius, op, move |_, _, _| c);
+    let (op, paint) = constant_edit(color);
+    set_sphere_with_colfunc(world, center, radius, op, paint);
 }
 
 /// [`set_sphere`] with a custom colour callback.
@@ -920,7 +853,6 @@ pub fn set_sphere_with_colfunc<F>(
         return;
     }
     let r_sq = r * r;
-    let inserting = op == SpanOp::Insert;
     let mut ctx = ScumCtx::new(world);
     ctx.set_colfunc(colfunc);
     for y in ys..=ye {
@@ -945,13 +877,7 @@ pub fn set_sphere_with_colfunc<F>(
             if z_lo > z_hi {
                 continue;
             }
-            ctx.with_column(x, y, |spans| {
-                if inserting {
-                    insslab(spans, z_lo, z_hi + 1);
-                } else {
-                    delslab(spans, z_lo, z_hi + 1);
-                }
-            });
+            ctx.edit_span(x, y, z_lo, z_hi, op);
         }
     }
     ctx.finish();
