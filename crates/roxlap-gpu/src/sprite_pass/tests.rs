@@ -225,6 +225,8 @@ fn material_mapped_sprites_obey_opaque_depth() {
     let filtered = draw(&[&pane, &ram, &chip]);
     assert_eq!(filtered, [127, 128, 0, near[3]]);
     assert_eq!(draw(&[&chip, &ram, &pane]), filtered);
+    // Glass drawn before the opaque sprite that hides it leaves no trace.
+    assert_eq!(draw(&[&behind, &pane, &ram]), filtered);
 
     // Glass and the opaque backing share one model. Stopping at the first
     // solid cell would miss that backing and show the more distant chip.

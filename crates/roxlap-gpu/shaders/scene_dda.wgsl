@@ -4,9 +4,10 @@
 //   build the grid-local ray from per_grid_camera[i]
 //   outer DDA over chunks (skip via chunk_occupancy)
 //   inner DDA over voxels (bounded to current chunk)
-//   keep the nearest opaque cell
-// shade that cell, or the sky if there is none, then blend the
-// translucent cells of all grids in front of it.
+//   keep the nearest solid cell
+// If that cell is translucent, march again for the layers of all grids
+// and the nearest opaque cell. Shade that cell, or the sky if there is
+// none, and blend the layers over it.
 //
 // All grids' chunks share one set of storage buffers; per-grid
 // offsets live in `grid_static_meta`. Per-grid camera state lives
@@ -19,6 +20,7 @@
 // the world-space `t` (rigid transforms preserve distance).
 
 const MAX_INNER_STEPS: u32 = 768u;
+const NO_COLUMN: u32 = 0xffffffffu;
 // Grids whose translucent cells one pixel blends in depth order.
 const MAX_LAYERED_GRIDS: u32 = 4u;
 
@@ -535,16 +537,17 @@ fn surface_color(
     return apply_fog(base_color, t_hit, world_dir, u.sky_cam.pos.z);
 }
 
-// One march through one grid. The first march stops at the nearest opaque
-// cell and returns its address, so the lanes can start their lighting rays
-// together. The layer march returns the translucent cells before `limit`.
+// One march through one grid, up to the nearest solid cell. With `layers` it
+// blends translucent cells on the way and stops at the nearest opaque one. It
+// returns the cell's address, so the lanes can fetch and light it together.
 struct GridHit {
     surface: Surface,
     hit: bool,
-    // Of the opaque hit, or where the layers got too dense to see through.
+    // Of the hit, or where the layers got too dense to see through.
     t: f32,
-    // The nearest translucent cell, T_INF without one.
+    // Where the layers start, T_INF without any, and end.
     layer_t: f32,
+    layer_end: f32,
     // Colour of the layers, and how much light still gets through them.
     rgb: vec3<f32>,
     trans: f32,
@@ -677,9 +680,14 @@ fn march_grid(
     // only for the first chunk (t_enter==0, ray starts inside it).
     var entry_axis: i32 = 2;
 
-    // Layered pipeline only. A solid run continues across chunk borders.
+    // For `layers` only. A solid run continues across chunk borders.
     var prev_solid = false;
     var prev_mat = 0u;
+    // The last cell's colour and material. Voxels without a colour of their
+    // own share that of the one above, so the next one down has the same.
+    var packed = 0u;
+    var mat_id = 0u;
+    var buried_column = NO_COLUMN; // of the last cell, if it had no colour
 
     let max_chunks = chunk_steps(u.max_outer_steps, ray_dir, vws);
     for (var step: u32 = 0u; step < max_chunks; step = step + 1u) {
@@ -861,12 +869,16 @@ fn march_grid(
                         return out;
                     }
                     let surface = Surface(hit_axis, p_voxel, chunk_origin_world, vsize, u32(payload), mip, fow);
-                    var packed = 0u;
-                    var mat_id = 0u;
                     var mm = Mat(1.0, 0u, 0.0, 0u);
-                    if (LAYERED_MARCH) {
-                        packed = voxel_packed_in(g, u32(payload), mip, p_voxel);
-                        mat_id = terrain_material_id(packed);
+                    if (layers) {
+                        let column = widx - (z_u >> 5u);
+                        let textured_word = occ_word(widx - vsid_mip_u * vsid_mip_u * wpc);
+                        let textured = (textured_word & (1u << (z_u & 31u))) != 0u;
+                        if (textured || !prev_solid || column != buried_column) {
+                            packed = voxel_packed_in(g, u32(payload), mip, p_voxel);
+                            mat_id = terrain_material_id(packed);
+                        }
+                        buried_column = select(column, NO_COLUMN, textured);
                         mm = materials_pal[mat_id];
                     }
                     if (mm.mode == 0u) {
@@ -879,10 +891,13 @@ fn march_grid(
                     // Volumetric (Beer–Lambert): every cell adds opacity by the
                     // ray's path length inside it, in voxels. The others add
                     // one layer per run of solid cells or change of material.
-                    if (layers && (mm.mode == 3u || !prev_solid || mat_id != prev_mat)) {
+                    if (mm.mode == 3u || !prev_solid || mat_id != prev_mat) {
                         var a = mm.alpha;
+                        // A surface at the same distance hides the layer.
+                        out.layer_end = t_hit * 1.000001;
                         if (mm.mode == 3u) {
                             let t_exit = min(t_max_voxel.x, min(t_max_voxel.y, t_max_voxel.z));
+                            out.layer_end = t_exit;
                             let path = max(min(t_exit, best_t) - t_hit, 0.0) / vsize;
                             a = 1.0 - pow(1.0 - a, path);
                         }
@@ -979,43 +994,55 @@ fn march_grid(
 
 struct Layer { t: f32, rgb: vec3<f32>, trans: f32 };
 
-// Blend the translucent cells of all grids over `behind`, far to near.
-// `best_t` is the nearest opaque hit. Grids are ordered by their nearest
-// layer, so the layers of overlapping grids don't interleave.
-fn blend_layers(grids: u32, ray: vec2<f32>, best_t: f32, world_dir: vec3<f32>, behind: Layer) -> Layer {
-    var near: array<Layer, MAX_LAYERED_GRIDS>; // nearest first
-    var count = 0u;
-    var solid_t = T_INF;
-    for (var g: u32 = 0u; g < u.grid_count; g = g + 1u) {
-        if ((grids & (1u << (g & 31u))) == 0u) { continue; }
-        let hit = march_grid(g, grid_cameras[g].pos, grid_ray(g, ray), best_t, world_dir, true);
-        if (hit.layer_t >= T_INF) { continue; }
-        solid_t = min(solid_t, hit.t);
-        var layer = Layer(hit.layer_t, hit.rgb, hit.trans);
-        for (var i: u32 = 0u; i < count; i = i + 1u) {
-            if (layer.t < near[i].t) {
-                let farther = near[i];
-                near[i] = layer;
-                layer = farther;
+// The layers of all grids on one ray, and the nearest opaque cell behind them.
+struct Layers {
+    best: GridHit,
+    best_grid: u32,
+    near: array<Layer, MAX_LAYERED_GRIDS>, // nearest first
+    count: u32,
+    solid_t: f32, // where the layers get too dense to see through
+};
+
+// Grids are ordered by their nearest layer, so the layers of overlapping grids
+// don't interleave.
+fn march_layers(ray: vec2<f32>, world_dir: vec3<f32>) -> Layers {
+    var out: Layers;
+    out.best.t = T_INF;
+    // The opaque cell can turn out to be in front of an earlier grid's
+    // layers. Then march again, with its distance known.
+    for (var pass_index = 0u; pass_index < 2u; pass_index = pass_index + 1u) {
+        var layer_end = 0.0;
+        out.count = 0u;
+        out.solid_t = T_INF;
+        for (var g: u32 = 0u; g < u.grid_count; g = g + 1u) {
+            let hit = march_grid(g, grid_cameras[g].pos, grid_ray(g, ray), out.best.t, world_dir, true);
+            if (hit.hit && hit.t < out.best.t) {
+                out.best = hit;
+                out.best_grid = g;
+            }
+            if (hit.layer_t >= T_INF) { continue; }
+            layer_end = max(layer_end, hit.layer_end);
+            if (!hit.hit) { out.solid_t = min(out.solid_t, hit.t); }
+            var layer = Layer(hit.layer_t, hit.rgb, hit.trans);
+            for (var i: u32 = 0u; i < out.count; i = i + 1u) {
+                if (layer.t < out.near[i].t) {
+                    let farther = out.near[i];
+                    out.near[i] = layer;
+                    layer = farther;
+                }
+            }
+            if (out.count < MAX_LAYERED_GRIDS) {
+                out.near[out.count] = layer;
+                out.count = out.count + 1u;
+            } else {
+                // Out of room: put the farthest one behind the last.
+                let last = out.near[out.count - 1u];
+                out.near[out.count - 1u] =
+                    Layer(last.t, last.rgb + last.trans * layer.rgb, last.trans * layer.trans);
             }
         }
-        if (count < MAX_LAYERED_GRIDS) {
-            near[count] = layer;
-            count = count + 1u;
-        } else {
-            // Out of room: put the farthest one behind the last.
-            let last = near[count - 1u];
-            near[count - 1u] = Layer(last.t, last.rgb + last.trans * layer.rgb, last.trans * layer.trans);
-        }
+        if (layer_end <= out.best.t) { break; }
     }
-    var out = behind;
-    for (var i = count; i > 0u; i = i - 1u) {
-        let layer = near[i - 1u];
-        out.rgb = layer.rgb + layer.trans * out.rgb;
-    }
-    // Later passes test against this depth. Layers over the sky keep a
-    // large finite one, and dense layers count as a surface.
-    if (count > 0u) { out.t = min(min(out.t, solid_t), 1.0e29); }
     return out;
 }
 
@@ -1023,6 +1050,19 @@ fn blend_layers(grids: u32, ray: vec2<f32>, best_t: f32, world_dir: vec3<f32>, b
 fn grid_ray(g: u32, ray: vec2<f32>) -> vec3<f32> {
     let cam = grid_cameras[g];
     return normalize(cam.forward + ray.x * cam.right - ray.y * cam.down);
+}
+
+struct Cell { packed: u32, material: Mat };
+
+fn fetch_cell(g: u32, at: GridHit) -> Cell {
+    var cell = Cell(0u, Mat(1.0, 0u, 0.0, 0u));
+    if (at.hit) {
+        cell.packed = voxel_packed_in(g, at.surface.payload, at.surface.mip, at.surface.voxel);
+        if (u.terrain_map_count != 0u) {
+            cell.material = materials_pal[terrain_material_id(cell.packed)];
+        }
+    }
+    return cell;
 }
 
 @compute @workgroup_size(8, 8)
@@ -1037,46 +1077,46 @@ fn render_scene(@builtin(global_invocation_id) gid: vec3<u32>) {
         u.sky_cam.forward + ray.x * u.sky_cam.right - ray.y * u.sky_cam.down
     );
 
-    // Find the nearest opaque cell first. The layers in front of it can
-    // belong to any grid, whatever the order of the grids.
+    // Most rays end at the first solid cell, even in scenes with glass. Fetch
+    // its material after the march: neighbours hit on different iterations,
+    // and in the loop they would wait for each other's fetches.
     var best: GridHit;
     best.t = T_INF;
     var best_grid = 0u;
-    var layer_t = T_INF;
-    var layered = 0u; // bit g % 32: grid g has translucent cells on the ray
     for (var g: u32 = 0u; g < u.grid_count; g = g + 1u) {
         let hit = march_grid(g, grid_cameras[g].pos, grid_ray(g, ray), best.t, world_dir, false);
-        if (hit.layer_t < T_INF) {
-            layered |= 1u << (g & 31u);
-            layer_t = min(layer_t, hit.layer_t);
-        }
         if (hit.hit && hit.t < best.t) {
             best = hit;
             best_grid = g;
         }
     }
+    var cell = fetch_cell(best_grid, best);
 
-    // A shadow march inside the voxel loop serializes neighbours hitting on
-    // different iterations. Fetch and shade after the primary rays
-    // reconverge, still within this one dispatch.
+    var layers: Layers;
+    if (LAYERED_MARCH && cell.material.mode != 0u) {
+        layers = march_layers(ray, world_dir);
+        best = layers.best;
+        best_grid = layers.best_grid;
+        cell = fetch_cell(best_grid, best);
+    }
+
+    // Light the cell after the marches for the same reason.
     var color: vec3<f32>;
     if (best.hit) {
-        let cell = best.surface;
-        let packed = voxel_packed_in(best_grid, cell.payload, cell.mip, cell.voxel);
-        var mm = Mat(1.0, 0u, 0.0, 0u);
-        if (u.terrain_map_count != 0u) {
-            mm = materials_pal[terrain_material_id(packed)];
-        }
         color = surface_color(best_grid, grid_cameras[best_grid].pos, grid_ray(best_grid, ray),
-                              world_dir, best.t, cell, packed, mm);
+                              world_dir, best.t, best.surface, cell.packed, cell.material);
     } else {
         color = sky_color(world_dir);
     }
     var depth = best.t;
-    if (LAYERED_MARCH && layer_t < best.t) {
-        let out = blend_layers(layered, ray, best.t, world_dir, Layer(depth, color, 1.0));
-        color = out.rgb;
-        depth = out.t;
+    if (LAYERED_MARCH && layers.count > 0u) {
+        for (var i = layers.count; i > 0u; i = i - 1u) {
+            let layer = layers.near[i - 1u];
+            color = layer.rgb + layer.trans * color;
+        }
+        // Later passes test against this depth. Layers over the sky keep a
+        // large finite one, and dense layers count as a surface.
+        depth = min(min(depth, layers.solid_t), 1.0e29);
     }
 
     let pix_idx = gid.y * u.screen_size.x + gid.x;

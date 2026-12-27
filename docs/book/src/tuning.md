@@ -83,13 +83,16 @@ buffer or a cache invalidation rule.
 
 A mapped glow can still stop at the first voxel. A mapped alpha, additive
 or volume material needs the layered pipeline because more cells may
-contribute along the ray. Only mapped terrain materials count. Defining
+contribute along the ray. There, every ray still marches to the first solid
+cell and looks up its material once. Only rays that end on a translucent
+cell march again to blend the layers. Sprites work the same way, so hidden
+sprite voxels are never lit. Only mapped terrain materials count. Defining
 glass for sprites alone keeps the opaque terrain path available. WGSL
 [override constants](https://www.w3.org/TR/WGSL/#override-declarations)
 let the driver specialize these paths at pipeline creation. Each family
 compiles on its first use. A game that introduces translucent terrain
 mid-level can warm that palette during loading to avoid a compilation
-pause. Opaque frames prepare both shadow settings together.
+pause. The first frame of a family prepares both shadow settings.
 
 ### Reference measurements
 
