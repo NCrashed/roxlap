@@ -248,6 +248,9 @@ fn physics_world() -> io::Result<PhysicsWorld> {
 
 fn apply_budgets(works: &mut Works) -> io::Result<()> {
     works.fracture_budget = fracture_budget(std::env::args())?;
+    if std::env::args().any(|s| s == "--fixed-debris") {
+        works.fix_debris_budget();
+    }
     if let Some(min) =
         std::env::args().find_map(|s| s.strip_prefix("--min-shard-cells=").map(str::parse))
     {
@@ -655,10 +658,20 @@ impl Playground {
     }
 
     pub fn tick(&mut self, input: &mut Controls) -> io::Result<bool> {
-        self.tick_live(input, 0)
+        // Scripted tours and regression tests must be independent of host timing.
+        self.step_world(input, 0)
     }
 
     pub fn tick_live(&mut self, input: &mut Controls, missed: u32) -> io::Result<bool> {
+        let start = std::time::Instant::now();
+        let advanced = self.step_world(input, missed)?;
+        if advanced {
+            self.works.observe_destruction_time(start.elapsed());
+        }
+        Ok(advanced)
+    }
+
+    fn step_world(&mut self, input: &mut Controls, missed: u32) -> io::Result<bool> {
         if !self.prepare_step(input)? {
             return Ok(false);
         }

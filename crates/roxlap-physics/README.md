@@ -589,18 +589,40 @@ pieces kept solid. Audio stays off during benchmarks.
 
 When an impact or sustained compression splits detached masonry, Foundry
 turns small, free sandstone and granite chips into short-lived particles.
-The default cutoff is 32 voxels in the workshop and aqueduct. In the
-Court of the Sun it starts at 512, so large shards from the first slab can
-keep bearing on the floor below. At 16 detached bodies it rises to 1,024
-voxels. Above 80 it rises to 2,048. At that point the host also converts
-at most one small stone per tick into particles, starting with the smallest
-free stone under 1,024 voxels in slow contact with the paving. Stones in
-flight or resting on a gallery still transfer their loads. The number of
-bodies can exceed 80 during a large collapse.
+At full detail the cutoff is 32 voxels in the workshop and aqueduct.
+In the Court of the Sun it starts at 512, so large shards from the first
+slab can still hit the floor below. At 16 detached bodies it rises to
+1,024 voxels and above 80 to 2,048.
 
-Set `--min-shard-cells=N` to fix the threshold and disable conversion on
-landing. A chip of exactly N voxels stays solid. This is independent of
-the `--max-debris` budget for new terrain chips.
+The [Foundry host](../roxlap-scene-demo/examples/foundry/props/budget.rs)
+also adjusts these limits to the cost of completed simulation steps. If
+at least six of eight ticks exceed the 60 Hz budget (16.7 ms), pressure
+rises one level. It falls one level after three consecutive windows with
+at least six ticks each below 70% of the budget. Rendering, waits between
+ticks, failed streaming polls and saving do not count. The solver timestep
+and player controls stay the same.
+
+| Pressure | Free chip cap | Workshop / aqueduct shard cutoff | Temple shard cutoff at 16+ bodies | Temple splinter cutoff at 16+ bodies | Retire landed stones |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 0 | 64 | 32 | 1,024 | 96 | above 80 bodies, under 1,024 voxels |
+| 1 | 48 | 64 | 1,536 | 192 | above 64 bodies, under 1,280 voxels |
+| 2 | 32 | 128 | 2,048 | 384 | above 48 bodies, under 1,536 voxels |
+| 3 | 16 | 256 | 3,072 | 768 | above 36 bodies, under 2,048 voxels |
+
+Cutoffs are in voxels. Above 80 bodies the temple shard cutoff is always
+at least 2,048 unless overridden. The free chip cap counts all resident
+fragments but only limits new ordinary chips. The temple can also retire
+one small, free stone per tick, starting with the smallest in slow contact
+with the paving. Stones in flight, on a gallery or awaiting a split stay
+in the simulation until they land or fracture.
+
+Use `--fixed-debris` to keep level 0 and the original count-based rules.
+Scripted tours always use those rules. `--min-shard-cells=N` fixes the
+shard cutoff and disables conversion on landing. A chip of exactly N
+voxels stays solid. `--max-debris=N` independently fixes the free chip cap.
+Pressure starts at zero when opening a scene or loading a save. Changing
+detail affects future debris decisions and can change secondary impacts.
+It never recreates spent particles.
 
 The largest piece normally keeps its handle. In the temple, once more than
 32 detached bodies are present, another impact that meets the fracture
@@ -608,7 +630,10 @@ threshold can turn a free stone remnant smaller than half the cutoff into
 particles. This avoids repeated fracture and contact work on the same
 small block. During initial structural release in
 the temple, unmounted islands smaller than 96 voxels turn directly into
-particles. A lower explicit cutoff applies here too. Use
+particles. Under pressure, the higher splinter cutoff in the table applies
+only to smaller, unmounted stone islands. The largest island of at least
+96 voxels in each cut and all ties remain solid. An explicit shard cutoff
+caps the splinter threshold at the smaller of N and 96. Use
 `--min-shard-cells=0` to keep even the smallest islands. Mounted pieces
 and grabbed pieces keep their colliders. Both the synchronous and background
 paths check attachments at publication. To use
@@ -1103,8 +1128,9 @@ the interior colour. Unpainted interiors inherit the impact colour.
 uses thresholds of 6 N·s for sandstone, 17 for granite and 8 for timber.
 The two stones produce different flakes and timber splits along the grain.
 Free chips below 32 cells become particles. The example stops launching
-ordinary chips at 64 resident fragments. Change this soft budget with
-`--max-debris=N`. A value of zero still carves the terrain and emits
+ordinary chips at 64 resident fragments at full detail. See the
+[adaptive limits](#particle-effects-for-secondary-stone-fragments) or
+fix this soft budget with `--max-debris=N`. A value of zero still carves the terrain and emits
 particles. The walker cannot chip terrain. Only the Court of the Sun
 enables secondary impacts from heavy debris.
 Unsupported structures and surviving mounts bypass the particle fallback.
@@ -1212,8 +1238,12 @@ After 180 warm-up ticks the benchmark times 600 ticks (1,200 with
 impacts, streaming and any retries. Until fragments appear or the first
 support fails, it paces ticks at 60 Hz so the worker gets real time to run. The trigger-to-collapse delay includes pacing. Step times
 exclude pacing. It prints the first tick with fragments or lost supports,
-peak resident fragment count and step time percentiles. Try `--max-debris=0` or
-`--physics-radius=115` to compare policies. These measurements exclude
+mean and peak resident fragment counts, ticks at each debris pressure level
+and step time percentiles. Compare `--collapse --masonry-seed=1 --bench-demolition`
+with the same command plus `--fixed-debris` to isolate the timing policy.
+The seed fixes the stone layout. Worker scheduling and the resulting
+cascade can still vary. Try `--max-debris=0` or `--physics-radius=115` to
+compare other policies. These measurements exclude
 particle emission, visual model preparation and GPU uploads.
 See [the transaction tests](tests/demolition.rs) for cancellation, seams,
 stale masks and search limits.

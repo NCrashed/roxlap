@@ -15,7 +15,7 @@ use roxlap_render::{CollisionMode, Kv6, ParticleEmitterDef, ParticleSystem};
 use roxlap_scene::{GridId, GridTransform, Scene};
 
 // Only bodies above this size participate in secondary structural impacts.
-const STRUCTURAL_CELLS: u32 = 96;
+pub(super) const STRUCTURAL_CELLS: u32 = 96;
 pub(super) const SANDSTONE: u8 = 2;
 pub(super) const GRANITE: u8 = 3;
 pub(super) const TIMBER: u8 = 4;
@@ -249,10 +249,24 @@ impl ChipBatch {
         pieces: &[TerrainPiece],
         t: GridTransform,
     ) -> io::Result<PreparedChips> {
+        // A small cut can consist entirely of splinters. Always keep its
+        // largest load-bearing island, including ties, at every detail level.
+        let largest = pieces.iter().map(|p| p.cells.len()).max().unwrap_or(0);
+        self.falling_min = self.falling_min.min(largest.max(STRUCTURAL_CELLS as usize));
         pieces
             .iter()
             .map(|piece| self.piece(piece, t, 0., true))
             .collect()
+    }
+
+    fn falling_grit(&self, piece: &TerrainPiece) -> bool {
+        let n = piece.cells.len();
+        n < self.falling_min
+            && (n < STRUCTURAL_CELLS as usize
+                || piece
+                    .cells
+                    .iter()
+                    .all(|v| matches!(v.material, SANDSTONE | GRANITE)))
     }
 
     fn piece(
@@ -265,7 +279,7 @@ impl ChipBatch {
         let pinned = piece.cells.iter().any(|v| self.pins.contains(&v.at));
         // A rough split can leave hundreds of tiny disconnected islands.
         // Keep the entry aligned with its particle source. Never lose a pin.
-        if structural && !pinned && piece.cells.len() < self.falling_min {
+        if structural && !pinned && self.falling_grit(piece) {
             return Ok(None);
         }
         let Some(speed) = launch_speed(
@@ -303,11 +317,7 @@ impl ChipBatch {
 impl Works {
     pub(super) fn chip_batch(&self, backend: Option<roxlap_render::Backend>) -> ChipBatch {
         ChipBatch {
-            falling_min: if self.secondary.is_some() {
-                self.shard_limit().min(STRUCTURAL_CELLS) as usize
-            } else {
-                0
-            },
+            falling_min: self.falling_limit(),
             pins: self.supports.iter().map(|&(_, at, _)| at).collect(),
             slots: self.chip_slots(),
             backend,
@@ -453,6 +463,19 @@ mod tests {
     use roxlap_physics::{Anchor, Attachment::Local, Config, Impacts};
     use std::time::{Duration, Instant};
 
+    fn column(x: i32, n: i32, material: u8) -> TerrainPiece {
+        TerrainPiece {
+            cells: (0..n)
+                .map(|z| TerrainVoxel {
+                    at: IVec3::new(x, 0, z),
+                    color: paint(TEAL),
+                    material,
+                })
+                .collect(),
+            loose: false,
+        }
+    }
+
     #[test]
     fn only_a_free_chip_needs_room_in_the_debris_budget_and_a_kick() {
         assert_eq!(launch_speed(31, false, false, 1, 2.), None);
@@ -470,16 +493,7 @@ mod tests {
         };
         let mut batch = works.chip_batch(None);
         batch.pins.push(IVec3::X);
-        let pieces = [(0, 95), (1, 1), (2, 96)].map(|(x, n)| TerrainPiece {
-            cells: (0..n)
-                .map(|z| TerrainVoxel {
-                    at: IVec3::new(x, 0, z),
-                    color: paint(TEAL),
-                    material: SANDSTONE,
-                })
-                .collect(),
-            loose: false,
-        });
+        let pieces = [(0, 95), (1, 1), (2, 96)].map(|(x, n)| column(x, n, SANDSTONE));
         let t = GridTransform::identity();
         let ready = batch.falling(&pieces, t).unwrap();
         assert!(ready[0].is_none());
@@ -494,6 +508,48 @@ mod tests {
                 .unwrap()[0]
                 .is_some()
         );
+    }
+
+    #[test]
+    fn debris_budget_keeps_the_main_falling_piece_mounts_and_other_materials() {
+        let mut works = Works {
+            secondary: Some(0),
+            ..Default::default()
+        };
+        let t = GridTransform::identity();
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let pieces = [
+            (200, GRANITE),
+            (120, SANDSTONE),
+            (96, TIMBER),
+            (320, SANDSTONE),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(x, (n, kind))| column(x as i32, n, kind))
+        .collect::<Vec<_>>();
+        let prepare = |w: &Works| {
+            let mut batch = w.chip_batch(None);
+            batch.pins.push(IVec3::new(1, 0, 9));
+            batch
+                .falling(&pieces, t)
+                .unwrap()
+                .iter()
+                .map(Option::is_some)
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..24 {
+            works.observe_destruction_time(Duration::from_millis(32));
+        }
+        assert_eq!(prepare(&works), [true; 4]);
+        let pile: Vec<_> = (0..16).map(|x| column(x, 96, SANDSTONE)).collect();
+        let ready = works.chip_batch(None).falling(&pile, t).unwrap();
+        works
+            .eject(&mut world, t, pile, ready, |_| (DVec3::ZERO, DVec3::ZERO))
+            .unwrap();
+        assert_eq!(prepare(&works), [false, true, true, true]);
+        works.set_min_shard_cells(0);
+        assert_eq!(prepare(&works), [true; 4]);
     }
 
     #[test]
@@ -526,21 +582,37 @@ mod tests {
     }
 
     #[test]
+    fn debris_budget_rechecks_worker_output_when_the_host_slows_down() {
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let mut works = Works::default();
+        let t = GridTransform::identity();
+        let mut pieces: Vec<_> = (0..20).map(|x| column(x, 32, SANDSTONE)).collect();
+        pieces[18].loose = true;
+        let mut batch = works.chip_batch(None);
+        batch.pins.push(IVec3::new(19, 0, 9));
+        let prepared = batch.prepare(&pieces, t, 3.).unwrap();
+        assert_eq!(prepared.iter().flatten().count(), 20);
+        for _ in 0..24 {
+            works.observe_destruction_time(Duration::from_millis(32));
+        }
+        works
+            .eject(&mut world, t, pieces, prepared, |_| (DVec3::ZERO, DVec3::X))
+            .unwrap();
+        let ids = works.bodies(Kind::DEBRIS);
+        assert_eq!(ids.len(), 18);
+        for (i, x) in [(15, 15.), (16, 18.), (17, 19.)] {
+            assert_eq!(world.body(ids[i]).unwrap().position.x, x);
+        }
+    }
+
+    #[test]
     fn recheck_the_last_slot_at_commit_and_always_keep_structural_and_pinned_bodies() {
         for slots in [0, 1] {
             let mut world = PhysicsWorld::new(Config::default()).unwrap();
             let mut works = Works::default();
             let t = GridTransform::identity();
-            let pieces = [0, 1, 2].map(|x| TerrainPiece {
-                cells: (0..32)
-                    .map(|z| TerrainVoxel {
-                        at: IVec3::new(x, 0, z),
-                        color: paint(TEAL),
-                        material: 2,
-                    })
-                    .collect(),
-                loose: x == 1,
-            });
+            let mut pieces = [0, 1, 2].map(|x| column(x, 32, SANDSTONE));
+            pieces[1].loose = true;
             let mut batch = works.chip_batch(None);
             batch.pins.push(IVec3::new(2, 0, 9));
             let prepared = batch.prepare(&pieces, t, 3.).unwrap();

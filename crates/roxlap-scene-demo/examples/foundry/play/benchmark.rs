@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 fn step(play: &mut Playground, input: &mut Controls, stalls: &mut usize) -> io::Result<Duration> {
     let start = Instant::now();
-    while !play.tick(input)? {
+    while !play.tick_live(input, 0)? {
         if start.elapsed() > Duration::from_secs(30) {
             return Err(io::Error::other("physics stalled during demolition"));
         }
@@ -87,11 +87,15 @@ struct DestructionPeaks {
     commits: usize,
     queued: usize,
     regions: usize,
+    pressure_ticks: [usize; 4],
+    fragment_ticks: usize,
 }
 
 impl DestructionPeaks {
-    fn sample(&mut self, play: &Playground) {
+    fn sample(&mut self, play: &Playground, pressure: usize, fragments: usize) {
         let stats = play.world.destruction_stats();
+        self.pressure_ticks[pressure] += 1;
+        self.fragment_ticks += fragments;
         self.commits = self.commits.max(stats.commits);
         self.queued = self.queued.max(stats.queued);
         self.regions = self.regions.max(
@@ -102,6 +106,12 @@ impl DestructionPeaks {
     }
 
     fn report(&self, play: &Playground) {
+        let ticks: usize = self.pressure_ticks.iter().sum();
+        println!(
+            "Ticks at debris pressure 0..3 {:?}, mean resident fragments {:.1}",
+            self.pressure_ticks,
+            self.fragment_ticks as f64 / ticks as f64
+        );
         let stats = play.world.destruction_stats();
         println!(
             "Destruction workers {}, peak running {}, peak queued {}, peak regional jobs {}, peak commits/tick {}, finished jobs {}",
@@ -133,14 +143,15 @@ pub fn bench_demolition() -> io::Result<()> {
     let mut peaks = DestructionPeaks::default();
     let trigger = Instant::now();
     for tick in 1..=ticks {
+        let pressure = play.works.debris_pressure();
         let elapsed = step(&mut play, &mut input, &mut stalls)?;
         times.push(elapsed);
-        peaks.sample(&play);
         let (processed, waiting) = play.works.fracture_load();
         attempts += processed;
         peak_attempts = peak_attempts.max(processed);
         backlog = backlog.max(waiting);
         let count = play.works.fragments();
+        peaks.sample(&play, pressure, count);
         let committed = report_commit(&play, &mut standing, tick, elapsed, count);
         if commit.is_none() {
             if committed {

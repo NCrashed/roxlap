@@ -10,6 +10,7 @@ use roxlap_render::{DynSpriteTransform, SceneRenderer, SpriteInstanceId};
 use roxlap_scene::{Grid, GridTransform, SpanOp};
 use std::io;
 
+mod budget;
 pub(crate) mod cascade;
 mod demolition;
 mod presentation;
@@ -70,7 +71,7 @@ pub struct Works {
     rubble: Option<rubble::Pile>,
     props: Vec<Prop>,
     demolition: Option<roxlap_physics::AsyncDemolition<stonework::PreparedChips>>,
-    budget: streaming::Budget,
+    budget: budget::Budget,
     pub fracture_budget: roxlap_physics::FractureBudget,
     fractures: roxlap_physics::FractureQueue,
     splitting: std::collections::VecDeque<roxlap_physics::AsyncFracture<Volume>>,

@@ -8,9 +8,6 @@ use glam::Vec3;
 use roxlap_physics::BodyState;
 use roxlap_render::Rgb;
 
-const CROWDED: usize = 80;
-const SETTLED_CELLS: u32 = 1024;
-
 pub(super) fn is_grit(kind: Kind, volume: &Volume, min: u32) -> bool {
     kind == Kind::DEBRIS
         && volume.shape.count() < min
@@ -53,23 +50,6 @@ pub(super) fn sample(body: BodyState, volume: &Volume) -> Spray {
 }
 
 impl Works {
-    // A landing slab can split into several load-bearing pieces. Reserve
-    // room for those while the court is quiet, then shed more grit when
-    // a whole wing comes down. Explicit user cutoffs are always fixed.
-    pub(super) fn shard_limit(&self) -> u32 {
-        self.budget.min_shard_cells.unwrap_or_else(|| {
-            if self.secondary.is_none() {
-                32
-            } else {
-                match self.fragments() {
-                    0..16 => 512,
-                    16..=CROWDED => SETTLED_CELLS,
-                    _ => 2 * SETTLED_CELLS,
-                }
-            }
-        })
-    }
-
     // During a temple collapse, a qualifying fracture can consume a small
     // remnant outright, even if it used to be the largest piece of a split.
     pub(super) fn remnant_limit(&self) -> u32 {
@@ -87,22 +67,25 @@ impl Works {
         world: &mut PhysicsWorld,
         grounded: impl Iterator<Item = BodyId>,
     ) {
-        if self.budget.min_shard_cells.is_some() || self.fragments() <= CROWDED {
+        let Some(limit) = self.landing_limit() else {
             return;
-        }
+        };
         let landed: std::collections::HashSet<_> = grounded.collect();
         let mut candidates: Vec<_> = self
             .props
             .iter()
             .enumerate()
             .filter(|(_, p)| {
-                p.fragment && p.volume.shape.count() < SETTLED_CELLS && landed.contains(&p.id)
+                p.fragment
+                    && p.volume.shape.count() < limit
+                    && landed.contains(&p.id)
+                    && !self.splitting.iter().any(|job| job.body() == p.id)
             })
             .map(|(i, p)| (p.volume.shape.count(), i))
             .collect();
         candidates.sort_unstable();
         for (_, index) in candidates {
-            if self.crumble(world, index, SETTLED_CELLS) {
+            if self.crumble(world, index, limit) {
                 break;
             }
         }
@@ -221,6 +204,47 @@ mod tests {
         assert_eq!(works.shard_limit(), 1024);
         works.set_min_shard_cells(0);
         assert_eq!(works.shard_limit(), 0);
+    }
+
+    #[test]
+    fn debris_budget_preserves_first_impacts_and_only_retires_smaller_landed_stones() {
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let mut works = Works {
+            secondary: Some(0),
+            ..Works::default()
+        };
+        for _ in 0..24 {
+            works.observe_destruction_time(std::time::Duration::from_millis(32));
+        }
+        for i in 0..37 {
+            if i == 15 {
+                assert_eq!(works.shard_limit(), 512);
+            }
+            let count = match i {
+                0 => 2048,
+                1 => 2047,
+                _ => 32,
+            };
+            works
+                .detach(
+                    &mut world,
+                    GridTransform::identity(),
+                    IVec3::Y * i * 4,
+                    bar(0..count, SANDSTONE, 1.),
+                    DVec3::ZERO,
+                )
+                .unwrap();
+        }
+        assert_eq!(works.shard_limit(), 3072);
+        let ids = works.bodies(Kind::DEBRIS);
+        works.settle_stone(&mut world, [ids[0]].into_iter());
+        assert_eq!(works.fragments(), 37);
+        works.settle_stone(&mut world, [ids[0], ids[1]].into_iter());
+        assert!(world.body(ids[1]).is_none());
+        assert!(world.body(ids[0]).is_some());
+        assert!(world.body(ids[2]).is_some());
+        works.settle_stone(&mut world, [ids[2]].into_iter());
+        assert_eq!(works.fragments(), 36);
     }
 
     #[test]
