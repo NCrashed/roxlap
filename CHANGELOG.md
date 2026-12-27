@@ -58,6 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `stream_radius` turns streaming off for that grid. A grid whose chunks are
   spread too far apart to fit one table (`chunks::MAX_BACKING_CHUNKS`) is not
   drawn.
+- GPU terrain no longer ends before the scan distance on fine-scaled grids
+  and along diagonal rays. Shadow rays through such grids reach further too.
 - `billboard_blit_into` no longer overflows on very large impostors, and
   visits only the pixels on screen.
 - The CPU renderer no longer drops grids near the screen edges that are still
