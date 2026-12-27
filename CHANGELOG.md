@@ -61,6 +61,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Uploading a scene to the GPU needs less memory, and decoding its chunks
   takes about half the time. Building sprite models and their mips is about
   3x faster.
+- The procedural `Kv6` builders call `fill` once per coordinate in file order.
+  Shaded models and voxel clips reuse the direction for each distinct
+  neighbourhood gradient.
 
 ### Fixed
 

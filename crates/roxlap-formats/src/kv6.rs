@@ -32,41 +32,23 @@
 
 use core::fmt;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use crate::Rgb6;
 use crate::bytes::{Cursor, OutOfBounds};
 use crate::color::VoxColor;
 use crate::kv::{self, PALETTE_LEN};
 
-// Voxlap kv6 `vis` face bits. These must match the `mask` the CPU
-// sprite rasteriser ANDs `vis` with (`roxlap_core::sprite::kv6_iterate`
-// / `draw_boundcube_line`), which is the same convention an authored
-// `.kv6`'s `vis` uses. Derived from that mask construction and
-// calibrated against `coco.kv6` (see the `coco_vis_*` tests):
-//   x±/y± from the quadrant masks; z from the per-column z-run phases
-//   (`z < inz` ⇒ −z face uses 0x20; `z > inz` ⇒ +z face uses 0x10).
+// Face bits follow the authored KV6 convention, checked against coco.kv6.
 const VIS_NEG_X: u8 = 0x01;
 const VIS_POS_X: u8 = 0x02;
 const VIS_NEG_Y: u8 = 0x04;
 const VIS_POS_Y: u8 = 0x08;
-// z bits calibrated against coco.kv6: 0x10 is the -z face, 0x20 the +z
-// face (the naive draw-order reading was reversed; see the test
-// `coco_vis_z_order_matches_authored`).
 const VIS_POS_Z: u8 = 0x20;
 const VIS_NEG_Z: u8 = 0x10;
 
-/// Per-voxel `(vis, dir)` for a surface voxel at local `(x, y, z)`,
-/// given an occupancy predicate `occ` (out-of-range ⇒ air). `vis` is
-/// the exposed-face bitmask; `dir` is the nearest voxlap direction
-/// ([`crate::equivec::nearest_dir`]) to the outward surface normal,
-/// estimated as the gradient of occupancy over the 3³ neighbourhood
-/// (summing the offsets to *empty* cells points away from the solid).
-pub(crate) fn compute_vis_dir(
-    occ: &impl Fn(i64, i64, i64) -> bool,
-    x: i64,
-    y: i64,
-    z: i64,
-) -> (u8, u8) {
+/// An enclosed voxel has no visible faces. Out-of-range positions are air.
+fn visible_faces(occ: &impl Fn(i64, i64, i64) -> bool, x: i64, y: i64, z: i64) -> u8 {
     let mut vis = 0u8;
     if !occ(x - 1, y, z) {
         vis |= VIS_NEG_X;
@@ -87,19 +69,34 @@ pub(crate) fn compute_vis_dir(
         vis |= VIS_POS_Z;
     }
 
-    let mut n = [0.0f32; 3];
+    vis
+}
+
+/// Summing offsets to empty neighbours points away from the solid.
+/// Voxel clips also use the normal, without needing a face mask.
+pub(crate) fn surface_dir(occ: &impl Fn(i64, i64, i64) -> bool, x: i64, y: i64, z: i64) -> u8 {
+    let mut n = [0i64; 3];
     for dz in -1..=1 {
         for dy in -1..=1 {
             for dx in -1..=1 {
                 if (dx | dy | dz) != 0 && !occ(x + dx, y + dy, z + dz) {
-                    n[0] += dx as f32;
-                    n[1] += dy as f32;
-                    n[2] += dz as f32;
+                    n[0] += dx;
+                    n[1] += dy;
+                    n[2] += dz;
                 }
             }
         }
     }
-    (vis, crate::equivec::nearest_dir(n))
+    gradient_dir(n)
+}
+
+fn gradient_dir(n: [i64; 3]) -> u8 {
+    // Each axis has nine neighbours on each side. The gradient therefore
+    // has just 19 possible values per axis, even across different models.
+    const SIDE: usize = 19;
+    static DIR: [OnceLock<u8>; SIDE.pow(3)] = [const { OnceLock::new() }; SIDE.pow(3)];
+    let [x, y, z] = n.map(|v| (v + 9) as usize);
+    *DIR[(x * SIDE + y) * SIDE + z].get_or_init(|| crate::equivec::nearest_dir(n.map(|v| v as f32)))
 }
 
 /// One voxel record (`kv6voxtype` in voxlaptest).
@@ -115,6 +112,140 @@ pub struct Voxel {
     pub vis: u8,
     /// Index into the 256-entry surface-normal lookup table.
     pub dir: u8,
+}
+
+impl Voxel {
+    pub(crate) fn flat(z: u32, col: u32) -> Self {
+        Self {
+            col,
+            z: z as u16,
+            vis: 63,
+            dir: 0,
+        }
+    }
+
+    fn shaded(slices: &[Slice; 3], y: u32, z: u32, col: u32) -> Self {
+        // Work in the padded window with one preceding slice, row and word.
+        let occ = |x: i64, y: i64, z: i64| {
+            let slice = &slices[x as usize];
+            let i = y as usize * slice.stride + (z as usize >> 5);
+            slice.bits[i] & (1 << (z & 31)) != 0
+        };
+        let row = i64::from(y) + 1;
+        let depth = i64::from(z) + i64::from(u32::BITS);
+        Self {
+            col,
+            z: z as u16,
+            vis: visible_faces(&occ, 1, row, depth),
+            dir: surface_dir(&occ, 1, row, depth),
+        }
+    }
+}
+
+/// A yz occupancy plane with a border of air, one 32-bit word per 32 z cells.
+/// Colours stay in a separate array so empty or enclosed runs can be skipped.
+struct Slice {
+    bits: Vec<u32>,
+    colors: Vec<u32>,
+    stride: usize,
+}
+
+impl Slice {
+    fn new(ny: u32, nz: u32) -> Self {
+        let stride = nz.div_ceil(32) as usize + 2;
+        Self {
+            stride,
+            bits: vec![0; (ny as usize + 2) * stride],
+            colors: vec![0; ny as usize * nz as usize],
+        }
+    }
+
+    fn sample(
+        &mut self,
+        x: u32,
+        [nx, _, nz]: [u32; 3],
+        fill: &impl Fn(u32, u32, u32) -> Option<VoxColor>,
+    ) {
+        if x == nx {
+            // Air beyond the last slice. The mask hides any old colours.
+            self.bits.fill(0);
+            return;
+        }
+        for (y, column) in self.colors.chunks_exact_mut(nz as usize).enumerate() {
+            let start = (y + 1) * self.stride + 1;
+            for (i, chunk) in column.chunks_mut(32).enumerate() {
+                let mut word = 0;
+                for (j, color) in chunk.iter_mut().enumerate() {
+                    if let Some(col) = fill(x, y as u32, (i * 32 + j) as u32) {
+                        word |= 1 << j;
+                        *color = col.0;
+                    }
+                }
+                self.bits[start + i] = word;
+            }
+        }
+    }
+}
+
+enum Surface<'a> {
+    Flat,
+    Shaded,
+    KeepInterior(&'a dyn Fn(VoxColor) -> bool),
+}
+
+/// Bits with all six neighbours occupied. Carry z neighbours across
+/// word boundaries. The padding makes these shifts valid at both ends.
+fn enclosed([prev, mid, next]: &[Slice; 3], i: usize) -> u32 {
+    let col = &mid.bits;
+    let neg_z = (col[i] << 1) | (col[i - 1] >> 31);
+    let pos_z = (col[i] >> 1) | (col[i + 1] << 31);
+    prev.bits[i] & next.bits[i] & col[i - mid.stride] & col[i + mid.stride] & neg_z & pos_z
+}
+
+/// Ascending z offsets in a word of KV6 or voxel-clip occupancy.
+pub(crate) fn set_bits(mut bits: u32) -> impl Iterator<Item = u32> {
+    (0..bits.count_ones()).map(move |_| {
+        let bit = bits.trailing_zeros();
+        bits &= bits - 1;
+        bit
+    })
+}
+
+impl Surface<'_> {
+    fn emitted(&self, solid: u32, interior: u32, colors: &[u32]) -> u32 {
+        let mut mask = solid & !interior;
+        if let Self::KeepInterior(keep) = self {
+            for bit in set_bits(solid & interior) {
+                if keep(VoxColor(colors[bit as usize])) {
+                    mask |= 1 << bit;
+                }
+            }
+        }
+        mask
+    }
+
+    fn column(&self, slices: &[Slice; 3], y: u32, nz: u32, out: &mut Vec<Voxel>) {
+        let mid = &slices[1];
+        let first = (y as usize + 1) * mid.stride + 1;
+        let start = y as usize * nz as usize;
+        let column = &mid.colors[start..start + nz as usize];
+        for (word, colors) in column.chunks(32).enumerate() {
+            let i = first + word;
+            let solid = mid.bits[i];
+            if solid == 0 {
+                continue;
+            }
+            let mask = self.emitted(solid, enclosed(slices, i), colors);
+            for bit in set_bits(mask) {
+                let z = word as u32 * u32::BITS + bit;
+                let col = colors[bit as usize];
+                out.push(match self {
+                    Self::Shaded => Voxel::shaded(slices, y, z, col),
+                    _ => Voxel::flat(z, col),
+                });
+            }
+        }
+    }
 }
 
 /// Parsed `.kv6` model. Round-trips byte-equally via [`parse`] +
@@ -148,6 +279,15 @@ pub struct Kv6 {
     pub palette: Option<[Rgb6; 256]>,
 }
 
+/// One column coordinate per stored voxel, in the same order as `Kv6::voxels`.
+fn column_positions(ylen: &[Vec<u16>]) -> impl Iterator<Item = (u32, u32)> + '_ {
+    ylen.iter().enumerate().flat_map(|(x, row)| {
+        row.iter().enumerate().flat_map(move |(y, &count)| {
+            std::iter::repeat_n((x as u32, y as u32), usize::from(count))
+        })
+    })
+}
+
 impl Kv6 {
     /// Build a `Kv6` procedurally from a dense occupancy + colour
     /// closure: `fill(x, y, z)` returns `Some(col)` for a solid voxel,
@@ -164,12 +304,9 @@ impl Kv6 {
     /// models that don't need per-face normals. The pivot is the
     /// geometric centre.
     ///
-    /// Voxels are emitted in the canonical x-major, then y, then
-    /// ascending-z order the format requires, with matching `xlen` /
-    /// `ylen` run tables.
-    // Dimensions are bounded by realistic model sizes: column/x counts
-    // fit u16/u32, sizes fit f32 exactly, and the closure-local i64
-    // neighbour coords are range-checked before the u32 cast.
+    /// Each coordinate is sampled once, in x-major order, then y, then
+    /// ascending z. Construction buffers three adjacent x slices. Output
+    /// follows the same order with matching `xlen` and `ylen` run tables.
     #[must_use]
     pub fn from_fn<F: Fn(u32, u32, u32) -> Option<VoxColor>>(
         xsiz: u32,
@@ -177,7 +314,7 @@ impl Kv6 {
         zsiz: u32,
         fill: F,
     ) -> Kv6 {
-        Self::build_inner(xsiz, ysiz, zsiz, fill, false, |_| false)
+        Self::build_inner([xsiz, ysiz, zsiz], fill, &Surface::Flat)
     }
 
     /// Like [`Kv6::from_fn`], but keeps **interior** (fully-enclosed) voxels
@@ -207,7 +344,11 @@ impl Kv6 {
         F: Fn(u32, u32, u32) -> Option<VoxColor>,
         G: Fn(VoxColor) -> bool,
     {
-        Self::build_inner(xsiz, ysiz, zsiz, fill, false, keep_interior)
+        Self::build_inner(
+            [xsiz, ysiz, zsiz],
+            fill,
+            &Surface::KeepInterior(&keep_interior),
+        )
     }
 
     /// Like [`Kv6::from_fn`], but fills **real** per-voxel surface
@@ -230,83 +371,60 @@ impl Kv6 {
         zsiz: u32,
         fill: F,
     ) -> Kv6 {
-        Self::build_inner(xsiz, ysiz, zsiz, fill, true, |_| false)
+        Self::build_inner([xsiz, ysiz, zsiz], fill, &Surface::Shaded)
     }
 
-    // Dimensions are bounded by realistic model sizes: column/x counts
-    // fit u16/u32, sizes fit f32 exactly, and the closure-local i64
-    // neighbour coords are range-checked before the u32 cast.
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )]
-    fn build_inner<F, G>(
-        xsiz: u32,
-        ysiz: u32,
-        zsiz: u32,
-        fill: F,
-        shaded: bool,
-        keep_interior: G,
-    ) -> Kv6
-    where
-        F: Fn(u32, u32, u32) -> Option<VoxColor>,
-        G: Fn(VoxColor) -> bool,
-    {
-        let occupied = |x: i64, y: i64, z: i64| -> bool {
-            x >= 0
-                && y >= 0
-                && z >= 0
-                && (x as u32) < xsiz
-                && (y as u32) < ysiz
-                && (z as u32) < zsiz
-                && fill(x as u32, y as u32, z as u32).is_some()
-        };
-
-        let mut voxels: Vec<Voxel> = Vec::new();
-        let mut xlen: Vec<u32> = Vec::with_capacity(xsiz as usize);
-        let mut ylen: Vec<Vec<u16>> = Vec::with_capacity(xsiz as usize);
-
-        for x in 0..xsiz {
-            let mut col_counts: Vec<u16> = Vec::with_capacity(ysiz as usize);
-            for y in 0..ysiz {
-                let before = voxels.len();
-                for z in 0..zsiz {
-                    let Some(col) = fill(x, y, z) else { continue };
-                    let (xi, yi, zi) = (i64::from(x), i64::from(y), i64::from(z));
-                    let exposed = !occupied(xi - 1, yi, zi)
-                        || !occupied(xi + 1, yi, zi)
-                        || !occupied(xi, yi - 1, zi)
-                        || !occupied(xi, yi + 1, zi)
-                        || !occupied(xi, yi, zi - 1)
-                        || !occupied(xi, yi, zi + 1);
-                    if exposed || keep_interior(col) {
-                        let (vis, dir) = if shaded {
-                            compute_vis_dir(&occupied, xi, yi, zi)
-                        } else {
-                            (63, 0)
-                        };
-                        voxels.push(Voxel {
-                            col: col.0,
-                            z: z as u16,
-                            vis,
-                            dir,
-                        });
-                    }
-                }
-                col_counts.push((voxels.len() - before) as u16);
-            }
-            xlen.push(col_counts.iter().map(|&c| u32::from(c)).sum());
-            ylen.push(col_counts);
+    fn build_inner(
+        dims: [u32; 3],
+        fill: impl Fn(u32, u32, u32) -> Option<VoxColor>,
+        surface: &Surface,
+    ) -> Self {
+        let pivot = dims.map(|size| size as f32 * 0.5);
+        if dims.contains(&0) {
+            return Self::from_columns(dims, pivot, |_, _, _| {});
         }
+        let [_, ny, nz] = dims;
+        let mut slices: [Slice; 3] = std::array::from_fn(|_| Slice::new(ny, nz));
+        // Prime the lookahead. Each rotation brings the next x slice into
+        // the centre, with air to the left of the very first slice.
+        slices[2].sample(0, dims, &fill);
+        Self::from_columns(dims, pivot, |x, y, out| {
+            if y == 0 {
+                slices.rotate_left(1);
+                slices[2].sample(x + 1, dims, &fill);
+            }
+            surface.column(&slices, y, nz, out);
+        })
+    }
 
-        Kv6 {
+    /// Append columns in file order and derive both run tables from the
+    /// records actually written. Procedural models and clips share this layout.
+    pub(crate) fn from_columns(
+        [xsiz, ysiz, zsiz]: [u32; 3],
+        [xpiv, ypiv, zpiv]: [f32; 3],
+        mut append: impl FnMut(u32, u32, &mut Vec<Voxel>),
+    ) -> Self {
+        let mut voxels = Vec::new();
+        let mut xlen = Vec::with_capacity(xsiz as usize);
+        let mut ylen = Vec::with_capacity(xsiz as usize);
+        for x in 0..xsiz {
+            let slice_start = voxels.len();
+            let mut counts = Vec::with_capacity(ysiz as usize);
+            for y in 0..ysiz {
+                let start = voxels.len();
+                append(x, y, &mut voxels);
+                counts.push((voxels.len() - start) as u16);
+            }
+            xlen.push((voxels.len() - slice_start) as u32);
+            ylen.push(counts);
+        }
+        Self {
             xsiz,
             ysiz,
             zsiz,
-            xpiv: xsiz as f32 * 0.5,
-            ypiv: ysiz as f32 * 0.5,
-            zpiv: zsiz as f32 * 0.5,
+            xpiv,
+            ypiv,
+            zpiv,
             voxels,
             xlen,
             ylen,
@@ -321,32 +439,18 @@ impl Kv6 {
     /// visibility — the editor counterpart to building with
     /// [`Kv6::from_fn_shaded`]. Geometry (positions, run tables) is left
     /// untouched; only `vis`/`dir` change.
-    #[allow(clippy::cast_possible_wrap)]
     pub fn recompute_surface(&mut self, occupied: impl Fn(i32, i32, i32) -> bool) {
-        let xsiz = self.xsiz;
-        let ysiz = self.ysiz;
-        let zsiz = self.zsiz;
-        let occ = |x: i64, y: i64, z: i64| -> bool {
-            x >= 0
-                && y >= 0
-                && z >= 0
-                && (x as u32) < xsiz
-                && (y as u32) < ysiz
-                && (z as u32) < zsiz
+        let [nx, ny, nz] = [self.xsiz, self.ysiz, self.zsiz].map(i64::from);
+        let occ = |x, y, z| {
+            (0..nx).contains(&x)
+                && (0..ny).contains(&y)
+                && (0..nz).contains(&z)
                 && occupied(x as i32, y as i32, z as i32)
         };
-        let mut vi = 0usize;
-        for x in 0..xsiz as usize {
-            for y in 0..ysiz as usize {
-                let len = self.ylen[x][y] as usize;
-                for _ in 0..len {
-                    let z = i64::from(self.voxels[vi].z);
-                    let (vis, dir) = compute_vis_dir(&occ, x as i64, y as i64, z);
-                    self.voxels[vi].vis = vis;
-                    self.voxels[vi].dir = dir;
-                    vi += 1;
-                }
-            }
+        for ((x, y), v) in column_positions(&self.ylen).zip(&mut self.voxels) {
+            let (x, y, z) = (i64::from(x), i64::from(y), i64::from(v.z));
+            v.vis = visible_faces(&occ, x, y, z);
+            v.dir = surface_dir(&occ, x, y, z);
         }
     }
 
@@ -357,17 +461,8 @@ impl Kv6 {
     /// freshly-exposed ones.
     fn surface_color_map(&self) -> HashMap<(u32, u32, u32), u32> {
         let mut map = HashMap::with_capacity(self.voxels.len());
-        let mut vi = 0usize;
-        for x in 0..self.xsiz as usize {
-            for y in 0..self.ysiz as usize {
-                let len = self.ylen[x][y] as usize;
-                for _ in 0..len {
-                    let v = self.voxels[vi];
-                    #[allow(clippy::cast_lossless)]
-                    map.insert((x as u32, y as u32, u32::from(v.z)), v.col);
-                    vi += 1;
-                }
-            }
+        for ((x, y), v) in column_positions(&self.ylen).zip(&self.voxels) {
+            map.insert((x, y, u32::from(v.z)), v.col);
         }
         map
     }
@@ -647,6 +742,119 @@ mod tests {
 
     /// `assets/coco.kv6`, produced from `coco.kvx` via SLAB6.
     const COCO_KV6: &[u8] = include_bytes!("../../../assets/coco.kv6");
+
+    #[test]
+    fn procedural_builders_sample_each_coordinate_once_in_file_order() {
+        use std::cell::Cell;
+
+        for mode in 0..3 {
+            let calls = Cell::new(0);
+            let fill = |x, y, z| {
+                let i = calls.get();
+                assert_eq!((x, y, z), (i / 12, i / 4 % 3, i % 4));
+                calls.set(i + 1);
+                (x != 2).then_some(VoxColor(i))
+            };
+            let model = match mode {
+                0 => Kv6::from_fn(5, 3, 4, fill),
+                1 => Kv6::from_fn_shaded(5, 3, 4, fill),
+                _ => Kv6::from_fn_keep_interior(5, 3, 4, fill, |_| true),
+            };
+            assert_eq!(calls.get(), 60);
+            assert_eq!(model.xlen, [12, 12, 0, 12, 12]);
+            assert_eq!(model.ylen[2], [0, 0, 0]);
+            assert_eq!(
+                model.voxels[0].col, 0,
+                "black with zero brightness is solid"
+            );
+            assert_eq!(model.voxels[24].col, 36);
+            assert_eq!([model.xpiv, model.ypiv, model.zpiv], [2.5, 1.5, 2.0]);
+        }
+    }
+
+    #[test]
+    fn shaded_faces_and_normals_follow_a_cavity_across_slices() {
+        let model = Kv6::from_fn_shaded(5, 5, 5, |x, y, z| {
+            ([x, y, z] != [2, 2, 2]).then_some(VoxColor(x * 100 + y * 10 + z))
+        });
+        for (col, face, normal) in [
+            (122, 2, [1., 0., 0.]),
+            (322, 1, [-1., 0., 0.]),
+            (212, 8, [0., 1., 0.]),
+            (232, 4, [0., -1., 0.]),
+            (221, 32, [0., 0., 1.]),
+            (223, 16, [0., 0., -1.]),
+        ] {
+            let voxel = model
+                .voxels
+                .iter()
+                .find(|v| v.col == col)
+                .expect("cavity wall");
+            assert_eq!(voxel.vis, face);
+            assert_eq!(voxel.dir, crate::equivec::nearest_dir(normal));
+        }
+        assert_eq!(model.xlen, [25, 17, 20, 17, 25]);
+        assert_eq!(model.ylen[2], [5, 3, 4, 3, 5]);
+    }
+
+    #[test]
+    fn interiors_cross_word_boundaries_in_both_directions() {
+        let fill = |x: u32, y: u32, z: u32| Some(VoxColor((x * 3 + y) * 65 + z));
+        let shaded = Kv6::from_fn_shaded(3, 3, 65, fill);
+        assert_eq!(shaded.ylen[1], [65, 2, 65]);
+        assert_eq!(color_at(&shaded, 1, 1, 31), None);
+        assert_eq!(color_at(&shaded, 1, 1, 32), None);
+        assert_eq!(color_at(&shaded, 1, 1, 64), fill(1, 1, 64));
+
+        // A missing bit at the start of the next word exposes the last
+        // cell in this one, even though bit zero of this word is solid.
+        let gap = Kv6::from_fn(
+            3,
+            3,
+            65,
+            |x, y, z| {
+                if z == 32 { None } else { fill(x, y, z) }
+            },
+        );
+        assert_eq!(color_at(&gap, 1, 1, 31), fill(1, 1, 31));
+        assert_eq!(color_at(&gap, 1, 1, 33), fill(1, 1, 33));
+
+        let kept = Kv6::from_fn_keep_interior(3, 3, 65, fill, |col| {
+            assert_eq!(col.0 / 65, 4, "only the central column can be enclosed");
+            let z = col.0 % 65;
+            assert!((1..64).contains(&z));
+            z == 32
+        });
+        assert_eq!(kept.ylen[1], [65, 3, 65]);
+        assert_eq!(color_at(&kept, 1, 1, 32), fill(1, 1, 32));
+        assert_eq!(color_at(&kept, 1, 1, 31), None);
+    }
+
+    #[test]
+    fn cached_gradients_match_the_direction_table() {
+        for x in -9..=9 {
+            for y in -9..=9 {
+                for z in -9..=9 {
+                    let n = [x, y, z];
+                    assert_eq!(
+                        gradient_dir(n),
+                        crate::equivec::nearest_dir(n.map(|v| v as f32)),
+                        "{n:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_axes_leave_the_other_run_tables_intact() {
+        for [nx, ny, nz] in [[0, 2, 3], [3, 0, 2], [2, 3, 0]] {
+            let model = Kv6::from_fn_shaded(nx, ny, nz, |_, _, _| panic!("empty model"));
+            assert!(model.voxels.is_empty());
+            assert_eq!(model.xlen, vec![0; nx as usize]);
+            assert_eq!(model.ylen, vec![vec![0; ny as usize]; nx as usize]);
+        }
+    }
 
     #[test]
     fn solid_cube_builder_is_surface_only_and_consistent() {
@@ -1048,18 +1256,18 @@ mod tests {
 
     #[test]
     fn parse_truncated_header_fails() {
-        let r = parse(&[0u8; 16]);
-        assert!(matches!(r, Err(ParseError::TooSmall { .. })));
+        let err = parse(&[0u8; 16]).unwrap_err();
+        assert_eq!(err, ParseError::TooSmall { got: 16 });
+        assert!(err.to_string().contains("16 bytes"));
     }
 
     #[test]
     fn parse_bad_magic_fails() {
         let mut bad = COCO_KV6.to_vec();
         bad[0] = b'X';
-        assert_eq!(
-            parse(&bad).unwrap_err(),
-            ParseError::BadMagic { got: *b"Xvxl" }
-        );
+        let err = parse(&bad).unwrap_err();
+        assert_eq!(err, ParseError::BadMagic { got: *b"Xvxl" });
+        assert!(err.to_string().contains("0x58,0x76,0x78,0x6c"));
     }
 
     /// QE.6b — a 36-byte file claiming `u32::MAX` voxels (≈32 GiB of
@@ -1076,6 +1284,8 @@ mod tests {
             bytes.extend_from_slice(&piv.to_le_bytes());
         }
         bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // numvoxs
-        assert!(matches!(parse(&bytes), Err(ParseError::Truncated { .. })));
+        let err = parse(&bytes).unwrap_err();
+        assert!(matches!(err, ParseError::Truncated { .. }));
+        assert!(err.to_string().contains("offset 32"));
     }
 }

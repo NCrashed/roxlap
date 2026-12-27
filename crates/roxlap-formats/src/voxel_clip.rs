@@ -41,7 +41,7 @@
 //! raw. **v1** (no `flags` byte, every payload raw) still parses.
 
 use crate::bytes::OutOfBounds;
-use crate::kv6::{Kv6, Voxel, compute_vis_dir};
+use crate::kv6::{Kv6, Voxel, set_bits, surface_dir};
 
 mod codec;
 mod encode;
@@ -167,52 +167,17 @@ impl VoxelFrame {
     /// streaming-clip frame drive `add_sprite_model` / `refresh_sprite_model`
     /// (one model re-uploaded per frame) instead of an N-frame flipbook.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
     pub fn to_kv6(&self, dims: [u32; 3], pivot: [f32; 3]) -> Kv6 {
-        let (nx, ny) = (dims[0] as usize, dims[1] as usize);
         let owpc = occ_words_per_col(dims) as usize;
-        let mut voxels = Vec::new();
-        let mut xlen = Vec::with_capacity(nx);
-        let mut ylen = Vec::with_capacity(nx);
-
-        // `.kv6` walks x-major, then y, then ascending z; the frame's column
-        // index is x-fastest (`col = x + y·nx`), so re-index back.
-        for x in 0..nx {
-            let mut col_counts: Vec<u16> = Vec::with_capacity(ny);
-            let mut xcount = 0u32;
-            for y in 0..ny {
-                let col = x + y * nx;
-                let run = self.column_colors(col);
-                let occ = self.column_occ(col, owpc);
-                let before = voxels.len();
-                for (ci, z) in occupied_z(occ, dims[2]).enumerate() {
-                    voxels.push(Voxel {
-                        col: run[ci],
-                        z: z as u16,
-                        vis: 63,
-                        dir: 0,
-                    });
-                }
-                let c = (voxels.len() - before) as u16;
-                col_counts.push(c);
-                xcount += u32::from(c);
+        Kv6::from_columns(dims, pivot, |x, y, out| {
+            // Clip columns have x as the fastest varying coordinate.
+            let col = x as usize + y as usize * dims[0] as usize;
+            let colors = self.column_colors(col);
+            let occ = self.column_occ(col, owpc);
+            for (i, z) in occupied_z(occ, dims[2]).enumerate() {
+                out.push(Voxel::flat(z, colors[i]));
             }
-            xlen.push(xcount);
-            ylen.push(col_counts);
-        }
-
-        Kv6 {
-            xsiz: dims[0],
-            ysiz: dims[1],
-            zsiz: dims[2],
-            xpiv: pivot[0],
-            ypiv: pivot[1],
-            zpiv: pivot[2],
-            voxels,
-            xlen,
-            ylen,
-            palette: None,
-        }
+        })
     }
 
     /// Per-voxel surface-normal LUT indices (`dir`), parallel to `colors`,
@@ -282,12 +247,7 @@ fn occupied_z(words: &[u32], depth: u32) -> impl Iterator<Item = u32> + '_ {
         .enumerate()
         .flat_map(|(i, &word)| {
             let base = i as u32 * u32::BITS;
-            let mut bits = word;
-            (0..word.count_ones()).map(move |_| {
-                let z = base + bits.trailing_zeros();
-                bits &= bits - 1; // clear the lowest set bit
-                z
-            })
+            set_bits(word).map(move |bit| base + bit)
         })
         .take_while(move |&z| z < depth)
 }
@@ -1061,7 +1021,7 @@ fn frame_dirs(frame: &VoxelFrame, dims: [u32; 3], owpc: usize) -> Vec<u32> {
         for x in 0..mx {
             let col = (x + y * mx) as usize;
             for z in occupied_z(frame.column_occ(col, owpc), dims[2]) {
-                let (_, dir) = compute_vis_dir(&solid, x, y, i64::from(z));
+                let dir = surface_dir(&solid, x, y, i64::from(z));
                 dirs.push(u32::from(dir));
             }
         }
@@ -1296,7 +1256,7 @@ mod tests {
         let frame = frame_from_fn(dims, |x, y, z| {
             solid(x.into(), y.into(), z.into()).then_some(VoxColor(0x8000_0000 | z))
         });
-        let expected = points.map(|[x, y, z]| u32::from(compute_vis_dir(&solid, x, y, z).1));
+        let expected = points.map(|[x, y, z]| u32::from(surface_dir(&solid, x, y, z)));
         assert_eq!(frame.dirs(dims), expected);
         let kv = frame.to_kv6(dims, [0.0; 3]);
         assert_eq!(kv.xlen, [6, 3, 3]);
