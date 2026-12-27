@@ -129,8 +129,10 @@ mirroring the facade's own QE.1b `tick` naming.
   spawn requests are dropped (never evict live particles — visible
   pop); a `dropped_spawns()` counter makes the cap observable instead
   of silent (QE "no silent caps" lesson).
-- Emitter handles: reuse the crate-internal `EpochSlotMap` (QE.1a) with
-  a new `EmitterId` — same stale-handle semantics as every other family.
+- Removing an emitter invalidates its `EmitterId` immediately. Its slot
+  becomes reusable with a new generation once its last particle dies.
+  Continuous emitters draw from the shared budget and RNG in registration
+  order, even when a new emitter reuses an earlier slot.
 - Removal inside the pool: `swap_remove`, mirroring the facade's own
   dyn-instance bookkeeping.
 

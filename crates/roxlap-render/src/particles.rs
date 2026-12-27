@@ -27,30 +27,18 @@ use glam::Vec3;
 
 use crate::Rgb;
 use crate::{
-    BillboardLighting, DynSpriteTransform, EpochSlotMap, SceneRenderer, ShadowFlags, SlotHandle,
-    SpriteInstanceId, SpriteModelId,
+    BillboardLighting, DynSpriteTransform, SceneRenderer, ShadowFlags, SpriteInstanceId,
+    SpriteModelId,
 };
 
 /// Stable handle to an emitter inside one [`ParticleSystem`] — the
 /// result of [`add_emitter`](ParticleSystem::add_emitter), passed to
 /// the per-emitter setters and [`burst`](ParticleSystem::burst).
-/// Epoch-generational like every other facade handle family: a removed
-/// emitter's handle resolves to a safe no-op, never to another emitter.
+/// A removed handle stays stale even after its slot is reused.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct EmitterId {
     slot: u32,
     generation: u32,
-}
-
-// `impl_slot_handle!` is textually scoped to lib.rs; the trait is
-// crate-visible, so the two-method impl is written out here.
-impl SlotHandle for EmitterId {
-    fn mint(slot: u32, generation: u32) -> Self {
-        Self { slot, generation }
-    }
-    fn parts(self) -> (u32, u32) {
-        (self.slot, self.generation)
-    }
 }
 
 /// How an emitter produces particles.
@@ -222,6 +210,25 @@ pub struct ParticleEmitterDef {
 }
 
 impl ParticleEmitterDef {
+    /// Apply non-default instance settings once, when the particle first renders.
+    fn spawn_instance(
+        &self,
+        facade: &mut impl ParticleFacade,
+        xf: DynSpriteTransform,
+    ) -> Option<SpriteInstanceId> {
+        let id = facade.spawn(self.model, xf)?;
+        if self.material != 0 {
+            facade.set_material(id, self.material);
+        }
+        if self.lighting != BillboardLighting::default() {
+            facade.set_lighting(id, self.lighting);
+        }
+        if self.shadows != ShadowFlags::default() {
+            facade.set_shadows(id, self.shadows);
+        }
+        Some(id)
+    }
+
     /// A def with every field at its documented default: manual spawn
     /// at a point at the origin, 1-2 s lifetime, no initial velocity,
     /// arcade gravity, no drag, constant unit scale, no spin, fade out
@@ -306,13 +313,68 @@ impl Particle {
     pub fn transform(&self) -> DynSpriteTransform {
         particle_xf(self)
     }
+
+    /// False on expiry or a lethal impact. The pool reclaims the particle immediately.
+    fn advance(
+        &mut self,
+        dt: f32,
+        def: &ParticleEmitterDef,
+        scene: Option<&roxlap_scene::Scene>,
+    ) -> bool {
+        self.age += dt;
+        if self.age >= self.lifetime {
+            return false;
+        }
+
+        // Semi-implicit Euler. A bounce keeps the pre-step position.
+        let mut vel = Vec3::from_array(self.vel);
+        vel += (Vec3::from_array(def.gravity) - def.drag * vel) * dt;
+        let pos = Vec3::from_array(self.pos);
+        let next = pos + vel * dt;
+        if def.collision != CollisionMode::None
+            && scene.is_some_and(|scene| scene_solid_ahead(scene, next, vel))
+        {
+            let CollisionMode::Bounce { restitution } = def.collision else {
+                return false;
+            };
+            vel = bounce_velocity(pos, next, vel, restitution);
+        } else {
+            self.pos = next.to_array();
+        }
+        self.vel = vel.to_array();
+        self.animate(def, dt);
+        true
+    }
+
+    fn animate(&mut self, def: &ParticleEmitterDef, dt: f32) {
+        self.yaw += self.spin_rate * dt;
+        let frac = self.age / self.lifetime;
+        if let Some(end) = def.scale_end {
+            self.scale = def.scale + (end - def.scale) * frac;
+        }
+        if let Some(end) = def.tint_end {
+            self.tint = lerp_tint(self.tint_start, end, frac);
+        }
+        self.alpha = fade_alpha(self.age, self.lifetime, def.fade_in_frac, def.fade_out_frac);
+    }
+}
+
+/// Reflect only crossed axes. A nudge can find a wall before any boundary
+/// was crossed, in which case the whole velocity reverses.
+fn bounce_velocity(pos: Vec3, next: Vec3, vel: Vec3, restitution: f32) -> Vec3 {
+    let crossed = pos.floor().cmpne(next.floor());
+    let reflected = if crossed.any() {
+        Vec3::select(crossed, -vel, vel)
+    } else {
+        -vel
+    };
+    reflected * restitution
 }
 
 /// Per-emitter live state.
 struct EmitterState {
+    id: EmitterId,
     def: ParticleEmitterDef,
-    /// Fractional particles owed by [`SpawnMode::Rate`].
-    spawn_acc: f64,
     /// Live particles owned by this emitter — a retired emitter's
     /// state is kept until this drains to 0 (particles read their
     /// def's gravity/drag every step).
@@ -320,6 +382,48 @@ struct EmitterState {
     /// [`ParticleSystem::remove_emitter`] called: stop spawning, free
     /// the state once `live == 0`.
     retired: bool,
+}
+
+impl EmitterState {
+    /// Ordinary particles and debris differ only in how they sample these inputs.
+    fn particle(&mut self, rng: &mut Pcg32, pos: [f32; 3], vel: [f32; 3], tint: Rgb) -> Particle {
+        let def = &self.def;
+        let lifetime = rng.range_f32(&def.lifetime).max(1e-3);
+        self.live += 1;
+        Particle {
+            pos,
+            vel,
+            age: 0.0,
+            lifetime,
+            scale: def.scale,
+            yaw: 0.0,
+            spin_rate: rng.range_f32(&def.spin),
+            alpha: fade_alpha(0.0, lifetime, def.fade_in_frac, def.fade_out_frac),
+            tint,
+            emitter_slot: self.id.slot,
+            instance: None,
+            last_alpha: 255,
+            last_tint: Rgb::WHITE,
+            tint_start: tint,
+        }
+    }
+}
+
+/// Continuous emitters compete for the budget in registration order,
+/// independent of which storage slots happened to be free.
+struct RateEmitter {
+    slot: usize,
+    rate: f64,
+    remainder: f64,
+}
+
+impl RateEmitter {
+    fn due(&mut self, dt: f64) -> u32 {
+        self.remainder += self.rate * dt;
+        let whole = self.remainder.floor();
+        self.remainder -= whole;
+        whole as u32
+    }
 }
 
 /// PCG32 (Melissa O'Neill's `pcg32_oneseq`): 64-bit state, 32-bit
@@ -408,9 +512,10 @@ pub const CARVE_DEBRIS_CAP: usize = 96;
 /// instead of silent.
 pub struct ParticleSystem {
     rng: Pcg32,
-    map: EpochSlotMap<EmitterId>,
-    /// Parallel to `map`'s slots; `None` once a retired emitter drains.
+    /// A particle holds its slot until death, even after the emitter retires.
     emitters: Vec<Option<EmitterState>>,
+    free_emitters: Vec<EmitterId>,
+    rates: Vec<RateEmitter>,
     particles: Vec<Particle>,
     /// Instances whose particles died since the last drain —
     /// [`sync`](Self::sync) removes these from the facade.
@@ -434,8 +539,9 @@ impl ParticleSystem {
     pub fn new(seed: u64) -> Self {
         Self {
             rng: Pcg32::new(seed),
-            map: EpochSlotMap::default(),
             emitters: Vec::new(),
+            free_emitters: Vec::new(),
+            rates: Vec::new(),
             particles: Vec::new(),
             dead_instances: Vec::new(),
             max_particles: DEFAULT_MAX_PARTICLES,
@@ -463,22 +569,49 @@ impl ParticleSystem {
 
     /// Register an emitter. [`SpawnMode::Burst`] fires immediately.
     pub fn add_emitter(&mut self, def: ParticleEmitterDef) -> EmitterId {
-        let slot = self.emitters.len() as u32;
-        let id = self.map.alloc(slot);
-        let burst = match def.spawn {
-            SpawnMode::Burst(n) => n,
-            _ => 0,
-        };
-        self.emitters.push(Some(EmitterState {
+        let id = self.free_emitters.pop().unwrap_or_else(|| {
+            let slot = self.emitters.len() as u32;
+            self.emitters.push(None);
+            EmitterId {
+                slot,
+                generation: 0,
+            }
+        });
+        let slot = id.slot as usize;
+        let spawn = def.spawn;
+        self.emitters[slot] = Some(EmitterState {
+            id,
             def,
-            spawn_acc: 0.0,
             live: 0,
             retired: false,
-        }));
-        if burst > 0 {
-            self.spawn_from(slot as usize, burst);
+        });
+        match spawn {
+            SpawnMode::Manual => {}
+            SpawnMode::Burst(n) => {
+                self.spawn_from(slot, n);
+            }
+            SpawnMode::Rate(rate) => self.rates.push(RateEmitter {
+                slot,
+                rate: f64::from(rate),
+                remainder: 0.0,
+            }),
         }
         id
+    }
+
+    fn active_emitter(&mut self, id: EmitterId) -> Option<&mut EmitterState> {
+        self.emitters
+            .get_mut(id.slot as usize)?
+            .as_mut()
+            .filter(|state| !state.retired && state.id == id)
+    }
+
+    fn release_emitter(&mut self, id: EmitterId) {
+        self.emitters[id.slot as usize] = None;
+        // An exhausted generation must never make an old handle valid again.
+        if let Some(generation) = id.generation.checked_add(1) {
+            self.free_emitters.push(EmitterId { generation, ..id });
+        }
     }
 
     /// Retire an emitter: it stops spawning immediately and its handle
@@ -486,17 +619,17 @@ impl ParticleSystem {
     /// lifetimes (the state drains away with the last one). Returns
     /// `false` on a stale handle.
     pub fn remove_emitter(&mut self, id: EmitterId) -> bool {
-        let Some(slot) = self.map.index(id) else {
+        let Some(state) = self.active_emitter(id) else {
             return false;
         };
-        if !self.map.remove(id) {
-            return false;
-        }
-        let state = self.emitters[slot].as_mut().expect("live map ⇒ state");
+        let continuous = matches!(state.def.spawn, SpawnMode::Rate(_));
         if state.live == 0 {
-            self.emitters[slot] = None;
+            self.release_emitter(id);
         } else {
             state.retired = true;
+        }
+        if continuous {
+            self.rates.retain(|rate| rate.slot != id.slot as usize);
         }
         true
     }
@@ -504,10 +637,9 @@ impl ParticleSystem {
     /// Move an emitter (attach effects to moving things). Returns
     /// `false` on a stale handle.
     pub fn set_emitter_pos(&mut self, id: EmitterId, pos: [f32; 3]) -> bool {
-        let Some(slot) = self.map.index(id) else {
+        let Some(state) = self.active_emitter(id) else {
             return false;
         };
-        let state = self.emitters[slot].as_mut().expect("live map ⇒ state");
         state.def.pos = pos;
         true
     }
@@ -516,10 +648,10 @@ impl ParticleSystem {
     /// Returns how many actually spawned (budget may drop the rest);
     /// `0` on a stale handle.
     pub fn burst(&mut self, id: EmitterId, n: u32) -> u32 {
-        let Some(slot) = self.map.index(id) else {
+        if self.active_emitter(id).is_none() {
             return 0;
-        };
-        self.spawn_from(slot, n)
+        }
+        self.spawn_from(id.slot as usize, n)
     }
 
     /// Advance the simulation by `dt` seconds: integrate + age + fade
@@ -543,105 +675,26 @@ impl ParticleSystem {
 
     /// The shared body of the `update` variants.
     fn step(&mut self, dt: f64, scene: Option<&roxlap_scene::Scene>) {
-        let dtf = dt.max(0.0) as f32;
-
-        // 1. Age + semi-implicit Euler + fade. Split field borrows:
-        //    defs are read-only here.
-        let emitters = &self.emitters;
-        for p in &mut self.particles {
-            p.age += dtf;
-            if p.age >= p.lifetime {
-                continue; // swept below
-            }
-            let def = &emitters[p.emitter_slot as usize]
-                .as_ref()
-                .expect("live particle ⇒ emitter state retained")
-                .def;
-            let prev = p.pos;
-            let mut vel = Vec3::from_array(p.vel);
-            vel += (Vec3::from_array(def.gravity) - def.drag * vel) * dtf;
-            p.vel = vel.to_array();
-            p.pos = (Vec3::from_array(p.pos) + vel * dtf).to_array();
-            // PS.3 — voxel collision at the post-step position (see
-            // `CollisionMode` for the sampling caveats).
-            if let Some(scene) = scene
-                && !matches!(def.collision, CollisionMode::None)
-                && scene_solid_ahead(scene, p.pos, p.vel)
-            {
-                match def.collision {
-                    CollisionMode::Kill => {
-                        p.age = p.lifetime; // swept below
-                        continue;
-                    }
-                    CollisionMode::Bounce { restitution } => {
-                        // Reflect the axes whose voxel boundary
-                        // was crossed this step; a same-cell hit
-                        // (spawned against a wall / nudge-early
-                        // contact) reverses outright.
-                        let mut crossed = false;
-                        for ((prev_a, pos_a), vel_a) in prev.iter().zip(&p.pos).zip(&mut p.vel) {
-                            if prev_a.floor() != pos_a.floor() {
-                                *vel_a = -*vel_a;
-                                crossed = true;
-                            }
-                        }
-                        for vel_a in &mut p.vel {
-                            if !crossed {
-                                *vel_a = -*vel_a;
-                            }
-                            *vel_a *= restitution;
-                        }
-                        p.pos = prev;
-                    }
-                    CollisionMode::None => unreachable!("guarded above"),
-                }
-            }
-            p.yaw += p.spin_rate * dtf;
-            // Over-life curves (PS.2), all keyed on the life fraction.
-            let frac = p.age / p.lifetime;
-            if let Some(end) = def.scale_end {
-                p.scale = def.scale + (end - def.scale) * frac;
-            }
-            if let Some(end) = def.tint_end {
-                p.tint = lerp_tint(p.tint_start, end, frac);
-            }
-            p.alpha = fade_alpha(p.age, p.lifetime, def.fade_in_frac, def.fade_out_frac);
-        }
-
-        // 2. Kill sweep (swap-remove keeps the pool dense).
+        let dt = dt.max(0.0);
         let mut i = 0;
         while i < self.particles.len() {
-            if self.particles[i].age >= self.particles[i].lifetime {
-                let p = self.particles.swap_remove(i);
-                if let Some(inst) = p.instance {
-                    self.dead_instances.push(inst);
-                }
-                self.on_particle_died(p.emitter_slot as usize);
-            } else {
+            let p = &mut self.particles[i];
+            let state = self.emitters[p.emitter_slot as usize]
+                .as_ref()
+                .expect("live particle retains its emitter");
+            if p.advance(dt as f32, &state.def, scene) {
                 i += 1;
+            } else {
+                // The particle swapped into i still needs this step.
+                self.remove_particle(i);
             }
         }
 
-        // 3. Rate spawning (after the sweep, so freed budget is
-        //    available the same frame; newborns keep age 0 and the
-        //    emitter position — their first integration is next frame,
-        //    matching the pre-posed facade spawn).
-        for slot in 0..self.emitters.len() {
-            let n = {
-                let Some(state) = self.emitters[slot].as_mut() else {
-                    continue;
-                };
-                if state.retired {
-                    continue;
-                }
-                let SpawnMode::Rate(rate) = state.def.spawn else {
-                    continue;
-                };
-                state.spawn_acc += f64::from(rate) * dt.max(0.0);
-                let n = state.spawn_acc.floor();
-                state.spawn_acc -= n;
-                n as u32
-            };
+        // Reuse freed budget now. Newborns get their first step next frame.
+        for i in 0..self.rates.len() {
+            let source = &mut self.rates[i];
+            let slot = source.slot;
+            let n = source.due(dt);
             if n > 0 {
                 self.spawn_from(slot, n);
             }
@@ -752,73 +805,39 @@ impl ParticleSystem {
         }
 
         // 2. One pass: spawn newborns, batch-collect live moves.
-        let mut batch = std::mem::take(&mut self.xf_scratch);
-        batch.clear();
+        self.xf_scratch.clear();
         let mut i = 0;
         while i < self.particles.len() {
-            if self.particles[i].instance.is_none() {
-                let (slot, xf) = {
-                    let p = &self.particles[i];
-                    (p.emitter_slot as usize, particle_xf(p))
-                };
-                let (model, material, lighting, shadows) = {
-                    let st = self.emitters[slot]
-                        .as_ref()
-                        .expect("live particle ⇒ emitter state retained");
-                    (
-                        st.def.model,
-                        st.def.material,
-                        st.def.lighting,
-                        st.def.shadows,
-                    )
-                };
-                let Some(id) = facade.spawn(model, xf) else {
-                    // Stale model handle — this particle can never
-                    // render; kill it now rather than retry per frame.
+            let p = &mut self.particles[i];
+            let id = if let Some(id) = p.instance {
+                self.xf_scratch.push((id, p.transform()));
+                id
+            } else {
+                let state = self.emitters[p.emitter_slot as usize]
+                    .as_ref()
+                    .expect("live particle retains its emitter");
+                let Some(id) = state.def.spawn_instance(facade, p.transform()) else {
+                    // A stale model can never render. Don't retry on every frame.
                     self.stale_model_kills += 1;
-                    self.particles.swap_remove(i);
-                    self.on_particle_died(slot);
+                    self.remove_particle(i);
                     continue;
                 };
-                // One-time setup, skipping facade defaults (spawn
-                // already left the instance there).
-                if material != 0 {
-                    facade.set_material(id, material);
-                }
-                if lighting != BillboardLighting::default() {
-                    facade.set_lighting(id, lighting);
-                }
-                if shadows != ShadowFlags::default() {
-                    facade.set_shadows(id, shadows);
-                }
-                let p = &mut self.particles[i];
                 p.instance = Some(id);
-                // Fresh-instance facade defaults; the change-only
-                // blocks below write the real values (tint rides them
-                // too — it can lerp per frame from PS.2 on).
-                p.last_alpha = 255;
-                p.last_tint = Rgb::WHITE;
-            } else {
-                // Live: frame-0 pose came from the posed spawn, so
-                // only pre-existing instances join the move batch.
-                let p = &self.particles[i];
-                batch.push((p.instance.expect("checked above"), particle_xf(p)));
-            }
-            let p = &mut self.particles[i];
+                id
+            };
             if p.alpha != p.last_alpha {
-                facade.set_alpha(p.instance.expect("set above"), p.alpha);
+                facade.set_alpha(id, p.alpha);
                 p.last_alpha = p.alpha;
             }
             if p.tint != p.last_tint {
-                facade.set_tint(p.instance.expect("set above"), p.tint);
+                facade.set_tint(id, p.tint);
                 p.last_tint = p.tint;
             }
             i += 1;
         }
-        if !batch.is_empty() {
-            facade.set_transforms(&batch);
+        if !self.xf_scratch.is_empty() {
+            facade.set_transforms(&self.xf_scratch);
         }
-        self.xf_scratch = batch;
     }
 
     /// Carve a sphere out of a grid and burst its **actual voxel
@@ -895,18 +914,14 @@ impl ParticleSystem {
             w.as_vec3().to_array()
         };
         let stride = samples.len().div_ceil(self.carve_debris_cap).max(1);
-        let sites: Vec<DebrisSite> = samples
-            .iter()
-            .step_by(stride)
-            .map(|&(v, col)| DebrisSite {
-                pos: to_world(v),
-                offset: (transform.rotation * (v - centre).as_dvec3())
-                    .as_vec3()
-                    .to_array(),
-                tint: col.rgb_part(),
-            })
-            .collect();
-        self.spawn_debris(&sites, outward, def)
+        let sites = samples.iter().step_by(stride).map(|&(v, col)| DebrisSite {
+            pos: to_world(v),
+            offset: (transform.rotation * (v - centre).as_dvec3())
+                .as_vec3()
+                .to_array(),
+            tint: col.rgb_part(),
+        });
+        self.spawn_debris(sites, outward, def)
     }
 
     /// Burst a set of **world-space voxel sites** as debris — the
@@ -931,41 +946,33 @@ impl ParticleSystem {
         def: &ParticleEmitterDef,
     ) -> u32 {
         let stride = sites.len().div_ceil(self.carve_debris_cap).max(1);
-        let sites: Vec<DebrisSite> = sites
-            .iter()
-            .step_by(stride)
-            .map(|&(pos, tint)| DebrisSite {
-                pos,
-                offset: (Vec3::from_array(pos) - Vec3::from_array(from)).to_array(),
-                tint,
-            })
-            .collect();
-        self.spawn_debris(&sites, outward, def)
+        let sites = sites.iter().step_by(stride).map(|&(pos, tint)| DebrisSite {
+            pos,
+            offset: (Vec3::from_array(pos) - Vec3::from_array(from)).to_array(),
+            tint,
+        });
+        self.spawn_debris(sites, outward, def)
     }
 
     /// Spawn one debris particle per (already cap-strided) site.
     fn spawn_debris(
         &mut self,
-        sites: &[DebrisSite],
+        sites: impl ExactSizeIterator<Item = DebrisSite>,
         outward: Range<f32>,
         def: &ParticleEmitterDef,
     ) -> u32 {
-        if sites.is_empty() {
+        let count = self.spawn_count(sites.len());
+        if count == 0 {
             return 0;
         }
-        // One transient emitter carries the def; retire-drain frees
-        // it with the last debris particle.
-        let mut def = def.clone();
-        def.spawn = SpawnMode::Manual;
-        let id = self.add_emitter(def.clone());
-        let slot = self.map.index(id).expect("just allocated");
-
-        let mut spawned: u32 = 0;
-        for site in sites {
-            if self.particles.len() >= self.max_particles {
-                self.dropped_spawns += 1;
-                continue;
-            }
+        let id = self.add_emitter(ParticleEmitterDef {
+            spawn: SpawnMode::Manual,
+            ..def.clone()
+        });
+        let state = self.emitters[id.slot as usize]
+            .as_mut()
+            .expect("new emitter");
+        for site in sites.take(count) {
             // Radial kick away from the burst origin; a site at the
             // origin itself scatters randomly.
             let d = Vec3::from_array(site.offset);
@@ -978,46 +985,28 @@ impl ParticleSystem {
             let vel = Vec3::from_array(sample_velocity(&mut self.rng, &def.velocity));
             let speed = self.rng.range_f32(&outward);
             let vel = (vel + dir * speed).to_array();
-            let lifetime = self.rng.range_f32(&def.lifetime).max(1e-3);
-            self.particles.push(Particle {
-                pos: site.pos,
-                vel,
-                age: 0.0,
-                lifetime,
-                scale: def.scale,
-                yaw: 0.0,
-                spin_rate: self.rng.range_f32(&def.spin),
-                alpha: fade_alpha(0.0, lifetime, def.fade_in_frac, def.fade_out_frac),
-                tint: site.tint,
-                emitter_slot: slot as u32,
-                instance: None,
-                last_alpha: 255,
-                last_tint: Rgb::WHITE,
-                tint_start: site.tint,
-            });
-            spawned += 1;
+            self.particles
+                .push(state.particle(&mut self.rng, site.pos, vel, site.tint));
         }
-        self.emitters[slot]
-            .as_mut()
-            .expect("slot allocated above")
-            .live += spawned;
         self.remove_emitter(id);
-        spawned
+        count as u32
+    }
+
+    /// Charge only the requests that exceed the remaining budget. Dropped
+    /// particles consume no random numbers, even after the cap is lowered.
+    fn spawn_count(&mut self, requested: usize) -> usize {
+        let count = requested.min(self.max_particles.saturating_sub(self.particles.len()));
+        self.dropped_spawns += (requested - count) as u64;
+        count
     }
 
     /// Spawn up to `n` particles from emitter `slot`; returns how many
     /// fit the budget.
     fn spawn_from(&mut self, slot: usize, n: u32) -> u32 {
-        let state = self.emitters[slot]
-            .as_mut()
-            .expect("spawn_from callers hold a live slot");
-        let def = state.def.clone(); // stack-only, cheap
-        let mut spawned = 0;
-        for _ in 0..n {
-            if self.particles.len() >= self.max_particles {
-                self.dropped_spawns += u64::from(n - spawned);
-                break;
-            }
+        let count = self.spawn_count(n as usize);
+        let state = self.emitters[slot].as_mut().expect("active emitter");
+        for _ in 0..count {
+            let def = &state.def;
             // Position: emitter pos + the shape's offset (PS.2).
             let mut pos = def.pos;
             match def.shape {
@@ -1041,42 +1030,25 @@ impl ParticleSystem {
             }
 
             let vel = sample_velocity(&mut self.rng, &def.velocity);
-            let lifetime = self.rng.range_f32(&def.lifetime).max(1e-3);
-            self.particles.push(Particle {
-                pos,
-                vel,
-                age: 0.0,
-                lifetime,
-                scale: def.scale,
-                yaw: 0.0,
-                spin_rate: self.rng.range_f32(&def.spin),
-                alpha: fade_alpha(0.0, lifetime, def.fade_in_frac, def.fade_out_frac),
-                tint: def.tint,
-                emitter_slot: slot as u32,
-                instance: None,
-                last_alpha: 255,
-                last_tint: Rgb::WHITE,
-                tint_start: def.tint,
-            });
-            spawned += 1;
+            self.particles
+                .push(state.particle(&mut self.rng, pos, vel, def.tint));
         }
-        // Re-borrow: the RNG borrow above forced dropping `state`.
-        self.emitters[slot]
-            .as_mut()
-            .expect("slot unchanged during spawn")
-            .live += spawned;
-        spawned
+        count as u32
     }
 
-    /// Bookkeeping for one particle death: decrement the emitter's
-    /// live count and free a drained retired emitter.
-    fn on_particle_died(&mut self, slot: usize) {
-        let state = self.emitters[slot]
+    /// Expiry, collisions and stale models all release the same resources.
+    fn remove_particle(&mut self, index: usize) {
+        let p = self.particles.swap_remove(index);
+        if let Some(instance) = p.instance {
+            self.dead_instances.push(instance);
+        }
+        let state = self.emitters[p.emitter_slot as usize]
             .as_mut()
-            .expect("live particle ⇒ emitter state retained");
+            .expect("live particle retains its emitter");
         state.live -= 1;
         if state.retired && state.live == 0 {
-            self.emitters[slot] = None;
+            let id = state.id;
+            self.release_emitter(id);
         }
     }
 }
@@ -1144,10 +1116,10 @@ fn cone_dir(rng: &mut Pcg32, axis: [f32; 3], half_angle_deg: f32) -> Vec3 {
 /// never re-collides).
 ///
 /// [`Scene::resolve_voxel`]: roxlap_scene::Scene::resolve_voxel
-fn scene_solid_ahead(scene: &roxlap_scene::Scene, pos: [f32; 3], vel: [f32; 3]) -> bool {
-    let world = glam::DVec3::from_array(pos.map(f64::from));
-    let dir = glam::DVec3::from_array(vel.map(f64::from));
-    scene.resolve_voxel(world, dir).is_some()
+fn scene_solid_ahead(scene: &roxlap_scene::Scene, pos: Vec3, vel: Vec3) -> bool {
+    scene
+        .resolve_voxel(pos.as_dvec3(), vel.as_dvec3())
+        .is_some()
 }
 
 /// Per-channel lerp of two [`Rgb`] tints.
@@ -1224,6 +1196,7 @@ fn fade_alpha(age: f32, lifetime: f32, in_frac: f32, out_frac: f32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SlotHandle;
 
     /// A model handle for tests. The sim core never dereferences it —
     /// only `sync` (PS.1) resolves models — so a minted dummy is fine.
@@ -1297,6 +1270,108 @@ mod tests {
             slow.update(0.1);
         }
         assert_eq!(slow.particle_count(), 1);
+    }
+
+    #[test]
+    fn rates_get_freed_budget_in_registration_order() {
+        let mut sys = ParticleSystem::new(81);
+        sys.set_max_particles(1);
+        let old = sys.add_emitter(ParticleEmitterDef {
+            spawn: SpawnMode::Rate(4.0),
+            ..base_def()
+        });
+        sys.burst(old, 1);
+        let source = |x| ParticleEmitterDef {
+            pos: [x, 0.0, 0.0],
+            spawn: SpawnMode::Rate(1.0),
+            ..base_def()
+        };
+        let first = sys.add_emitter(source(1.0));
+        assert!(sys.remove_emitter(old));
+        sys.update(0.5);
+        assert_eq!(sys.dropped_spawns(), 0, "a retired source cannot compete");
+        sys.update(0.5);
+        let p = sys.particles()[0];
+        assert_eq!((p.pos[0], p.age), (1.0, 0.0));
+        sys.add_emitter(source(2.0));
+        assert!(!sys.set_emitter_pos(old, [9.0; 3]));
+        assert!(!sys.remove_emitter(old));
+        assert_eq!(sys.burst(old, 1), 0);
+        sys.update(1.0);
+        assert_eq!(sys.particles()[0].pos[0], 1.0);
+        assert_eq!(sys.dropped_spawns(), 1);
+        assert!(sys.remove_emitter(first));
+        sys.update(1.0);
+        assert_eq!(sys.particles()[0].pos[0], 2.0);
+    }
+
+    #[test]
+    fn debris_reuses_drained_slots_while_an_emitter_is_live() {
+        let mut sys = ParticleSystem::new(82);
+        let active = sys.add_emitter(base_def());
+        let site = [([0.0; 3], Rgb::WHITE)];
+        for _ in 0..64 {
+            assert_eq!(sys.voxel_debris(&site, [0.0; 3], 0.0..0.0, &base_def()), 1);
+            sys.update(1.0);
+        }
+        assert_eq!(sys.emitter_count(), 1);
+        assert_eq!(sys.burst(active, 1), 1);
+        assert_eq!(sys.emitters.len(), 2, "one active and one reusable slot");
+    }
+
+    #[test]
+    fn lowering_the_budget_drops_spawns_without_sampling_or_allocating() {
+        let mut sys = ParticleSystem::new(84);
+        let active = sys.add_emitter(base_def());
+        assert_eq!(sys.burst(active, 1), 1);
+        let rng = sys.rng.state;
+        sys.set_max_particles(0);
+        sys.set_carve_debris_cap(1);
+        let sites = [([0.0; 3], Rgb::WHITE); 3];
+        assert_eq!(sys.voxel_debris(&sites, [0.0; 3], 1.0..3.0, &base_def()), 0);
+        assert_eq!(sys.burst(active, 2), 0);
+        assert_eq!(
+            sys.dropped_spawns(),
+            3,
+            "one sampled site and two manual spawns"
+        );
+        assert_eq!(sys.particle_count(), 1);
+        assert_eq!(sys.emitters.len(), 1);
+        assert_eq!(sys.rng.state, rng);
+    }
+
+    #[test]
+    fn a_swapped_in_particle_advances_once_with_its_own_drag() {
+        let mut sys = ParticleSystem::new(83);
+        let short = sys.add_emitter(ParticleEmitterDef {
+            lifetime: 0.25..0.25,
+            ..base_def()
+        });
+        sys.burst(short, 2);
+        sys.remove_emitter(short);
+        sys.add_emitter(ParticleEmitterDef {
+            spawn: SpawnMode::Burst(1),
+            velocity: VelocityDef {
+                base: [4., 0., 0.],
+                ..Default::default()
+            },
+            gravity: [0., 0., 8.],
+            drag: 0.5,
+            ..base_def()
+        });
+        let mut facade = Mock::default();
+        sys.sync_with(&mut facade);
+        sys.update(-0.5);
+        assert_eq!(sys.particles()[2].age, 0.0);
+        sys.update(0.5);
+        let [p] = sys.particles() else {
+            panic!("only the last particle should survive")
+        };
+        assert_eq!(p.age, 0.5);
+        assert_eq!(p.vel, [3., 0., 4.]);
+        assert_eq!(p.pos, [1.5, 0., 2.]);
+        let dead: Vec<_> = sys.drain_dead_instances().map(|id| id.slot).collect();
+        assert_eq!(dead, [0, 1]);
     }
 
     #[test]
@@ -1466,7 +1541,7 @@ mod tests {
     fn scale_and_tint_lerp_over_life() {
         let mut sys = ParticleSystem::new(23);
         let em = sys.add_emitter(ParticleEmitterDef {
-            lifetime: 1.0..1.0,
+            lifetime: 2.0..2.0,
             scale: 1.0,
             scale_end: Some(3.0),
             tint: Rgb(0x00FF_0000),
@@ -1474,7 +1549,7 @@ mod tests {
             ..base_def()
         });
         sys.burst(em, 1);
-        sys.update(0.5);
+        sys.update(1.0);
         let p = sys.particles()[0];
         assert!((p.scale - 2.0).abs() < 1e-5, "mid-life scale: {}", p.scale);
         let (r, b) = ((p.tint.0 >> 16) & 0xff, p.tint.0 & 0xff);
@@ -1516,6 +1591,27 @@ mod tests {
         assert_eq!(sys.particle_count(), 0);
         assert!(live > 0);
         assert!(sys.emitters.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn an_exhausted_emitter_slot_never_revives_old_handles() {
+        let mut sys = ParticleSystem::new(85);
+        let first = sys.add_emitter(base_def());
+        // Skip directly to the last generation of this slot.
+        let last = EmitterId {
+            generation: u32::MAX,
+            ..first
+        };
+        sys.emitters[first.slot as usize]
+            .as_mut()
+            .expect("active")
+            .id = last;
+        assert!(sys.remove_emitter(last));
+        let next = sys.add_emitter(base_def());
+        assert_ne!(next.slot, first.slot);
+        assert_eq!(sys.burst(first, 1), 0);
+        assert_eq!(sys.burst(last, 1), 0);
+        assert_eq!(sys.burst(next, 1), 1);
     }
 
     /// Records every facade call `sync` makes; mints sequential ids.
@@ -1782,6 +1878,30 @@ mod tests {
             "restitution halves the speed: {}",
             p.vel[2]
         );
+    }
+
+    #[test]
+    fn bounce_reflects_crossed_axes_or_the_whole_velocity_on_early_contact() {
+        let scene = scene_with_floor();
+        let mut sys = ParticleSystem::new(84);
+        for pos in [[0.25, 0.25, 9.5], [0.25, 0.25, 9.25], [0.875, 0.25, 9.5]] {
+            sys.add_emitter(ParticleEmitterDef {
+                pos,
+                spawn: SpawnMode::Burst(1),
+                velocity: VelocityDef {
+                    base: [1., 0.5, 2.],
+                    ..Default::default()
+                },
+                collision: CollisionMode::Bounce { restitution: 0.5 },
+                ..base_def()
+            });
+        }
+        sys.update_with_scene(0.25, &scene);
+        let p = sys.particles();
+        assert_eq!(p[0].pos, [0.25, 0.25, 9.5]);
+        assert_eq!(p[0].vel, [0.5, 0.25, -1.0]);
+        assert_eq!(p[1].vel, [-0.5, -0.25, -1.0]);
+        assert_eq!(p[2].vel, [-0.5, 0.25, -1.0]);
     }
 
     #[test]
