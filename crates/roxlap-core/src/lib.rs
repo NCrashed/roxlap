@@ -60,6 +60,7 @@ mod color;
 pub mod dda;
 pub mod dda_sprite;
 mod engine;
+mod face_cache;
 pub(crate) mod fixed;
 pub mod grid_view;
 mod grid_walk;
@@ -69,6 +70,7 @@ pub mod opticast;
 pub mod projected_sun;
 pub mod raster_target;
 pub mod ray_aabb;
+mod shadow_ray;
 pub mod sky;
 pub mod world_lighting;
 pub mod world_query;
@@ -76,7 +78,7 @@ pub mod world_query;
 pub use camera::Camera;
 pub use dda::CompositeOccluder;
 pub use dda::{
-    BrickCache, CpuLights, CpuPointLight, DdaEnv, PixelSink, RasterSink, WorldOccluder,
+    BrickCache, BrickMap, CpuLights, CpuPointLight, DdaEnv, PixelSink, RasterSink, WorldOccluder,
     WorldShadowCtx, effective_mip, pixel_ray, render_dda, render_dda_parallel, render_sky_fill,
 };
 pub use dda_sprite::{
@@ -86,6 +88,7 @@ pub use dda_sprite::{
 pub use engine::{DEFAULT_KV6COL, Engine, LightSrc};
 pub use grid_view::{ChunkGrid, GridView};
 pub use opticast::OpticastSettings;
+pub use shadow_ray::{ShadowCell, shadow_ray_blocked};
 pub use world_lighting::{
     AoParams, ESTNORMRAD, EstNormCache, apply_lighting_with_cache, update_lighting,
     update_lighting_chunk,
