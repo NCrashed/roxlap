@@ -348,7 +348,7 @@ pub(crate) mod tests {
         fov_y_rad: 0.2,
     };
 
-    fn grid(voxel: impl Fn(u32, u32, u32) -> Option<VoxColor>) -> GridUpload {
+    pub(crate) fn grid(voxel: impl Fn(u32, u32, u32) -> Option<VoxColor>) -> GridUpload {
         GridUpload {
             vsid: 32,
             origin_chunk: [0; 3],
@@ -514,6 +514,86 @@ pub(crate) mod tests {
             (glass * alpha + f32::from(bare[i]) * (1. - alpha)).round() as u8
         });
         assert_close(through, expected, "sky through glass");
+    }
+
+    /// The coarse solid mips only say where a ray may skip ahead, so filling
+    /// them in must not change a pixel. At 45 degrees rays keep meeting
+    /// several voxel boundaries at once.
+    #[test]
+    fn skipping_empty_blocks_does_not_change_the_image() {
+        let Ok(gpu) = HeadlessGpu::new_blocking(GpuRendererSettings::default()) else {
+            eprintln!("[skip] no GPU adapter reachable");
+            return;
+        };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let mut renderer = HeadlessSceneRenderer::new(device, queue, 128, 128);
+        type Shape = fn(u32, u32, u32) -> bool;
+        let shapes: [(&str, Shape); 3] = [
+            ("wall 32", |x, y, z| x + y == 32 && (90..120).contains(&z)),
+            ("wall 31", |x, y, z| x + y == 31 && (90..120).contains(&z)),
+            ("dust", |x, y, z| {
+                let hash = x * 7349 + y * 9151 + z * 6151 + x * y * 31 + y * z * 17;
+                (60..120).contains(&z) && hash % 97 == 0
+            }),
+        ];
+        let from_above = Camera {
+            position: [16., 16., 40.],
+            ..CAMERA
+        };
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let diagonal = Camera {
+            position: [-20., -20., 100.],
+            right: [-half, half, 0.],
+            down: [0., 0., 1.],
+            forward: [half, half, 0.],
+            ..CAMERA
+        };
+        for (name, shape) in shapes {
+            let [skipping, plain] = [false, true].map(|filled| {
+                let mut grid = grid(|x, y, z| (z == 120 || shape(x, y, z)).then_some(WALL));
+                for mip in grid.chunks[0].1.mips.iter_mut().skip(2) {
+                    if filled {
+                        mip.solid_occupancy.fill(!0);
+                    }
+                }
+                GpuSceneResident::upload(device, &SceneUpload { grids: vec![grid] })
+            });
+            let suns = [
+                [1., 1., -0.5],
+                [1., 1., -1.],
+                [-1., 1., -1.],
+                [0.7, 0.31, -0.5],
+            ];
+            let mut unshadowed = Vec::new();
+            for sun in std::iter::once(None).chain(suns.map(Some)) {
+                let dir = glam::Vec3::from(sun.unwrap_or([0., 0., -1.])).normalize();
+                renderer.set_side_shades([10, 20, 30, 40, 50, 60]);
+                renderer.set_scene_lights(SceneLights {
+                    enabled: sun.is_some(),
+                    grid_sun_dirs: vec![dir.to_array()],
+                    sun_color: [1.; 3],
+                    sun_intensity: 1.,
+                    sun_casts_shadow: true,
+                    ambient: [0.2; 3],
+                    shadow_strength: 1.,
+                    shadow_bias: 1.5,
+                    shadow_max_dist: 512.,
+                    shadow_max_steps: 100_000,
+                    ..Default::default()
+                });
+                for camera in [from_above, diagonal] {
+                    let [a, b] = [&skipping, &plain]
+                        .map(|scene| renderer.render(device, queue, scene, &[camera], 0.8, 64, 0.));
+                    let differ = a.iter().zip(&b).filter(|(a, b)| a != b).count();
+                    assert_eq!(differ, 0, "{name}, sun {sun:?}, from {:?}", camera.position);
+                    if sun.is_none() {
+                        unshadowed.push(a);
+                    } else {
+                        assert!(!unshadowed.contains(&a), "the sun changed nothing");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

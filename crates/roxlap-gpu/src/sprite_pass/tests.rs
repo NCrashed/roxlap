@@ -1,12 +1,17 @@
 //! Exercise the real sprite compute pass without a window or a terrain draw.
 use super::{SpriteModelUniform, SpritePass};
-use crate::bindings::{bind_group, dispatch_pixels, read_words};
+use crate::bindings::{Bindings, Bound, bind_group, dispatch_pixels, read_words};
+use crate::fow::{FogMask, disabled_fog_mask, pack_fog_mask};
+use crate::frame::grid_cameras;
+use crate::headless_scene::tests::{CAMERA, grid};
 use crate::lights::GpuPointLight;
 use crate::materials::Palette;
+use crate::scene_pass::SceneInputs;
 use crate::sprite_model::{SpriteView, ViewFrustum};
 use crate::{
-    HeadlessGpu, SpriteInstance, SpriteInstanceTransform, SpriteModelRegistry,
-    SpriteRegistryResident, build_sprite_model_with_materials,
+    GpuSceneResident, GridWorldTransform, HeadlessGpu, SceneLights, SceneUpload, SceneView,
+    SpriteInstance, SpriteInstanceTransform, SpriteModelRegistry, SpriteRegistryResident,
+    build_sprite_model_with_materials,
 };
 use bytemuck::Zeroable;
 use roxlap_formats::{
@@ -28,11 +33,13 @@ fn sample(
     terrain: f32,
     air: Option<crate::AerialFog>,
 ) -> [u8; 4] {
-    sample_lit(gpu, pass, objects, terrain, air, None, |_| ())
+    sample_lit(gpu, pass, objects, terrain, air, None, &[], |_| ())
 }
 
 /// [`sample`] with one point light, and `lights` to fill in the lighting
-/// fields of the uniform.
+/// fields of the uniform. A pass that receives shadows needs the bindings
+/// of the terrain that casts them.
+#[allow(clippy::too_many_arguments)]
 fn sample_lit(
     gpu: &HeadlessGpu,
     pass: &SpritePass,
@@ -40,6 +47,7 @@ fn sample_lit(
     terrain: f32,
     air: Option<crate::AerialFog>,
     point: Option<GpuPointLight>,
+    casters: &[(u32, Bound)],
     lights: impl Fn(&mut SpriteModelUniform),
 ) -> [u8; 4] {
     let (device, queue) = (&gpu.device, &gpu.queue);
@@ -124,13 +132,14 @@ fn sample_lit(
         (13, reg.materials_vox),
         (15, buf(bytemuck::bytes_of(&point), storage)),
     ];
-    let bindings: Vec<_> = buffers.iter().map(|(b, buf)| (*b, buf.into())).collect();
+    let mut bindings: Bindings = buffers.iter().map(|(b, buf)| (*b, buf.into())).collect();
+    bindings.extend(casters.iter().cloned());
     let group = bind_group(device, "depth test", &pass.pipelines.bgl, &bindings);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     dispatch_pixels(
         &mut encoder,
         "depth test",
-        pass.pipelines.select(device, false, false),
+        pass.pipelines.unlayered(device, !casters.is_empty()),
         &group,
         (1, 1),
     );
@@ -256,7 +265,7 @@ fn sprite_light_does_not_depend_on_scale() {
         cube.f[2] = scale[2];
 
         // Front face normal (0, -1, 0), so N.L = 0.6 at half intensity.
-        let sunlit = sample_lit(&gpu, &pass, &[&cube], 100., None, None, |u| {
+        let sunlit = sample_lit(&gpu, &pass, &[&cube], 100., None, None, &[], |u| {
             u.sun_flags = 1 | 4;
             u.sun_dir = [0.8, -0.6, 0., 0.];
             u.sun_color = [1., 1., 1., 0.5];
@@ -274,7 +283,7 @@ fn sprite_light_does_not_depend_on_scale() {
             cos_inner: -1.,
             ..GpuPointLight::zeroed()
         };
-        let lamplit = sample_lit(&gpu, &pass, &[&cube], 100., None, Some(light), |u| {
+        let lamplit = sample_lit(&gpu, &pass, &[&cube], 100., None, Some(light), &[], |u| {
             u.sun_flags = 4;
             u.style_bands = 250;
         });
@@ -290,4 +299,77 @@ fn sprite_light_does_not_depend_on_scale() {
             "lamp, {scale:?}: {lamplit:?}, want {want}"
         );
     }
+}
+
+#[test]
+fn terrain_shadows_sprites_unless_fog_hides_it() {
+    let Ok(gpu) = HeadlessGpu::new_blocking(crate::GpuRendererSettings::default()) else {
+        eprintln!("[skip] no GPU adapter reachable");
+        return;
+    };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let limit = device.limits().max_storage_buffers_per_shader_stage;
+    if limit < crate::device::SPRITE_SHADOW_MIN_STORAGE_BUFFERS {
+        eprintln!("[skip] adapter cannot bind sprite shadows");
+        return;
+    }
+    let pass = SpritePass::new(device, &Palette::default(), true);
+    // A roof between the front of the cube and the sun.
+    let roof = grid(|_, _, z| (z == 20).then_some(BLUE));
+    let scene = GpuSceneResident::upload(device, &SceneUpload { grids: vec![roof] });
+    let transform = GridWorldTransform {
+        origin: [-16., -4., -30.],
+        ..Default::default()
+    };
+    let camera = [CAMERA];
+    let view = SceneView {
+        scene: &scene,
+        cameras: &camera,
+        grid_world: &[transform],
+        world_camera: &CAMERA,
+        fov_y_rad: 1.,
+        max_outer_steps: 64,
+    };
+    let cube = Sprite::axis_aligned(Kv6::solid_cube(2, RED), [0., 20., 0.]);
+    let red = |fog: &[u32], casts: u32| {
+        let mut inputs = SceneInputs::new(device, false);
+        inputs
+            .grid_cameras
+            .write(device, queue, &grid_cameras(&view, &SceneLights::default()));
+        inputs.fog_mask.write(device, queue, fog);
+        let casters = inputs.terrain_for_sprites(&scene);
+        sample_lit(&gpu, &pass, &[&cube], 100., None, None, &casters, |u| {
+            u.sun_flags = 1 | 4 | casts;
+            u.sun_dir = [0., -0.6, -0.8, 0.];
+            u.sun_color = [1.; 4];
+            u.occ_num_pages = scene.occupancy_num_pages;
+            u.occ_page_words = scene.occupancy_page_words;
+            u.grid_count = 1;
+            u.max_outer_steps = 64;
+            u.shadow_max_steps = 256;
+            u.shadow_bias = 0.5;
+            u.shadow_max_dist = 100.;
+            u.shadow_strength = 1.;
+        })[0]
+    };
+    let fog = |cell| {
+        pack_fog_mask(&FogMask {
+            grid_index: 0,
+            origin_cell: [0; 2],
+            width: 1,
+            height: 1,
+            cell_span: 32,
+            decks: &[[0, 255]],
+            active_deck: 0,
+            memory_dim: 1.,
+            memory_desaturate: 0.,
+            unseen_occludes: false,
+            cells: &[cell],
+        })
+    };
+    let lit = red(&disabled_fog_mask(), 0);
+    assert!(lit > 100, "{lit}");
+    assert_eq!(red(&disabled_fog_mask(), 2), 0, "no fog");
+    assert_eq!(red(&fog(0xbf), 2), 0, "the roof is in sight");
+    assert_eq!(red(&fog(0), 2), lit, "the roof was never seen");
 }

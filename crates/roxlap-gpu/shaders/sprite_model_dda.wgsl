@@ -72,7 +72,7 @@ struct Uniform {
     shadow_bias: f32,
     shadow_max_dist: f32,
     shadow_strength: f32,    // in_shadow = 1 - this
-    _pad_xs0: u32,
+    mip_scan_dist: f32,
     _pad_xs1: u32,
     _pad_xs2: u32,
     water: vec4<f32>,
@@ -129,7 +129,7 @@ struct PointLight {
 // ── XS.4.2 — sprites RECEIVE terrain shadows. This stub keeps GPU sprites
 // unshadowed (the default / capability-fallback path). On sprite-shadow-capable
 // devices the renderer SPLICES sprite_terrain_shadow.wgsl over the whole marker
-// block below (terrain occupancy bindings 16..23 + the real cross-grid
+// block below (terrain bindings 16..24 + the real cross-grid
 // marcher), so shade_sprite_lit's call to shadow_occluded_world becomes a real
 // terrain shadow test. The splice keys on the marker comment lines, so they
 // must appear ONLY here (not in prose). ──

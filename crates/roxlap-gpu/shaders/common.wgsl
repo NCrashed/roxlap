@@ -23,15 +23,6 @@ fn shield_parallel(t_max: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
     return t;
 }
 
-// Chunk steps a unit ray may take through one grid. The host's `budget`
-// covers its scan distance along x or y at one world unit per voxel. A
-// diagonal ray crosses more chunks over the same distance, and so does
-// any ray through a finer grid.
-fn chunk_steps(budget: u32, dir: vec3<f32>, vws: f32) -> u32 {
-    let scale = dot(abs(dir), vec3<f32>(1.0, 1.0, 0.5)) / vws;
-    return max(budget, u32(min(ceil(f32(budget) * scale), 65536.0)));
-}
-
 // GPU.8 fog blend. `t` is the world-space hit distance; below
 // `fog_near` (packed in `fog_color.w`) the hit shows through fully;
 // above `fog_far` only the fog colour shows. Linear ramp (not

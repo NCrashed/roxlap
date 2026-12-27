@@ -1,72 +1,46 @@
-//! QE.8b — WGSL shader-source assembly, split verbatim out of
-//! `lib.rs`: the XS.4 splice helpers that swap the sprite/scene
-//! shadow stubs for the real cross-pass snippets on capable devices,
-//! plus the naga validation test covering every shader (including
-//! both spliced variants).
+//! Puts the marchers' WGSL together from shared files. WGSL has no includes,
+//! and the order of declarations doesn't matter.
 
-/// QE.8 — helpers shared verbatim by both DDA marchers, prepended to
-/// their sources (WGSL module scope is order-independent). The base
-/// files are NOT standalone-valid any more — always assemble through
-/// [`sprite_shader_source`] / [`scene_shader_source`].
+/// Shading helpers of both marchers.
 const COMMON: &str = include_str!("../shaders/common.wgsl");
+/// The march through a grid's chunks, for rays that meet terrain.
+const GRID_MARCH: &str = include_str!("../shaders/grid_march.wgsl");
 
-fn with_common(base: &str) -> String {
-    let mut out = String::with_capacity(COMMON.len() + 1 + base.len());
-    out.push_str(COMMON);
-    out.push('\n');
-    out.push_str(base);
-    out
+/// `source` with the block between the `//<name>_BEGIN` and `//<name>_END`
+/// lines replaced.
+fn replace_stub(source: &str, name: &str, with: &str) -> String {
+    let (before, rest) = source
+        .split_once(&format!("//{name}_BEGIN"))
+        .expect("shader stub start");
+    let (_, after) = rest
+        .split_once(&format!("//{name}_END"))
+        .expect("shader stub end");
+    [before, with, after].concat()
 }
 
-/// Build the sprite-pass shader source (always prefixed with
-/// the QE.8 common snippet). On a sprite-shadow-capable device, splice
-/// `sprite_terrain_shadow.wgsl` over the `//XS4_STUB_BEGIN`..
-/// `//XS4_STUB_END` block so `shadow_occluded_world` becomes the real terrain
-/// march (+ the occupancy bindings 16..23); otherwise the stub keeps GPU
-/// sprites unshadowed. `wgsl_shaders_validate` covers both variants.
+/// The sprite pass. `capable` devices have room for the terrain's bindings,
+/// so that sprites receive its shadows.
 pub(crate) fn sprite_shader_source(capable: bool) -> String {
     let base = include_str!("../shaders/sprite_model_dda.wgsl");
     if !capable {
-        return with_common(base);
+        return [COMMON, base].join("\n");
     }
-    let snippet = include_str!("../shaders/sprite_terrain_shadow.wgsl");
-    const BEGIN: &str = "//XS4_STUB_BEGIN";
-    const END: &str = "//XS4_STUB_END";
-    let (Some(b), Some(e)) = (base.find(BEGIN), base.find(END)) else {
-        // Markers missing — fail loud rather than silently shipping the stub.
-        panic!("sprite_model_dda.wgsl: XS4 stub markers not found");
-    };
-    let e_end = e + END.len();
-    let mut out = String::with_capacity(base.len() + snippet.len());
-    out.push_str(&base[..b]);
-    out.push_str(snippet);
-    out.push_str(&base[e_end..]);
-    with_common(&out)
+    let shadows = include_str!("../shaders/sprite_terrain_shadow.wgsl");
+    let base = replace_stub(base, "XS4_STUB", shadows);
+    [COMMON, GRID_MARCH, &base].join("\n")
 }
 
-/// Build the scene-pass shader source (always prefixed with
-/// the QE.8 common snippet). On a sprite-shadow-capable device, splice
-/// `scene_sprite_shadow.wgsl` over the `//XS4C_STUB_BEGIN`..
-/// `//XS4C_STUB_END` block so `sprites_occlude` marches the sprite registry
-/// (+ bindings 19..21) and terrain receives sprite-cast shadows; otherwise the
-/// stub returns false.
+/// The terrain pass. `capable` devices have room for the sprites' bindings,
+/// so that terrain receives their shadows.
 pub(crate) fn scene_shader_source(capable: bool) -> String {
     let base = include_str!("../shaders/scene_dda.wgsl");
-    if !capable {
-        return with_common(base);
-    }
-    let snippet = include_str!("../shaders/scene_sprite_shadow.wgsl");
-    const BEGIN: &str = "//XS4C_STUB_BEGIN";
-    const END: &str = "//XS4C_STUB_END";
-    let (Some(b), Some(e)) = (base.find(BEGIN), base.find(END)) else {
-        panic!("scene_dda.wgsl: XS4C stub markers not found");
+    let shadows = include_str!("../shaders/scene_sprite_shadow.wgsl");
+    let base = if capable {
+        replace_stub(base, "XS4C_STUB", shadows)
+    } else {
+        base.to_owned()
     };
-    let e_end = e + END.len();
-    let mut out = String::with_capacity(base.len() + snippet.len());
-    out.push_str(&base[..b]);
-    out.push_str(snippet);
-    out.push_str(&base[e_end..]);
-    with_common(&out)
+    [COMMON, GRID_MARCH, &base].join("\n")
 }
 
 #[cfg(test)]
