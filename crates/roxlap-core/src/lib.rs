@@ -60,6 +60,7 @@ mod color;
 pub mod dda;
 pub mod dda_sprite;
 mod engine;
+mod face_cache;
 pub(crate) mod fixed;
 pub mod grid_view;
 mod grid_walk;

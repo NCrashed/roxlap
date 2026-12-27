@@ -38,6 +38,7 @@ use crate::dda::{
     CpuLights, ShadowTester, WorldOccluder, WorldShadow, WorldShadowCtx, emissive_shade,
     intersect_aabb, pixel_ray, shade, shade_dynamic,
 };
+use crate::face_cache::FaceCache;
 use crate::grid_walk::GridWalk;
 use crate::layers::Layers;
 use crate::opticast::OpticastSettings;
@@ -295,46 +296,8 @@ fn invert_basis(basis: Mat3) -> Option<Mat3> {
     Some(adjugate * (1.0 / det))
 }
 
-/// `(voxel index, normal, lit colour)`.
-type LitFace = (usize, [f32; 3], u32);
-
-/// Lit colours of recently drawn voxel faces.
-///
-/// Lighting is flat per voxel face, so the pixels a face covers share one
-/// colour and one set of shadow rays.
-struct FaceCache {
-    /// `None` when caching is off.
-    slots: Option<Box<[LitFace; 1 << Self::BITS]>>,
-}
-
-impl FaceCache {
-    /// Slot count is `1 << BITS`.
-    const BITS: u32 = 8;
-
-    /// `enabled: false` lights every pixel, for sprites whose voxels are too
-    /// small on screen to repeat.
-    fn new(enabled: bool) -> Self {
-        Self {
-            slots: enabled.then(|| Box::new([(usize::MAX, [0.0; 3], 0); 1 << Self::BITS])),
-        }
-    }
-
-    /// Colour of the face of voxel `idx` with normal `n`; runs `light` unless
-    /// it is cached.
-    #[inline]
-    fn get(&mut self, idx: usize, n: [f32; 3], light: impl FnOnce() -> u32) -> u32 {
-        let Some(slots) = &mut self.slots else {
-            return light();
-        };
-        // Multiplicative hash: spreads neighbouring voxels over the slots.
-        let hash = (idx as u32).wrapping_mul(0x9E37_79B1);
-        let slot = &mut slots[(hash >> (32 - Self::BITS)) as usize];
-        if slot.0 != idx || slot.1 != n {
-            *slot = (idx, n, light());
-        }
-        slot.2
-    }
-}
+/// Lit faces of one sprite: few are in view at once.
+type SpriteFaces = FaceCache<256>;
 
 /// World-space centre of a voxel, for flat-per-voxel lighting.
 #[inline]
@@ -608,14 +571,16 @@ impl VoxelShader<'_> {
     /// ignores all lighting), dynamic lights (DL.7), else the baked `shade`;
     /// then the instance tint.
     #[inline]
-    fn color(&self, faces: &mut FaceCache, walk: &GridWalk, idx: usize, emissive: u8) -> u32 {
+    fn color(&self, faces: &mut SpriteFaces, walk: &GridWalk, idx: usize, emissive: u8) -> u32 {
         let color = self.dense.col[idx];
         let lights = self.ctx.map(|c| &c.lights).filter(|l| l.enabled);
         let lit = match (emissive, lights) {
             (1.., _) => emissive_shade(color, emissive),
             (0, Some(lights)) => {
                 let n = walk.normal();
-                faces.get(idx, n, || self.light(color, n.into(), walk.cell, lights))
+                faces.get(walk.cell, n, || {
+                    self.light(color, n.into(), walk.cell, lights)
+                })
             }
             (0, None) => shade(color, 0),
         };
@@ -659,7 +624,7 @@ impl VoxelShader<'_> {
 fn cast_layers(
     shader: &VoxelShader,
     ctx: &SpriteShade,
-    faces: &mut FaceCache,
+    faces: &mut SpriteFaces,
     mut walk: GridWalk,
     dir_len: f32,
     fwd_dot: f32,
@@ -894,7 +859,7 @@ pub fn draw_sprite_dense_shaded(
     debug_assert_eq!(fb.len(), zb.len());
     // PF.8 — draws one row of the sprite's screen rect; rows are separate
     // slices, so they can be drawn in parallel.
-    let draw_row = |faces: &mut FaceCache, (py, (fb, zb)): (usize, (&mut [u32], &mut [f32]))| {
+    let draw_row = |faces: &mut SpriteFaces, (py, (fb, zb)): (usize, (&mut [u32], &mut [f32]))| {
         let py = py as u32;
         let mut written = 0u32;
         let mut hits = None;
@@ -977,7 +942,7 @@ pub fn draw_sprite_dense_shaded(
     let [dx, dy, dz] = dense.dims.map(|d| d as usize);
     let largest_side = (dx * dy).max(dy * dz).max(dx * dz);
     let lit = shade_ctx.is_some_and(|s| s.lights.enabled);
-    let new_cache = || FaceCache::new(lit && rows * cols >= 4 * largest_side);
+    let new_cache = || SpriteFaces::new(lit && rows * cols >= 4 * largest_side);
 
     // PF.8 — the sprite pass was entirely single-threaded after the
     // rayon-parallel terrain; large footprints (a close-up character,
@@ -1767,29 +1732,6 @@ mod tests {
     }
 
     // ---------- lighting ----------
-
-    /// Voxels and faces that share a slot must not get each other's colour.
-    #[test]
-    fn face_cache_returns_the_right_face() {
-        let normals = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]];
-        for enabled in [false, true] {
-            let mut faces = FaceCache::new(enabled);
-            for round in 0..2 {
-                for idx in 0..2000 {
-                    for (i, n) in normals.into_iter().enumerate() {
-                        let want = (idx * 3 + i) as u32;
-                        assert_eq!(faces.get(idx, n, || want), want, "round {round}");
-                        let mut relit = false;
-                        faces.get(idx, n, || {
-                            relit = true;
-                            want
-                        });
-                        assert_eq!(relit, !enabled, "a repeated face is lit once");
-                    }
-                }
-            }
-        }
-    }
 
     #[test]
     fn light_modes_pick_the_normal_and_the_lights() {

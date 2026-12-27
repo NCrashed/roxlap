@@ -38,6 +38,7 @@ use rayon::prelude::*;
 use crate::Camera;
 use crate::camera_math::{self, CameraState};
 use crate::color::{NEUTRAL, brightness, channels, f32_to_rgb, full_bright, pack, rgb_to_f32};
+use crate::face_cache::FaceCache;
 use crate::grid_view::GridView;
 use crate::grid_walk::{BoxSkip, GridWalk, PARALLEL};
 use crate::layers::Layers;
@@ -1018,7 +1019,7 @@ impl BrickMap {
 ///
 /// Owned by the caller across frames (the scene's `Grid`), populated
 /// single-threaded via [`Self::ensure`], then borrowed immutably by the
-/// parallel render bands.
+/// threads that render.
 #[derive(Debug, Default)]
 pub struct BrickCache {
     maps: HashMap<(i32, i32, i32, u32), (u64, BrickMap)>,
@@ -1423,6 +1424,22 @@ impl Keyhole {
     }
 }
 
+/// Lit faces of one grid. Measured: 256 slots are up to 4% slower, and more
+/// than 1024 gain at most 2%.
+type TerrainFaces = FaceCache<1024>;
+
+/// Without shadow rays a face is lit about as fast as it is looked up.
+fn terrain_faces(env: &DdaEnv<'_>) -> TerrainFaces {
+    TerrainFaces::new(casts_shadows(&env.lights))
+}
+
+/// Does any light need shadow rays?
+fn casts_shadows(lights: &CpuLights<'_>) -> bool {
+    lights.enabled
+        && lights.shadow_strength > 0.0
+        && (lights.sun_casts_shadow || lights.points.iter().any(|p| p.casts_shadow))
+}
+
 /// Walk mip-cells along the ray within `[lo_c, hi_c)` and return the
 /// first solid hit, with leak-free empty-space skipping (DDA.7 redux).
 ///
@@ -1448,6 +1465,7 @@ fn cell_walk_skip(
     dir: [f32; 3],
     fwd_dot: f32,
     cursor: &mut Cursor<'_>,
+    faces: &mut TerrainFaces,
     lo_c: [i32; 3],
     hi_c: [i32; 3],
     cell_size: f32,
@@ -1468,9 +1486,7 @@ fn cell_walk_skip(
     // PF.7 (C4) — hoisted out of the hit block: "does anything cast a
     // shadow?" is ray-invariant, and the O(lights) `any()` scan ran per
     // hit (per translucent layer on glass/water rays).
-    let shadow_casts = env.lights.enabled
-        && env.lights.shadow_strength > 0.0
-        && (env.lights.sun_casts_shadow || env.lights.points.iter().any(|p| p.casts_shadow));
+    let shadow_casts = casts_shadows(&env.lights);
 
     // TV: stays untouched on rays that meet no translucent voxel.
     let mut layers = Layers::new();
@@ -1598,16 +1614,18 @@ fn cell_walk_skip(
                         Some(&sampler_sh)
                     }
                 };
-                shade_lit_cpu(
-                    color,
-                    bright_sub,
-                    walk.last_axis,
-                    walk.step,
-                    walk.cell,
-                    cell_size,
-                    &env.lights,
-                    tester,
-                )
+                faces.get(walk.cell, walk.normal(), || {
+                    shade_lit_cpu(
+                        color,
+                        bright_sub,
+                        walk.last_axis,
+                        walk.step,
+                        walk.cell,
+                        cell_size,
+                        &env.lights,
+                        tester,
+                    )
+                })
             } else {
                 shade(color, bright_sub)
             };
@@ -1683,6 +1701,7 @@ fn cast_ray(
     dir: [f32; 3],
     forward: [f32; 3],
     cursor: &mut Cursor<'_>,
+    faces: &mut TerrainFaces,
     settings: &OpticastSettings,
     env: &DdaEnv<'_>,
 ) -> Option<Hit> {
@@ -1697,7 +1716,7 @@ fn cast_ray(
     let lo_c = (lo >> sampler.mip).to_array();
     let hi_c = (hi >> sampler.mip).to_array();
     cell_walk_skip(
-        origin, dir, fwd_dot, cursor, lo_c, hi_c, cell_size, t_enter, t_exit, max_dist, env,
+        origin, dir, fwd_dot, cursor, faces, lo_c, hi_c, cell_size, t_enter, t_exit, max_dist, env,
     )
 }
 
@@ -1736,11 +1755,14 @@ pub fn render_dda(
     let (cache, mip) = local_cache(&grid, mip);
     let sampler = Sampler::new(&grid, &cache, mip, env.z_clip);
     let mut cursor = Cursor::new(&sampler);
+    let mut faces = terrain_faces(env);
 
     for py in settings.y_start..settings.y_end {
         let row = py as usize * pitch_pixels;
         for px in settings.x_start..settings.x_end {
-            if let Some((color, dist)) = pixel_result(&cs, settings, &mut cursor, env, px, py) {
+            if let Some((color, dist)) =
+                pixel_result(&cs, settings, &mut cursor, &mut faces, env, px, py)
+            {
                 sink.put(row + px as usize, color, dist);
             }
         }
@@ -1758,25 +1780,25 @@ fn pixel_result(
     cs: &CameraState,
     settings: &OpticastSettings,
     cursor: &mut Cursor<'_>,
+    faces: &mut TerrainFaces,
     env: &DdaEnv<'_>,
     px: u32,
     py: u32,
 ) -> Option<(u32, f32)> {
     let (origin, dir) = pixel_ray(cs, settings, px, py);
-    if let Some(hit) = cast_ray(origin, dir, cs.forward, cursor, settings, env) {
+    if let Some(hit) = cast_ray(origin, dir, cs.forward, cursor, faces, settings, env) {
         Some((hit.color, hit.dist))
     } else {
         env.sky.map(|sky| (sample_sky(sky, dir), f32::INFINITY))
     }
 }
 
-/// Tile-parallel [`render_dda`] writing straight into `(fb, zb)`.
+/// Row-parallel [`render_dda`] writing straight into `(fb, zb)`.
 ///
 /// DDA pixels are independent, so the framebuffer splits into disjoint
-/// horizontal bands rendered concurrently (rayon) — **bit-identical**
-/// to the sequential render regardless of thread count, unlike voxlap's
-/// per-strip discretisation. The bands share one `Sampler`; each
-/// has its own `Cursor`.
+/// rows rendered concurrently (rayon) — **bit-identical** to the
+/// sequential render regardless of thread count, unlike voxlap's
+/// per-strip discretisation.
 ///
 /// `cache` must already hold current brick maps for every chunk at
 /// `mip` (populate via [`BrickCache::ensure`]); `mip` is the effective
@@ -1818,31 +1840,25 @@ pub fn render_dda_parallel(
     // The last row may stop at its last pixel instead of the full pitch.
     let rows = rows.start..rows.end.min(fb.len());
 
-    // PF.7 (C5) — small fixed bands + rayon work-stealing instead of one
-    // equal band per thread: sky-heavy rows finish instantly while
-    // horizon/terrain rows dominate, so an equal split left threads idle
-    // for the tail of every frame. 4 rows amortise the per-band setup
-    // while staying fine-grained enough to balance.
-    const BAND: usize = 4;
+    // One row per task: rows of sky finish instantly while the horizon takes
+    // long, so bigger tasks leave threads idle at the end of the frame.
     fb[rows.clone()]
-        .par_chunks_mut(BAND * pitch_pixels)
-        .zip(zb[rows].par_chunks_mut(BAND * pitch_pixels))
-        .zip((y0..y1).into_par_iter().step_by(BAND))
-        .for_each(|((fb, zb), band_y)| {
-            let mut cursor = Cursor::new(&sampler);
-            let fb_rows = fb.chunks_mut(pitch_pixels);
-            let zb_rows = zb.chunks_mut(pitch_pixels);
-            for (py, (fb, zb)) in (band_y..y1).zip(fb_rows.zip(zb_rows)) {
+        .par_chunks_mut(pitch_pixels)
+        .zip(zb[rows].par_chunks_mut(pitch_pixels))
+        .zip(y0..y1)
+        .for_each_init(
+            || (Cursor::new(&sampler), terrain_faces(env)),
+            |(cursor, faces), ((fb, zb), py)| {
                 for px in settings.x_start..settings.x_end {
                     if let Some((color, dist)) =
-                        pixel_result(&cs, settings, &mut cursor, env, px, py)
+                        pixel_result(&cs, settings, cursor, faces, env, px, py)
                     {
                         fb[px as usize] = color;
                         zb[px as usize] = dist;
                     }
                 }
-            }
-        });
+            },
+        );
 }
 
 /// Dense per-voxel reference cast for a **single-chunk** grid: walks
@@ -4159,6 +4175,50 @@ mod tests {
         let (without_wall, _) = render_brickmap_env(bare, &cam, w, h, &env_b);
         assert_ne!(fb_a, without_wall, "the wall must show");
         assert_eq!(fb_b, without_wall, "a hidden wall must leave no trace");
+    }
+
+    /// Nothing shades a lone cube, so with shadows on, which lights each face
+    /// once, it must look as it does without. Its edge voxels show faces that
+    /// are lit differently.
+    #[test]
+    fn faces_of_one_voxel_keep_their_own_light() {
+        let cube = |v: u32| (12..20).contains(&v);
+        let vxl = roxlap_formats::vxl::Vxl::from_dense(32, |x, y, z| {
+            (cube(x) && cube(y) && cube(z)).then_some(VoxColor(0x80_80_80_80))
+        });
+        let grid = GridView::from_single_vxl(&vxl);
+        // From above one corner, looking along the cube's diagonal.
+        let forward = DVec3::ONE.normalize();
+        let right = DVec3::new(-1.0, 1.0, 0.0).normalize();
+        let cam = Camera {
+            pos: (DVec3::splat(16.0) - forward * 14.0).to_array(),
+            right: right.to_array(),
+            down: forward.cross(right).to_array(),
+            forward: forward.to_array(),
+        };
+        let render = |sun_casts_shadow| {
+            let lights = CpuLights {
+                enabled: true,
+                sun: true,
+                sun_dir: [-0.36, -0.48, -0.8],
+                sun_color: [1.0; 3],
+                sun_intensity: 1.0,
+                sun_casts_shadow,
+                shadow_strength: 1.0,
+                shadow_bias: 1.5,
+                shadow_max_dist: 64.0,
+                ..CpuLights::default()
+            };
+            let env = DdaEnv {
+                lights,
+                ..DdaEnv::default()
+            };
+            render_brickmap_env(grid, &cam, 96, 96, &env).0
+        };
+        let lit = render(false);
+        let colors: std::collections::HashSet<_> = lit.iter().collect();
+        assert_eq!(colors.len(), 4, "three faces and the background");
+        assert_eq!(render(true), lit);
     }
 
     /// Review #6 — an emissive material is INTRINSIC and survives in

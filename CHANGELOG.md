@@ -35,7 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `BrickCache::current` with `BrickMap::empty_box` replaces
   `brick_occupied_at` and `super_occupied_at`.
 - `roxlap_core::shadow_ray_blocked` walks a shadow ray through any voxel grid.
-- CPU shadow rays between grids are about 2x faster.
+- CPU shadow rays between grids are about 2x faster, and shadowed terrain
+  lights each visible voxel face once instead of once per pixel.
 - Opaque CPU sprites are cast 8 pixels at a time on x86-64 CPUs with AVX2,
   detected at run time. Light bakes read voxel neighbourhoods as bitmasks.
 - Dynamically lit CPU sprites light each visible voxel face once instead of
