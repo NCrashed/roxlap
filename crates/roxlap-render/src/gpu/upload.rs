@@ -30,7 +30,7 @@ pub struct PreparedScene {
     pub(super) skipped: Skipped,
 }
 
-/// The grids too big to draw, to try again once they shrink.
+/// The grids too big or empty to draw, to try again once that changes.
 #[derive(Default)]
 pub(super) struct Skipped {
     grids: Vec<SkippedGrid>,
@@ -56,9 +56,10 @@ impl SkippedGrid {
 }
 
 impl Skipped {
-    /// Whether one of the grids may fit by now. A rebuild decodes the whole
-    /// scene, so only ask for one after a chunk is gone, which is the only
-    /// change that frees much space, and if the grid's tables would fit.
+    /// Whether one of the grids can be drawn by now. A rebuild decodes the
+    /// whole scene, so only ask for one if the grid's tables would fit, and
+    /// after an empty grid got a chunk or another one lost some. Nothing else
+    /// frees much space.
     pub(super) fn may_fit(&mut self, scene: &Scene) -> bool {
         let Some(budget) = &self.budget else {
             return false;
@@ -71,9 +72,10 @@ impl Skipped {
             if skipped.seen == grid.mutation_counter() {
                 continue;
             }
+            let was_empty = skipped.chunks.is_empty();
             let shrunk = skipped.chunks.iter().any(|&at| !grid.has_chunk(at));
             *skipped = SkippedGrid::new(skipped.id, grid);
-            retry |= shrunk && {
+            retry |= (was_empty || shrunk) && grid.chunk_count() > 0 && {
                 let policy = allocation(grid);
                 Region::of(grid, policy).is_some_and(|region| {
                     budget.clone().reserve(&region.upload(Vec::new()), policy)
@@ -137,6 +139,7 @@ impl SceneLoader {
                 && grid.generator.is_none()
                 && grid.gpu_residency_hint.is_none()
             {
+                skipped.push(SkippedGrid::new(id, grid));
                 continue;
             }
             let policy = allocation(grid);
@@ -171,9 +174,10 @@ impl SceneLoader {
                 complete_at: u64::MAX,
             });
         }
-        // Without a resident the renderer would prepare the scene again every
-        // frame, so make one even if no grid can be drawn.
-        let mut resident = (!skipped.is_empty() || !grid_ids.is_empty()).then(|| {
+        // Without a resident the renderer prepares the scene again every
+        // frame. That is cheap for empty grids, but not for ones too big.
+        let too_big = skipped.iter().any(|grid| !grid.chunks.is_empty());
+        let mut resident = (too_big || !grid_ids.is_empty()).then(|| {
             let resident = GpuSceneResident::upload_with_allocation(
                 &self.device,
                 &info,
@@ -570,6 +574,46 @@ mod tests {
             let prepared = loader.prepare(&scene, |_| {});
             assert_eq!(prepared.grid_ids, [id]);
         }
+    }
+
+    #[test]
+    fn an_emptied_grid_is_drawn_again_with_its_first_chunk() {
+        let Ok(gpu) =
+            roxlap_gpu::HeadlessGpu::new_blocking(roxlap_gpu::GpuRendererSettings::default())
+        else {
+            eprintln!("No headless GPU, skipping resident upload");
+            return;
+        };
+        let loader = SceneLoader {
+            device: gpu.device,
+            queue: gpu.queue,
+            scan: 140.,
+        };
+        let color = Some(VoxColor(0x8077_7777));
+        let mut scene = Scene::new();
+        let other = scene.add_grid(GridTransform::identity());
+        scene.grid_mut(other).unwrap().set_voxel(IVec3::ZERO, color);
+        let id = scene.add_grid(GridTransform::identity());
+        let grid = scene.grid_mut(id).unwrap();
+        grid.stream_radius = roxlap_scene::StreamRadius::new(64., 1000.);
+        for at in [100, 4000] {
+            grid.set_voxel(IVec3::new(at, at, 0) * 128, color);
+        }
+        let mut before = loader.prepare(&scene, |_| {});
+        assert_eq!(before.grid_ids, [other]);
+        scene.pump_streaming_sync(DVec3::ZERO);
+        assert_eq!(scene.grid(id).unwrap().chunk_count(), 0);
+        assert!(!before.skipped.may_fit(&scene), "nothing to draw yet");
+        // Something else may rebuild the scene while the grid is empty.
+        let mut rebuilt = loader.prepare(&scene, |_| {});
+        assert_eq!(rebuilt.grid_ids, [other]);
+
+        scene.grid_mut(id).unwrap().set_voxel(IVec3::ZERO, color);
+        for prepared in [&mut before, &mut rebuilt] {
+            assert!(prepared.skipped.may_fit(&scene));
+            assert!(!prepared.skipped.may_fit(&scene), "only asks once");
+        }
+        assert_eq!(loader.prepare(&scene, |_| {}).grid_ids, [other, id]);
     }
 
     #[test]
