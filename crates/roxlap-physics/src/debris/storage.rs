@@ -1,5 +1,5 @@
 //! Only the worker touches files or rebuilds voxel pages. One private file
-//! per cold body, closed between jobs. Keep it until the host accepts a read.
+//! per cold record, closed between jobs. Keep it until the host accepts a read.
 use crate::{VoxelShape, VoxelVolume};
 use glam::{DVec3, IVec3};
 use roxlap_scene::VoxColor;
@@ -12,63 +12,36 @@ use std::{
 };
 use tempfile::{NamedTempFile, TempPath};
 
-pub(super) enum Job {
-    Store(u64, VoxelVolume),
-    Load(u64, DVec3, f64),
-    Forget(u64),
-    Stop,
-}
-pub(super) enum Reply {
-    Stored(bool),
-    Loaded(io::Result<(VoxelVolume, VoxelShape)>),
+pub(crate) trait Record: Clone + Send + 'static {
+    type Header: Send;
+    type Ready: Send;
+    fn encode(&self, out: &mut impl Write) -> io::Result<Self::Header>;
+    fn decode(input: impl Read, header: &Self::Header) -> io::Result<Self>;
+    fn prepare(self) -> io::Result<Self::Ready>;
 }
 
-enum Backing {
-    File(TempPath, usize),
-    // A full or unwritable temp directory must never destroy the only copy.
-    Memory(VoxelVolume),
-}
+#[derive(Clone)]
+pub(super) struct Volume(pub VoxelVolume, pub DVec3, pub f64);
 
-fn save(dir: &std::path::Path, volume: &VoxelVolume) -> io::Result<Backing> {
-    let mut file = NamedTempFile::new_in(dir)?;
-    {
-        let mut out = BufWriter::new(&mut file);
+impl Record for Volume {
+    type Header = (usize, DVec3, f64);
+    type Ready = (VoxelVolume, VoxelShape);
+
+    fn encode(&self, out: &mut impl Write) -> io::Result<Self::Header> {
+        let volume = &self.0;
         for (p, color) in volume.cells() {
-            for n in p.to_array() {
-                out.write_all(&n.to_le_bytes())?;
-            }
-            out.write_all(&color.0.to_le_bytes())?;
-            out.write_all(&[volume.material(p).unwrap()])?;
+            out.write_all(&encode_cell(p, color, volume.material(p).unwrap()))?;
         }
-        out.flush()?;
-    }
-    Ok(Backing::File(file.into_temp_path(), volume.cells().len()))
-}
 
-fn decode(mut input: impl Read, count: usize) -> io::Result<VoxelVolume> {
-    let mut volume = VoxelVolume::default();
-    for _ in 0..count {
-        let mut buf = [0; 17];
-        input.read_exact(&mut buf)?;
-        let p = IVec3::from_array(
-            [0, 4, 8].map(|i| i32::from_le_bytes(buf[i..i + 4].try_into().unwrap())),
-        );
-        let color = VoxColor(u32::from_le_bytes(buf[12..16].try_into().unwrap()));
-        volume.set_voxel(p, Some(color));
-        volume.set_material(p, buf[16]);
+        Ok((volume.cells().len(), self.1, self.2))
     }
-    if volume.cells().len() != count {
-        return Err(io::Error::other("invalid debris cell coordinates"));
-    }
-    Ok(volume)
-}
 
-impl Backing {
-    fn load(&self, pivot: DVec3, scale: f64) -> io::Result<(VoxelVolume, VoxelShape)> {
-        let volume = match self {
-            Self::Memory(v) => v.clone(),
-            Self::File(path, count) => decode(BufReader::new(File::open(path)?), *count)?,
-        };
+    fn decode(input: impl Read, &(count, pivot, scale): &Self::Header) -> io::Result<Self> {
+        Ok(Self(decode(input, count)?, pivot, scale))
+    }
+
+    fn prepare(self) -> io::Result<Self::Ready> {
+        let Self(volume, pivot, scale) = self;
         let shape = volume
             .bake(pivot, scale)?
             .ok_or_else(|| io::Error::other("empty debris"))?;
@@ -76,12 +49,85 @@ impl Backing {
     }
 }
 
-pub(super) struct Worker {
-    pub tx: mpsc::Sender<Job>,
-    pub rx: mpsc::Receiver<(u64, Reply)>,
+pub(crate) fn encode_cell(p: IVec3, color: VoxColor, material: u8) -> [u8; 17] {
+    let mut bytes = [0; 17];
+    for (word, n) in bytes
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip([p.x, p.y, p.z, color.0 as i32])
+    {
+        word.copy_from_slice(&n.to_le_bytes());
+    }
+    bytes[16] = material;
+    bytes
+}
+
+pub(crate) fn decode_cell(buf: &[u8; 17]) -> (IVec3, VoxColor, u8) {
+    let p =
+        IVec3::from_array([0, 4, 8].map(|i| i32::from_le_bytes(buf[i..i + 4].try_into().unwrap())));
+    let color = VoxColor(u32::from_le_bytes(buf[12..16].try_into().unwrap()));
+    (p, color, buf[16])
+}
+
+fn decode(mut input: impl Read, count: usize) -> io::Result<VoxelVolume> {
+    let mut volume = VoxelVolume::default();
+    for _ in 0..count {
+        let mut buf = [0; 17];
+        input.read_exact(&mut buf)?;
+        let (p, color, material) = decode_cell(&buf);
+        volume.set_voxel(p, Some(color));
+        volume.set_material(p, material);
+    }
+    if volume.cells().len() != count {
+        return Err(io::Error::other("invalid debris cell coordinates"));
+    }
+    Ok(volume)
+}
+
+pub(super) enum Job<R> {
+    Store(u64, R),
+    Load(u64),
+    Forget(u64),
+    Stop,
+}
+pub(super) enum Reply<T> {
+    Stored(bool),
+    Loaded(io::Result<T>),
+}
+
+enum Backing<R: Record> {
+    File(TempPath, R::Header),
+    Memory(R),
+}
+
+impl<R: Record> Backing<R> {
+    fn save(dir: &std::path::Path, record: &R) -> io::Result<Self> {
+        let mut file = NamedTempFile::new_in(dir)?;
+        let header = {
+            let mut out = BufWriter::new(&mut file);
+            let header = record.encode(&mut out)?;
+            out.flush()?;
+            header
+        };
+        Ok(Self::File(file.into_temp_path(), header))
+    }
+
+    fn load(&self) -> io::Result<R::Ready> {
+        match self {
+            Self::Memory(record) => record.clone(),
+            Self::File(path, header) => R::decode(BufReader::new(File::open(path)?), header)?,
+        }
+        .prepare()
+    }
+}
+
+pub(super) struct Worker<R: Record> {
+    pub tx: mpsc::Sender<Job<R>>,
+    pub rx: mpsc::Receiver<(u64, Reply<R::Ready>)>,
     thread: Option<thread::JoinHandle<()>>,
 }
-impl Worker {
+impl<R: Record> Worker<R> {
     pub fn spawn(dir: std::path::PathBuf) -> io::Result<Self> {
         let (tx, jobs) = mpsc::channel();
         let (done, rx) = mpsc::channel();
@@ -92,14 +138,13 @@ impl Worker {
                 for job in jobs {
                     let (key, result) = match job {
                         Job::Store(key, volume) => {
-                            let data = save(&dir, &volume).unwrap_or(Backing::Memory(volume));
+                            let data = Backing::<R>::save(&dir, &volume)
+                                .unwrap_or(Backing::Memory(volume));
                             let fallback = matches!(data, Backing::Memory(_));
                             store.insert(key, data);
                             (key, Reply::Stored(fallback))
                         }
-                        Job::Load(key, pivot, scale) => {
-                            (key, Reply::Loaded(store[&key].load(pivot, scale)))
-                        }
+                        Job::Load(key) => (key, Reply::Loaded(store[&key].load())),
                         Job::Stop => break,
                         Job::Forget(key) => {
                             store.remove(&key);
@@ -120,7 +165,7 @@ impl Worker {
 }
 
 // Do not leave named files behind on reset or normal process exit.
-impl Drop for Worker {
+impl<R: Record> Drop for Worker<R> {
     fn drop(&mut self) {
         let _ = self.tx.send(Job::Stop);
         if let Some(worker) = self.thread.take() {

@@ -1,19 +1,12 @@
 //! Reversible residency for opt-in, editable voxel fragments. The host owns
 //! live bodies and render handles. A stream owns only the pieces it unloaded.
-mod storage;
-
+pub(crate) mod cache;
+pub(crate) mod storage;
 use crate::{Anchor, BodyId, PhysicsWorld, VoxelShape, VoxelVolume, invalid, positive, rp};
+use cache::{Bounds, Cache, disconnected};
 use glam::DVec3;
-use rstar::{
-    PointDistance, RTree,
-    primitives::{GeomWithData, Rectangle},
-};
-use std::{
-    collections::{BTreeMap, HashMap},
-    io,
-    sync::mpsc,
-};
-use storage::{Job, Reply, Worker};
+use std::io;
+use storage::Volume;
 
 /// Distances are margins beyond each anchor's radius, in scene units.
 #[derive(Clone, Copy, Debug)]
@@ -106,9 +99,6 @@ impl DebrisStatus {
     }
 }
 
-type Bounds = Rectangle<[f64; 3]>;
-type Indexed = GeomWithData<Bounds, u64>;
-
 fn bounds(world: &PhysicsWorld, body: &rp::RigidBody) -> Bounds {
     use rapier3d_f64::parry::bounding_volume::BoundingVolume;
     let aabb = body
@@ -124,24 +114,14 @@ fn bounds(world: &PhysicsWorld, body: &rp::RigidBody) -> Bounds {
     Bounds::from_corners(aabb.mins.to_array(), aabb.maxs.to_array())
 }
 
-fn gap(rect: &Bounds, anchors: &[Anchor]) -> f64 {
-    anchors
-        .iter()
-        .map(|a| rect.distance_2(&a.center.to_array()).sqrt() - a.radius)
-        .fold(f64::INFINITY, f64::min)
-}
-
 struct Entry<T> {
     previous: BodyId,
     tag: T,
-    bounds: Bounds,
     pivot: DVec3,
     scale: f64,
     density: f64,
     body: rp::RigidBodyBuilder,
     material: rp::ColliderMaterial,
-    busy: bool,
-    fallback: bool,
 }
 
 impl<T> Entry<T> {
@@ -169,18 +149,7 @@ impl<T> Entry<T> {
 /// One session cache per physics world. Dropping the stream discards cold
 /// pieces and releases its temporary files. Tags never cross the worker boundary.
 pub struct DebrisStream<T> {
-    config: DebrisConfig,
-    anchors: Vec<Anchor>,
-    cold: HashMap<u64, Entry<T>>,
-    index: RTree<Indexed>,
-    serial: u64,
-    worker: Worker,
-    in_flight: usize,
-    fallbacks: usize,
-}
-
-fn disconnected() -> io::Error {
-    io::Error::other("debris worker stopped")
+    cache: Cache<Volume, Entry<T>>,
 }
 
 impl<T> DebrisStream<T> {
@@ -203,27 +172,15 @@ impl<T> DebrisStream<T> {
         config: DebrisConfig,
         dir: impl Into<std::path::PathBuf>,
     ) -> io::Result<Self> {
-        if !(config.prefetch >= 0. && config.prefetch < config.retain && config.retain.is_finite())
-            || config.max_in_flight == 0
-        {
-            return Err(invalid("invalid debris margins or worker limit"));
-        }
         Ok(Self {
-            config,
-            anchors: Vec::new(),
-            cold: HashMap::new(),
-            index: RTree::new(),
-            serial: 0,
-            worker: Worker::spawn(dir.into())?,
-            in_flight: 0,
-            fallbacks: 0,
+            cache: Cache::new(config, dir.into())?,
         })
     }
 
     /// Pieces owned by the stream, including outstanding transfers.
     #[must_use]
     pub fn archived(&self) -> usize {
-        self.cold.len()
+        self.cache.len()
     }
 
     /// Call for each opted-in fragment after [pumping](Self::pump), before
@@ -247,7 +204,7 @@ impl<T> DebrisStream<T> {
         fragment.validate()?;
         let pinned = world.attached(fragment.body);
         let rect = bounds(world, body);
-        let distance = gap(&rect, &self.anchors);
+        let distance = self.cache.distance(&rect);
         if pinned || distance <= 0. {
             if body.is_fixed() {
                 world.movable(id);
@@ -258,17 +215,11 @@ impl<T> DebrisStream<T> {
                 DebrisState::Resident
             });
         }
-        if self.can_unload(distance) {
+        if self.cache.can_unload(distance) {
             self.unload(world, fragment, rect)?;
             return Ok(DebrisState::Unloaded);
         }
         Ok(world.park_idle(id))
-    }
-
-    fn can_unload(&self, distance: f64) -> bool {
-        distance > self.config.retain
-            && self.in_flight < self.config.max_in_flight
-            && self.fallbacks == 0
     }
 
     fn unload(
@@ -287,81 +238,22 @@ impl<T> DebrisStream<T> {
             .locked_axes(b.locked_axes())
             .ccd_enabled(b.is_ccd_enabled());
         let material = *world.sim.colliders[b.colliders()[0]].material();
-        let key = self.serial;
-        let job = Job::Store(key, std::mem::take(fragment.volume));
-        if let Err(mpsc::SendError(Job::Store(_, volume))) = self.worker.tx.send(job) {
+        let entry = Entry {
+            previous: fragment.body,
+            tag: fragment.tag,
+            pivot: fragment.shape.pivot,
+            scale: fragment.shape.scale,
+            density: fragment.kg_per_cell,
+            body,
+            material,
+        };
+        let data = Volume(std::mem::take(fragment.volume), entry.pivot, entry.scale);
+        if let Err(Volume(volume, ..)) = self.cache.store(rect, entry, data) {
             *fragment.volume = volume;
             return Err(disconnected());
         }
-        self.cold.insert(
-            key,
-            Entry {
-                previous: fragment.body,
-                tag: fragment.tag,
-                bounds: rect,
-                pivot: fragment.shape.pivot,
-                scale: fragment.shape.scale,
-                density: fragment.kg_per_cell,
-                body,
-                material,
-                busy: true,
-                fallback: false,
-            },
-        );
-        self.index.insert(Indexed::new(rect, key));
-        self.serial += 1;
-        self.in_flight += 1;
         world.remove(fragment.body);
         Ok(())
-    }
-
-    fn finish(
-        &mut self,
-        world: &mut PhysicsWorld,
-        key: u64,
-        reply: Reply,
-        restore: &mut impl FnMut(RestoredDebris<T>),
-    ) -> io::Result<()> {
-        self.in_flight -= 1;
-        let entry = self.cold.get_mut(&key).unwrap();
-        entry.busy = false;
-        match reply {
-            Reply::Stored(fallback) => {
-                entry.fallback = fallback;
-                self.fallbacks += usize::from(fallback);
-            }
-            Reply::Loaded(result) => {
-                let (volume, shape) = result?;
-                // The player may have cancelled a prefetch during the read.
-                if gap(&entry.bounds, &self.anchors) <= self.config.prefetch {
-                    let entry = self.cold.remove(&key).unwrap();
-                    self.index.remove(&Indexed::new(entry.bounds, key));
-                    self.fallbacks -= usize::from(entry.fallback);
-                    restore(entry.restore(world, volume, shape));
-                    self.worker
-                        .tx
-                        .send(Job::Forget(key))
-                        .map_err(|_| disconnected())?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn requested(&self) -> Vec<(u64, f64)> {
-        let mut wanted = BTreeMap::<u64, f64>::new();
-        for a in &self.anchors {
-            let at = a.center.to_array();
-            let radius = a.radius + self.config.prefetch;
-            for leaf in self.index.locate_within_distance(at, radius * radius) {
-                let distance = leaf.distance_2(&at).sqrt() - a.radius;
-                let best = wanted.entry(leaf.data).or_insert(distance);
-                *best = best.min(distance);
-            }
-        }
-        let mut wanted: Vec<_> = wanted.into_iter().collect();
-        wanted.sort_by(|a, b| a.1.total_cmp(&b.1));
-        wanted
     }
 
     /// Poll transfers without waiting. Prioritize active pieces over speculative
@@ -377,56 +269,8 @@ impl<T> DebrisStream<T> {
         anchors: &[Anchor],
         mut restore: impl FnMut(RestoredDebris<T>),
     ) -> io::Result<DebrisStatus> {
-        if anchors
-            .iter()
-            .any(|a| !(a.center.is_finite() && a.radius >= 0. && a.radius.is_finite()))
-        {
-            return Err(invalid("invalid debris anchor"));
-        }
-        self.anchors.clear();
-        self.anchors.extend_from_slice(anchors);
-        self.receive(world, &mut restore)?;
-        self.request_reads()
-    }
-
-    fn receive(
-        &mut self,
-        world: &mut PhysicsWorld,
-        restore: &mut impl FnMut(RestoredDebris<T>),
-    ) -> io::Result<()> {
-        loop {
-            match self.worker.rx.try_recv() {
-                Ok((key, reply)) => self.finish(world, key, reply, restore)?,
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => return Err(disconnected()),
-            }
-        }
-        Ok(())
-    }
-
-    fn request_reads(&mut self) -> io::Result<DebrisStatus> {
-        let wanted = self.requested();
-        let blocking = wanted.iter().take_while(|(_, d)| *d <= 0.).count();
-        let pending = wanted.len();
-        for (key, _) in wanted {
-            if self.in_flight == self.config.max_in_flight {
-                break;
-            }
-            let entry = self.cold.get_mut(&key).unwrap();
-            if !entry.busy {
-                self.worker
-                    .tx
-                    .send(Job::Load(key, entry.pivot, entry.scale))
-                    .map_err(|_| disconnected())?;
-                entry.busy = true;
-                self.in_flight += 1;
-            }
-        }
-        Ok(DebrisStatus {
-            pending,
-            blocking,
-            in_flight: self.in_flight,
-            memory_fallbacks: self.fallbacks,
+        self.cache.pump(anchors, 1., |entry, (volume, shape)| {
+            restore(entry.restore(world, volume, shape));
         })
     }
 }
