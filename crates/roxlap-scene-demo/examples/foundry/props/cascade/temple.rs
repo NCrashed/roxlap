@@ -4,6 +4,7 @@ mod batches;
 mod courtyard;
 mod frame;
 mod snapshot;
+pub(super) use courtyard::Ornaments;
 pub(super) use snapshot::Snapshot;
 
 use super::{
@@ -18,6 +19,13 @@ use glam::{DVec3, IVec3};
 use roxlap_physics::Body;
 use std::io;
 
+const PAVING: [IVec3; 2] = [IVec3::new(-203, -119, 160), IVec3::new(54, 119, 164)];
+pub(crate) const BRAZIERS: [IVec3; 4] = [
+    IVec3::new(-101, -42, 143),
+    IVec3::new(-101, 42, 143),
+    IVec3::new(12, -36, 143),
+    IVec3::new(12, 36, 143),
+];
 const LEVELS: [i32; 3] = [48, 87, 126];
 const RIBS: [i32; 2] = [-50, -38];
 const LEFT: i32 = -50;
@@ -64,7 +72,7 @@ pub(super) fn reactions(
 }
 
 pub(super) fn foundation(p: IVec3) -> bool {
-    p.z == 159
+    p.z == PAVING[0].z
 }
 
 fn deck(p: IVec3) -> bool {
@@ -260,16 +268,6 @@ impl Works {
         radius: i32,
     ) -> bool {
         let cells = crate::quarry::cut(grid, hit, radius);
-        let mut trim = Vec::new();
-        for &p in &cells {
-            courtyard::trim(grid, p, &mut trim);
-        }
-        if !trim.is_empty() {
-            grid.carve_cells_with_colfunc(
-                &trim.into_iter().map(|(p, _)| p).collect::<Vec<_>>(),
-                |_| paint(0xed_bc_83),
-            );
-        }
         self.release_mounts(world, grid);
         !cells.is_empty()
     }
@@ -314,12 +312,13 @@ impl Arcade {
     pub fn build_temple(
         world: &mut PhysicsWorld,
     ) -> io::Result<(Scene, TerrainChipping, Works, Self)> {
-        let scene = courtyard::build();
+        let (scene, ornaments) = courtyard::build();
         let (grid, g) = scene.grids().next().unwrap();
         let mut chips = TerrainChipping::default();
         chips.limits.loose = 0;
         chips.materials.set_interior(GRANITE, paint(0x84_b1_ad));
         chips.materials.set_interior(SANDSTONE, paint(0xd2_81_47));
+        chips.materials.paint(grid, PAVING[0], PAVING[1], SANDSTONE);
         frame::parts(|lo, hi, id, _| chips.materials.paint(grid, lo, hi, id));
         let mut patches = Vec::new();
         for zone in frame::Zone::ALL {
@@ -327,7 +326,8 @@ impl Arcade {
             let model = Masonry::solve(snapshot.expand(), foundation)?;
             patches.push(super::Patch::new(super::Site::Temple(snapshot), model));
         }
-        let arcade = Self::new(grid, g, patches);
+        let mut arcade = Self::new(grid, g, patches);
+        arcade.ornaments = ornaments;
         let mut works = Works {
             secondary: Some(0),
             ..Works::default()

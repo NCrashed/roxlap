@@ -32,7 +32,7 @@ fn landing_follows_a_chip_but_never_skips_an_empty_storey() {
 
 #[test]
 fn colonnade_carries_the_upper_floors_and_redistributes_a_cut() {
-    let mut scene = courtyard::build();
+    let (mut scene, _) = courtyard::build();
     let id = scene.grids().next().unwrap().0;
     let g = scene.grid_mut(id).unwrap();
     let m = frame(g);
@@ -72,7 +72,7 @@ fn colonnade_carries_the_upper_floors_and_redistributes_a_cut() {
 
 #[test]
 fn colonnade_transmits_a_live_load_from_crossing_to_ground() {
-    let scene = courtyard::build();
+    let (scene, _) = courtyard::build();
     let mut m = frame(scene.grids().next().unwrap().1);
     let base = |m: &Masonry| {
         [-58, -23]
@@ -90,7 +90,7 @@ fn colonnade_transmits_a_live_load_from_crossing_to_ground() {
 
 #[test]
 fn colonnade_releases_whole_bays_bottom_first_and_removes_hanging_vines() {
-    let scene = courtyard::build();
+    let (scene, ornaments) = courtyard::build();
     let g = scene.grids().next().unwrap().1;
     let loose: Vec<_> = Snapshot::capture(g, frame::Zone::Arcade)
         .expand()
@@ -98,7 +98,10 @@ fn colonnade_releases_whole_bays_bottom_first_and_removes_hanging_vines() {
         .map(|(p, _)| p)
         .filter(|p| p.y >= 60)
         .collect();
-    let queue = batches::spans(&loose, g);
+    let mut queue = batches::spans(&loose);
+    for mask in &mut queue {
+        ornaments.include(g, mask);
+    }
     assert!(queue.len() > 10);
     let mut seen = std::collections::HashMap::new();
     for (i, batch) in queue.iter().enumerate() {
@@ -129,16 +132,30 @@ fn colonnade_releases_whole_bays_bottom_first_and_removes_hanging_vines() {
 
 #[test]
 fn colonnade_crown_and_banners_leave_with_their_anchors() {
-    let scene = courtyard::build();
+    let (scene, ornaments) = courtyard::build();
     let g = scene.grids().next().unwrap().1;
     let pins = [
         IVec3::new(-47, 0, 10),
         IVec3::new(-62, 51, 13),
         IVec3::new(-62, -51, 90),
     ];
-    let queue = batches::spans(&pins, g);
+    let mut queue = batches::spans(&pins);
+    for mask in &mut queue {
+        ornaments.include(g, mask);
+    }
+    // The top stripe at z=16 is painted onto load-bearing stone.
+    // Only the free cloth below it should follow the rail into the dust.
+    for z in [13, 16] {
+        assert!(
+            !queue
+                .iter()
+                .flatten()
+                .any(|&(p, _)| p == IVec3::new(-65, 51, z))
+        );
+    }
     for p in [
         IVec3::new(-54, 0, 10),
+        IVec3::new(-65, 51, 17),
         IVec3::new(-65, 51, 25),
         IVec3::new(-65, -51, 103),
     ] {
@@ -155,7 +172,7 @@ fn colonnade_crown_and_banners_leave_with_their_anchors() {
 #[test]
 #[ignore = "timing probe for the intact temple"]
 fn benchmark_moving_loads_on_the_colonnade() {
-    let scene = courtyard::build();
+    let (scene, _) = courtyard::build();
     let mut m = frame(scene.grids().next().unwrap().1);
     // Compare a moving contact on a shaft and a load carried through the crossing.
     for p in [IVec3::new(-82, 73, 135), IVec3::new(-40, 0, 48)] {
@@ -205,7 +222,7 @@ fn the_approach_both_stairs_and_sanctuary_carry_load_and_take_hits() {
 
 #[test]
 fn cutting_through_a_flight_releases_its_upper_end_only() {
-    let mut scene = courtyard::build();
+    let (mut scene, _) = courtyard::build();
     let id = scene.grids().next().unwrap().0;
     let g = scene.grid_mut(id).unwrap();
     let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
@@ -234,7 +251,7 @@ fn cutting_through_a_flight_releases_its_upper_end_only() {
 
 #[test]
 fn solid_gate_resists_chips_but_a_deep_undercut_overloads_the_remaining_toe() {
-    let mut scene = courtyard::build();
+    let (mut scene, _) = courtyard::build();
     let id = scene.grids().next().unwrap().0;
     let g = scene.grid_mut(id).unwrap();
     g.set_rect([31, 39, 139].into(), [33, 45, 141].into(), None);
@@ -302,7 +319,7 @@ fn the_batch_limit_keeps_a_whole_block_and_splits_the_next_larger_one() {
 
 #[test]
 fn the_vault_is_continuous_through_the_wall_around_the_open_passage() {
-    let scene = courtyard::build();
+    let (scene, _) = courtyard::build();
     let g = scene.grids().next().unwrap().1;
     for x in 31..=45 {
         for z in 59..=94 {
@@ -349,4 +366,143 @@ fn replacing_a_pending_gate_cut_keeps_the_stair_analysis_and_drops_stale_debris(
         .peekable();
     assert!(loose.peek().is_some());
     assert!(loose.all(|p| p.y >= 89 && p.x < 0));
+}
+
+#[test]
+fn complete_demolition_leaves_no_roof_or_hanging_gardens() {
+    let (mut scene, mut ornaments) = courtyard::build();
+    let id = scene.grids().next().unwrap().0;
+    let g = scene.grid_mut(id).unwrap();
+    for zone in frame::Zone::ALL {
+        let mut snap = Snapshot::capture(g, zone);
+        let stone: Vec<_> = snap
+            .expand()
+            .into_iter()
+            .map(|(p, _)| p)
+            .filter(|&p| !foundation(p))
+            .collect();
+        for mut mask in snap.release(&stone) {
+            ornaments.include(g, &mut mask);
+            let cells: Vec<_> = mask.into_iter().map(|(p, _)| p).collect();
+            g.carve_cells_with_colfunc(&cells, |_| paint(0));
+        }
+    }
+    ornaments.prune(g);
+    for &key in g.chunk_versions().keys() {
+        let base = roxlap_scene::voxel_global(key, glam::UVec3::ZERO);
+        let chunk = g.chunk(key).unwrap();
+        let view = roxlap_core::GridView::from_single_vxl(chunk);
+        for x in 0..roxlap_scene::CHUNK_SIZE_XY {
+            for y in 0..roxlap_scene::CHUNK_SIZE_XY {
+                view.for_each_run(x, y, |top, _| {
+                    let p = base + IVec3::new(x as i32, y as i32, top);
+                    assert!(p.z >= 160, "floating at {p}");
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn garden_drops_even_when_the_pin_was_chipped_before_the_span_fell() {
+    let (mut scene, mut ornaments) = courtyard::build();
+    let id = scene.grids().next().unwrap().0;
+    let g = scene.grid_mut(id).unwrap();
+    let pin = IVec3::new(-101, 60, 126);
+    let leaf = pin - IVec3::Y;
+    assert!(g.voxel_solid(pin) && g.voxel_solid(leaf));
+    g.set_voxel(pin, None);
+    let mut snap = Snapshot::capture(g, frame::Zone::Arcade);
+    let loose: Vec<_> = snap
+        .expand()
+        .into_iter()
+        .map(|(p, _)| p)
+        .filter(|p| p.y >= 60)
+        .collect();
+    let mask: Vec<_> = snap
+        .release(&loose)
+        .into_iter()
+        .flatten()
+        .map(|(p, _)| p)
+        .collect();
+    g.carve_cells_with_colfunc(&mask, |_| paint(0));
+    ornaments.prune(g);
+    assert!(!g.voxel_solid(leaf));
+}
+
+#[test]
+fn paving_and_four_braziers_have_chippable_materials() {
+    let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
+    let (scene, chips, _, _) = Arcade::build_temple(&mut world).unwrap();
+    let (id, g) = scene.grids().next().unwrap();
+    for at in [
+        [-203, -119, 164],
+        [54, 119, 160],
+        [-93, 0, 160],
+        [-101, 42, 143],
+        [-101, -42, 159],
+        [12, 36, 151],
+        [12, -36, 144],
+    ]
+    .map(IVec3::from_array)
+    {
+        assert!(g.voxel_solid(at));
+        assert_ne!(chips.materials.at(id, at), 0, "missing material at {at}");
+    }
+}
+
+#[test]
+fn removing_the_paving_releases_only_the_undermined_brazier() {
+    let (mut scene, _) = courtyard::build();
+    let id = scene.grids().next().unwrap().0;
+    let g = scene.grid_mut(id).unwrap();
+    g.set_rect([-107, 36, 160].into(), [-95, 48, 164].into(), None);
+    let m = frame(g);
+    assert!(m.loose().contains(&IVec3::new(-101, 42, 143)));
+    assert!(
+        m.loose()
+            .iter()
+            .all(|p| (p.x + 101).abs() <= 6 && (p.y - 42).abs() <= 6 && (143..160).contains(&p.z))
+    );
+}
+
+#[test]
+fn broken_bowl_removes_only_its_flame_and_point_light() {
+    let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
+    let (mut scene, chips, mut works, mut arcade) = Arcade::build_temple(&mut world).unwrap();
+    let active = |s: &Scene| {
+        let mut buf = [roxlap_render::PointLight::default(); 11];
+        let lights = crate::view::point_lights(s, true, &mut buf);
+        BRAZIERS.map(|b| {
+            lights
+                .iter()
+                .any(|l| l.position == b.as_vec3().to_array() && l.intensity > 0.)
+        })
+    };
+    assert_eq!(active(&scene), [true; 4]);
+    let flame = BRAZIERS[1] - IVec3::Z;
+    let g = scene.grid_mut(arcade.grid).unwrap();
+    g.set_voxel(flame, None);
+    assert_eq!(active(&scene), [true, false, true, true]);
+    scene
+        .grid_mut(arcade.grid)
+        .unwrap()
+        .set_voxel(flame, Some(paint(0xff_e8_79)));
+    let pin = BRAZIERS[2];
+    let g = scene.grid_mut(arcade.grid).unwrap();
+    g.set_voxel(pin, None);
+    assert_eq!(active(&scene), [true, true, false, true]);
+    arcade
+        .step(&mut world, &mut scene, &mut works, &chips, &[], false)
+        .unwrap();
+    assert_eq!(active(&scene), [true, true, false, true]);
+    let g = scene.grid(arcade.grid).unwrap();
+    for x in -3..=3 {
+        for y in -3..=3 {
+            for z in -12..0 {
+                assert!(!g.voxel_solid(pin + IVec3::new(x, y, z)));
+            }
+        }
+    }
+    assert!(g.voxel_solid(BRAZIERS[3] - IVec3::Z));
 }

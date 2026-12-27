@@ -72,6 +72,49 @@ fn lamp(position: [f32; 3], color: [f32; 3], radius: f32, intensity: f32) -> Poi
     }
 }
 
+pub(crate) fn point_lights<'a>(
+    scene: &roxlap_scene::Scene,
+    temple: bool,
+    out: &'a mut [PointLight; 11],
+) -> &'a [PointLight] {
+    let amber = [1., 0.43, 0.12];
+    let aqua = [0.1, 0.95, 0.89];
+    if temple {
+        let ambient = [
+            lamp([-61., -33., 59.], amber, 45., 2.3),
+            lamp([-61., 33., 59.], amber, 45., 2.3),
+            lamp([-45., 0., 30.], amber, 43., 2.),
+            lamp([-46., 0., 109.], aqua, 41., 1.7),
+            lamp([-60., 0., 147.], amber, 46., 1.8),
+            lamp([6., -53., 101.], aqua, 69., 1.7),
+            lamp([6., 53., 101.], aqua, 69., 1.7),
+        ];
+        let g = scene.grids().next().unwrap().1;
+        let mut count = ambient.len();
+        out[..count].copy_from_slice(&ambient);
+        for bowl in crate::props::cascade::BRAZIERS {
+            if g.voxel_solid(bowl) && g.voxel_solid(bowl - glam::IVec3::Z) {
+                out[count] = lamp(bowl.as_vec3().to_array(), amber, 46., 2.6);
+                count += 1;
+            }
+        }
+        &out[..count]
+    } else {
+        out[..9].copy_from_slice(&[
+            lamp([-61., -22., 114.], amber, 43., 2.),
+            lamp([-61., 22., 114.], amber, 43., 2.),
+            lamp([50., -22., 114.], amber, 43., 2.),
+            lamp([50., 22., 114.], amber, 43., 2.),
+            lamp([72., 0., 75.], amber, 75., 2.8),
+            lamp([77., 0., 131.], aqua, 47., 1.7),
+            lamp([-99., -39., 135.], aqua, 47., 1.8),
+            lamp([-105., 39., 126.], amber, 54., 1.14),
+            lamp([140., 0., 120.], amber, 54., 1.4),
+        ]);
+        &out[..9]
+    }
+}
+
 pub fn render(
     renderer: &mut SceneRenderer,
     sky: &Sky,
@@ -86,34 +129,8 @@ pub fn render(
     frame.sky = Some(sky);
     frame.sky_color = Rgb(0xfc_ba_8a);
     frame.treat_z_max_as_air = true;
-    let amber = [1., 0.43, 0.12];
-    let aqua = [0.1, 0.95, 0.89];
     let temple = location == crate::play::Location::Temple;
-    let lights = if temple {
-        [
-            lamp([-61., -33., 59.], amber, 45., 2.3),
-            lamp([-61., 33., 59.], amber, 45., 2.3),
-            lamp([-45., 0., 30.], amber, 43., 2.),
-            lamp([-46., 0., 109.], aqua, 41., 1.7),
-            lamp([-60., 0., 147.], amber, 46., 1.8),
-            lamp([-101., -42., 143.], amber, 46., 2.6),
-            lamp([-101., 42., 143.], amber, 46., 2.6),
-            lamp([6., -53., 101.], aqua, 69., 1.7),
-            lamp([6., 53., 101.], aqua, 69., 1.7),
-        ]
-    } else {
-        [
-            lamp([-61., -22., 114.], amber, 43., 2.),
-            lamp([-61., 22., 114.], amber, 43., 2.),
-            lamp([50., -22., 114.], amber, 43., 2.),
-            lamp([50., 22., 114.], amber, 43., 2.),
-            lamp([72., 0., 75.], amber, 75., 2.8),
-            lamp([77., 0., 131.], aqua, 47., 1.7),
-            lamp([-99., -39., 135.], aqua, 47., 1.8),
-            lamp([-105., 39., 126.], amber, 54., 1.14),
-            lamp([140., 0., 120.], amber, 54., 1.4),
-        ]
-    };
+    let mut lights = [PointLight::default(); 11];
     frame.lights = Some(LightRig {
         sun: Some(DirectionalLight {
             direction: if temple {
@@ -126,7 +143,7 @@ pub fn render(
             casts_shadow: shadows,
         }),
         ambient: [0.51, 0.50, 0.64],
-        points: &lights,
+        points: point_lights(scene, temple, &mut lights),
         shadow_strength: 0.94,
         ..Default::default()
     });

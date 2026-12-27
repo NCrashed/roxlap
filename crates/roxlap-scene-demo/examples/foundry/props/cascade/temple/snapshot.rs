@@ -1,7 +1,7 @@
 //! A temple stays resident for the lifetime of its structural model.
 //! Each cut invalidates only the touched chunks. Queued solves keep an
 //! immutable copy of the old intervals until the worker releases them.
-use super::{super::CutMask, batches};
+use super::{super::CutMask, PAVING, batches, courtyard::SUN_RADIUS};
 use super::{Grid, IVec3, Masonry, MasonryMaterial, foundation, frame::Zone};
 use roxlap_core::GridView;
 use roxlap_scene::{voxel_global, voxel_split};
@@ -29,7 +29,7 @@ impl Section {
             for x in lo.x..=hi.x {
                 let local = (IVec3::new(x, y, 0) - base).as_uvec3();
                 // The solar relief projects beyond the crown.
-                let start = if x <= -48 && y.abs() <= 21 {
+                let start = if x <= -48 && y.abs() <= SUN_RADIUS {
                     lo.z.max(17)
                 } else {
                     lo.z
@@ -38,7 +38,10 @@ impl Section {
                     let z = top.max(start);
                     let end = bot.min(hi.z + 1);
                     if z < end {
-                        runs.push((IVec3::new(x, y, z), end));
+                        // One fixed contact per intact column of paving under
+                        // a foot. Ignore open court and holes below the surface.
+                        let supported = end == PAVING[0].z && bot > PAVING[1].z;
+                        runs.push((IVec3::new(x, y, z), end + i32::from(supported)));
                     }
                 });
             }
@@ -169,24 +172,14 @@ impl Snapshot {
         }))
     }
 
-    pub(in super::super) fn release(&mut self, loose: &[IVec3], g: &Grid) -> VecDeque<CutMask> {
+    pub(in super::super) fn release(&mut self, loose: &[IVec3]) -> VecDeque<CutMask> {
         if self.zone == Zone::Arcade {
-            return batches::spans(loose, g);
+            return batches::spans(loose);
         }
         // An unrelated edit may have cancelled the previous queue without
         // changing this patch. In that case the same loose set is still valid.
         let ready = Arc::unwrap_or_clone(std::mem::take(&mut self.pieces));
-        let mut queue = ready.into_inner().unwrap_or_else(|| batches::stone(loose));
-        if self.zone == Zone::Gate {
-            for mask in &mut queue {
-                let mut trim = Vec::new();
-                for &(p, _) in mask.iter() {
-                    super::courtyard::trim(g, p, &mut trim);
-                }
-                mask.append(&mut trim);
-            }
-        }
-        queue
+        ready.into_inner().unwrap_or_else(|| batches::stone(loose))
     }
 
     #[cfg(test)]
@@ -210,7 +203,7 @@ mod tests {
 
     #[test]
     fn a_gate_cut_leaves_the_other_models_in_the_same_chunk_current() {
-        let mut scene = super::super::courtyard::build();
+        let (mut scene, _) = super::super::courtyard::build();
         let id = scene.grids().next().unwrap().0;
         let g = scene.grid_mut(id).unwrap();
         let mut snap = Snapshot::capture(g, Zone::Arcade);
@@ -223,8 +216,33 @@ mod tests {
     }
 
     #[test]
+    fn paving_contact_needs_a_full_column_only_under_a_solid_foot() {
+        let (mut scene, _) = super::super::courtyard::build();
+        let id = scene.grids().next().unwrap().0;
+        let g = scene.grid_mut(id).unwrap();
+        let mut snap = Snapshot::capture(g, Zone::Braziers);
+        let at = IVec3::new(-101, 42, 160);
+        let count = snap.expand().len();
+        // Changes to the open court in the same chunk don't require a solve.
+        g.set_voxel(at + IVec3::X * 8, None);
+        assert_eq!(snap.refresh(g), 0);
+        for z in [160, 162, 164] {
+            g.set_voxel(at.with_z(z), None);
+            assert_eq!(snap.refresh(g), 1);
+            let cells = snap.expand();
+            assert_eq!(cells.len(), count - 1);
+            assert!(!cells.iter().any(|&(p, _)| p == at));
+            g.set_voxel(at.with_z(z), Some(crate::architecture::paint(0)));
+            assert_eq!(snap.refresh(g), 1);
+        }
+        g.set_voxel(at - IVec3::Z, None);
+        assert_eq!(snap.refresh(g), 1);
+        assert_eq!(snap.expand().len(), count - 2);
+    }
+
+    #[test]
     fn one_cut_only_recaptures_the_edited_chunk() {
-        let mut scene = super::super::courtyard::build();
+        let (mut scene, _) = super::super::courtyard::build();
         let id = scene.grids().next().unwrap().0;
         let g = scene.grid_mut(id).unwrap();
         let mut snap = Snapshot::capture(g, Zone::Arcade);
@@ -242,7 +260,7 @@ mod tests {
 
     #[test]
     fn captured_runs_match_edited_masonry_without_copying_slab_pools() {
-        let mut scene = super::super::courtyard::build();
+        let (mut scene, _) = super::super::courtyard::build();
         let id = scene.grids().next().unwrap().0;
         let g = scene.grid_mut(id).unwrap();
         for x in [-129, -128, -1, 0] {
@@ -271,8 +289,11 @@ mod tests {
                 for y in lo.y..=hi.y {
                     for z in lo.z..=hi.z {
                         let p = IVec3::new(x, y, z);
-                        if !(z <= 16 && x <= -48 && y.abs() <= 21) && g.voxel_solid(p) {
+                        if !(z <= 16 && x <= -48 && y.abs() <= SUN_RADIUS) && g.voxel_solid(p) {
                             cells.push((p, stone));
+                            if z == 159 && (160..=164).all(|d| g.voxel_solid(p.with_z(d))) {
+                                cells.push((p + IVec3::Z, stone));
+                            }
                         }
                     }
                 }

@@ -582,15 +582,27 @@ Reset with **R** between experiments.
   to cut. Try chipping a few steps on the approach, then cut across the
   full width and depth of an upper stair flight. The lower flights, the
   wall behind the return flight and the landings can still carry weight.
+- Fire at the courtyard paving or any of the four braziers with **RMB**.
+  **Shift + RMB** fires a heavier shot. A deep chip in the narrow clay
+  stem can leave the rim carrying more weight than it can bear. Try
+  undermining the paving beneath another brazier. The bowl falls and
+  the flame goes out. Hanging gardens, banners
+  and the sun relief also disappear when their anchors break.
 
 The [frame](../roxlap-scene-demo/examples/foundry/props/cascade/temple/frame.rs)
-uses five independently founded regions. The two colonnades, portals and
-crossings share one model. Each switchback stair has its own model, as do
-the broad entrance steps and the gate. Both sides of the gate and the
-full thickness of the vault transmit load together. Only the bottom course
-at the paving is fixed. The same horizontal-course approximation applies
-to the vault. It accounts for vertical loads and bending at the remaining
-contacts, without modelling horizontal arch thrust.
+uses six regions. The two colonnades, portals and crossings share one
+model. Each switchback stair has its own model, as do the broad entrance
+steps and the gate. Both sides of the gate and the full thickness of the
+vault transmit load together. The horizontal courses account for vertical
+loads and bending at the remaining contacts, without modelling horizontal
+arch thrust. The four freestanding braziers share the sixth model.
+
+The paving is five voxels deep. Shots, falling stone and the brush can
+chip it all the way through. The solver samples only the paving directly
+under each structure. Each unbroken vertical strip through all five layers
+provides one fixed contact. A cut under a foot reduces its bearing area.
+A hole in the open court leaves the structural models unchanged. The paving
+itself acts as ground and does not span gaps as a suspended slab.
 
 After a cut the temple resamples vertical runs in changed chunks. The
 worker rebuilds only the regions whose solid intervals changed. A later

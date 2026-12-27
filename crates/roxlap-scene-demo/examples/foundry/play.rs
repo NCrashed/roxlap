@@ -349,7 +349,7 @@ impl Playground {
             Some(Selection::Ground(id, hit, _)) if !add => {
                 let grid = self.scene.grid_mut(id).unwrap();
                 // Only marked temple stone is detached by the course solver.
-                // Keep the normal island search elsewhere, including the stairs.
+                // Other terrain keeps the ordinary island search.
                 if self.location == Location::Temple && self.chips.materials.at(id, hit.cell) != 0 {
                     Ok(self
                         .works
@@ -670,6 +670,36 @@ mod tests {
         p.yaw = yaw;
         p.pitch = pitch;
         p
+    }
+
+    #[test]
+    fn shots_chip_the_courtyard_and_a_brazier() {
+        let mut p = Playground::open(Location::Temple).unwrap();
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 10);
+        let id = p.scene.grids().next().unwrap().0;
+        for (start, dir, target) in [
+            (DVec3::new(-93.5, 0.5, 132.), DVec3::Z, [-94, 0, 160]),
+            (DVec3::new(-101.5, 20., 151.), DVec3::Y, [-102, 39, 151]),
+        ] {
+            let at = glam::IVec3::from_array(target);
+            assert!(p.scene.grid(id).unwrap().voxel_solid(at));
+            p.works.fire(&mut p.world, start, dir, true).unwrap();
+            run(&mut p, &mut c, 35);
+            assert!(
+                !p.scene.grid(id).unwrap().voxel_solid(at),
+                "no chip at {at}"
+            );
+        }
+        court_steps(&mut p, &mut c, 180, |_, _| false);
+        let g = p.scene.grid(id).unwrap();
+        assert!(
+            !g.voxel_solid(glam::IVec3::new(-101, 42, 143)),
+            "the weakened pedestal still carries the bowl"
+        );
+        assert!(!g.voxel_solid(glam::IVec3::new(-101, 42, 140)));
+        assert!(g.voxel_solid(glam::IVec3::new(-101, -42, 140)));
+        assert!(p.works.fragments() > 0);
     }
 
     #[test]

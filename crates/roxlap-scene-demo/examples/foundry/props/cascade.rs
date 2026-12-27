@@ -4,7 +4,7 @@ mod crushing;
 mod masonry;
 mod sandstone;
 mod temple;
-pub(crate) use temple::Cut;
+pub(crate) use temple::{BRAZIERS, Cut};
 
 use super::{
     Works,
@@ -178,6 +178,7 @@ pub(crate) struct Arcade {
     shocks: std::collections::BTreeMap<[i32; 3], f64>,
     remaining: std::collections::VecDeque<CutMask>,
     patches: Vec<Patch>,
+    ornaments: temple::Ornaments,
     request: Option<temple::Cut>,
     grid: GridId,
     pub crushing: Crushing,
@@ -217,6 +218,7 @@ impl Arcade {
         Self {
             shocks: std::collections::BTreeMap::new(),
             patches,
+            ornaments: temple::Ornaments::default(),
             request: None,
             grid,
             crushing: Crushing::default(),
@@ -321,10 +323,11 @@ impl Arcade {
         }
     }
 
-    fn refresh_geometry(&mut self, g: &Grid) {
+    fn refresh_geometry(&mut self, g: &mut Grid) {
         if self.revision != g.mutation_counter() {
             self.job = None;
             self.remaining.clear();
+            self.ornaments.prune(g);
             self.revision = g.mutation_counter();
             for patch in &mut self.patches {
                 patch.refresh(g);
@@ -335,7 +338,7 @@ impl Arcade {
     fn update(
         &mut self,
         world: &mut PhysicsWorld,
-        g: &Grid,
+        g: &mut Grid,
         loads: &[TerrainLoad],
     ) -> io::Result<bool> {
         self.refresh_geometry(g);
@@ -361,7 +364,7 @@ impl Arcade {
             return Ok(());
         }
         let grid = scene.grid(self.grid).unwrap();
-        let mask = if let Some(next) = self.remaining.pop_front() {
+        let mut mask = if let Some(next) = self.remaining.pop_front() {
             next
         } else if let Some(cut) = self.request.take() {
             temple::notch(grid, cut)
@@ -371,7 +374,7 @@ impl Arcade {
             .find(|p| !p.model.loose().is_empty())
             && let Site::Temple(snap) = &mut patch.site
         {
-            self.remaining = snap.release(patch.model.loose(), grid);
+            self.remaining = snap.release(patch.model.loose());
             self.remaining.pop_front().unwrap()
         } else {
             self.fracture(grid)
@@ -379,6 +382,7 @@ impl Arcade {
         if mask.is_empty() {
             return Ok(());
         }
+        self.ornaments.include(grid, &mut mask);
         // The solver already classified detached cells. A terrain flood here
         // would weld them to adjacent pieces hanging from the course above.
         let limits = ChipLimits {
@@ -408,7 +412,7 @@ impl Arcade {
                 Site::Temple(_) => self.request = Some(temple::Cut::Brackets),
             }
         }
-        if !self.update(world, scene.grid(self.grid).unwrap(), loads)? {
+        if !self.update(world, scene.grid_mut(self.grid).unwrap(), loads)? {
             return Ok(());
         }
         for patch in &mut self.patches {
@@ -433,7 +437,7 @@ impl Arcade {
             return Ok(());
         };
         self.job = None;
-        let grid = scene.grid(self.grid).unwrap();
+        let grid = scene.grid_mut(self.grid).unwrap();
         Self::publish(world, works, grid, cut, prepared)?;
         // The solver already excluded every cell in these batches. Our own
         // removal of a loose member cannot change a surviving load path.

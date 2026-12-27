@@ -1,6 +1,6 @@
 //! Court of the Sun. Keep the central shaft clear all the way to the paving.
 use super::{
-    GRANITE, LEVELS, SEAT,
+    BRAZIERS, GRANITE, LEVELS, PAVING, SEAT,
     frame::{AXIS, BAYS, COLUMNS, PORTALS, TOWERS},
     regions,
 };
@@ -8,6 +8,7 @@ use crate::architecture::{EMBER, GOLD, IRON, JADE, TEAL, block, paint};
 use glam::IVec3;
 use roxlap_scene::{Grid, GridTransform, Scene, SpanOp};
 
+pub(super) const SUN_RADIUS: i32 = 17;
 const LIME: u32 = 0xed_bc_83;
 const GARDENS: [i32; 4] = [-134, -101, -67, 7];
 const CLAY: u32 = 0xb9_64_46;
@@ -23,27 +24,22 @@ fn sun_tile(dx: i32, dy: i32) -> Option<u32> {
 }
 
 fn paving(g: &mut Grid) {
-    g.set_rect_with_colfunc(
-        IVec3::new(-203, -119, 160),
-        IVec3::new(54, 119, 164),
-        SpanOp::Insert,
-        |x, y, _| {
-            let dx = (x + 93).abs();
-            let dy = y.abs();
-            if let Some(color) = sun_tile(dx, dy) {
-                return paint(color);
+    g.set_rect_with_colfunc(PAVING[0], PAVING[1], SpanOp::Insert, |x, y, _| {
+        let dx = (x + 93).abs();
+        let dy = y.abs();
+        if let Some(color) = sun_tile(dx, dy) {
+            return paint(color);
+        }
+        let ring = match dy {
+            31 | 34 => GOLD,
+            32..=33 => IRON,
+            _ if (x + y.div_euclid(12) * 6).rem_euclid(16) == 0 || y.rem_euclid(12) == 0 => {
+                0x94_60_4c
             }
-            let ring = match dy {
-                31 | 34 => GOLD,
-                32..=33 => IRON,
-                _ if (x + y.div_euclid(12) * 6).rem_euclid(16) == 0 || y.rem_euclid(12) == 0 => {
-                    0x94_60_4c
-                }
-                _ => 0xcd_93_68 + ((x * 31 + y * 11).rem_euclid(11) as u32) * 0x01_01_01,
-            };
-            paint(ring)
-        },
-    );
+            _ => 0xcd_93_68 + ((x * 31 + y * 11).rem_euclid(11) as u32) * 0x01_01_01,
+        };
+        paint(ring)
+    });
 }
 
 fn crossings(g: &mut Grid) {
@@ -97,20 +93,35 @@ fn column(g: &mut Grid, x: i32, y: i32, top: i32, bottom: i32) {
     }
 }
 
-fn banner(g: &mut Grid, x: i32, y: i32, z: i32) {
+fn banner_dye(v: i32, h: i32) -> u32 {
+    let d = v.abs() + (h - 9).abs();
+    match (v.abs(), h, d) {
+        (5, _, _) | (_, _, 4 | 0..=1) | (_, 2, _) => GOLD,
+        (u, _, _) if h + u >= 23 => EMBER,
+        (_, _, 5..=6) => 0x6a_20_35,
+        (0, 12..=18, _) => GOLD,
+        (2..=3, _, _) => 0xb5_33_39,
+        _ => 0x93_21_36,
+    }
+}
+
+fn banner(g: &mut Grid, ornaments: &mut Ornaments, x: i32, y: i32, z: i32) {
+    // The lower rails hang one cell below the lip of the landing.
+    let pin = IVec3::new(x + 3, y, if matches!(z, 52 | 91) { z - 1 } else { z });
+    let cloth = ornaments.at(pin);
+    if z > 16 {
+        for u in x..=x + 2 {
+            cloth.extend((y - 6..=y + 6).map(|v| IVec3::new(u, v, z)));
+        }
+    }
     block(g, [x, y - 6, z], [x + 2, y + 6, z], GOLD);
     for v in -5i32..=5 {
         for h in 1..=24 - v.abs() {
-            let d = v.abs() + (h - 9).abs();
-            let color = match (v.abs(), h, d) {
-                (5, _, _) | (_, _, 4 | 0..=1) | (_, 2, _) => GOLD,
-                (u, _, _) if h + u >= 23 => EMBER,
-                (_, _, 5..=6) => 0x6a_20_35,
-                (0, 12..=18, _) => GOLD,
-                (2..=3, _, _) => 0xb5_33_39,
-                _ => 0x93_21_36,
-            };
-            block(g, [x, y + v, z + h], [x, y + v, z + h], color);
+            // The very top rail is inlaid in the roof masonry.
+            if z + h > 16 {
+                cloth.push(IVec3::new(x, y + v, z + h));
+            }
+            block(g, [x, y + v, z + h], [x, y + v, z + h], banner_dye(v, h));
         }
     }
 }
@@ -170,12 +181,16 @@ fn flight(g: &mut Grid, y: i32, top: i32, rise: i32, end: i32, dir: i32, spine: 
 }
 
 // Hanging gardens run along the outside edge, clear of the stairway.
-fn vines(g: &mut Grid, x: i32, side: i32, z: i32) {
+fn vines(g: &mut Grid, ornaments: &mut Ornaments, x: i32, side: i32, z: i32) {
     for k in -7i32..=7 {
         let seed = (x * 19 + k * 37 + z * 13 + side).rem_euclid(23);
         let len = (seed - k.abs() * 2).max(0);
         let y = side * 59;
+        let pin = IVec3::new(x + k, side * 60, z);
+        let leaves = ornaments.at(pin);
+        leaves.push(pin - IVec3::Z);
         for i in 0..=len {
+            leaves.push(IVec3::new(x + k, y, z + i - 1));
             let color = match (i + seed) % 7 {
                 0 => 0x94_b1_5d,
                 1..=3 => 0x44_81_51,
@@ -205,9 +220,6 @@ fn colonnade(g: &mut Grid, side: i32) {
         }
         for x in COLUMNS {
             column(g, x, side * AXIS, z + 4, (z + 39).min(160));
-        }
-        for x in GARDENS {
-            vines(g, x, side, z);
         }
         landing(g, side, z);
     }
@@ -257,9 +269,6 @@ fn portals(g: &mut Grid, side: i32) {
     for (h, color) in [(12, GOLD), (13, TEAL), (14, IRON), (15, TEAL), (16, GOLD)] {
         block(g, [-65, side * 41 - 17, h], [-16, side * 41 + 17, h], color);
     }
-    for z in [13, 52, 91] {
-        banner(g, -65, side * 51, z);
-    }
     for x in COLUMNS {
         column(g, x, side * AXIS, 21, 48);
         block(
@@ -294,7 +303,7 @@ fn sun_disc(u: i32, v: i32) -> Option<u32> {
 }
 
 // A stepped gilded crown and a solar disc high above the suspended weight.
-fn crown(g: &mut Grid) {
+fn crown(g: &mut Grid, ornaments: &mut Ornaments) {
     for (z, w, color) in [
         (15, 5, GOLD),
         (13, 6, IRON),
@@ -304,27 +313,31 @@ fn crown(g: &mut Grid) {
     ] {
         block(g, [-40 - w, -23, z], [-40 + w, 23, z + 1], color);
     }
-    for u in -17i32..=17 {
-        for v in -17i32..=17 {
+    let disc = ornaments.at(IVec3::new(-47, 0, 10));
+    for u in -SUN_RADIUS..=SUN_RADIUS {
+        for v in -SUN_RADIUS..=SUN_RADIUS {
             let Some(c) = sun_disc(u, v) else {
                 continue;
             };
+            disc.extend((-54..=-48).map(|x| IVec3::new(x, u, 10 + v)));
             block(g, [-54, u, 10 + v], [-48, u, 10 + v], c);
         }
     }
 }
 
-fn brazier(g: &mut Grid, x: i32, y: i32) {
+fn brazier(g: &mut Grid, ornaments: &mut Ornaments, bowl: IVec3) {
+    let (x, y) = (bowl.x, bowl.y);
     for (z, w, h, c) in [
         (157, 6, 3, IRON),
         (155, 5, 2, GOLD),
         (148, 3, 7, CLAY),
         (146, 4, 2, TEAL),
         (144, 5, 2, GOLD),
-        (143, 5, 1, IRON),
+        (bowl.z, 5, 1, IRON),
     ] {
         block(g, [x - w, y - w, z], [x + w, y + w, z + h - 1], c);
     }
+    let flame = ornaments.at(bowl);
     for u in -3i32..=3 {
         for v in -3i32..=3 {
             let r = u * u + v * v;
@@ -332,10 +345,11 @@ fn brazier(g: &mut Grid, x: i32, y: i32) {
                 continue;
             }
             let h = 8 - r / 2 + (u * 17 + v * 7 + x).rem_euclid(5);
+            flame.extend((bowl.z - h..bowl.z).map(|z| IVec3::new(x + u, y + v, z)));
             block(
                 g,
-                [x + u, y + v, 143 - h],
-                [x + u, y + v, 142],
+                [x + u, y + v, bowl.z - h],
+                [x + u, y + v, bowl.z - 1],
                 if r < 4 { 0xff_e8_79 } else { EMBER },
             );
         }
@@ -422,12 +436,10 @@ fn sanctuary(g: &mut Grid) {
     ] {
         block(g, [26, -w, z], [48, w, z + 3], rgb);
     }
-    for y in [-51, -21, 21, 51] {
-        banner(g, 17, y, 61);
-    }
 }
 
-pub(super) fn build() -> Scene {
+pub(super) fn build() -> (Scene, Ornaments) {
+    let mut ornaments = Ornaments::default();
     let mut scene = Scene::new();
     let grid = scene.add_grid(GridTransform::identity());
     let g = scene.grid_mut(grid).unwrap();
@@ -436,63 +448,61 @@ pub(super) fn build() -> Scene {
     sanctuary(g);
     for side in [-1, 1] {
         colonnade(g, side);
-        brazier(g, -101, side * 42);
-        brazier(g, 12, side * 36);
-    }
-    crown(g);
-    crossings(g);
-    scene
-}
-
-// Hanging leaves, banners and the solar relief carry no masonry load.
-// Remove their visible cells when the supporting stone falls away.
-pub(super) fn trim(g: &Grid, p: IVec3, mask: &mut super::super::CutMask) {
-    let mut drop = |q| {
-        if g.voxel_solid(q) {
-            mask.push((q, super::FractureAction::Crush));
-        }
-    };
-    let side = p.y.signum();
-    if p.y.abs() == 60 && LEVELS.contains(&p.z) && GARDENS.iter().any(|&x| (p.x - x).abs() <= 7) {
-        for z in p.z - 1..=p.z + 21 {
-            drop(IVec3::new(p.x, side * 59, z));
-        }
-        drop(p - IVec3::Z);
-    }
-    trim_banner(p, &mut drop);
-    if p == IVec3::new(-47, 0, 10) {
-        trim_sun(drop);
-    }
-}
-
-fn trim_banner(p: IVec3, drop: impl FnMut(IVec3)) {
-    if p.x == 20 && p.z == 61 && [21, 51].contains(&p.y.abs()) {
-        remove_banner(17, p.y, 61, drop);
-    } else if p.x == -62 && p.y.abs() == 51 && [13, 51, 90].contains(&p.z) {
-        let z = if p.z == 13 { 13 } else { p.z + 1 };
-        remove_banner(-65, p.y, z, drop);
-    }
-}
-
-fn remove_banner(x: i32, centre: i32, z: i32, mut drop: impl FnMut(IVec3)) {
-    for y in centre - 6..=centre + 6 {
-        for u in x..=x + 2 {
-            drop(IVec3::new(u, y, z));
-        }
-        for h in 1..=24 {
-            drop(IVec3::new(x, y, z + h));
-        }
-    }
-}
-
-fn trim_sun(mut drop: impl FnMut(IVec3)) {
-    for u in -17..=17 {
-        for v in -17..=17 {
-            if sun_disc(u, v).is_some() {
-                for x in -54..=-48 {
-                    drop(IVec3::new(x, u, 10 + v));
-                }
+        for z in LEVELS {
+            for x in GARDENS {
+                vines(g, &mut ornaments, x, side, z);
             }
+        }
+        for z in [13, 52, 91] {
+            banner(g, &mut ornaments, -65, side * 51, z);
+        }
+        for y in [21, 51] {
+            banner(g, &mut ornaments, 17, side * y, 61);
+        }
+    }
+    for bowl in BRAZIERS {
+        brazier(g, &mut ornaments, bowl);
+    }
+    crown(g, &mut ornaments);
+    crossings(g);
+    (scene, ornaments)
+}
+
+// Decorative cells carry no load. Record them when painting the scene so
+// a missing pin can be detected even if a projectile already removed it.
+#[derive(Default)]
+pub(in super::super) struct Ornaments(std::collections::HashMap<IVec3, Vec<IVec3>>);
+
+impl Ornaments {
+    fn at(&mut self, pin: IVec3) -> &mut Vec<IVec3> {
+        self.0.entry(pin).or_default()
+    }
+
+    pub(in super::super) fn include(&self, g: &Grid, mask: &mut super::super::CutMask) {
+        // Keep planned cuts and their dust in the same collision-page update.
+        for i in 0..mask.len() {
+            if let Some(cells) = self.0.get(&mask[i].0) {
+                mask.extend(
+                    cells
+                        .iter()
+                        .filter(|&&p| g.voxel_solid(p))
+                        .map(|&p| (p, super::FractureAction::Crush)),
+                );
+            }
+        }
+    }
+
+    pub(in super::super) fn prune(&mut self, g: &mut Grid) {
+        let mut loose = Vec::new();
+        self.0.retain(|&pin, cells| {
+            let attached = g.voxel_solid(pin);
+            if !attached {
+                loose.extend(cells.iter().copied().filter(|&p| g.voxel_solid(p)));
+            }
+            attached
+        });
+        if !loose.is_empty() {
+            g.carve_cells_with_colfunc(&loose, |_| paint(LIME));
         }
     }
 }

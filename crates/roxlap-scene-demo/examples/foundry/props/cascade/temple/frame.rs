@@ -8,6 +8,13 @@ pub(super) const BAYS: [[i32; 2]; 5] =
 pub(super) const PORTALS: [i32; 2] = [-58, -23];
 pub(super) const TOWERS: [i32; 2] = [31, 51];
 
+// A slender clay pedestal carries about 3.5 N per face at the neck.
+// A deep chip shifts the weight of the bowl onto the surviving edge.
+const FIRED_CLAY: MasonryMaterial = MasonryMaterial {
+    compression_n: 8.,
+    tension_n: 3.,
+    ..STONE
+};
 const DRESSED_STONE: MasonryMaterial = MasonryMaterial {
     compression_n: 60.,
     tension_n: 48.,
@@ -116,16 +123,18 @@ pub(in super::super) enum Zone {
     Arcade,
     Approach,
     Gate,
+    Braziers,
     Stairs(i32),
 }
 
 impl Zone {
-    pub(super) const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 6] = [
         Self::Arcade,
         Self::Approach,
         Self::Gate,
         Self::Stairs(-1),
         Self::Stairs(1),
+        Self::Braziers,
     ];
 
     pub(super) fn parts(self, mut emit: impl FnMut(IVec3, IVec3, u8, MasonryMaterial)) {
@@ -151,6 +160,17 @@ impl Zone {
                     SANDSTONE,
                     DRESSED_STONE,
                 );
+            }
+            Self::Braziers => {
+                for bowl in super::BRAZIERS {
+                    let half = IVec3::new(6, 6, 0);
+                    emit(
+                        bowl - half,
+                        (bowl + half).with_z(super::PAVING[0].z - 1),
+                        SANDSTONE,
+                        FIRED_CLAY,
+                    );
+                }
             }
             Self::Stairs(side) => {
                 let y = side * 104;
