@@ -697,6 +697,30 @@ and grabs as in the workshop. **B** cuts one course out of the building
 under the reticle. **F4** returns to the workshop. **R** restores the
 intact town in memory.
 
+Follow the cypress-lined road between the smaller sanctuary and the
+waterfront houses to reach the Colosseum. To start facing the main gate,
+run
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --colosseum --fresh
+```
+
+![The approach to the Colosseum from the forum](../../docs/gallery/city-colosseum.png)
+
+Walk through the arch onto the sand. The two pale stairways lead through
+the seating to the upper rows. Look back through the low side of the
+arcade to see the volcano. Aim at a pier and press **B** to bring down one
+quarter of the ring. Both starting points use the same `city.rxsave`. Omit
+`--fresh` to resume at the saved position.
+
+![View across the sand towards the far gate and the steps through the stands](../../docs/gallery/city-stands.png)
+
+Across town, the road past the market leads to four farmhouses between
+the wheat fields and the vineyard. Walk between the rows of vines or
+follow the road out to the pines above the shore.
+
+![The roofs of Helios from the fields](../../docs/gallery/city-country.png)
+
 Turn around at the overlook and press **X**. The sky turns red, lava
 lights up the cone and the vent fires ten spinning rocks. Turn back
 towards the forum as they pass overhead. Each rock has a moving physics
@@ -720,16 +744,19 @@ player, holes, debris, pending work and temporary simulation regions.
 ![The pediment breaks over the forum as the wave reaches the last temple](../../docs/gallery/city-collapse.png)
 
 The [town plan](../roxlap-scene-demo/examples/foundry/props/city/plan.rs)
-defines 15 independent load domains on one editable grid. They include
-eleven houses, two temples, the portico and the fountain. The HUD counts
-loaded structural models, so a low count can mean that the player is
-far away. The model radius is the smaller of 112 voxels and the physics
-radius. Hits and the surge wake distant structures. A local physics anchor
-keeps falling pieces active for three seconds after the latest release.
-The city prefetches debris and rubble 208 voxels beyond active physics
-and retains them for 256. Ruins remain visible from the overlook after
-their physics anchor expires. The wave leaves foundations, streets and
-trees in place. The sea, islands and sails belong to the panorama.
+defines 23 independent load domains on one editable grid. They include
+fifteen houses, two temples, the portico, the fountain and four sectors
+of the [Colosseum](../roxlap-scene-demo/examples/foundry/props/city/arena.rs).
+
+The HUD counts loaded structural models, so a low count can mean that
+the player is far away. The model radius is the smaller of 112 voxels
+and the physics radius. Hits and the surge wake distant structures.
+A local physics anchor keeps falling pieces active for three seconds
+after the latest release. The city prefetches debris and rubble 208
+voxels beyond active physics and retains them for 256. Ruins remain
+visible from the overlook after their physics anchor expires. The wave
+leaves foundations, streets and trees in place. The sea, distant islands
+and sails belong to the panorama.
 
 To time rendering during the wave, append
 `--bench --bench-x --bench-pan --fixed-resolution` to the launch command. Use
@@ -737,13 +764,15 @@ To time rendering during the wave, append
 counts original voxels above every cut in the source grid and fails if
 any remain. It excludes the separate layer of settled rubble. Use
 `--tour helios-frames` with a new directory for a 30-second tour of the
-eruption and its aftermath.
+eruption and its aftermath. Use `--colosseum --tour arena-frames` for
+a second route from the farms through the arena, ending above the bay
+as the surge reaches the stands.
 
 ### Scaling beyond this district
 
-The demo builds the entire headland at startup. The structural models,
-collision pages and debris stream independently. These are the next
-checks for a larger city.
+The demo builds the whole island, including the fields and headlands,
+at startup. The structural models, collision pages and debris stream
+independently. These are the next checks for a larger city.
 
 1. Bound the slowest simulation ticks when several roofs fall together.
    Track frame times, completed ticks, peak live bodies and the structural

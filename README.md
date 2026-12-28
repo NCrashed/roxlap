@@ -64,7 +64,12 @@ Turn around at the overlook and press **X** to wake the volcano. Follow
 the falling rocks back towards the forum and watch a pyroclastic surge
 sweep down the avenue. Aim at one building and press **B** to undermine it.
 
-![The forum, tiled houses and seafront temple from the top of the avenue](docs/gallery/city.png)
+Follow the cypresses past the forum to the Colosseum, or start at its
+approach with `--colosseum --fresh`. Cross the sand and climb the stands
+for a view of the volcano. The road on the far side of town leads to
+farmhouses, vineyards and fields above the sea.
+
+![Helios and the Colosseum from the farms across the valley](docs/gallery/city-country.png)
 
 ## What is Voxlap?
 
