@@ -1,6 +1,6 @@
 //! Material-aware, bounded terrain cuts. Read a complete plan before making
 //! any edits. Cold archive pages are loaded off the simulation thread.
-mod plan;
+pub(crate) mod plan;
 mod rubble;
 use crate::{PhysicsWorld, TerrainImpact, geometry::PAGE, positive};
 use glam::IVec3;
@@ -70,6 +70,21 @@ pub struct TerrainMaterials {
 }
 
 impl TerrainMaterials {
+    pub(crate) fn subset(&self, id: GridId, keys: impl Iterator<Item = IVec3>) -> Self {
+        let mut paint = Self::default();
+        paint.interiors.clone_from(&self.interiors);
+        if let Some(&material) = self.defaults.get(&id) {
+            paint.set_default(id, material);
+        }
+        for at in keys {
+            let key = (id, at);
+            if let Some(regions) = self.regions.get(&key) {
+                paint.regions.insert(key, regions.clone());
+            }
+        }
+        paint
+    }
+
     /// Colour untextured cells inside a material. By default they inherit
     /// the struck face's colour. Existing surface detail is preserved.
     pub fn set_interior(&mut self, id: u8, color: VoxColor) {

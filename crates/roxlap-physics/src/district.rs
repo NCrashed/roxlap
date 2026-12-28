@@ -1,0 +1,448 @@
+//! Streaming masonry for games. One registration is one load domain.
+//! Solve adjacent chunks together and publish only against the sampled versions.
+mod release;
+mod sampling;
+use crate::{
+    Anchor, Bearing, Masonry, MasonryMaterial, PhysicsWorld, TerrainLoad, TerrainMaterials,
+    invalid, positive,
+};
+use glam::{DVec3, IVec3};
+use release::Cut;
+pub use release::{Fallen, Release};
+use roxlap_scene::{Grid, GridId, GridTransform, Scene, SceneInstance, voxel_split};
+use sampling::Scan;
+use std::{
+    collections::BTreeMap,
+    io,
+    time::{Duration, Instant},
+};
+
+/// Stable registration index within one destruction manager.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StructureId(usize);
+
+/// All coordinates are grid-local. Positive Z points down.
+#[derive(Clone)]
+pub struct StructureConfig {
+    /// Material for unlisted voxel IDs.
+    pub stone: MasonryMaterial,
+    /// Optional overrides keyed by terrain material ID.
+    pub materials: BTreeMap<u8, MasonryMaterial>,
+    /// Fixed courses start at and below this grid Z.
+    pub foundation_z: i32,
+    /// Time to break at twice the rated stress.
+    pub failure_seconds: f64,
+    /// Choose failed contact cells. Results are clipped to the joint.
+    pub crack: fn(&Bearing) -> Vec<IVec3>,
+}
+
+impl StructureConfig {
+    /// Start with uniform stone and progressive edge cracks.
+    #[must_use]
+    pub fn new(stone: MasonryMaterial, foundation_z: i32) -> Self {
+        Self {
+            stone,
+            foundation_z,
+            materials: BTreeMap::new(),
+            failure_seconds: 0.3,
+            crack: |b| b.crack().collect(),
+        }
+    }
+
+    fn valid(&self) -> bool {
+        positive(self.failure_seconds)
+            && self.stone.valid()
+            && self.materials.values().all(|m| m.valid())
+    }
+
+    fn material(&self, id: u8) -> MasonryMaterial {
+        self.materials.get(&id).copied().unwrap_or(self.stone)
+    }
+}
+
+/// Admission limits. Running tasks and committed edits are never interrupted.
+#[derive(Clone, Copy, Debug)]
+pub struct DestructionBudget {
+    /// Stop starting simulation-thread work after this interval. Zero pauses it.
+    pub time: Duration,
+    /// Total occupied cells allowed in structural snapshots, including pending reads.
+    pub max_resident_cells: usize,
+    /// Maximum edited cells in any single publication.
+    pub max_cut_cells: usize,
+    /// Maximum cuts per call, also subject to the world's commit allowance.
+    pub max_commits: usize,
+    /// Keep a stable structure this many world units outside an anchor.
+    pub retain: f64,
+}
+
+impl Default for DestructionBudget {
+    fn default() -> Self {
+        Self {
+            time: Duration::from_millis(3),
+            max_resident_cells: 2_000_000,
+            max_cut_cells: 4096,
+            max_commits: 2,
+            retain: 16.,
+        }
+    }
+}
+
+/// Work completed since the last successful call.
+#[derive(Default)]
+pub struct DestructionStep {
+    /// New dynamic bodies and fracture dust. Keep the volumes for later edits.
+    pub releases: Vec<Release>,
+    /// Cells charged to the input budget, including reservations.
+    pub resident_cells: usize,
+    /// Number of registered structures with an installed model.
+    pub resident_models: usize,
+    /// Active jobs and unfinished cascades.
+    pub pending: usize,
+    /// Registrations waiting for more cell capacity.
+    pub blocked: usize,
+    /// Number of sites deferred by the wall-time limit.
+    pub deferred: usize,
+    /// Actual host duration, including complete atomic publications.
+    pub elapsed: Duration,
+}
+
+struct Site {
+    grid: GridId,
+    bounds: [IVec3; 2],
+    config: StructureConfig,
+    revision: u64,
+    transform: GridTransform,
+    catalog: sampling::Versions,
+    roots: Vec<IVec3>,
+    scan: Scan,
+    model: Option<Masonry>,
+    cut: Option<Cut>,
+    damage: Vec<(IVec3, f64)>,
+    ongoing: bool,
+    blocked: bool,
+}
+
+impl Site {
+    fn distance(&self, bounds: [IVec3; 2], anchors: &[Anchor]) -> f64 {
+        let [lo, hi] = bounds.map(IVec3::as_dvec3);
+        let t = self.transform;
+        anchors
+            .iter()
+            .map(|a| {
+                let at = t.world_to_local(a.center);
+                at.distance(at.clamp(lo, hi + DVec3::ONE)) * t.voxel_world_size - a.radius
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    fn clear(&mut self) {
+        if let Some(model) = self.model.take() {
+            self.damage
+                .retain(|(p, _)| !self.scan.keys.contains(&voxel_split(*p).0));
+            self.damage.extend(model.damage_record());
+        }
+        if !self.ongoing {
+            self.roots.clear();
+        } else if self.scan.active() {
+            self.roots.clone_from(&self.scan.keys);
+        }
+        self.scan = Scan::default();
+        self.cut = None;
+        self.blocked = false;
+    }
+
+    fn check(&mut self, g: &Grid) {
+        if self.revision == g.mutation_counter() && self.transform == g.transform {
+            return;
+        }
+        let latest = sampling::versions(g, self.bounds);
+        if self.catalog != latest || self.transform != g.transform {
+            self.ongoing |= self.scan.active();
+            self.clear();
+            self.roots.retain(|p| latest.iter().any(|(at, _)| p == at));
+            self.catalog = latest;
+        }
+        self.revision = g.mutation_counter();
+        self.transform = g.transform;
+    }
+
+    fn select(&mut self, anchors: &[Anchor], retain: f64) -> bool {
+        if self.ongoing {
+            if !self.scan.active() {
+                self.scan.keys.clone_from(&self.roots);
+            }
+            return true;
+        }
+        let roots: Vec<_> = self
+            .catalog
+            .iter()
+            .filter_map(|&(at, _)| {
+                let distance = self.distance(sampling::clip(at, self.bounds), anchors);
+                let margin = if self.roots.contains(&at) { retain } else { 0. };
+                (distance <= margin).then_some(at)
+            })
+            .collect();
+        if self.roots != roots {
+            self.clear();
+            self.roots = roots;
+            self.scan.keys.clone_from(&self.roots);
+        }
+        self.scan.active()
+    }
+
+    fn tick(&mut self, cx: &mut Tick, id: StructureId, available: usize) -> io::Result<()> {
+        if self.model.is_none() {
+            let Some(mut model) = self.scan.poll(
+                cx,
+                (&self.catalog, self.grid, self.bounds, &self.config),
+                available,
+            )?
+            else {
+                self.blocked = self.scan.blocked();
+                return Ok(());
+            };
+            model.restore_damage(&self.damage);
+            self.model = Some(model);
+            self.blocked = false;
+        }
+        if self.cut.is_none() {
+            self.plan(cx)?;
+        }
+        if self.cut.is_some() && cx.out.len() < cx.budget.max_commits {
+            self.publish(cx, id)?;
+        }
+        Ok(())
+    }
+}
+
+struct Tick<'a> {
+    world: &'a mut PhysicsWorld,
+    scene: &'a mut Scene,
+    paint: &'a TerrainMaterials,
+    loads: &'a [TerrainLoad],
+    budget: DestructionBudget,
+    out: &'a mut Vec<Release>,
+}
+
+/// Owns solver snapshots, pending cuts and cold damage records.
+/// Use one manager per scene. Registrations have disjoint inclusive bounds.
+/// Put members sharing a support into the same registration.
+pub struct Destruction {
+    scene: Option<SceneInstance>,
+    sites: Vec<Site>,
+    budget: DestructionBudget,
+    cursor: usize,
+    out: Vec<Release>,
+}
+
+impl Destruction {
+    /// Create a manager with explicit space and publication limits.
+    ///
+    /// # Errors
+    /// Invalid retention distance or empty cell limits.
+    pub fn new(budget: DestructionBudget) -> io::Result<Self> {
+        if !budget.retain.is_finite()
+            || budget.retain < 0.
+            || budget.max_cut_cells == 0
+            || budget.max_resident_cells == 0
+        {
+            return Err(invalid("invalid structural budget"));
+        }
+        Ok(Self {
+            scene: None,
+            sites: Vec::new(),
+            budget,
+            cursor: 0,
+            out: Vec::new(),
+        })
+    }
+
+    /// Register a building without reading any voxel pages. Include the
+    /// supporting layer and leave independent buildings in separate bounds.
+    ///
+    /// # Errors
+    /// Rejects overlapping boxes, invalid material properties and wrong scenes.
+    pub fn register_structure(
+        &mut self,
+        scene: &Scene,
+        grid: GridId,
+        bounds: [IVec3; 2],
+        config: StructureConfig,
+    ) -> io::Result<StructureId> {
+        self.validate(scene)?;
+        let g = scene
+            .grid(grid)
+            .ok_or_else(|| invalid("missing structure grid"))?;
+        let [lo, hi] = bounds;
+        if !lo.cmple(hi).all() || !config.valid() {
+            return Err(invalid("invalid structural domain"));
+        }
+        if self
+            .sites
+            .iter()
+            .any(|s| s.grid == grid && lo.cmple(s.bounds[1]).all() && hi.cmpge(s.bounds[0]).all())
+        {
+            return Err(invalid("overlapping structural domains"));
+        }
+        let id = StructureId(self.sites.len());
+        self.scene = Some(scene.instance());
+        self.sites.push(Site {
+            grid,
+            bounds,
+            config,
+            revision: g.mutation_counter(),
+            transform: g.transform,
+            catalog: sampling::versions(g, bounds),
+            roots: Vec::new(),
+            scan: Scan::default(),
+            model: None,
+            cut: None,
+            damage: Vec::new(),
+            ongoing: false,
+            blocked: false,
+        });
+        Ok(id)
+    }
+
+    fn validate(&self, scene: &Scene) -> io::Result<()> {
+        if self.scene.is_some_and(|id| id != scene.instance()) {
+            return Err(invalid("different destruction scene"));
+        }
+        Ok(())
+    }
+
+    /// Current bearings and loose cells. Cold or rebuilding sites have no model.
+    #[must_use]
+    pub fn model(&self, id: StructureId) -> Option<&Masonry> {
+        self.sites.get(id.0)?.model.as_ref()
+    }
+
+    /// Request a solve even far from every anchor. Use after repainting
+    /// material IDs without editing voxels, or to start a distant collapse.
+    pub fn wake(&mut self, id: StructureId) {
+        if let Some(s) = self.sites.get_mut(id.0) {
+            s.clear();
+            s.roots = s.catalog.iter().map(|&(at, _)| at).collect();
+            s.ongoing = true;
+        }
+    }
+
+    /// Set a new cell ceiling. Existing reservations are preserved.
+    pub fn set_capacity(&mut self, cells: usize) {
+        self.budget.max_resident_cells = cells;
+    }
+
+    fn order(&mut self, scene: &Scene, anchors: &[Anchor]) -> io::Result<Vec<usize>> {
+        let n = self.sites.len();
+        let mut order = Vec::new();
+        for (i, s) in self.sites.iter_mut().enumerate() {
+            s.check(
+                scene
+                    .grid(s.grid)
+                    .ok_or_else(|| invalid("missing structure grid"))?,
+            );
+            let d = s.distance(s.bounds, anchors);
+            if s.select(anchors, self.budget.retain) {
+                order.push((i, d));
+            }
+        }
+        // Start with the oldest deferred site, then prefer nearby work.
+        let cursor = self.cursor;
+        order.sort_by_key(|&(i, d)| (i != cursor, d > 0., (i + n - cursor) % n));
+        Ok(order.into_iter().map(|(i, _)| i).collect())
+    }
+
+    /// Call once after each successful physics tick. Working sets span chunk
+    /// boundaries. Unsupported regions keep advancing after the player leaves.
+    ///
+    /// # Errors
+    /// Reports invalid inputs, disk errors and worker failures. A failed
+    /// poll never partially publishes its cut. Earlier releases remain queued.
+    pub fn step(
+        &mut self,
+        world: &mut PhysicsWorld,
+        scene: &mut Scene,
+        paint: &TerrainMaterials,
+        anchors: &[Anchor],
+        loads: &[TerrainLoad],
+    ) -> io::Result<DestructionStep> {
+        let start = Instant::now();
+        self.validate(scene)?;
+        if anchors
+            .iter()
+            .any(|a| !a.center.is_finite() || !a.radius.is_finite() || a.radius < 0.)
+        {
+            return Err(invalid("invalid destruction anchor"));
+        }
+        let order = self.order(scene, anchors)?;
+        let mut status = DestructionStep::default();
+        let mut cx = Tick {
+            world,
+            scene,
+            paint,
+            loads,
+            budget: self.budget,
+            out: &mut self.out,
+        };
+        status.deferred = Self::advance(
+            &mut cx,
+            anchors,
+            &mut self.sites,
+            &order,
+            &mut self.cursor,
+            start,
+        )?;
+
+        status.releases = std::mem::take(&mut self.out);
+        status.summarize(&self.sites);
+        status.elapsed = start.elapsed();
+        Ok(status)
+    }
+
+    fn advance(
+        cx: &mut Tick,
+        anchors: &[Anchor],
+        sites: &mut [Site],
+        order: &[usize],
+        cursor: &mut usize,
+        start: Instant,
+    ) -> io::Result<usize> {
+        let mut used: usize = sites.iter().map(|s| s.scan.charge()).sum();
+        for (turn, i) in order.iter().copied().enumerate() {
+            *cursor = i;
+            if cx.budget.time.is_zero() || turn > 0 && start.elapsed() >= cx.budget.time {
+                return Ok(order.len() - turn);
+            }
+            let s = &mut sites[i];
+            used -= s.scan.charge();
+            // The previous publication can have changed a shared chunk.
+            s.check(cx.scene.grid(s.grid).unwrap());
+            if !s.scan.active() && !s.select(anchors, cx.budget.retain) {
+                continue;
+            }
+            let result = s.tick(
+                cx,
+                StructureId(i),
+                cx.budget.max_resident_cells.saturating_sub(used),
+            );
+            if let Err(e) = result {
+                s.clear();
+                return Err(e);
+            }
+            used += s.scan.charge();
+            *cursor = (i + 1) % sites.len();
+        }
+        Ok(0)
+    }
+}
+
+impl DestructionStep {
+    fn summarize(&mut self, sites: &[Site]) {
+        for s in sites {
+            self.resident_cells += s.scan.charge();
+            self.resident_models += usize::from(s.model.is_some());
+            self.pending += usize::from(s.ongoing || s.scan.active() && s.model.is_none());
+            self.blocked += usize::from(s.blocked);
+        }
+    }
+}

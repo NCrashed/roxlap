@@ -17,7 +17,7 @@ pub struct MasonryMaterial {
 }
 
 impl MasonryMaterial {
-    fn valid(self) -> bool {
+    pub(crate) fn valid(self) -> bool {
         positive(self.mass_kg) && positive(self.compression_n) && positive(self.tension_n)
     }
 }
@@ -163,13 +163,15 @@ impl Masonry {
     /// # Errors
     /// Reports checkpoint write failures.
     pub fn save_damage(&self, out: &mut crate::checkpoint::Writer) -> io::Result<()> {
-        let peaks: Vec<_> = self
-            .bearings
+        out.write(&self.damage_record())
+    }
+
+    pub(crate) fn damage_record(&self) -> Vec<(IVec3, f64)> {
+        self.bearings
             .iter()
             .filter(|b| b.damage > 0.)
             .map(|b| (b.peak, b.damage))
-            .collect();
-        out.write(&peaks)
+            .collect()
     }
 
     /// Restore damage after solving the saved geometry. A live force can
@@ -182,7 +184,15 @@ impl Masonry {
         if peaks.iter().any(|(_, v)| !(0.0..=1.0).contains(v)) {
             return Err(crate::checkpoint::damaged());
         }
-        let peaks: HashMap<_, _> = peaks.into_iter().collect();
+        self.restore_damage(&peaks);
+        Ok(())
+    }
+
+    pub(crate) fn restore_damage(&mut self, peaks: &[(IVec3, f64)]) {
+        if peaks.is_empty() {
+            return;
+        }
+        let peaks: HashMap<_, _> = peaks.iter().copied().collect();
         for b in &mut self.bearings {
             b.damage = b
                 .contacts()
@@ -190,7 +200,6 @@ impl Masonry {
                 .filter_map(|p| peaks.get(p).copied())
                 .fold(0., f64::max);
         }
-        Ok(())
     }
 
     /// Advance once per completed physics tick. Twice the local strength

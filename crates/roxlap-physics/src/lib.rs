@@ -32,6 +32,10 @@ pub use chips::{
     AsyncDemolition, ChipLimits, ChipMaterial, FractureAction, RubbleLayer, TerrainChipping,
     TerrainCut, TerrainDemolition, TerrainFragments, TerrainMaterials, TerrainPiece, TerrainVoxel,
 };
+mod district;
+pub use district::{
+    Destruction, DestructionBudget, DestructionStep, Fallen, Release, StructureConfig, StructureId,
+};
 mod masonry;
 pub use masonry::{AsyncMasonry, Bearing, Masonry, MasonryMaterial};
 mod structure;

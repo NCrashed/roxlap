@@ -69,7 +69,13 @@ impl TerrainDemolition {
         if keys.len() > 8 || keys.values().any(|(_, page)| page.is_some()) {
             return None;
         }
-        let (grid, paint) = self.capture_chunks(source, materials, keys.keys().copied());
+        let mut grid = Grid::new(self.transform);
+        for at in keys.keys() {
+            if let Some(chunk) = source.chunks.get(at) {
+                grid.chunks.insert(*at, chunk.packed_base());
+            }
+        }
+        let paint = materials.subset(self.id, keys.keys().copied());
         Some(Direct {
             grid,
             id: self.id,
@@ -77,30 +83,6 @@ impl TerrainDemolition {
             materials: paint,
             solidity: world.terrain.policy,
         })
-    }
-
-    fn capture_chunks(
-        &self,
-        source: &Grid,
-        materials: &TerrainMaterials,
-        keys: impl Iterator<Item = IVec3>,
-    ) -> (Grid, TerrainMaterials) {
-        let mut grid = Grid::new(self.transform);
-        let mut paint = TerrainMaterials::default();
-        paint.interiors.clone_from(&materials.interiors);
-        if let Some(&id) = materials.defaults.get(&self.id) {
-            paint.set_default(self.id, id);
-        }
-        for at in keys {
-            if let Some(chunk) = source.chunks.get(&at) {
-                grid.chunks.insert(at, chunk.packed_base());
-            }
-            let key = (self.id, at);
-            if let Some(regions) = materials.regions.get(&key) {
-                paint.regions.insert(key, regions.clone());
-            }
-        }
-        (grid, paint)
     }
 
     /// Prepare collision shapes, CPU models or other application data off-thread.
