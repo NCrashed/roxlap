@@ -113,7 +113,8 @@ pub enum Shape {
     Cuboid(DVec3),
     /// Sphere radius.
     Ball(f64),
-    /// Rotation-locked Z capsule with a frictionless surface, for a driven walker.
+    /// Rotation-locked Z capsule. Starts frictionless. [`PhysicsWorld::drive_walker`]
+    /// enables grip when standing still on a support.
     UprightCapsule {
         /// Half the distance between the hemisphere centres.
         half_segment: f64,

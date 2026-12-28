@@ -576,24 +576,13 @@ impl Playground {
         {
             self.world.disconnect(latch);
         }
-        let player = self.world.body(self.walker).unwrap();
-        let motion = self.motion(input);
-        let grounded = self
-            .world
-            .ray(
-                player.position,
-                DVec3::Z,
-                motion.ground_reach,
-                Some(self.walker),
-            )
-            .is_some_and(|hit| hit.normal.z < -0.65);
-        let mut change = motion.delta(player.velocity, grounded);
-        if std::mem::take(&mut input.jump) && grounded {
-            change.z = -4.4 * SCALE;
-        }
-        if change.length_squared() > 1e-8 {
-            self.world.apply_impulse(self.walker, change * MASS)?;
-        }
+        let jump = if std::mem::take(&mut input.jump) {
+            4.4 * SCALE
+        } else {
+            0.
+        };
+        self.world
+            .drive_walker(self.walker, self.motion(input), jump)?;
         self.push(std::mem::take(&mut input.push))
     }
 
@@ -1023,6 +1012,49 @@ mod tests {
         assert!(gate.voxel_solid(pier.with_y(-43)));
         assert!(p.works.fragments() > 0);
         assert_eq!(p.arcade.as_ref().unwrap().standing(), 3);
+    }
+
+    #[test]
+    fn releasing_the_controls_on_temple_stairs_stops_the_walker() {
+        let mut p = Playground::open(Location::Temple).unwrap();
+        for (x, y, z, direction) in [(-142., 94., 160., 1.), (-52., 109., 126., -1.)] {
+            p.world.remove(p.walker);
+            p.walker = walker(&mut p.world, DVec3::new(x, y, z - HALF_HEIGHT)).unwrap();
+            let mut c = Controls {
+                forward: direction,
+                ..Default::default()
+            };
+            run(&mut p, &mut c, 60);
+            c.forward = 0.;
+            run(&mut p, &mut c, 30);
+            let stop = p.centre();
+            assert!(
+                stop.z + HALF_HEIGHT < z - 5. && stop.z + HALF_HEIGHT > z - 30.,
+                "{stop:?}"
+            );
+            run(&mut p, &mut c, 240);
+            assert!(
+                stop.distance(p.centre()) < 0.05,
+                "{stop:?} -> {:?}",
+                p.centre()
+            );
+            // Coalesced ticks must not restart the downhill drift.
+            let start = std::time::Instant::now();
+            for _ in 0..15 {
+                while !p.tick_live(&mut c, 5).unwrap() {
+                    assert!(start.elapsed().as_secs() < 15);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            assert!(
+                stop.distance(p.centre()) < 0.05,
+                "catch-up: {stop:?} -> {:?}",
+                p.centre()
+            );
+            c.jump = true;
+            run(&mut p, &mut c, 6);
+            assert!(p.centre().z < stop.z - 2., "jump blocked at {stop:?}");
+        }
     }
 
     #[test]

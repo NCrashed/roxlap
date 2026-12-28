@@ -232,7 +232,9 @@ Foundry uses [`SimulationThread::spawn_coalescing`](src/simulation.rs) so
 a slow collapse can take fewer world steps per second while the player
 keeps walking and jumping at wall-clock speed. Each successful tick runs
 the full solver once, including jump input, pushes, bridge loading and
-other two-way contacts. Before applying damage, the host passes missed
+other two-way contacts. Call [`PhysicsWorld::drive_walker`](src/walker.rs)
+before each step. A grounded capsule at rest grips stair edges. Movement
+or a jump releases that grip. Before applying damage, the host passes missed
 periods to [`PhysicsWorld::catch_up_walker`](src/walker.rs). A local Rapier
 simulation advances the upright capsule at the same fixed step with the
 same gravity, horizontal acceleration and continuous collision detection.

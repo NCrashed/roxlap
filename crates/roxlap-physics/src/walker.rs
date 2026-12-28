@@ -61,6 +61,29 @@ fn grounded(sim: &rp::PhysicsWorld, id: rp::RigidBodyHandle, distance: f64) -> b
     .is_some_and(|(_, hit)| hit.normal.z < -0.65)
 }
 
+// A rounded foot on the edge of a stair gets a downhill component from
+// the normal impulse every step. Let the solver counter it at rest. Keep
+// locomotion frictionless so the capsule can climb edges and slide past walls.
+fn drive_capsule(
+    sim: &mut rp::PhysicsWorld,
+    walker: rp::RigidBodyHandle,
+    drive: WalkerDrive,
+    supported: bool,
+    jump: f64,
+) {
+    let body = &mut sim.bodies[walker];
+    let grip = supported && drive.target == DVec2::ZERO && jump == 0.;
+    let collider = &mut sim.colliders[body.colliders()[0]];
+    collider.set_friction(if grip { crate::SOLID_FRICTION } else { 0. });
+    let mut delta = drive.delta(vec(body.linvel()), supported);
+    if supported {
+        delta.z = -jump;
+    }
+    if delta.length_squared() > 1e-8 {
+        body.set_linvel(body.linvel() + raw(delta), true);
+    }
+}
+
 fn neighbourhood(
     sim: &rp::PhysicsWorld,
     id: BodyId,
@@ -87,6 +110,8 @@ fn neighbourhood(
         .exclude_sensors();
     for (_, obstacle) in sim.intersect_aabb_conservative(bounds, filter) {
         let fixed = rp::ColliderBuilder::new(obstacle.shared_shape().clone())
+            .friction(obstacle.friction())
+            .friction_combine_rule(obstacle.friction_combine_rule())
             .position(*obstacle.position());
         local.insert_collider(fixed, None);
     }
@@ -94,6 +119,27 @@ fn neighbourhood(
 }
 
 impl PhysicsWorld {
+    /// Drive an upright capsule before one world step. A positive `jump`
+    /// adds upward speed only on support. Pass zero to stay on the ground.
+    /// A stopped walker uses friction to hold its footing on stair edges.
+    /// Returns false for a missing or disabled body.
+    ///
+    /// # Errors
+    /// Rejects invalid drive settings, jump speeds and non-capsule bodies.
+    pub fn drive_walker(&mut self, id: BodyId, drive: WalkerDrive, jump: f64) -> io::Result<bool> {
+        drive.validate()?;
+        if !jump.is_finite() || jump < 0. {
+            return Err(invalid("invalid walker jump speed"));
+        }
+        let Some(body) = self.sim.bodies.get(id.0).filter(|b| b.is_enabled()) else {
+            return Ok(false);
+        };
+        self.walker_shape(body)?;
+        let supported = grounded(&self.sim, id.0, drive.ground_reach);
+        drive_capsule(&mut self.sim, id.0, drive, supported, jump);
+        Ok(true)
+    }
+
     /// Advance only an upright capsule over missed fixed periods immediately
     /// after a full world step, before editing the scene. The full step owns
     /// jumping and two-way impulses. The extra steps share nearby shapes at
@@ -130,12 +176,7 @@ impl PhysicsWorld {
         Ok(true)
     }
 
-    fn walker_region(
-        &self,
-        body: &rp::RigidBody,
-        drive: WalkerDrive,
-        periods: u32,
-    ) -> io::Result<(rp::ColliderHandle, Anchor)> {
+    fn walker_shape(&self, body: &rp::RigidBody) -> io::Result<(rp::ColliderHandle, f64)> {
         let [handle] = body.colliders() else {
             return Err(invalid("expected a single walker collider"));
         };
@@ -143,18 +184,26 @@ impl PhysicsWorld {
         let Some(capsule) = collider.shape().as_capsule() else {
             return Err(invalid("expected an upright capsule"));
         };
+        Ok((*handle, capsule.half_height() + capsule.radius))
+    }
+
+    fn walker_region(
+        &self,
+        body: &rp::RigidBody,
+        drive: WalkerDrive,
+        periods: u32,
+    ) -> io::Result<(rp::ColliderHandle, Anchor)> {
+        let (handle, half_height) = self.walker_shape(body)?;
         let seconds = f64::from(periods) * DT;
         let speed =
             body.linvel().length() + drive.target.length() + self.sim.gravity.length() * seconds;
         let region = Anchor {
             center: vec(body.translation()),
-            radius: drive
-                .ground_reach
-                .max(capsule.half_height() + capsule.radius)
+            radius: drive.ground_reach.max(half_height)
                 + seconds * speed
                 + self.sim.integration_parameters.length_unit * 0.01,
         };
-        Ok((*handle, region))
+        Ok((handle, region))
     }
 
     fn replay_walk(
@@ -172,9 +221,7 @@ impl PhysicsWorld {
             } else {
                 grounded(&local, walker, drive.ground_reach)
             };
-            let b = &mut local.bodies[walker];
-            let change = drive.delta(vec(b.linvel()), supported);
-            b.set_linvel(b.linvel() + raw(change), true);
+            drive_capsule(&mut local, walker, drive, supported, 0.);
             local.step();
         }
         let result = &local.bodies[walker];
@@ -291,6 +338,10 @@ mod tests {
             target: DVec2::NAN,
             ..DRIVE
         };
+        assert!(world.drive_walker(id, invalid, 0.).is_err());
+        assert!(world.drive_walker(id, DRIVE, -1.).is_err());
+        assert!(world.drive_walker(id, DRIVE, f64::NAN).is_err());
+        assert!(world.drive_walker(id, DRIVE, 0.).unwrap());
         assert!(world.catch_up_walker(&scene, id, invalid, 1).is_err());
         assert!(
             world
@@ -308,6 +359,8 @@ mod tests {
         assert!(world.catch_up_walker(&scene, id, DRIVE, 15).is_err());
         world.remove(id);
         let ball = world.spawn(Body::ball(DVec3::ZERO, 0.4, 1.)).unwrap();
+        assert!(!world.drive_walker(id, DRIVE, 0.).unwrap());
+        assert!(world.drive_walker(ball, DRIVE, 0.).is_err());
         assert!(!world.catch_up_walker(&scene, id, DRIVE, 1).unwrap());
         assert!(world.catch_up_walker(&scene, ball, DRIVE, 1).is_err());
     }
