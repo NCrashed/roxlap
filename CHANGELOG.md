@@ -67,6 +67,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Uploading a scene to the GPU needs less memory, and decoding its chunks
   takes about half the time. Building sprite models and their mips is about
   3x faster.
+- CPU frames with fog of war take about 30 to 40% less time.
 - The CPU backend draws the UI, images, supersampling, posterize and scaling on
   all cores, 5 to 25 times faster. UI colours are now rounded, not truncated,
   so they can differ by a few levels.
