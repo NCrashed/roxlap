@@ -142,8 +142,9 @@ impl GpuSceneResident {
     /// Update a non-streamed chunk from editable mip-zero data. The inclusive
     /// local XY rectangle must cover all changed columns, including neighbours
     /// with newly exposed faces. Use [`Self::refresh_chunk`] for replacements.
-    /// On a cache hit only the changed columns are decoded. The GPU receives
-    /// the complete packed result, so even colour count changes are supported.
+    /// On a cache hit only the changed columns are decoded. If the payload
+    /// stays in place, clean mask rows are reused. Colours and their offsets
+    /// are always replaced together, since even a single cut can shift both.
     pub fn refresh_chunk_edit(
         &mut self,
         queue: &wgpu::Queue,
@@ -160,14 +161,14 @@ impl GpuSceneResident {
         }
         let slot = super::modular_slot_idx(chunk_idx, meta.pool_dims);
         let key = (scene_idx, slot);
-        let edit = match self.edits.take(key) {
+        let (edit, dirty) = match self.edits.take(key) {
             Some(mut cached) if self.grids[scene_idx].slots[slot][..3] == chunk_idx => {
                 cached.patch(vxl, rect);
-                cached
+                (cached, Some(rect))
             }
-            _ => EditedChunk::new(vxl),
+            _ => (EditedChunk::new(vxl), None),
         };
-        let outcome = self.refresh_chunk(queue, scene_idx, chunk_idx, &edit.upload);
+        let outcome = self.install_chunk(queue, scene_idx, chunk_idx, &edit.upload, dirty);
         if outcome == RefreshOutcome::Ok {
             self.edits.remember(key, edit);
         }
