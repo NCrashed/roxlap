@@ -126,6 +126,11 @@ Everything above is also scriptable without writing Rust:
 cargo run -p roxlap-cli -- info castle.vox      # identify + summarise any asset
 cargo run -p roxlap-cli -- vox2kv6 castle.vox castle.kv6
 cargo run -p roxlap-cli -- vox2rvc walk.vox walk.rvc 100  # models → clip frames
+cargo run -p roxlap-cli -- kv62vox castle.kv6 castle.vox  # back to MagicaVoxel
+cargo run -p roxlap-cli -- gif2rvc imp.gif imp.rvc        # GIF → flat billboard clip
+cargo run -p roxlap-cli -- png2rvc f0.png f1.png imp.rvc  # PNG frames, or one APNG
+cargo run -p roxlap-cli -- chunks save.rxss 0             # chunks of grid 0
+cargo run -p roxlap-cli -- extract save.rxss 0 1,0,0 chunk.vox
 ```
 
 `info` works on every format on this page (including scene

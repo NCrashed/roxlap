@@ -3,6 +3,22 @@
 #[cfg(doc)]
 use crate::GpuRenderer;
 
+/// Milestones before a native window can present its first frame.
+/// Each notification precedes the potentially blocking driver call.
+#[derive(Clone, Debug)]
+pub enum GpuInitStage {
+    /// Load the requested graphics APIs.
+    Instance,
+    /// Bind the native window.
+    Surface,
+    /// Select a compatible adapter.
+    Adapter,
+    /// Open the selected adapter, named here for diagnostic logs.
+    Device(String),
+    /// Configure presentation and allocate the renderer’s initial resources.
+    Presentation,
+}
+
 /// Caller-controllable knobs for [`GpuRenderer::new`]. Defaults
 /// target the highest-performance GPU and prefer Mailbox/Immediate
 /// over vsync.

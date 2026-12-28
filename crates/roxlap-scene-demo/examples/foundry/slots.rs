@@ -6,7 +6,7 @@ use crate::{
 };
 use std::{
     io,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -95,21 +95,25 @@ impl Save {
     }
 
     pub fn run(self, play: &mut Playground) {
-        let result = save_to(play, &self.path);
-        if let Err(e) = &result {
-            eprintln!("Cannot save {} — {e}", self.path.display());
+        let fail = self.result.clone();
+        let path = self.path.clone();
+        if let Err(e) = play.save_async(&path, move |result| {
+            match &result {
+                Ok(stats) => eprintln!(
+                    "Saved {} · {} changed chunks, {} records written, {} reused",
+                    self.path.display(),
+                    stats.captured_chunks,
+                    stats.written,
+                    stats.reused
+                ),
+                Err(e) => eprintln!("Cannot save {} — {e}", self.path.display()),
+            }
+            let _ = self.result.send(result.map(|_| ()));
+        }) {
+            eprintln!("Cannot stage {} — {e}", path.display());
+            let _ = fail.send(Err(e));
         }
-        let _ = self.result.send(result);
     }
-}
-
-fn save_to(play: &mut Playground, path: &Path) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    play.save(path)?;
-    eprintln!("Saved {}", path.display());
-    Ok(())
 }
 
 pub struct Notice(Instant, &'static str);

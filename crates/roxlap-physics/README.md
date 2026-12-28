@@ -81,9 +81,11 @@ posed KV6 instances. One collision grid holds the masonry. The title shows
 measured FPS, internal resolution and **Auto** or **Fixed** mode. GPU rendering
 starts at 360 pixels high on discrete GPUs and 180 on low-power GPUs.
 After two slow half-second samples, Auto reduces the scene resolution to
-fit the measured frame time. It raises detail one step at a time after at
-least 2.5 seconds of spare capacity. The automatic steps are 180, 216, 270
-and 360 pixels high. The HUD stays at window resolution and shadows stay on.
+fit the measured frame time. A sample is slow if the average exceeds 21 ms,
+or if it exceeds 18 ms and at least three frames take 40 ms or more.
+Auto raises detail one step at a time after at least 2.5 seconds of spare
+capacity. The automatic steps are 180, 216, 270 and 360 pixels high.
+The HUD stays at window resolution and shadows stay on.
 
 Use `-- --fixed-resolution` to hold the starting preset, `-- --native` for
 window resolution, or `-- --no-shadows` to skip direct sun shadows.
@@ -124,9 +126,22 @@ colliders on load. Shots, mouse springs, dust, transient contact forces
 and unfinished fracture jobs are discarded. The next impacts may differ
 from a continuous run. Leave rubble enabled for saves with a pile layer.
 
-Saving takes place on the simulation thread after a completed tick.
-The window can keep drawing while the simulation pauses for the write.
-The old file is replaced only after the new one has been written and synced.
+Foundry reads existing version 1 and 2 saves. The next **F5** upgrades
+that slot to version 3. Keep a backup if you plan to use an older binary.
+Terrain is stored in independent chunks. A second save in the same scene
+skips capturing unchanged chunks. After a reload, the first save compares
+the captured bytes against records in the slot. Identical records for
+props, rubble and damage can also be reused.
+
+The simulation captures the changed terrain, damage and dynamic objects
+after a completed tick. Capturing a large pile or many moving props can
+still take time. A worker encodes voxel pages, verifies reused data,
+appends changed records and syncs the new index before switching one of
+two commit pointers. An interrupted append leaves the previous index
+readable. Old data is compacted into a new file once the payload area
+exceeds twice the live data plus 1 MiB. The first save, upgrades and
+compactions use a temporary file next to the destination.
+
 A failed **F9** keeps the current scene. At launch a failed load starts a
 clean scene and leaves the original file in place. Check stderr for the
 path and error before saving over it.
@@ -136,17 +151,23 @@ path and error before saving over it.
 See [Foundry's save order](../roxlap-scene-demo/examples/foundry/play/save.rs)
 and [body and link mapping](../roxlap-scene-demo/examples/foundry/props/save.rs).
 
-1. At a tick boundary, create a [checkpoint writer](src/checkpoint.rs).
-   Write a host version, scene identity and terrain snapshot. Use
-   `Masonry::save_damage` for each structural model in a stable order.
+1. Keep a [checkpoint::Journal](src/checkpoint/journal.rs) per save queue.
+   Call `begin(path)` at a tick boundary. Write a host version, scene
+   identity and `out.write_scene(&scene, |id| id == ground)?`. Omitting
+   the rubble grid avoids duplicating the pile records. Direct VXL edits
+   must bump chunk versions. For structures use `Destruction::save_damage`
+   or `Masonry::save_damage` for individual models in a stable order.
 2. Finish releasing cut stones. Save the [rubble layer](src/chips/rubble/streaming/save.rs)
    and the [editable bodies](src/debris/save.rs) with `PhysicsWorld::save_voxels`.
    Pass the same ordered body IDs to [`save_joints`](src/joint/save.rs).
    Encode gameplay roles as indices into the returned joint list.
-3. Save the cold `DebrisStream` with stable tags. Call `Writer::commit` only
-   on success. Each record has a CRC and a 256 MiB limit. Export visits
-   archived stones and bodies one group at a time without waking them.
-4. Build a fresh world and read the records in order. Rebuild masonry from
+3. Save the cold `DebrisStream` with stable tags. Submit the writer with
+   `journal.submit(out, callback)?`. The callback receives the write
+   result and record counts on the worker thread. Drop the writer to
+   abort before submission. Each record has a CRC and a 256 MiB limit.
+   For a synchronous linear file use `Writer::create` and `Writer::commit`.
+4. Read the records in order, using `Reader::read_scene` for the terrain.
+   Restore materials and register the same domains in order. Rebuild masonry from
    the saved terrain before calling `load_damage`. Enable streaming on the
    empty layer before loading to keep far deposits on disk. Use fresh body
    IDs in file order for `load_joints`. Publish the candidate only after
@@ -650,6 +671,49 @@ fragment's velocity and colours, bounce off terrain and fade over 1.1–1.7 s.
 They share a pool of 384 particles with impact dust. Overflow is discarded.
 Particles cannot be grabbed, carry weight or enter the debris archive.
 
+### Streaming structures across chunk boundaries
+
+Run the [headless district example](examples/district.rs).
+
+```sh
+cargo run --release -p roxlap-physics --example district
+```
+
+The example cuts a pier across a chunk boundary and immediately moves
+the player to a different building. The first collapse finishes in two
+batches. The example checks that all 159 loose voxels became rigid bodies.
+
+- Create one `Destruction` per scene. Call `register_structure` with a
+  grid ID, inclusive local bounds and a `StructureConfig`. Include the
+  fixed layer at `foundation_z` (+Z down). Put parts sharing supports
+  in **the same registration**. Independent structures can use disjoint
+  bounds on the same grid. Use `materials` to override strength and mass
+  by material ID and `crack` to select cells on a failed contact.
+- After each successful physics tick, pass the active anchors and
+  `Impacts::terrain_loads()` to `Destruction::step`. Use `apply_force`
+  for a one-step directional load. Use `wake` for an explicit off-screen
+  solve or after changing material IDs without changing terrain.
+- Workers follow solid edges onto neighbouring pages until they have
+  the supports for the selected area. A continuous fixed floor alone
+  does not pull in the whole map. An intervening edit invalidates the
+  old result. A collapse continues if its last anchor moves away.
+  Stable areas outside the retention distance release their models.
+- Consume each release once. Keep the body handles, editable volumes
+  and collision shapes for rendering and later edits. The host owns the
+  bodies and can pass them to its debris system. Dust is a list of
+  crushed terrain voxels. `model(id)` can be empty during a rebuild.
+  Check `pending` before declaring a collapse finished.
+
+`DestructionBudget` defaults to 2 million structural cells including
+pending reservations, 4,096 edited cells per cut, two publications per
+tick and 16 world units of retention. The 3 ms host budget stops admission
+between operations. A running operation can exceed it. The cell limit
+covers structural input and excludes solver scratch buffers, terrain,
+rendering and rigid bodies. A connected working set must fit as a whole.
+Inspect `blocked`, `deferred`, `resident_cells` and `elapsed`. Raise the
+cell limit with `set_capacity` to retry a blocked solve. The temple keeps
+its own zones, staged demolition sequence and debris presentation.
+
 ### Deriving load paths from voxels
 
 The [aqueduct host](../roxlap-scene-demo/examples/foundry/props/cascade.rs)
@@ -707,9 +771,29 @@ with volume when changing voxel size.
   two spatially separated cracks. The HUD uses the known pier locations
   only to place and group gauges.
 
-This quasi-static model of rigid horizontal courses approximates bending
-at contacts. Elastic sag, shear and hanging members are outside the model.
-Once detached, pieces use ordinary rigid-body dynamics.
+### Shear, torsion and arch thrust
+
+`Masonry::set_forces` replaces the external loads with pairs of local
+cell coordinates and force vectors in newtons. Positive Z pushes down.
+A horizontal force bends each lower section through its lever arm.
+Opposing forces at different points can leave zero resultant shear and
+a nonzero torque. Inspect `Bearing::shear_n`, `torque_n_voxels` and
+`shear_at(cell)` for the local reaction. The solver distributes torque
+over the actual polar second moment of the contact, including the area
+of each unit face. It combines normal and shear utilization in quadrature.
+The estimated shear strength is the geometric mean of compression and
+tension ratings.
+
+Use `Masonry::solve_with_arch` or `StructureConfig::arch` for a vault.
+Place the crown in the last continuous course above two distinct banks.
+The uniform-load estimate is `H = W × span / (8 × rise)` per bank, with
+W limited to the share of the wall above the opening. The thrusts point
+outward and cancel. They disappear when the crown or a bank is lost.
+The gate in Foundry uses a 40-voxel span and a 20-voxel rise.
+
+These are quasi-static approximations on rigid horizontal courses.
+Elastic sag, hanging members, uplift and full three-dimensional stress
+waves are outside the model. Detached pieces use rigid-body dynamics.
 
 ## Secondary impacts in the Court of the Sun
 
@@ -850,6 +934,9 @@ collapse benchmark. This gives delayed failures time to reach the lower floor.
 ```sh
 cargo run --release -p roxlap-scene-demo --example foundry -- --colonnade --bench --bench-blast --fresh
 ```
+
+Replace `--bench-blast` with `--bench-x` to trigger **X** for 20 seconds
+from the same colonnade camera. Without either flag this view tests **C**.
 
 The window benchmarks use the interactive simulation thread. The tick
 counter excludes the player's extra steps. Compare ticks/s with FPS and
@@ -1040,7 +1127,7 @@ Only those courses are solved again. A shared pier still receives reactions
 from unchanged beams in the original summation order. Independent joints
 retain their pressure fields and contact rankings. Forces add at the centres
 of their grid cells and contribute to bending moments.
-`live_load_n()` sums the accepted external forces, excluding self-weight,
+`live_load_n()` sums the vertical component of external forces, excluding self-weight,
 foundations, loose pieces and cells outside the snapshot. For a new
 snapshot apply the current loads before calling `resume`.
 
@@ -1055,7 +1142,10 @@ per cell before fragmenting the falling body. It applies them over one
 fixed step once the masonry analysis is ready. If the surface chipped
 away, the reaction may move down within one deck thickness. A missing
 deck cannot transmit an impact across the gap to the floor below.
-A stalled physics tick advances neither overload time nor damage.
+Side impacts from heavy debris and projectiles transfer horizontal
+impulse and can twist a span. The crack in an upper beam follows the
+local shear at the failing edge. A stalled physics tick advances neither
+overload time nor damage.
 
 ### Crushing loose stone under sustained compression
 

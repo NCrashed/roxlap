@@ -69,6 +69,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The procedural `Kv6` builders call `fill` once per coordinate in file order.
   Shaded models and voxel clips reuse the direction for each distinct
   neighbourhood gradient.
+- `roxlap-cavegen` generates the same caves more than 10x faster.
 
 ### Fixed
 
@@ -95,8 +96,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Picks outside the window return `None` at scaled render resolutions.
 - `draw_lines` could hang on the CPU if a line passed close to the camera.
 - Translucent images and UI panels no longer show a diagonal seam on the CPU.
+- `carve_active_sprite` no longer panics on the GPU after the carve model is
+  removed.
 - On the CPU, a mirrored frame (`set_flip_x`) no longer flips back if it is
   presented twice, and UI meshes with additive colours are drawn.
+- A cave seed gives the same cave on the web as on 64-bit platforms. Existing
+  seeds look different on the web now.
+- `pack_dense_grid_to_vxl` no longer panics on very detailed grids, and huge
+  worlds keep room for their mips.
+- Magenta caves without any seeds are no longer black.
 - `Scene::raycast` and `raycast_clipped` report the exact chunk face
   when crossing empty space. Hits at the distance limit and grazing
   hits are preserved. Infinite ranges no longer overflow the step count.
@@ -155,6 +163,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   visits only the pixels on screen.
 - The CPU renderer no longer drops grids near the screen edges that are still
   within `max_scan_dist`. Range is measured by view depth, as the rays do.
+- `roxlap-cli`:
+  - `png2rvc *.png` without an output name overwrote the last frame. Outputs
+    that are an input, also through a link, or have its format are now refused.
+  - `kv62vox` wrote unreadable files for models over 256 voxels long.
+  - `chunks` left out chunks that were never edited.
+  - `info` wrapped the length of very long clips, and only knew `.vxl` files
+    by extension.
+  - A closed pipe (`| head`) or a file name that isn't UTF-8 no longer panics.
+  - A thickness of 0 for `png2rvc` is reported instead of read as a file name,
+    and errors name the file or argument at fault. `--help` works.
 - `Grid::mip_levels_override` now caps the mip of `Lod::Mid` grids on the CPU
   renderer. It previously had no effect.
 - `roxlap-host`: fast flight went through walls and the ground.

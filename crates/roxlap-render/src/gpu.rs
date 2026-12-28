@@ -257,11 +257,14 @@ impl GpuBackend {
         window: std::sync::Arc<W>,
         size: (u32, u32),
         opts: &RenderOptions,
+        backends: crate::GpuBackends,
+        report: impl FnMut(crate::GpuInitStage),
     ) -> Result<Self, GpuInitError>
     where
         W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
     {
-        let gpu = GpuRenderer::new_blocking(window, size, opts.gpu)?;
+        let gpu =
+            GpuRenderer::new_blocking_with_progress(window, size, opts.gpu, backends, report)?;
         Ok(Self::from_gpu(gpu, opts))
     }
 
@@ -894,6 +897,10 @@ impl GpuBackend {
     fn resident_matches_scene(&self, scene: &Scene) -> bool {
         self.resident_scene == Some(scene.instance())
             && self.resident_scene_grids == rendered_ids(scene)
+    }
+
+    pub(crate) fn shader_loader(&self) -> roxlap_gpu::ShaderLoader {
+        self.gpu.shader_loader()
     }
 
     pub(crate) fn scene_loader(&self) -> SceneLoader {

@@ -158,7 +158,8 @@ fn sprite_pass() -> Option<(HeadlessGpu, SpritePass)> {
         return None;
     }
     eprintln!("sprite pass test on {}", gpu.adapter_info);
-    let pass = SpritePass::new(&gpu.device, &Palette::default(), false);
+    let pipelines = SpritePass::pipelines(&gpu.device, false);
+    let pass = SpritePass::new(&gpu.device, &Palette::default(), pipelines.into());
     Some((gpu, pass))
 }
 
@@ -321,7 +322,8 @@ fn terrain_shadows_sprites_unless_fog_hides_it() {
         eprintln!("[skip] adapter cannot bind sprite shadows");
         return;
     }
-    let pass = SpritePass::new(device, &Palette::default(), true);
+    let pipelines = SpritePass::pipelines(device, true);
+    let pass = SpritePass::new(device, &Palette::default(), pipelines.into());
     // A roof between the front of the cube and the sun.
     let roof = grid(|_, _, z| (z == 20).then_some(BLUE));
     let scene = GpuSceneResident::upload(device, &SceneUpload { grids: vec![roof] });

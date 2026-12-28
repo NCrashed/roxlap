@@ -1,6 +1,7 @@
 //! Sprites: the resident registry, its per-frame cull, and the compute
 //! pass that draws the visible ones over the terrain.
 
+use crate::shader_loader::Shared;
 use bytemuck::{Pod, Zeroable};
 
 use crate::bindings::{
@@ -21,7 +22,7 @@ use crate::{GpuRenderer, GridWorldTransform, SpriteInstance, SpriteModelRegistry
 
 /// The sprite pass, compiled when the first sprite is uploaded.
 pub(crate) struct SpritePass {
-    pub(crate) pipelines: MarchPipelines,
+    pub(crate) pipelines: Shared<MarchPipelines>,
     uniform: wgpu::Buffer,
     materials: GrowBuffer,
     pub(crate) lights: GrowBuffer,
@@ -94,7 +95,7 @@ pub(crate) struct SpriteModelUniform {
 impl SpritePass {
     /// `shadows` compiles in the terrain march for shadow rays, with its
     /// bindings from 16 up.
-    pub(crate) fn new(device: &wgpu::Device, palette: &Palette, shadows: bool) -> Self {
+    pub(crate) fn pipelines(device: &wgpu::Device, shadows: bool) -> MarchPipelines {
         let mut entries = vec![bgl_uniform_entry(0)];
         entries.extend(bgl_storage_entries(1..=6)); // models, instances, depth
         entries.push(bgl_storage_entry(7, false)); // colour
@@ -109,8 +110,16 @@ impl SpritePass {
             "sprite_model_dda.wgsl",
             &sprite_shader_source(shadows),
         );
+        MarchPipelines::new(device, bgl, module, "march", shadows)
+    }
+
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        palette: &Palette,
+        pipelines: Shared<MarchPipelines>,
+    ) -> Self {
         Self {
-            pipelines: MarchPipelines::new(device, bgl, module, "march", shadows),
+            pipelines,
             uniform: uniform_buffer::<SpriteModelUniform>(device, "roxlap-gpu sprites.uniform"),
             materials: GrowBuffer::storage(
                 device,

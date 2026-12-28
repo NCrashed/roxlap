@@ -16,7 +16,7 @@ use super::{
     SceneUpload, SceneUploadProgress, modular_slot_idx,
 };
 use crate::decompress::edits::EditCache;
-use crate::decompress::{CHUNK_Z, ChunkUpload};
+use crate::decompress::{CHUNK_Z, ChunkUpload, MipUpload};
 use crate::grid::GridUpload;
 
 /// Lowest and highest solid voxel of a slot without any.
@@ -49,6 +49,18 @@ pub(super) struct Place {
     pub(super) masks: usize,
     offsets: usize,
     pub(super) colors: Range<usize>,
+}
+
+// Masks have a fixed stride even when the packed colour stream shifts.
+// Send one span per mask so staging writes stay independent of the cut height.
+fn mask_span(mip: &MipUpload, level: usize, dirty: Option<[i32; 4]>) -> Range<usize> {
+    let Some([_, y0, _, y1]) = dirty else {
+        return 0..mip.occupancy.len();
+    };
+    let side = mip.vsid as usize;
+    let row = |y: i32| ((y >> level).max(0) as usize).min(side - 1);
+    let stride = side * mip.occ_words_per_col as usize;
+    row(y0) * stride..(row(y1).max(row(y0)) + 1) * stride
 }
 
 impl GridState {
@@ -89,17 +101,19 @@ impl GridState {
         &self,
         chunk: &ChunkUpload,
         place: Place,
+        dirty: Option<[i32; 4]>,
         mut write: impl FnMut(Array, usize, &[u32]),
     ) -> bool {
         let mut colors = place.colors;
         let mut complete = true;
         for (i, mip) in chunk.mips.iter().enumerate() {
-            let masks = place.masks + self.layout.mip_occ_rel[i] as usize;
-            write(Array::Masks, masks, &mip.occupancy);
+            let span = mask_span(mip, i, dirty);
+            let masks = place.masks + self.layout.mip_occ_rel[i] as usize + span.start;
+            write(Array::Masks, masks, &mip.occupancy[span.clone()]);
             write(
                 Array::Masks,
                 masks + mip.occupancy.len(),
-                &mip.solid_occupancy,
+                &mip.solid_occupancy[span],
             );
             let offsets = place.offsets + self.layout.mip_coff_rel[i] as usize;
             write(Array::Offsets, offsets, &mip.color_offsets);
@@ -353,7 +367,7 @@ impl GpuSceneResident {
                 );
                 let slot = modular_slot_idx(*at, grid.pool_dims);
                 let place = state.place(meta, state.slots[slot][3] as usize);
-                state.lay_out(chunk, place, |array, at, words| {
+                state.lay_out(chunk, place, None, |array, at, words| {
                     let buffer = match array {
                         Array::Masks => &mut masks,
                         Array::Offsets => &mut offsets,
@@ -456,6 +470,18 @@ impl GpuSceneResident {
         chunk_idx: [i32; 3],
         chunk: &ChunkUpload,
     ) -> RefreshOutcome {
+        self.install_chunk(queue, scene_idx, chunk_idx, chunk, None)
+    }
+
+    /// Only a patch of the current occupant can reuse its clean mask rows.
+    pub(super) fn install_chunk(
+        &mut self,
+        queue: &wgpu::Queue,
+        scene_idx: usize,
+        chunk_idx: [i32; 3],
+        chunk: &ChunkUpload,
+        dirty: Option<[i32; 4]>,
+    ) -> RefreshOutcome {
         let Some(grid) = self.grids.get_mut(scene_idx) else {
             return RefreshOutcome::SceneIdxOob;
         };
@@ -476,7 +502,9 @@ impl GpuSceneResident {
         let grid = &self.grids[scene_idx];
         let place = grid.place(meta, payload);
         let capacity = place.colors.len();
-        let complete = grid.lay_out(chunk, place, |array, at, words| {
+        // A denser edit may move to a spare payload in a compact pool.
+        let dirty = dirty.filter(|_| held[3] == payload as i32);
+        let complete = grid.lay_out(chunk, place, dirty, |array, at, words| {
             self.write(queue, array, at, words);
         });
         self.set_occupied(queue, scene_idx, slot, chunk.source_z.is_some());
@@ -669,4 +697,49 @@ fn split_occupancy_pages(
         u32::try_from(page_words).expect("page_words fits u32"),
         num_pages as u32,
     )
+}
+
+#[test]
+fn cached_cut_uploads_only_affected_mask_rows_at_every_mip() {
+    use roxlap_formats::vxl::Vxl;
+    let chunk = crate::decompress_chunk(&Vxl::empty(128));
+    let grid = GridUpload {
+        vsid: 128,
+        origin_chunk: [0; 3],
+        chunks_dims: [1; 3],
+        pool_dims: [1; 3],
+        chunks: vec![([0; 3], chunk)],
+    };
+    let state = GridState::plan(&grid, GridAllocation::Full, false);
+    let chunk = &grid.chunks[0].1;
+    let spans = |rect| {
+        let mut spans = Vec::new();
+        let place = Place {
+            masks: 123,
+            offsets: 0,
+            colors: 0..0,
+        };
+        assert!(state.lay_out(chunk, place, rect, |array, at, words| {
+            if matches!(array, Array::Masks) {
+                spans.push(at..at + words.len());
+            }
+        }));
+        spans
+    };
+    let full = spans(None);
+    for (rect, lo, hi) in [
+        ([0, -1, 23, 3], 0, 3),
+        ([47, 42, 56, 44], 42, 44),
+        ([12, 125, 22, 128], 125, 127),
+    ] {
+        let cut = spans(Some(rect));
+        assert_eq!(cut.len(), 2 * chunk.mips.len());
+        for (i, range) in cut.iter().enumerate() {
+            let level = i / 2;
+            let row = full[i].len() / (128 >> level);
+            let start = full[i].start + (lo >> level) * row;
+            let end = full[i].start + ((hi >> level) + 1) * row;
+            assert_eq!(range, &(start..end));
+        }
+    }
 }

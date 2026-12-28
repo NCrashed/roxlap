@@ -87,6 +87,18 @@ pub(super) fn reactions(
     })
 }
 
+pub(super) type SideHits = std::collections::BTreeMap<([i32; 3], [i32; 3]), f64>;
+
+pub(super) fn side_reactions(grid: &Grid, hits: &SideHits) -> impl Iterator<Item = (IVec3, DVec3)> {
+    hits.iter().filter_map(move |(&(point, normal), &impulse)| {
+        let inward = -IVec3::from_array(normal);
+        let contact = (0..DEPTH)
+            .map(|d| IVec3::from_array(point) + inward * d)
+            .find(|&p| grid.voxel_solid(p))?;
+        Some((contact, inward.as_dvec3() * (impulse / roxlap_physics::DT)))
+    })
+}
+
 pub(super) fn foundation(p: IVec3) -> bool {
     p.z == PAVING[0].z
 }
@@ -232,11 +244,21 @@ pub(super) fn gauge(model: &Masonry, i: usize) -> Option<(DVec3, &Bearing)> {
     ))
 }
 
+// A pure couple tilts cracks in opposite directions at opposite edges.
+fn fracture_slope(b: &Bearing, snap: &Snapshot) -> DVec3 {
+    if snap.zone == frame::Zone::Arcade && label(b.peak) == Member::Beam {
+        b.shear_at(b.peak).normalize_or_zero().extend(0.)
+    } else {
+        DVec3::ZERO
+    }
+}
+
 pub(super) fn failure(b: &Bearing, g: &Grid, snap: &Snapshot) -> Vec<(IVec3, FractureAction)> {
     let mut mask = Vec::new();
     if let Some((x, z)) = bracket(b.peak) {
         return shear(g, x, z, b.peak.y.signum());
     }
+    let slope = fracture_slope(b, snap);
     for p in b.crack() {
         let depth = if deck(p) {
             1
@@ -244,7 +266,8 @@ pub(super) fn failure(b: &Bearing, g: &Grid, snap: &Snapshot) -> Vec<(IVec3, Fra
             2 + (p.x * 13 + p.y * 7 + p.z).rem_euclid(3)
         };
         for d in 0..depth {
-            let q = p - IVec3::Z * d;
+            let shift = (slope * (f64::from(d) * 0.75)).round().as_ivec3();
+            let q = p - IVec3::Z * d + shift;
             if !g.voxel_solid(q) || (snap.zone == frame::Zone::Arcade && label(q) != label(p)) {
                 break;
             }
@@ -314,7 +337,7 @@ pub(super) fn temple_patches(g: &Grid) -> io::Result<Vec<super::Patch>> {
     let mut patches = Vec::new();
     for zone in frame::Zone::ALL {
         let mut snapshot = Snapshot::capture(g, zone);
-        let model = Masonry::solve(snapshot.expand(), foundation)?;
+        let model = snapshot.solve()?;
         let remaining = snapshot.release(model.loose());
         let mut patch = super::Patch::new(super::Site::Temple(snapshot), model);
         patch.remaining = remaining;

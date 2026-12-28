@@ -55,12 +55,13 @@ pub struct CaveParams {
     /// Fraction of seeds tagged "air" (the rest are "solid").
     /// Higher values produce more open caves.
     pub air_ratio: f32,
-    /// Per-seed distance scaling factor — voxlap `CaveTex`'s "shape"
-    /// parameter. 1.0 produces isotropic Worley cells; > 1.0
-    /// elongates them along an arbitrary axis.
+    /// Scale of vertical distances. 1.0 gives round chambers, > 1.0
+    /// makes them wider than tall and < 1.0 taller than wide.
     pub anisotropy: f32,
     /// Number of Perlin-noise octaves overlaid on the air/solid
-    /// boundary to break up Worley's clean facets.
+    /// boundary to break up Worley's clean facets. The first four add
+    /// ever finer detail. Later ones are zero at every voxel and only
+    /// weaken the rest.
     pub perlin_octaves: u32,
     /// Magnitude of the Perlin overlay (added to `d_a` in the
     /// classification step). Larger values give more organic
@@ -98,6 +99,3 @@ pub trait Generator {
     /// don't have room for the central air carve).
     fn generate(&self, params: &Self::Params, vsid: u32) -> Vxl;
 }
-
-// `BlueCaveGenerator` (CD.6) and `MagCaveGenerator` (CD.7) live in
-// `presets.rs`; re-exported above.
