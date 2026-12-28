@@ -61,6 +61,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Uploading a scene to the GPU needs less memory, and decoding its chunks
   takes about half the time. Building sprite models and their mips is about
   3x faster.
+- The CPU backend draws the UI, images, supersampling, posterize and scaling on
+  all cores, 5 to 25 times faster. UI colours are now rounded, not truncated,
+  so they can differ by a few levels.
 - The procedural `Kv6` builders call `fill` once per coordinate in file order.
   Shaded models and voxel clips reuse the direction for each distinct
   neighbourhood gradient.
@@ -90,6 +93,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Picks outside the window return `None` at scaled render resolutions.
 - `draw_lines` could hang on the CPU if a line passed close to the camera.
 - Translucent images and UI panels no longer show a diagonal seam on the CPU.
+- On the CPU, a mirrored frame (`set_flip_x`) no longer flips back if it is
+  presented twice, and UI meshes with additive colours are drawn.
 - `Scene::raycast` and `raycast_clipped` report the exact chunk face
   when crossing empty space. Hits at the distance limit and grazing
   hits are preserved. Infinite ranges no longer overflow the step count.

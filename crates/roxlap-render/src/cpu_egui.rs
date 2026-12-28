@@ -10,23 +10,14 @@
 //! shortcut is visually fine for UI text/panels and keeps the inner
 //! loop integer-cheap.
 
-// A software rasteriser is wall-to-wall float↔int pixel/coord casts;
-// the truncation/sign/precision are all intentional and bounded.
-#![allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::cast_lossless
-)]
-
 use std::collections::HashMap;
+use std::ops::Range;
 
 use egui::epaint::{ClippedPrimitive, Primitive, Vertex};
 use egui::{Color32, ImageData, TextureId, TexturesDelta};
-use glam::Vec2;
+use glam::{Vec2, Vec4};
 
-use crate::cpu::raster::Triangle;
+use crate::cpu::raster::{Triangle, draw_in_bands};
 
 /// One cached egui texture: premultiplied sRGBA pixels, row-major
 /// (top-to-bottom), `w × h`.
@@ -34,6 +25,15 @@ struct Tex {
     w: usize,
     h: usize,
     px: Vec<Color32>,
+}
+
+impl Tex {
+    /// The nearest texel as RGBA `0..=255`.
+    fn sample(&self, uv: Vec2) -> Vec4 {
+        let x = ((uv.x * self.w as f32) as usize).min(self.w - 1);
+        let y = ((uv.y * self.h as f32) as usize).min(self.h - 1);
+        Vec4::from_array(self.px[y * self.w + x].to_array().map(f32::from))
+    }
 }
 
 /// Atlas cache + rasteriser. Holds the textures egui uploads via the
@@ -112,155 +112,157 @@ impl EguiRaster {
         jobs: &[ClippedPrimitive],
         pixels_per_point: f32,
     ) {
-        let wf = width as f32;
-        let hf = height as f32;
-        for cp in jobs {
-            let mesh = match &cp.primitive {
-                Primitive::Mesh(mesh) => mesh,
-                Primitive::Clear(rect) => {
-                    let rect = cp.clip_rect.intersect(*rect);
-                    clear_rect(fb, width, height, rect, pixels_per_point);
-                    continue;
+        if jobs.is_empty() {
+            return;
+        }
+        let fb = &mut fb[..width as usize * height as usize];
+        draw_in_bands(fb, width as usize, |rows, pixels| {
+            let mut band = Band {
+                columns: 0..width as i32,
+                rows,
+                pixels,
+            };
+            for job in jobs {
+                self.paint_job(&mut band, job, pixels_per_point);
+            }
+        });
+    }
+
+    fn paint_job(&self, band: &mut Band, job: &ClippedPrimitive, ppp: f32) {
+        let (min, max) = (job.clip_rect.min * ppp, job.clip_rect.max * ppp);
+        let clip = PixelRect {
+            columns: min.x.floor() as i32..max.x.ceil() as i32,
+            rows: min.y.floor() as i32..max.y.ceil() as i32,
+        };
+        match &job.primitive {
+            Primitive::Mesh(mesh) => {
+                let clip = band.clip(&clip);
+                if let Some(tex) = self.textures.get(&mesh.texture_id)
+                    && !clip.columns.is_empty()
+                    && !clip.rows.is_empty()
+                {
+                    for tri in mesh.indices.as_chunks::<3>().0 {
+                        let vertices = tri.map(|i| &mesh.vertices[i as usize]);
+                        band.triangle(&clip, tex, vertices, ppp);
+                    }
                 }
-                Primitive::Callback(_) => continue, // GPU-only; skip.
-            };
-            let Some(tex) = self.textures.get(&mesh.texture_id) else {
-                continue;
-            };
-            // Clip rect → physical pixels, intersected with the frame.
-            let clip = ClipRect {
-                min_x: (cp.clip_rect.min.x * pixels_per_point).floor().max(0.0) as i32,
-                min_y: (cp.clip_rect.min.y * pixels_per_point).floor().max(0.0) as i32,
-                max_x: (cp.clip_rect.max.x * pixels_per_point).ceil().min(wf) as i32,
-                max_y: (cp.clip_rect.max.y * pixels_per_point).ceil().min(hf) as i32,
-            };
-            if clip.max_x <= clip.min_x || clip.max_y <= clip.min_y {
+            }
+            // Overwrites with black, without blending.
+            Primitive::Clear(rect) => {
+                let rect = job.clip_rect.intersect(*rect) * ppp;
+                let rect = band.clip(&PixelRect {
+                    columns: rect.min.x.round() as i32..rect.max.x.round() as i32,
+                    rows: rect.min.y.round() as i32..rect.max.y.round() as i32,
+                });
+                for y in rect.rows {
+                    band.row(y, rect.columns.clone()).fill(0);
+                }
+            }
+            Primitive::Callback(_) => {} // GPU-only
+        }
+    }
+}
+
+struct PixelRect {
+    columns: Range<i32>,
+    rows: Range<i32>,
+}
+
+fn intersect(a: &Range<i32>, b: &Range<i32>) -> Range<i32> {
+    a.start.max(b.start)..a.end.min(b.end)
+}
+
+/// Some rows of the framebuffer.
+struct Band<'a> {
+    columns: Range<i32>,
+    rows: Range<i32>,
+    pixels: &'a mut [u32],
+}
+
+impl Band<'_> {
+    fn clip(&self, rect: &PixelRect) -> PixelRect {
+        PixelRect {
+            columns: intersect(&self.columns, &rect.columns),
+            rows: intersect(&self.rows, &rect.rows),
+        }
+    }
+
+    /// Pixels of row `y`, empty for an inverted range.
+    fn row(&mut self, y: i32, columns: Range<i32>) -> &mut [u32] {
+        let start = (y - self.rows.start) as usize * self.columns.len();
+        let row = &mut self.pixels[start..start + self.columns.len()];
+        row.get_mut(columns.start as usize..columns.end as usize)
+            .unwrap_or_default()
+    }
+
+    /// `clip` lies inside this band.
+    fn triangle(&mut self, clip: &PixelRect, tex: &Tex, vertices: [&Vertex; 3], ppp: f32) {
+        let pos = vertices.map(|v| Vec2::new(v.pos.x, v.pos.y) * ppp);
+        let lo = pos[0].min(pos[1]).min(pos[2]).floor().as_ivec2();
+        let hi = pos[0].max(pos[1]).max(pos[2]).ceil().as_ivec2();
+        let columns = intersect(&clip.columns, &(lo.x..hi.x));
+        let rows = intersect(&clip.rows, &(lo.y..hi.y));
+        if columns.is_empty() || rows.is_empty() {
+            return;
+        }
+        let Some(tri) = Triangle::new(pos, 0.0) else {
+            return;
+        };
+
+        let uv = vertices.map(|v| Vec2::new(v.uv.x, v.uv.y));
+        let colors = vertices.map(|v| Vec4::from_array(v.color.to_array().map(f32::from)));
+        // Panels are filled from a single white texel.
+        let flat = (uv[0] == uv[1] && uv[0] == uv[2])
+            && (colors[0] == colors[1] && colors[0] == colors[2]);
+        let source = flat.then(|| Source::new(colors[0] * tex.sample(uv[0])));
+
+        for y in rows {
+            let inside = tri.row(y, columns.clone());
+            let row = self.row(y, inside.clone());
+            if let Some(source) = &source {
+                row.iter_mut().for_each(|pixel| source.over(pixel));
                 continue;
             }
-            for tri in mesh.indices.as_chunks::<3>().0 {
-                let v0 = &mesh.vertices[tri[0] as usize];
-                let v1 = &mesh.vertices[tri[1] as usize];
-                let v2 = &mesh.vertices[tri[2] as usize];
-                raster_tri(fb, width, height, tex, &clip, v0, v1, v2, pixels_per_point);
+            for (x, pixel) in inside.zip(row) {
+                let [a, b, c] = tri.weights(Vec2::new(x as f32, y as f32) + 0.5);
+                let color = colors[0] * a + colors[1] * b + colors[2] * c;
+                let texel = tex.sample(uv[0] * a + uv[1] * b + uv[2] * c);
+                Source::new(color * texel).over(pixel);
             }
         }
     }
 }
 
-/// [`Primitive::Clear`]: overwrite `rect` (logical points) with black,
-/// without blending.
-fn clear_rect(fb: &mut [u32], width: u32, height: u32, rect: egui::Rect, ppp: f32) {
-    // Float-to-int casts saturate, so negative or inverted rects are empty.
-    let x0 = ((rect.min.x * ppp).round() as usize).min(width as usize);
-    let x1 = ((rect.max.x * ppp).round() as usize).min(width as usize);
-    let y0 = ((rect.min.y * ppp).round() as usize).min(height as usize);
-    let y1 = ((rect.max.y * ppp).round() as usize).min(height as usize);
-    if x0 >= x1 {
-        return;
-    }
-    for y in y0..y1 {
-        fb[y * width as usize..][x0..x1].fill(0);
-    }
+/// A premultiplied colour to draw over opaque pixels, in 16.16 fixed point.
+struct Source {
+    rgb: [u32; 3],
+    /// How much of the pixel below remains.
+    keep: u32,
 }
 
-struct ClipRect {
-    min_x: i32,
-    min_y: i32,
-    max_x: i32,
-    max_y: i32,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn raster_tri(
-    fb: &mut [u32],
-    width: u32,
-    height: u32,
-    tex: &Tex,
-    clip: &ClipRect,
-    v0: &Vertex,
-    v1: &Vertex,
-    v2: &Vertex,
-    ppp: f32,
-) {
-    // Vertex positions in physical pixels.
-    let (x0, y0) = (v0.pos.x * ppp, v0.pos.y * ppp);
-    let (x1, y1) = (v1.pos.x * ppp, v1.pos.y * ppp);
-    let (x2, y2) = (v2.pos.x * ppp, v2.pos.y * ppp);
-
-    let corners = [Vec2::new(x0, y0), Vec2::new(x1, y1), Vec2::new(x2, y2)];
-    let Some(tri) = Triangle::new(corners, 0.0) else {
-        return;
-    };
-
-    // Triangle bounding box, clamped to clip ∩ framebuffer.
-    let min_x = x0.min(x1).min(x2).floor() as i32;
-    let max_x = x0.max(x1).max(x2).ceil() as i32;
-    let min_y = y0.min(y1).min(y2).floor() as i32;
-    let max_y = y0.max(y1).max(y2).ceil() as i32;
-    let lo_x = min_x.max(clip.min_x).max(0);
-    let hi_x = max_x.min(clip.max_x).min(width as i32);
-    let lo_y = min_y.max(clip.min_y).max(0);
-    let hi_y = max_y.min(clip.max_y).min(height as i32);
-    if lo_x >= hi_x || lo_y >= hi_y {
-        return;
-    }
-
-    let c0 = v0.color.to_array();
-    let c1 = v1.color.to_array();
-    let c2 = v2.color.to_array();
-    let tw = tex.w as f32;
-    let th = tex.h as f32;
-
-    for y in lo_y..hi_y {
-        let py = y as f32 + 0.5;
-        let row = (y as usize) * (width as usize);
-        for x in lo_x..hi_x {
-            let px = x as f32 + 0.5;
-            let Some([w0, w1, w2]) = tri.weights(Vec2::new(px, py)) else {
-                continue;
-            };
-
-            // Interpolate UV + per-vertex colour.
-            let u = w0 * v0.uv.x + w1 * v1.uv.x + w2 * v2.uv.x;
-            let v = w0 * v0.uv.y + w1 * v1.uv.y + w2 * v2.uv.y;
-            let vr = w0 * c0[0] as f32 + w1 * c1[0] as f32 + w2 * c2[0] as f32;
-            let vg = w0 * c0[1] as f32 + w1 * c1[1] as f32 + w2 * c2[1] as f32;
-            let vb = w0 * c0[2] as f32 + w1 * c1[2] as f32 + w2 * c2[2] as f32;
-            let va = w0 * c0[3] as f32 + w1 * c1[3] as f32 + w2 * c2[3] as f32;
-
-            // Nearest-sample the atlas.
-            let tx = (u * tw).clamp(0.0, tw - 1.0) as usize;
-            let ty = (v * th).clamp(0.0, th - 1.0) as usize;
-            let texel = tex.px[ty * tex.w + tx].to_array();
-
-            // Modulate: vertex_color × texel (both premultiplied sRGBA).
-            let sr = vr * texel[0] as f32 * (1.0 / 255.0);
-            let sg = vg * texel[1] as f32 * (1.0 / 255.0);
-            let sb = vb * texel[2] as f32 * (1.0 / 255.0);
-            let sa = va * texel[3] as f32 * (1.0 / 255.0);
-            if sa <= 0.0 {
-                continue;
-            }
-
-            // Premultiplied src-over onto the opaque scene pixel.
-            let inv = 1.0 - sa * (1.0 / 255.0);
-            let idx = row + x as usize;
-            let dst = fb[idx];
-            let dr = ((dst >> 16) & 0xff) as f32;
-            let dg = ((dst >> 8) & 0xff) as f32;
-            let db = (dst & 0xff) as f32;
-            let or = (sr + dr * inv).clamp(0.0, 255.0) as u32;
-            let og = (sg + dg * inv).clamp(0.0, 255.0) as u32;
-            let ob = (sb + db * inv).clamp(0.0, 255.0) as u32;
-            fb[idx] = (or << 16) | (og << 8) | ob;
+impl Source {
+    /// `product` is vertex colour times texel, both `0..=255` RGBA.
+    fn new(product: Vec4) -> Self {
+        let [r, g, b, a] = (product * (65536.0 / 255.0)).to_array();
+        // Half a unit more rounds to the nearest colour.
+        Self {
+            rgb: [r, g, b].map(|c| c as u32 + 0x8000),
+            keep: 65536 - ((a / 255.0) as u32).min(65536),
         }
+    }
+
+    fn over(&self, pixel: &mut u32) {
+        let channel = |i: usize, shift: u32| {
+            let below = (*pixel >> shift) & 0xff;
+            // An additive colour can go past white.
+            ((self.rgb[i] + below * self.keep) >> 16).min(255) << shift
+        };
+        *pixel = channel(0, 16) | channel(1, 8) | channel(2, 0);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    /// egui 0.37 stopped bundling fonts by default. Without the
-    /// `default_fonts` feature every HUD glyph renders as an empty box.
     /// `Clear` blanks only the part of its rect inside the clip rect.
     #[test]
     fn clear_primitive_blanks_the_clipped_rect() {
@@ -279,6 +281,49 @@ mod tests {
         }
     }
 
+    /// Paint a rectangle of two triangles over a grey 8x8 frame.
+    fn paint_rect(color: egui::Color32) -> [u32; 64] {
+        use egui::epaint::{ClippedPrimitive, ImageData, ImageDelta, Mesh, Primitive};
+        use egui::{Color32, ColorImage, Rect, TextureId, TextureOptions, TexturesDelta, pos2};
+
+        let mut mesh = Mesh::default();
+        let rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(8.0, 8.0));
+        mesh.add_colored_rect(rect, color);
+        let job = ClippedPrimitive {
+            clip_rect: rect,
+            primitive: Primitive::Mesh(mesh),
+        };
+        let white = ColorImage::filled([1, 1], Color32::WHITE);
+        let delta = ImageDelta::full(ImageData::from(white), TextureOptions::NEAREST);
+        let mut textures = TexturesDelta::default();
+        textures
+            .set
+            .entry(TextureId::default())
+            .or_default()
+            .push(delta);
+        let mut raster = super::EguiRaster::default();
+        raster.update_textures(&textures);
+        let mut fb = [0x0080_8080; 64];
+        raster.paint(&mut fb, 8, 8, &[job], 1.0);
+        fb
+    }
+
+    #[test]
+    fn a_see_through_rect_has_no_diagonal_seam() {
+        let fb = paint_rect(egui::Color32::from_rgba_premultiplied(100, 0, 0, 128));
+        assert!(fb.iter().all(|&px| px == fb[0]), "{fb:x?}");
+        // 100 + 128 * 127 / 255 and 128 * 127 / 255.
+        assert_eq!(fb[0], 0x00a4_4040);
+    }
+
+    #[test]
+    fn an_opaque_rect_keeps_its_exact_colour() {
+        let fb = paint_rect(egui::Color32::from_rgb(1, 127, 254));
+        assert_eq!(fb, [0x0001_7ffe; 64]);
+    }
+
+    /// egui 0.37 stopped bundling fonts by default. Without the
+    /// `default_fonts` feature every HUD glyph renders as an empty box.
     #[test]
     fn default_fonts_are_bundled() {
         assert!(!egui::FontDefinitions::default().font_data.is_empty());

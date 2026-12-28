@@ -147,34 +147,6 @@ fn image_behind_a_wall_seen_at_an_angle_is_not_picked() {
 }
 
 #[test]
-fn billboard_images_are_not_mirrored() {
-    for camera in [CAMERA, Camera::from_yaw_pitch([0.; 3], 0.7, 0.3)] {
-        let up = (-DVec3::from_array(camera.down)).as_vec3().to_array();
-        let quad = resolve_quad(
-            &ImageSprite {
-                image: ImageId {
-                    slot: 0,
-                    generation: 0,
-                },
-                origin: [0.; 3],
-                facing: ImageFacing::Billboard { up },
-                size: [2., 2.],
-                tint: OverlayColor(0xffff_ffff),
-                alpha_cutoff: 0.,
-                depth_test: false,
-                double_sided: false,
-            },
-            &camera,
-        )
-        .unwrap();
-        let [tl, tr, bl, _] = quad.corners.map(Vec3::from_array);
-        let axis = |a: [f64; 3]| DVec3::from_array(a).as_vec3();
-        assert!((tr - tl).dot(axis(camera.right)) > 1.99);
-        assert!((bl - tl).dot(axis(camera.down)) > 1.99);
-    }
-}
-
-#[test]
 fn characters_animate_at_the_same_speed_at_any_frame_rate() {
     let hinge = root_hinge();
     for fps in [30., 144., 2000.] {
@@ -189,18 +161,11 @@ fn characters_animate_at_the_same_speed_at_any_frame_rate() {
         };
         let seq = vec![Seq { tim: 0, frm: 0 }, Seq { tim: 5000, frm: 1 }];
         skeleton.set_animation(vec![key(0.), key(10.)], seq);
-        r.char_instances.push(Some(CharInstance {
-            skeleton,
-            pending_ms: 0.,
-            attaches: Vec::new(),
-            models: Vec::new(),
-            clips: Vec::new(),
-        }));
-        let id = r.char_map.alloc(0);
+        let id = r.characters.insert(CharInstance::bare(skeleton));
         for _ in 0..(2. * fps) as u32 {
             r.advance_character(id, 1. / fps);
         }
-        let time = r.char_instances[0].as_ref().unwrap().skeleton.kfatim;
+        let time = r.characters.get(id).unwrap().time();
         assert!((1998..=2001).contains(&time), "{fps} fps: {time}");
     }
 }
@@ -267,6 +232,24 @@ fn a_frame_past_the_end_shows_the_last_one() {
 }
 
 #[test]
+fn instance_settings_reach_the_picture() {
+    use roxlap_formats::material::Material;
+    let (mut r, _) = renderer();
+    let sky = centre(&mut r);
+    let model = r.add_sprite_model(&Kv6::solid_cube(8, VoxColor(0x80ff_ffff)));
+    let inst = r.add_sprite_instance_posed(model, at(POS)).unwrap();
+    assert_eq!(centre(&mut r), 0x00ff_ffff);
+    r.set_sprite_instance_tint(inst, Rgb(0x00ff_0000));
+    assert_eq!(centre(&mut r), 0x00ff_0000);
+    r.define_material(1, Material::alpha_blend(255));
+    r.set_sprite_instance_material(inst, 1);
+    r.set_sprite_instance_alpha(inst, 0);
+    assert_eq!(centre(&mut r), sky);
+    r.set_sprite_instance_alpha(inst, 255);
+    assert_ne!(centre(&mut r), sky);
+}
+
+#[test]
 fn an_instance_can_move_on_from_a_removed_clip() {
     let (mut r, _) = renderer();
     let red = r.add_voxel_clip(&clip(&[RED]).decode().unwrap());
@@ -316,6 +299,22 @@ fn a_resize_before_present_stretches_the_drawn_frame() {
                 assert_eq!(p, want, "{scale:?} {w}x{h} pixel {i}");
             }
         }
+    }
+}
+
+#[test]
+fn a_mirrored_frame_can_be_presented_twice() {
+    let (mut r, shown) = renderer();
+    draw(&mut r, &mut Scene::new());
+    let BackendImpl::Cpu(cpu) = &mut r.inner else {
+        unreachable!()
+    };
+    cpu.paint_test_columns(SIZE, SIZE, |x| x);
+    for flip in [true, true, false, true] {
+        r.set_flip_x(flip);
+        r.present();
+        let want = if flip { SIZE - 1 } else { 0 };
+        assert_eq!(shown.frame().0[0], want, "flip {flip}");
     }
 }
 

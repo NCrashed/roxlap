@@ -877,7 +877,6 @@ impl ParticleSystem {
             return 0;
         };
         // 1. Sample the solid voxels' colours before they vanish.
-        #[allow(clippy::cast_possible_wrap)]
         let r = radius as i32;
         let mut samples: Vec<(glam::IVec3, roxlap_formats::VoxColor)> = Vec::new();
         for z in -r..=r {
@@ -1196,7 +1195,7 @@ fn fade_alpha(age: f32, lifetime: f32, in_frac: f32, out_frac: f32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SlotHandle;
+    use crate::handles::SlotHandle;
 
     /// A model handle for tests. The sim core never dereferences it —
     /// only `sync` (PS.1) resolves models — so a minted dummy is fine.
@@ -1370,7 +1369,7 @@ mod tests {
         assert_eq!(p.age, 0.5);
         assert_eq!(p.vel, [3., 0., 4.]);
         assert_eq!(p.pos, [1.5, 0., 2.]);
-        let dead: Vec<_> = sys.drain_dead_instances().map(|id| id.slot).collect();
+        let dead: Vec<_> = sys.drain_dead_instances().map(|id| id.parts().0).collect();
         assert_eq!(dead, [0, 1]);
     }
 
@@ -1639,10 +1638,7 @@ mod tests {
                 return None;
             }
             self.spawns.push((model, xf));
-            let id = SpriteInstanceId {
-                slot: self.next_slot,
-                generation: 0,
-            };
+            let id = SpriteInstanceId::mint(self.next_slot, 0);
             self.next_slot += 1;
             Some(id)
         }
@@ -2060,7 +2056,6 @@ mod tests {
                     let v = centre + IVec3::new(x, y, z);
                     if let Some(col) = g.voxel_color(v) {
                         let w = v.as_dvec3() + DVec3::splat(0.5); // identity transform
-                        #[allow(clippy::cast_possible_truncation)]
                         sites.push(([w.x as f32, w.y as f32, w.z as f32], col.rgb_part()));
                     }
                 }
@@ -2068,7 +2063,6 @@ mod tests {
         }
         g.set_sphere(centre, 2, None);
         let cw = centre.as_dvec3() + DVec3::splat(0.5);
-        #[allow(clippy::cast_possible_truncation)]
         let nb = b.voxel_debris(
             &sites,
             [cw.x as f32, cw.y as f32, cw.z as f32],

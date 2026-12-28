@@ -9,7 +9,6 @@ fn unpack(c: Rgb) -> Vec3 {
     Vec3::from_array(crate::gpu::unpack_rgb(c.0).map(f32::from))
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn pack(c: Vec3, alpha: u8) -> u32 {
     let [r, g, b] = c.round().to_array().map(|v| v as u8);
     u32::from_be_bytes([alpha, r, g, b])
@@ -79,7 +78,6 @@ impl Air {
 
 /// The CPU z-buffer stores forward depth. Convert once per visible pixel
 /// to the unit world ray and radial distance used by both GPU marchers.
-#[allow(clippy::cast_possible_truncation)]
 pub(super) fn composite(
     pixels: &mut [u32],
     depths: &[f32],

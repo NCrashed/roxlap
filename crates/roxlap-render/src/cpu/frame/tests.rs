@@ -111,7 +111,7 @@ fn scaled_projection_preserves_the_vertical_field_of_view_and_window_picking() {
     cpu.render(&mut Scene::new(), &CAMERA, &frame, &SceneState::default());
     assert_eq!(cpu.last_dims, (48, 36));
     assert_eq!(cpu.last_hxyz, (24., 18., 36.));
-    assert_eq!(cpu.tint, Some((0x0012_3456, 128)));
+    assert_eq!(cpu.post.tint, Some((0x0012_3456, 128)));
     assert!((cpu.pick_depth(24, 24).unwrap() - 16.).abs() < 0.001);
     assert_eq!(cpu.pick_depth(0, 0), None);
 }
@@ -122,7 +122,7 @@ fn dynamic_model_and_selected_clip_frame_share_the_depth_buffer() {
     let mut shared = SceneState::default();
     let settings = OpticastSettings::for_oracle_framebuffer(SIZE, SIZE);
     let frame = FrameParams::new(&settings);
-    let model = cpu.add_model(&Kv6::solid_cube(8, RED));
+    let model = cpu.add_model(&Kv6::solid_cube(8, RED), &[]);
     let pose = DynSpriteTransform {
         pos: POS,
         ..Default::default()

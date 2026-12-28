@@ -1,6 +1,6 @@
 //! Exercise the world-space overlays on a real in-memory CPU frame.
-use super::{ClipVert, CpuBackend, NEAR_Z, clip_near, clip_segment};
-use crate::{FrameParams, Line3, OverlayColor, QuadDraw, RenderOptions, SceneState};
+use super::{ClipVert, CpuBackend, NEAR_Z, blend_rgb, clip_near, clip_segment};
+use crate::{FrameParams, Line3, OverlayColor, RenderOptions, SceneState, images::QuadDraw};
 use glam::{Vec2, Vec3};
 use roxlap_core::{Camera, opticast::OpticastSettings};
 use roxlap_scene::Scene;
@@ -401,4 +401,33 @@ fn a_pixel_without_a_positive_depth_is_skipped() {
     };
     assert_eq!(draw(1.), 0xff_ffff);
     assert_eq!(draw(-10.), BG);
+}
+
+#[test]
+fn opaque_replaces_destination() {
+    // alpha = 255 → source colour, ignoring the destination.
+    assert_eq!(blend_rgb(0x00_12_34_56, 0xAA_BB_CC, 255), 0x00_AA_BB_CC);
+}
+
+#[test]
+fn zero_alpha_keeps_destination() {
+    // alpha = 0 → 100% destination (the caller skips alpha==0, but
+    // the blend itself must still be a no-op).
+    assert_eq!(blend_rgb(0x00_12_34_56, 0xAA_BB_CC, 0), 0x00_12_34_56);
+}
+
+#[test]
+fn half_alpha_is_midpoint() {
+    // white over black at ~50% → mid grey, per channel (255*128/255).
+    let out = blend_rgb(0x00_00_00_00, 0x00_FF_FF_FF, 128);
+    assert_eq!(out, 0x00_80_80_80);
+}
+
+#[test]
+fn result_has_no_high_byte() {
+    // Output must stay 0x00RRGGBB to match the framebuffer packing.
+    assert_eq!(
+        blend_rgb(0x00_FF_FF_FF, 0xFF_FF_FF_FF, 200) & 0xFF00_0000,
+        0
+    );
 }
