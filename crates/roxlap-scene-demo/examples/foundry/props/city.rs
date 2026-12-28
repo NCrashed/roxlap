@@ -20,7 +20,7 @@ pub(crate) use trees::FALL_TICKS;
 use super::{
     Kind, Works,
     cascade::Crushing,
-    stonework::{GRANITE, SANDSTONE, SOIL},
+    stonework::{CERAMIC, GLASS, GRANITE, SANDSTONE, SOIL, TIMBER},
 };
 use crate::{
     architecture::paint,
@@ -56,12 +56,10 @@ pub(crate) fn build() -> io::Result<(Scene, TerrainChipping, Works)> {
     chips.materials.set_interior(SOIL, paint(0xb4_8a_64_u32));
     chips.materials.set_interior(SANDSTONE, paint(0xdf_b5_7e));
     chips.materials.set_interior(GRANITE, paint(0xda_c6_a5));
+    chips.materials.set_interior(TIMBER, paint(0xc0_81_47));
+    chips.materials.set_interior(CERAMIC, paint(0xcc_68_3c));
+    chips.materials.set_interior(GLASS, paint(0x7d_dc_cf));
     for plot in PLOTS {
-        Mason {
-            plot,
-            cols: &mut cols,
-        }
-        .build();
         let [lo, hi] = plot.bounds();
         chips.materials.paint(grid, lo, hi, SANDSTONE);
         if matches!(plot.design, Design::Temple | Design::Shrine) {
@@ -69,6 +67,12 @@ pub(crate) fn build() -> io::Result<(Scene, TerrainChipping, Works)> {
                 .materials
                 .paint(grid, lo.with_z(hi.z - 6), hi, GRANITE);
         }
+        Mason {
+            plot,
+            cols: &mut cols,
+            materials: Some((grid, &mut chips.materials)),
+        }
+        .build();
     }
     // set_columns assigns the first colour at each occupied cell.
     cols.reverse();
@@ -228,24 +232,6 @@ impl City {
         Ok(())
     }
 
-    // One audible attack for the strongest projectile contact in a step.
-    // Includes glancing blows on masonry that did not dislodge a voxel.
-    fn shot_sound(&mut self, world: &PhysicsWorld, works: &Works, hits: &[roxlap_physics::Impact]) {
-        use crate::sound::city::{Cue, Effect};
-        let Some(id) = works.shot else { return };
-        let hit = hits
-            .iter()
-            .filter(|h| h.body == id && h.speed >= 2.)
-            .max_by(|a, b| a.impulse.total_cmp(&b.impulse));
-        if let Some(h) = hit
-            && let Some(ball) = world.body(id)
-        {
-            let at = ball.position + ball.rotation * h.point;
-            let gain = (0.14 + 0.075 * h.impulse.sqrt()).min(0.52) as f32;
-            self.sounds.push(Cue::new(Effect::Ball, at, gain));
-        }
-    }
-
     pub fn contact_sounds(
         &mut self,
         world: &PhysicsWorld,
@@ -253,7 +239,8 @@ impl City {
         chips: &TerrainChipping,
         hits: &roxlap_physics::Impacts,
     ) {
-        self.shot_sound(world, works, hits.as_slice());
+        self.sounds
+            .extend(contacts::shot(world, works, chips, hits));
         if let Some(cue) = contacts::loudest(self.grid, world, works, chips, hits) {
             self.sounds.push(cue);
         }
@@ -415,6 +402,7 @@ impl City {
             Mason {
                 plot,
                 cols: &mut cols,
+                materials: None,
             }
             .build();
         }
@@ -476,10 +464,22 @@ mod tests {
 
     #[test]
     fn city_houses_have_stone_mosaics_and_furniture_clear_of_doors() {
-        let (scene, _, _) = build().unwrap();
-        let grid = scene.grids().next().unwrap().1;
+        let (scene, chips, _) = build().unwrap();
+        let (id, grid) = scene.grids().next().unwrap();
         for p in PLOTS {
-            if let Design::House(_) = p.design {
+            if let Design::House(i) = p.design {
+                let x = if i.is_multiple_of(2) { -5 } else { 5 };
+                for (pos, material) in [
+                    (p.at(-22, 18, 14), GLASS),
+                    (p.at(-22, 18, 11), SANDSTONE),
+                    (p.at(-25, 12, 16), TIMBER),
+                    (p.at(0, 15, 11), TIMBER),
+                    (p.at(x, 15, 15), CERAMIC),
+                    (p.at(-x, 15, 12), CERAMIC),
+                ] {
+                    assert!(grid.voxel_solid(pos));
+                    assert_eq!(chips.materials.at(id, pos), material);
+                }
                 assert_eq!(grid.voxel_color(p.centre), Some(paint(0xf6_b3_3d)));
                 assert!(grid.voxel_solid(p.at(0, 15, 11)));
                 assert!(grid.voxel_solid(p.at(0, -15, 7)));
@@ -592,6 +592,7 @@ mod tests {
             Mason {
                 plot,
                 cols: &mut cols,
+                materials: None,
             }
             .build();
             for c in cols {

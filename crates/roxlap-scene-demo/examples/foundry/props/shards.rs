@@ -2,7 +2,7 @@
 //! landing on the paving. Live attachments keep their colliders.
 use super::{
     BodyId, Kind, PIVOT, PhysicsWorld, Volume, Works,
-    stonework::{GRANITE, SANDSTONE},
+    stonework::{CERAMIC, GRANITE, SANDSTONE},
 };
 use glam::Vec3;
 use roxlap_physics::BodyState;
@@ -14,7 +14,7 @@ pub(super) fn is_grit(kind: Kind, volume: &Volume, min: u32) -> bool {
         && volume
             .grid
             .cells()
-            .all(|(p, _)| matches!(volume.grid.material(p), Some(SANDSTONE | GRANITE)))
+            .all(|(p, _)| matches!(volume.grid.material(p), Some(SANDSTONE | GRANITE | CERAMIC)))
 }
 
 // A thin shaft or lintel can have less volume than a compact chip.

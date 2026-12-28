@@ -3,7 +3,7 @@
 mod masonry;
 mod voices;
 use super::{Effect, RATE, Size, SoundBuffer};
-use roxlap_audio::synth::{Noise, stone};
+use roxlap_audio::synth::{Noise, contact};
 use std::f32::consts::{PI, TAU};
 const HZ: f32 = RATE as f32;
 
@@ -185,7 +185,7 @@ pub(super) fn clip(effect: Effect, variant: usize) -> SoundBuffer {
             Size::Chip => 0.55,
             Size::Block => 1.,
         };
-        return stone::spatial(pair, scale, variant as u32 + 1);
+        return contact::spatial(pair, scale, variant as u32 + 1);
     }
     if effect == Effect::Wilhelm {
         // Sunset Editorial / USC, CC0. Source and conversion in wilhelm.md.

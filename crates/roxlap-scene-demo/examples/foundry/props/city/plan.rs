@@ -2,7 +2,8 @@
 //! +v runs along the facade and height is measured up from the paving.
 use crate::architecture::paint;
 use glam::IVec3;
-use roxlap_scene::ColumnSpan;
+use roxlap_physics::TerrainMaterials;
+use roxlap_scene::{ColumnSpan, GridId};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Design {
@@ -102,9 +103,23 @@ pub(super) const PLOTS: [Plot; OLD_TOWN + 8] = [
 pub(super) struct Mason<'a> {
     pub plot: Plot,
     pub cols: &'a mut Vec<ColumnSpan>,
+    pub materials: Option<(GridId, &'a mut TerrainMaterials)>,
 }
 
 impl Mason<'_> {
+    // Paint in plot coordinates, independently of colour and orientation.
+    // The map follows detached cells into the physics volumes.
+    pub fn tag(&mut self, [x, y, z]: [i32; 3], [u, v, h]: [i32; 3], material: u8) {
+        if let Some((grid, map)) = &mut self.materials {
+            map.paint(
+                *grid,
+                self.plot.at(x, y, z),
+                self.plot.at(u, v, h),
+                material,
+            );
+        }
+    }
+
     pub fn block(&mut self, a: [i32; 3], b: [i32; 3], rgb: u32) {
         let [u, v, h] = a;
         let [end, w, top] = b;

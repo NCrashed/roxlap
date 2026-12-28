@@ -1,7 +1,7 @@
 //! Short, overlapping spatial events. No long-lived sources to strand on load.
 use crate::props::city::eruption::{VENT, arrival_at};
 use glam::DVec3;
-use roxlap_audio::synth::stone::Pair;
+use roxlap_audio::synth::contact::{self, Pair};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +23,7 @@ pub(crate) enum Effect {
     Wilhelm,
     Collapse,
     Contact(Pair, Size),
+    Strike(Pair),
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cue {
@@ -86,28 +87,35 @@ mod synth;
 use super::{RATE, SoundBuffer};
 pub(crate) use recording::Mix;
 
-const ALL: [Effect; 16] = [
-    Effect::Market,
-    Effect::Steel,
-    Effect::Cheer,
-    Effect::Cry,
-    Effect::Boom,
-    Effect::Ball,
-    Effect::Ash,
-    Effect::Rush,
-    Effect::Wilhelm,
-    Effect::Collapse,
-    Effect::Contact(Pair::Granite, Size::Chip),
-    Effect::Contact(Pair::Granite, Size::Block),
-    Effect::Contact(Pair::Sandstone, Size::Chip),
-    Effect::Contact(Pair::Sandstone, Size::Block),
-    Effect::Contact(Pair::Soil, Size::Chip),
-    Effect::Contact(Pair::Soil, Size::Block),
-];
+fn effects() -> impl Iterator<Item = Effect> {
+    [
+        Effect::Market,
+        Effect::Steel,
+        Effect::Cheer,
+        Effect::Cry,
+        Effect::Boom,
+        Effect::Ball,
+        Effect::Ash,
+        Effect::Rush,
+        Effect::Wilhelm,
+        Effect::Collapse,
+    ]
+    .into_iter()
+    .chain(
+        contact::ALL
+            .into_iter()
+            .flat_map(|pair| [Size::Chip, Size::Block].map(|size| Effect::Contact(pair, size))),
+    )
+}
+
+struct Takes<T> {
+    effect: Effect,
+    clips: Vec<T>,
+    next: usize,
+}
 
 pub(super) struct Bank<T> {
-    clips: [Vec<T>; ALL.len()],
-    variant: [usize; ALL.len()],
+    voices: Vec<Takes<T>>,
     next_cry: Duration,
     next_hit: Duration,
     next_collapse: Duration,
@@ -117,14 +125,17 @@ pub(super) struct Bank<T> {
 
 impl<T> Bank<T> {
     pub fn new(mut register: impl FnMut(SoundBuffer) -> T) -> Self {
-        let clips = ALL.map(|effect| {
-            (0..synth::takes(effect))
-                .map(|i| register(synth::clip(effect, i)))
-                .collect()
-        });
+        let voices = effects()
+            .map(|effect| Takes {
+                effect,
+                next: 0,
+                clips: (0..synth::takes(effect))
+                    .map(|i| register(synth::clip(effect, i)))
+                    .collect(),
+            })
+            .collect();
         Self {
-            clips,
-            variant: [0; ALL.len()],
+            voices,
             next_cry: Duration::ZERO,
             next_hit: Duration::ZERO,
             next_collapse: Duration::ZERO,
@@ -134,7 +145,9 @@ impl<T> Bank<T> {
     }
     #[cfg(feature = "foundry-audio")]
     pub fn reset(&mut self) {
-        self.variant.fill(0);
+        for v in &mut self.voices {
+            v.next = 0;
+        }
         self.next_cry = Duration::ZERO;
         self.next_hit = Duration::ZERO;
         self.next_collapse = Duration::ZERO;
@@ -146,7 +159,7 @@ impl<T> Bank<T> {
     // deliver several simulation ticks together. Only consume audible takes.
     pub fn at(&mut self, kind: Effect, now: Duration) -> Option<&T> {
         let (deadline, millis) = match kind {
-            Effect::Ball => (&mut self.next_hit, 165),
+            Effect::Ball | Effect::Strike(_) => (&mut self.next_hit, 165),
             Effect::Collapse => (&mut self.next_collapse, 540),
             Effect::Contact(..) => (&mut self.next_landing, 320),
             Effect::Cry => (&mut self.next_cry, 1000),
@@ -171,13 +184,18 @@ impl<T> Bank<T> {
     }
 
     fn next(&mut self, kind: Effect) -> &T {
-        let index = ALL
-            .iter()
-            .position(|&e| e == kind)
+        let kind = match kind {
+            Effect::Strike(pair) => Effect::Contact(pair, Size::Block),
+            other => other,
+        };
+        let voice = self
+            .voices
+            .iter_mut()
+            .find(|v| v.effect == kind)
             .expect("registered city effect");
-        let v = self.variant[index];
-        self.variant[index] = (v + 1) % self.clips[index].len();
-        &self.clips[index][v]
+        let v = voice.next;
+        voice.next = (v + 1) % voice.clips.len();
+        &voice.clips[v]
     }
 }
 
@@ -190,11 +208,25 @@ impl Size {
     }
 }
 impl Effect {
+    // Peak-limited short knocks have much less energy than a sustained
+    // ring. Apply the same trim to shots and landings in both mixers.
+    fn trim(self) -> f32 {
+        let (Effect::Strike(pair) | Effect::Contact(pair, _)) = self else {
+            return 1.;
+        };
+        match pair {
+            Pair::WoodStone => 1.9,
+            Pair::WoodSoil | Pair::WoodWood => 1.48,
+            Pair::CeramicStone | Pair::CeramicSoil => 1.23,
+            _ => 1.,
+        }
+    }
+
     fn radius(self) -> f32 {
         match self {
             Effect::Boom => 1150.,
             Effect::Ash => 520.,
-            Effect::Ball => 175.,
+            Effect::Ball | Effect::Strike(_) => 175.,
             Effect::Collapse => 310.,
             Effect::Contact(_, size) => size.radius(),
             Effect::Cry | Effect::Wilhelm => 225.,
@@ -208,7 +240,7 @@ impl Cue {
     pub fn level(&self, eye: DVec3) -> f32 {
         let radius = self.effect.radius();
         let distance = eye.distance(self.at) as f32 / radius;
-        let mut gain = 0.68 * self.gain / (1. + distance * distance);
+        let mut gain = 0.68 * self.gain * self.effect.trim() / (1. + distance * distance);
         if matches!(self.effect, Effect::Cheer | Effect::Steel) {
             // Let the arena recede behind the market's quiet intervals.
             gain /= distance.max(1.).powi(2);
@@ -268,7 +300,7 @@ mod tests {
     #[test]
     fn city_sources_have_finite_distinct_takes_and_clean_ends() {
         let mut bank = Bank::new(|clip| clip);
-        for effect in ALL {
+        for effect in effects() {
             let cue = Cue::new(effect, DVec3::ZERO, 1.);
             assert!(cue.level(DVec3::ZERO) > 0.6);
             assert!(cue.level(DVec3::X * 5000.) < 0.05);
@@ -282,6 +314,29 @@ mod tests {
             assert_eq!(*sound.samples.last().unwrap(), 0.);
             assert!(sound.samples.iter().any(|v| v.abs() > 0.2));
         }
+    }
+
+    #[test]
+    fn short_knocks_carry_above_the_market_without_clipping() {
+        let level = |effect| Cue::new(effect, DVec3::ZERO, 0.59).level(DVec3::ZERO);
+        let hit = level(Effect::Strike(Pair::WoodStone));
+        assert!(hit < 1.);
+        assert!(hit > 1.6 * level(Effect::Strike(Pair::GlassStone)));
+        assert_eq!(hit, level(Effect::Contact(Pair::WoodStone, Size::Block)));
+    }
+
+    #[test]
+    fn player_strikes_share_material_takes_but_not_the_landing_cooldown() {
+        let mut bank = Bank::new(|clip| clip);
+        let hit = Effect::Strike(Pair::GlassStone);
+        let landing = Effect::Contact(Pair::GlassStone, Size::Block);
+        let first = bank.at(landing, Duration::ZERO).unwrap().clone();
+        let second = bank.at(hit, Duration::ZERO).unwrap();
+        assert_ne!(&first, second);
+        assert_eq!(*second, synth::clip(landing, 1));
+        assert!(bank.at(Effect::Ball, Duration::from_millis(164)).is_none());
+        assert!(bank.at(hit, Duration::from_millis(165)).is_some());
+        assert!(bank.at(landing, Duration::from_millis(319)).is_none());
     }
 
     #[test]

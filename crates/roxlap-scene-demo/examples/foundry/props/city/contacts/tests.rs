@@ -1,4 +1,3 @@
-use super::super::super::stonework::TIMBER;
 use super::*;
 use crate::architecture::paint;
 use crate::edit::Volume;
@@ -16,7 +15,24 @@ fn the_weaker_surface_sets_the_response_in_either_order() {
         (SANDSTONE, GRANITE, Some(Pair::Sandstone)),
         (SOIL, GRANITE, Some(Pair::Soil)),
         (SANDSTONE, SOIL, Some(Pair::Soil)),
-        (TIMBER, GRANITE, None),
+        (TIMBER, GRANITE, Some(Pair::WoodStone)),
+        (TIMBER, SANDSTONE, Some(Pair::WoodStone)),
+        (TIMBER, SOIL, Some(Pair::WoodSoil)),
+        (TIMBER, TIMBER, Some(Pair::WoodWood)),
+        (CERAMIC, GRANITE, Some(Pair::CeramicStone)),
+        (CERAMIC, SANDSTONE, Some(Pair::CeramicStone)),
+        (GLASS, GRANITE, Some(Pair::GlassStone)),
+        (CERAMIC, SOIL, Some(Pair::CeramicSoil)),
+        (CERAMIC, TIMBER, Some(Pair::CeramicWood)),
+        (CERAMIC, CERAMIC, Some(Pair::CeramicCeramic)),
+        (GLASS, SANDSTONE, Some(Pair::GlassStone)),
+        (GLASS, SOIL, Some(Pair::GlassSoil)),
+        (GLASS, TIMBER, Some(Pair::GlassWood)),
+        (GLASS, CERAMIC, Some(Pair::GlassCeramic)),
+        (GLASS, GLASS, Some(Pair::GlassGlass)),
+        (GLASS, 0, None),
+        (CERAMIC, 0, None),
+        (TIMBER, 255, None),
         (SOIL, SOIL, None),
     ] {
         assert_eq!(response(a, b), expect);
@@ -64,7 +80,7 @@ fn drop_on(moving: u8, target: u8, fixed: bool, kg: f64, speed: f64) -> Cue {
     let mut world = PhysicsWorld::with_paged_terrain(Config::default()).unwrap();
     let mut works = Works::default();
     stone(&mut world, &mut works, 3., speed, moving, kg);
-    if fixed {
+    let target_body = if fixed {
         let lo = IVec3::new(-8, -8, 8);
         let hi = IVec3::new(8, 8, 11);
         scene
@@ -72,9 +88,10 @@ fn drop_on(moving: u8, target: u8, fixed: bool, kg: f64, speed: f64) -> Cue {
             .unwrap()
             .set_rect(lo, hi, Some(paint(0xab_cd_ef)));
         chips.materials.paint(grid, lo, hi, target);
+        None
     } else {
-        stone(&mut world, &mut works, 10., 0., target, kg);
-    }
+        Some(stone(&mut world, &mut works, 10., 0., target, kg))
+    };
     let mut impacts = Impacts::default();
     let start = Instant::now();
     for _ in 0..60 {
@@ -94,7 +111,8 @@ fn drop_on(moving: u8, target: u8, fixed: bool, kg: f64, speed: f64) -> Cue {
             std::thread::sleep(Duration::from_millis(1));
         }
         if let Some(cue) = loudest(grid, &world, &works, &chips, &impacts) {
-            assert!((cue.at.z - 8.).abs() < 1.0);
+            let face = target_body.map_or(8., |id| world.body(id).unwrap().position.z - 2.);
+            assert!((cue.at.z - face).abs() < 1.0, "{cue:?} vs {face}");
             return cue;
         }
     }
@@ -141,10 +159,36 @@ fn the_crust_is_hard_only_at_intact_paving() {
 fn low_speed_or_unrelated_impacts_cannot_mask_an_audible_contact() {
     let mut best = Strongest::default();
     best.consider(1.8, 1000., || panic!("slow"));
-    best.consider(8., 1., || panic!("too light"));
+    best.consider(8., 0.15, || panic!("too light"));
+    best.consider(8., 1., || Some((Pair::Granite, 2., DVec3::Y)));
+    assert!(best.cue.is_none());
     best.consider(10., 500., || None);
     best.consider(8., 17., || Some((Pair::Sandstone, 36., DVec3::X)));
     best.consider(8., 17., || panic!("mirror"));
     best.consider(9., 10., || panic!("weaker"));
     assert_eq!(best.cue.unwrap().at, DVec3::X);
+}
+
+#[test]
+fn energy_thresholds_include_the_first_audible_contact() {
+    for (pair, threshold) in [(Pair::Granite, 18.), (Pair::CeramicStone, 1.)] {
+        let mut best = Strongest::default();
+        let collision = || Some((pair, 1., DVec3::ZERO));
+        best.consider(2., threshold - 0.01, collision);
+        assert!(best.cue.is_none());
+        best.consider(2., threshold, collision);
+        assert_eq!(best.cue.unwrap().effect, Effect::Contact(pair, Size::Chip));
+    }
+}
+
+#[test]
+fn light_fragments_use_the_struck_surface() {
+    for (a, b, fixed, pair) in [
+        (GLASS, TIMBER, false, Pair::GlassWood),
+        (TIMBER, SOIL, true, Pair::WoodSoil),
+        (CERAMIC, SANDSTONE, true, Pair::CeramicStone),
+    ] {
+        let cue = drop_on(a, b, fixed, 1., 5.);
+        assert_eq!(cue.effect, Effect::Contact(pair, Size::Chip));
+    }
 }

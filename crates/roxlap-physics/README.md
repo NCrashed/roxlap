@@ -771,20 +771,29 @@ use the materials of both surfaces before fracture changes the voxels.
 Drop a block on the steps, then on a lawn. Hard stone grinds against
 paving, sandstone sheds grains and soil muffles the landing. Breaking
 through the paved surface exposes the softer ground. Two moving pieces
-use their reduced mass. The projectile keeps its own short metallic hit.
+use their reduced mass.
+
+Try shooting the timber post of a shop awning, the terracotta roof and
+the green glass flask on a front windowsill. The ball excites the struck
+surface and keeps its short metallic hit on masonry. Inside the houses,
+the table, pitcher and plate retain their materials when they break away.
+Timber snaps on paving and thuds on earth. Clay rocks on its rim and
+glass rings briefly. Soft surfaces damp both. A mixed pair such as
+glass on wood also excites the board.
 
 Each material pair has four takes for a chip and four for a block.
 The crossover is 24 kg. Closing speed and normal impulse determine the
-impact energy. Slow resting contacts and hits below 18 J stay silent.
+impact energy. Contacts below 2 m/s stay silent. The energy threshold is
+18 J for rock on rock or soil, and 1 J for wood, pottery and glass.
 The strongest eligible contact per physics step competes for one voice
 per 320 ms. When several steps arrive together, the louder contact at
 the listener wins. A structural failure plays its own layered rumble.
 A building must settle for three seconds before it can start another.
 
-The audio worker prepares the [procedural stone bank](../roxlap-audio/src/synth/stone.rs)
+The audio worker prepares the [procedural contact bank](../roxlap-audio/src/synth/contact.rs)
 when it opens the device. Both the live game and the recorded tours
 position the mono source in space. To generate a sound in another project,
-call `roxlap_audio::synth::stone::spatial(pair, size, seed)` for a 48 kHz
+call `roxlap_audio::synth::contact::spatial(pair, size, seed)` for a 48 kHz
 `SoundBuffer`, or `render` in the same module for stereo frames. Size 1.0
 gives a block and 0.55 gives a chip. Reuse prepared buffers during play.
 

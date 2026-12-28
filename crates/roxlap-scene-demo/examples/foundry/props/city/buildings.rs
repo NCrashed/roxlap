@@ -1,5 +1,8 @@
 //! Limewash, ridged terracotta, painted timber and carved limestone.
-use super::plan::{Design, Mason};
+use super::{
+    CERAMIC, GLASS, TIMBER,
+    plan::{Design, Mason},
+};
 const IVORY: u32 = 0xff_ed_c4;
 const STONE: u32 = 0xd7_b8_8c;
 const GOLD: u32 = 0xf6_b3_3d;
@@ -31,6 +34,11 @@ impl Mason<'_> {
         }
     }
 
+    fn timber(&mut self, a: [i32; 3], b: [i32; 3], rgb: u32) {
+        self.block(a, b, rgb);
+        self.tag(a, b, TIMBER);
+    }
+
     fn roof(&mut self, length: i32, width: i32, base: i32, tone: u32) {
         for y in -width..=width {
             let z = base + (width - y.abs()) / 3;
@@ -41,11 +49,21 @@ impl Mason<'_> {
                     _ => 0,
                 };
             self.block([-length, y, z], [length, y, z + 1], col);
+            // One material span per step, including the narrower ridge.
+            if (width - y.abs()) % 3 == 0 {
+                let edge = y.signum() * (y.abs() - 2).max(0);
+                self.tag([-length, y, z], [length, edge, z + 1], CERAMIC);
+            }
             for x in (-length..=length).step_by(5) {
                 self.dot([x, y, z + 1], tone);
             }
         }
         let top = base + width / 3;
+        self.tag(
+            [-length - 1, -1, top + 1],
+            [length + 1, 1, top + 3],
+            CERAMIC,
+        );
         self.block(
             [-length - 1, -1, top + 1],
             [length + 1, 1, top + 3],
@@ -67,14 +85,14 @@ impl Mason<'_> {
             }
         }
         if tall {
-            self.block([-21, -24, 31], [21, 24, 32], WOOD);
+            self.timber([-21, -24, 31], [21, 24, 32], WOOD);
             self.block([-25, -22, 31], [-21, 22, 32], STONE);
             for y in (-22..=22).step_by(4) {
-                self.block([-25, y, 33], [-25, y, 39], WOOD);
+                self.timber([-25, y, 33], [-25, y, 39], WOOD);
             }
-            self.block([-25, -22, 39], [-25, 22, 40], WOOD);
+            self.timber([-25, -22, 39], [-25, 22, 40], WOOD);
         }
-        self.block([-22, -26, height], [22, 26, height + 1], WOOD);
+        self.timber([-22, -26, height], [22, 26, height + 1], WOOD);
         for x in [-20, 20] {
             for y in -23i32..=23 {
                 self.block(
@@ -87,6 +105,7 @@ impl Mason<'_> {
         let roof = [0xb4_48_2b, 0xcd_58_30, 0x9d_3b_25][usize::from(i) % 3];
         self.roof(23, 28, height + 2, roof);
         self.awning(trim);
+        self.flask();
         self.interior(trim, i);
     }
 
@@ -106,10 +125,10 @@ impl Mason<'_> {
         for (y, half, top) in [(15, 11, 11), (-15, 14, 6)] {
             for x in [1 - half, half - 2] {
                 for v in [y - 4, y + 3] {
-                    self.block([x, v, 1], [x + 1, v + 1, top - 1], WOOD);
+                    self.timber([x, v, 1], [x + 1, v + 1, top - 1], WOOD);
                 }
             }
-            self.block([-half, y - 5, top - 1], [half, y + 5, top], 0x96_53_30);
+            self.timber([-half, y - 5, top - 1], [half, y + 5, top], 0x96_53_30);
         }
         self.block([-14, -20, 7], [14, -10, 8], IVORY);
         self.block([-13, -20, 9], [-9, -10, 10], 0xff_dc_ab);
@@ -119,6 +138,7 @@ impl Mason<'_> {
         }
         let x = if i.is_multiple_of(2) { -5 } else { 5 };
         self.pitcher(x, 15, trim);
+        self.tag([-x - 3, 13, 12], [-x + 3, 17, 12], CERAMIC);
         self.block([-x - 3, 13, 12], [-x + 3, 17, 12], IVORY);
         for (u, v, color) in [(-1, 0, RED), (1, 1, GOLD), (1, -1, 0x87_98_38)] {
             self.dot([u - x, 15 + v, 13], color);
@@ -126,6 +146,7 @@ impl Mason<'_> {
     }
 
     fn pitcher(&mut self, x: i32, y: i32, trim: u32) {
+        self.tag([x - 3, y - 3, 12], [x + 3, y + 3, 18], CERAMIC);
         for (h, r) in [
             (12, 1),
             (13, 2),
@@ -151,10 +172,21 @@ impl Mason<'_> {
         }
     }
 
+    fn flask(&mut self) {
+        // Sea-green glass with a narrow neck and a glint on the street side.
+        // Leave the wooden mullion and the opposite window clear.
+        self.tag([-23, 17, 12], [-21, 19, 19], GLASS);
+        self.block([-23, 17, 12], [-21, 19, 15], 0x28_96_91);
+        self.block([-22, 18, 16], [-22, 18, 18], 0x58_c6_b9);
+        self.block([-22, 17, 19], [-22, 19, 19], 0x99_e6_cf);
+        self.block([-23, 17, 13], [-23, 17, 15], 0xa8_fa_e4);
+        self.dot([-23, 18, 15], 0xe9_ff_f3);
+    }
+
     fn awning(&mut self, trim: u32) {
         // A pair of timber uprights supports the striped shop awning.
         for y in [-12, 12] {
-            self.block([-25, y, 1], [-25, y, 30], WOOD);
+            self.timber([-25, y, 1], [-25, y, 30], WOOD);
         }
         for y in -13i32..=13 {
             let c = if (y + 13) / 4 % 2 == 0 { trim } else { IVORY };
@@ -187,9 +219,9 @@ impl Mason<'_> {
     fn trim_openings(&mut self, x: i32, sign: i32, height: i32, trim: u32) {
         let edge = x + 2 * sign;
         for y in [-8, 8] {
-            self.block([edge, y, 1], [edge, y, 31], WOOD);
+            self.timber([edge, y, 1], [edge, y, 31], WOOD);
         }
-        self.block([edge, -9, 31], [edge, 9, 32], WOOD);
+        self.timber([edge, -9, 31], [edge, 9, 32], WOOD);
         for z in [10, 40] {
             if z >= height {
                 continue;
@@ -199,7 +231,7 @@ impl Mason<'_> {
                 for dy in [-5, -4, 4, 5] {
                     self.block([edge, y + dy, z + 1], [edge, y + dy, z + 14], trim);
                 }
-                self.block([x, y, z], [x, y, z + 15], WOOD);
+                self.timber([x, y, z], [x, y, z + 15], WOOD);
             }
         }
     }
@@ -300,6 +332,7 @@ impl Mason<'_> {
         self.block([-15, -63, 41], [15, 63, 42], RED);
         for x in -16i32..=16 {
             let z = 43 + (16 - x.abs()) / 3;
+            self.tag([x, -64, z], [x, 64, z + 1], CERAMIC);
             self.block(
                 [x, -64, z],
                 [x, 64, z + 1],
@@ -310,11 +343,11 @@ impl Mason<'_> {
 
     fn market(&mut self, y: i32, dye: u32) {
         // Leave the central bay open as a through passage.
-        self.block([-9, y - 7, 3], [-4, y + 7, 11], WOOD);
+        self.timber([-9, y - 7, 3], [-4, y + 7, 11], WOOD);
         self.block([-10, y - 8, 12], [-3, y + 8, 13], STONE);
         for (i, c) in [0xcf_38_20, 0xff_ac_20, 0x69_93_2c].into_iter().enumerate() {
             let at = y + 5 * (i as i32 - 1);
-            self.block([-9, at - 2, 14], [-4, at + 2, 14], 0x96_58_37);
+            self.timber([-9, at - 2, 14], [-4, at + 2, 14], 0x96_58_37);
             self.block([-8, at - 1, 15], [-5, at + 1, 15], c);
             self.dot([-7, at, 16], c);
         }

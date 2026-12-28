@@ -1,24 +1,64 @@
 //! Read both surfaces before fracture or terrain edits change either one.
-//! Only the strongest eligible stone contact in each tick produces a cue.
+//! Only the strongest eligible debris contact in each tick produces a cue.
 use super::{GRANITE, Kind, PIVOT, SANDSTONE, SOIL, Works};
-use crate::props::Prop;
+use crate::props::{
+    Prop,
+    stonework::{CERAMIC, GLASS, TIMBER},
+};
 use crate::sound::city::{Cue, Effect, Size};
 use glam::{DVec3, IVec3};
-use roxlap_audio::synth::stone::Pair;
+use roxlap_audio::synth::contact::Pair;
 use roxlap_physics::{BodyId, Impact, Impacts, PhysicsWorld, TerrainChipping};
 
 #[cfg(test)]
 mod tests;
 
-// A yielding surface dominates the sound. Untagged basalt from the vent
-// has material zero on the body. Never classify unpainted terrain as rock.
+// Lower triangle, with columns in row order. No sound for soil on soil.
+// The table order is independent of the IDs stored in existing saves.
+const RESPONSES: [(u8, &[Pair]); 6] = [
+    (GRANITE, &[Pair::Granite]),
+    (SANDSTONE, &[Pair::Sandstone, Pair::Sandstone]),
+    (SOIL, &[Pair::Soil, Pair::Soil]),
+    (
+        TIMBER,
+        &[
+            Pair::WoodStone,
+            Pair::WoodStone,
+            Pair::WoodSoil,
+            Pair::WoodWood,
+        ],
+    ),
+    (
+        CERAMIC,
+        &[
+            Pair::CeramicStone,
+            Pair::CeramicStone,
+            Pair::CeramicSoil,
+            Pair::CeramicWood,
+            Pair::CeramicCeramic,
+        ],
+    ),
+    (
+        GLASS,
+        &[
+            Pair::GlassStone,
+            Pair::GlassStone,
+            Pair::GlassSoil,
+            Pair::GlassWood,
+            Pair::GlassCeramic,
+            Pair::GlassGlass,
+        ],
+    ),
+];
+
 fn response(a: u8, b: u8) -> Option<Pair> {
-    match (a, b) {
-        (GRANITE, GRANITE) => Some(Pair::Granite),
-        (SANDSTONE, GRANITE | SANDSTONE) | (GRANITE, SANDSTONE) => Some(Pair::Sandstone),
-        (SOIL, GRANITE | SANDSTONE) | (GRANITE | SANDSTONE, SOIL) => Some(Pair::Soil),
-        _ => None,
-    }
+    let index = |id| RESPONSES.iter().position(|&(material, _)| material == id);
+    let (a, b) = (index(a)?, index(b)?);
+    RESPONSES[a.max(b)].1.get(a.min(b)).copied()
+}
+
+fn masonry(pair: Pair) -> bool {
+    matches!(pair, Pair::Granite | Pair::Sandstone | Pair::Soil)
 }
 
 fn floor(material: u8, p: IVec3) -> u8 {
@@ -82,17 +122,21 @@ impl Strongest {
         contact: impl FnOnce() -> Option<(Pair, f64, DVec3)>,
     ) {
         let work = 0.5 * impulse * speed;
-        if speed < 2. || work < 18. || work <= self.joules {
+        if speed < 2. || work < 1. || work <= self.joules {
             return;
         }
         let Some((pair, kg, at)) = contact() else {
             return;
         };
+        let threshold = if masonry(pair) { 18. } else { 1. };
+        if work < threshold {
+            return;
+        }
         self.joules = work;
         let size = if kg >= 24. { Size::Block } else { Size::Chip };
         // Compress energy into the available headroom. Even a very fast
         // chip has less radiating surface than an entire falling column.
-        let level = (work / 18.).log2().clamp(0., 10.);
+        let level = (work / threshold).log2().clamp(0., 10.);
         let weight = (kg / 45.).sqrt().min(1.);
         let gain = (0.12 + 0.036 * level + 0.11 * weight) as f32;
         self.cue = Some(Cue::new(Effect::Contact(pair, size), at, gain));
@@ -112,6 +156,42 @@ fn collision(
     let pair = response(material(a, h.point)?, surface_at(world, b, at)?)?;
     let (ma, mb) = (mass(a), mass(b));
     Some((pair, ma * mb / (ma + mb), at))
+}
+
+fn shot_effect(target: Option<u8>) -> Effect {
+    target
+        .and_then(|m| response(GRANITE, m))
+        .filter(|&p| !masonry(p))
+        .map_or(Effect::Ball, Effect::Strike)
+}
+
+// Projectiles share the hard contact model but have a separate voice
+// budget. A nearby landing must not suppress the player's own hit.
+pub(super) fn shot(
+    world: &PhysicsWorld,
+    works: &Works,
+    chips: &TerrainChipping,
+    hits: &Impacts,
+) -> Option<Cue> {
+    let id = works.shot?;
+    let h = hits
+        .as_slice()
+        .iter()
+        .filter(|h| h.body == id && h.speed >= 2.)
+        .max_by(|a, b| a.impulse.total_cmp(&b.impulse))?;
+    let ball = world.body(id)?;
+    let at = ball.position + ball.rotation * h.point;
+    let target = match h.other {
+        Some(other) => debris(works, other).and_then(|p| surface_at(world, p, at)),
+        None => hits
+            .terrain()
+            .iter()
+            .filter(|t| t.body == id && t.speed >= 2.)
+            .max_by(|a, b| a.impulse.total_cmp(&b.impulse))
+            .map(|t| chips.materials.at(t.grid, t.cell)),
+    };
+    let gain = (0.14 + 0.075 * h.impulse.sqrt()).min(0.52) as f32;
+    Some(Cue::new(shot_effect(target), at, gain))
 }
 
 pub(super) fn loudest(

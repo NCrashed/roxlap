@@ -1,12 +1,11 @@
 //! Two materials on the firing range. The shot is an ordinary rigid body.
-use super::stonework::{GRANITE, SANDSTONE, TIMBER};
+use super::stonework::{CERAMIC, GLASS, GRANITE, SANDSTONE, TIMBER};
 use super::{Body, DVec3, Grid, IVec3, Kind, PhysicsWorld, SpanOp, Works, io, paint};
 use super::{BodyId, Volume};
 use crate::architecture::{GLASS_RGB, GLASS_X, STONE_X};
 use roxlap_physics::{FractureMaterial, Impact, patterns};
 use std::{collections::HashMap, task::Poll};
 
-const GLASS: u8 = 1;
 pub(super) const BALL_RADIUS: f64 = 3.;
 
 impl Kind {
@@ -30,10 +29,11 @@ fn material(id: u8) -> Option<FractureMaterial<'static>> {
             radius: 32,
             pattern: &patterns::glass,
         }),
-        SANDSTONE | GRANITE | TIMBER => Some(FractureMaterial {
+        SANDSTONE | GRANITE | TIMBER | CERAMIC => Some(FractureMaterial {
             threshold: match id {
                 GRANITE => 24.,
                 TIMBER => 12.,
+                CERAMIC => 7.,
                 _ => 18.,
             },
             radius: 32,

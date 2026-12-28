@@ -940,6 +940,34 @@ mod tests {
     }
 
     #[test]
+    fn city_shots_excite_the_surface_before_chipping_it() {
+        use crate::sound::city::Effect;
+        use roxlap_audio::synth::contact::Pair;
+        let mut p = Playground::open(Location::City).unwrap();
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 12);
+        // First house facing the street. Aim at the flask, post and roof.
+        for (at, dir, pair) in [
+            (
+                DVec3::new(-127.5, -35., 99.5),
+                DVec3::NEG_Y,
+                Pair::GlassStone,
+            ),
+            (DVec3::new(-157.5, -35., 96.), DVec3::NEG_Y, Pair::WoodStone),
+            (DVec3::new(-141., -79., 42.), DVec3::Z, Pair::CeramicStone),
+        ] {
+            p.take_sounds();
+            p.works.fire(&mut p.world, at, dir, false).unwrap();
+            run(&mut p, &mut c, 24);
+            let cues = p.take_sounds();
+            assert!(
+                cues.iter().any(|cue| cue.effect == Effect::Strike(pair)),
+                "{pair:?} {cues:?}"
+            );
+        }
+    }
+
+    #[test]
     fn city_shots_chip_the_unmarked_hillside() {
         let mut p = Playground::open(Location::City).unwrap();
         let mut c = Controls::default();

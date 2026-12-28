@@ -16,6 +16,8 @@ use roxlap_scene::{GridId, GridTransform, Scene};
 
 // Only bodies above this size participate in secondary structural impacts.
 pub(super) const STRUCTURAL_CELLS: u32 = 96;
+pub(super) const GLASS: u8 = 1;
+pub(super) const CERAMIC: u8 = 6;
 pub(super) const SANDSTONE: u8 = 2;
 pub(super) const GRANITE: u8 = 3;
 pub(super) const TIMBER: u8 = 4;
@@ -138,6 +140,8 @@ fn splinter(h: &TerrainImpact, d: IVec3) -> FractureAction {
 fn rule(id: u8) -> Option<ChipMaterial<'static>> {
     type Stencil = &'static dyn Fn(&TerrainImpact, IVec3) -> FractureAction;
     let (threshold, cost, pattern): (f64, f64, Stencil) = match id {
+        GLASS => (2., 0.08, &patterns::spall),
+        CERAMIC => (4., 0.15, &patterns::spall),
         SOIL => (3., 0.11, &patterns::spall),
         SANDSTONE => (6., 0.20, &patterns::spall),
         GRANITE => (17., 0.26, &granite),
@@ -275,7 +279,7 @@ impl ChipBatch {
                 || piece
                     .cells
                     .iter()
-                    .all(|v| matches!(v.material, SANDSTONE | GRANITE)))
+                    .all(|v| matches!(v.material, SANDSTONE | GRANITE | CERAMIC)))
     }
 
     fn piece(
