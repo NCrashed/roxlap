@@ -4,7 +4,7 @@ use crate::sound::city::Effect;
 
 impl People {
     fn advance(&mut self, ground: &Grid, wave: Option<usize>, sounds: &mut Vec<Cue>) {
-        self.advance_on(ground, None, wave, sounds);
+        self.advance_on(ground, None, wave, None, sounds);
     }
 }
 
@@ -119,7 +119,7 @@ fn the_rare_fall_voice_is_attached_to_the_victim_and_never_retriggered() {
             ..People::default()
         };
         let mut sounds = Vec::new();
-        group.act(16, ground, None, &mut sounds);
+        group.act(16, ground, None, None, &mut sounds);
         assert!(group.down[16].is_some());
         if let Some(&voice) = sounds.first() {
             assert_eq!(voice.effect, Effect::Wilhelm);
@@ -367,4 +367,20 @@ fn a_fallen_spectator_stays_on_a_detached_stand_until_it_is_removed() {
         step(&mut group, &world);
     }
     assert!(group.pose(16).0[0].z > top + 8.);
+}
+
+#[test]
+fn pressure_wave_shelters_a_shopkeeper_in_a_deep_shadow() {
+    use super::super::pressure::Front;
+    let (scene, _, _) = build().unwrap();
+    let g = scene.grids().next().unwrap().1;
+    let mut group = People::default();
+    let mut front = Front::default();
+    let tick = arrival_at(group.actor(0, 1).at);
+    let mut cues = Vec::new();
+    front.shade_for_test();
+    group.advance_on(g, None, Some(tick), Some(&front), &mut cues);
+    assert!(group.down[0].is_none());
+    group.advance_on(g, None, Some(tick + 1), Some(&Front::default()), &mut cues);
+    assert!(group.down[0].is_some());
 }

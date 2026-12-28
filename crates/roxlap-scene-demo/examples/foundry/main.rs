@@ -1002,7 +1002,7 @@ fn or_exit<T>(result: std::io::Result<T>) -> T {
 }
 
 fn main() {
-    if std::env::args().any(|a| a == "--bench-demolition") {
+    if std::env::args().any(|a| matches!(a.as_str(), "--bench-demolition" | "--bench-wave")) {
         or_exit(play::bench_demolition());
         return;
     }

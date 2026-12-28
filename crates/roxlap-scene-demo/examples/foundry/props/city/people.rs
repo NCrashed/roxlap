@@ -118,10 +118,11 @@ impl People {
         scene: &roxlap_scene::Scene,
         base: roxlap_scene::GridId,
         wave: Option<usize>,
+        front: Option<&super::pressure::Front>,
         sounds: &mut Vec<Cue>,
     ) {
         let rubble = self.supports.rubble.and_then(|id| scene.grid(id));
-        self.advance_on(scene.grid(base).unwrap(), rubble, wave, sounds);
+        self.advance_on(scene.grid(base).unwrap(), rubble, wave, front, sounds);
     }
 
     fn advance_on(
@@ -129,6 +130,7 @@ impl People {
         ground: &Grid,
         rubble: Option<&Grid>,
         wave: Option<usize>,
+        front: Option<&super::pressure::Front>,
         sounds: &mut Vec<Cue>,
     ) {
         self.clock = self.clock.wrapping_add(1);
@@ -137,20 +139,34 @@ impl People {
             if let Some(doll) = &mut self.down[i] {
                 doll.step(&self.supports.for_actor(&doll.now, ground, rubble));
             } else {
-                self.act(i, ground, wave, sounds);
+                self.act(i, ground, wave, front, sounds);
             }
         }
         self.ambience(sounds);
     }
 
-    fn act(&mut self, i: usize, ground: &Grid, wave: Option<usize>, sounds: &mut Vec<Cue>) {
+    fn act(
+        &mut self,
+        i: usize,
+        ground: &Grid,
+        wave: Option<usize>,
+        front: Option<&super::pressure::Front>,
+        sounds: &mut Vec<Cue>,
+    ) {
         let actor = self.actor(i, self.clock);
         let away = (actor.at - VENT).with_z(0.);
-        let front = arrival_at(actor.at);
-        let swept = wave.is_some_and(|t| t >= front);
+        let arrival = arrival_at(actor.at);
+        let exposure = match (wave, front) {
+            (Some(t), Some(flow)) if (arrival..arrival + 24).contains(&t) => {
+                flow.exposure(actor.at - DVec3::Z * 14.)
+            }
+            (Some(t), None) if t >= arrival => 1.,
+            _ => 0.,
+        };
+        let swept = exposure > 0.025;
         if swept || !actor.supported(ground) {
             let gust = if swept {
-                away.normalize_or_zero()
+                away.normalize_or_zero() * exposure.sqrt()
             } else {
                 DVec3::ZERO
             };

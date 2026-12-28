@@ -61,6 +61,10 @@ pub struct Bearing {
 }
 
 impl Bearing {
+    fn accumulate(&mut self, seconds: f64) {
+        self.damage = (self.damage + (self.utilization - 1.).max(0.) * DT / seconds).min(1.);
+    }
+
     /// Sustained overload, from zero to one. At one the host should break
     /// part of this joint and re-evaluate the edited geometry.
     #[must_use]
@@ -269,7 +273,7 @@ impl Masonry {
             return Err(invalid("expected a positive finite overload interval"));
         }
         for b in &mut self.bearings {
-            b.damage = (b.damage + (b.utilization - 1.).max(0.) * DT / seconds).min(1.);
+            b.accumulate(seconds);
         }
         Ok(())
     }

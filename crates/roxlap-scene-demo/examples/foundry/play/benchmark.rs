@@ -58,14 +58,31 @@ fn report_commit(
     changed
 }
 
-fn report_collapse(play: &Playground) -> io::Result<()> {
-    if let Some(city) = &play.city {
-        let remaining = city.remaining(&play.scene);
+fn report_city(play: &Playground, initial: Option<usize>, loaded: usize) -> io::Result<()> {
+    let city = play.city.as_ref().unwrap();
+    let remaining = city.remaining(&play.scene);
+    let settle = std::env::args().any(|a| a == "--settle");
+    if let Some(total) = initial {
+        println!(
+            "{}, pressure loads on {loaded} structures, {remaining}/{total} original cells left above the audit levels",
+            city.title()
+        );
+        let complete = city.pending() == 0 && loaded > 0 && remaining < total;
+        if settle && !complete {
+            return Err(io::Error::other(
+                "wave stalled, missed all structures or left no damage",
+            ));
+        }
+    } else {
         println!("{}, {remaining} original cells above cuts", city.title());
-        if remaining != 0 && std::env::args().any(|a| a == "--settle") {
+        if settle && remaining != 0 {
             return Err(io::Error::other("city demolition incomplete"));
         }
     }
+    Ok(())
+}
+
+fn report_collapse(play: &Playground) -> io::Result<()> {
     if play.experiment == Experiment::Collapse {
         let a = play.arcade.as_ref().unwrap();
         println!(
@@ -110,6 +127,7 @@ struct DestructionPeaks {
     fragment_ticks: usize,
     active: usize,
     cells: usize,
+    loaded: usize,
 }
 
 impl DestructionPeaks {
@@ -120,6 +138,7 @@ impl DestructionPeaks {
         self.active = self.active.max(play.works.active_fragments(&play.world));
         if let Some(city) = &play.city {
             self.cells = self.cells.max(city.resident_cells);
+            self.loaded = self.loaded.max(city.pressure_sites());
         }
         self.commits = self.commits.max(stats.commits);
         self.queued = self.queued.max(stats.queued);
@@ -157,24 +176,28 @@ impl DestructionPeaks {
     }
 }
 
-fn start_run(play: &mut Playground, input: &mut Controls) -> io::Result<usize> {
+fn start_run(play: &mut Playground, input: &mut Controls) -> io::Result<(usize, Option<usize>)> {
     let mut retries = 0;
     for _ in 0..180 {
         step(play, input, &mut retries)?;
     }
-    if play.city.is_some() {
-        play.cut(super::Cut::Collapse);
-        Ok(benchmark_ticks(Experiment::Collapse))
+    let pressure = std::env::args().any(|a| a == "--bench-wave");
+    if let Some(city) = &mut play.city {
+        let initial = pressure.then(|| city.remaining(&play.scene));
+        city.start_eruption(!pressure);
+        Ok((benchmark_ticks(Experiment::Collapse), initial))
+    } else if pressure {
+        Err(io::Error::other("--bench-wave requires --city"))
     } else {
         play.trigger_demo(input);
-        Ok(benchmark_ticks(play.experiment))
+        Ok((benchmark_ticks(play.experiment), None))
     }
 }
 
 pub fn bench_demolition() -> io::Result<()> {
     let mut play = Playground::new()?;
     let mut input = Controls::default();
-    let ticks = start_run(&mut play, &mut input)?;
+    let (ticks, initial) = start_run(&mut play, &mut input)?;
     let mut stalls = 0;
     let mut times = Vec::with_capacity(ticks);
     let mut peak = 0;
@@ -208,7 +231,11 @@ pub fn bench_demolition() -> io::Result<()> {
     let (tick, cost, bodies, delay) =
         commit.ok_or_else(|| io::Error::other("no demolition committed"))?;
     times.sort_unstable();
-    let complete = report_collapse(&play);
+    let complete = if play.city.is_some() {
+        report_city(&play, initial, peaks.loaded)
+    } else {
+        report_collapse(&play)
+    };
     let dt = Duration::from_secs_f64(roxlap_physics::DT);
     let missed = ticks - times.partition_point(|&t| t <= dt);
     println!("{missed}/{ticks} simulation ticks over {dt:?}, including terrain waits");

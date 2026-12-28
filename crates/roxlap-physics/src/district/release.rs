@@ -72,7 +72,12 @@ impl Prepared {
 pub(super) type Cut = AsyncDemolition<Vec<Prepared>>;
 
 impl Site {
-    fn mask(&self, limit: usize, group: fn(IVec3) -> u16) -> Vec<(IVec3, FractureAction)> {
+    fn mask(
+        &self,
+        limit: usize,
+        group: fn(IVec3) -> u16,
+        simultaneous: bool,
+    ) -> Vec<(IVec3, FractureAction)> {
         let model = self.model.as_ref().unwrap();
         if !model.loose().is_empty() {
             return model
@@ -82,21 +87,38 @@ impl Site {
                 .map(|&p| (p, FractureAction::Detach(group(p))))
                 .collect();
         }
-        let worst = model
-            .bearings()
-            .iter()
-            .filter(|b| b.damage() >= 1.)
-            .max_by(|a, b| a.utilization.total_cmp(&b.utilization));
-        let Some(b) = worst else { return Vec::new() };
-        (self.config.crack)(b)
-            .into_iter()
-            .filter(|p| b.contacts().contains(p))
-            .take(limit)
-            .map(|p| (p, FractureAction::Crush))
-            .collect()
+        let failed = model.bearings().iter().filter(|b| b.damage() >= 1.);
+        let mut mask = Vec::new();
+        if simultaneous {
+            for b in failed.rev() {
+                self.crack(b, &mut mask, limit);
+                if mask.len() == limit {
+                    break;
+                }
+            }
+        } else if let Some(b) = failed.max_by(|a, b| a.utilization.total_cmp(&b.utilization)) {
+            self.crack(b, &mut mask, limit);
+        }
+        mask
     }
 
-    pub(super) fn plan(&mut self, cx: &Tick) -> io::Result<()> {
+    fn crack(&self, b: &super::Bearing, mask: &mut Vec<(IVec3, FractureAction)>, limit: usize) {
+        let cells = (self.config.crack)(b);
+        let all = cells == b.contacts();
+        mask.extend(
+            cells
+                .into_iter()
+                .filter(|p| all || b.contacts().contains(p))
+                .take(limit - mask.len())
+                .map(|p| (p, FractureAction::Crush)),
+        );
+    }
+
+    fn solve(&mut self, cx: &Tick) -> io::Result<()> {
+        if cx.simultaneous && !self.forces.is_empty() {
+            self.record_damage();
+            self.staged_forces = self.forces.len();
+        }
         let model = self.model.as_mut().unwrap();
         model.set_forces(
             cx.loads
@@ -105,11 +127,31 @@ impl Site {
                 .map(|h| (h.cell, DVec3::Z * h.force_n))
                 .chain(self.forces.iter().copied()),
         )?;
-        self.forces.clear();
-        model.step(self.config.failure_seconds)?;
+        if cx.simultaneous {
+            model.step_simultaneous(self.config.failure_seconds);
+        } else {
+            model.step(self.config.failure_seconds)?;
+        }
         self.ongoing = model.bearings().iter().any(|b| b.utilization > 1.);
-        let mask = self.mask(cx.budget.max_cut_cells, cx.fragment_group);
+        Ok(())
+    }
+
+    fn commit_forces(&mut self) {
+        self.forces.drain(..std::mem::take(&mut self.staged_forces));
+    }
+
+    pub(super) fn plan(&mut self, cx: &Tick) -> io::Result<()> {
+        // Already loose bodies are published first. A transient load on
+        // another pier must still reach the next supported snapshot.
+        if !cx.simultaneous || self.model.as_ref().unwrap().loose().is_empty() {
+            self.solve(cx)?;
+            if !cx.simultaneous {
+                self.forces.clear();
+            }
+        }
+        let mask = self.mask(cx.budget.max_cut_cells, cx.fragment_group, cx.simultaneous);
         if mask.is_empty() {
+            self.commit_forces();
             return Ok(());
         }
         self.ongoing = true;
@@ -162,6 +204,7 @@ impl Site {
             });
         }
         cx.out.push(release);
+        self.commit_forces();
         self.clear();
         Ok(())
     }

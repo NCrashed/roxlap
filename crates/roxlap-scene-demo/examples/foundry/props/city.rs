@@ -9,6 +9,7 @@ pub(crate) mod eruption;
 use eruption::{END, VENT, arrival};
 pub(crate) mod people;
 mod plan;
+mod pressure;
 mod sea;
 mod sky;
 mod trees;
@@ -124,6 +125,7 @@ pub(crate) struct City {
     buildings: Vec<StructureId>,
     pub crushing: Crushing,
     wave: Option<usize>,
+    front: Option<Box<pressure::Front>>,
     trees: trees::Grove,
     pub people: people::People,
     pub sounds: Vec<crate::sound::city::Cue>,
@@ -148,11 +150,28 @@ impl City {
                 compression_n: 500.,
                 tension_n: 450.,
             };
+            let mut config = StructureConfig::new(stone, plot.centre.z);
+            config.crack = pressure::crack;
+            for (id, compression_n, tension_n) in [
+                (GRANITE, 850., 630.),
+                (TIMBER, 430., 350.),
+                (CERAMIC, 330., 220.),
+                (GLASS, 180., 110.),
+            ] {
+                config.materials.insert(
+                    id,
+                    MasonryMaterial {
+                        compression_n,
+                        tension_n,
+                        ..stone
+                    },
+                );
+            }
             self.buildings.push(self.district.register_structure(
                 scene,
                 self.grid,
                 plot.bounds(),
-                StructureConfig::new(stone, plot.centre.z),
+                config,
             )?);
         }
         Ok(())
@@ -169,13 +188,15 @@ impl City {
             },
             PIVOT,
         )?
-        .with_fragment_groups(seam);
+        .with_fragment_groups(seam)
+        .with_simultaneous_failures();
         Ok(Self {
             grid,
             district,
             buildings: Vec::new(),
             crushing: Crushing::default(),
             wave: None,
+            front: None,
             trees: trees::Grove::new(),
             people: people::People::default(),
             sounds: Vec::new(),
@@ -209,7 +230,24 @@ impl City {
     }
 
     pub fn collapse(&mut self) {
-        self.wave.get_or_insert(0);
+        self.start_eruption(std::env::args().any(|a| a == "--scripted-collapse"));
+    }
+
+    pub fn start_eruption(&mut self, scripted: bool) {
+        if self.wave.is_none() {
+            self.wave = Some(0);
+            self.front = (!scripted).then(Box::default);
+        }
+    }
+
+    pub fn pressure_sites(&self) -> usize {
+        self.front
+            .as_ref()
+            .map_or(0, |f| f.loaded.iter().filter(|&&v| v).count())
+    }
+
+    pub fn pending(&self) -> usize {
+        self.pending
     }
 
     fn target(&self, scene: &Scene, camera: Camera) -> Option<usize> {
@@ -295,17 +333,28 @@ impl City {
         if self.sounds.len() >= 32 {
             self.sounds.clear();
         }
-        self.people
-            .advance_city(scene, self.grid, self.wave, &mut self.sounds);
+        self.people.advance_city(
+            scene,
+            self.grid,
+            self.wave,
+            self.front.as_deref(),
+            &mut self.sounds,
+        );
         crate::sound::city::volcano(self.wave, &mut self.sounds);
         if let Some(t) = self.wave {
-            self.trees.sweep(world, scene, self.grid, t);
-            for (i, plot) in PLOTS.into_iter().enumerate() {
-                if arrival(plot) == t {
-                    self.undermine(world, scene, i);
+            self.trees
+                .sweep(world, scene, self.grid, t, self.front.as_deref());
+            if self.front.is_none() {
+                for (i, plot) in PLOTS.into_iter().enumerate() {
+                    if arrival(plot) == t {
+                        self.undermine(world, scene, i);
+                    }
                 }
             }
             self.wave = (t + 1 < END).then_some(t + 1);
+            if self.wave.is_none() {
+                self.front = None;
+            }
         }
     }
 
@@ -344,6 +393,18 @@ impl City {
         mut focus: Anchor,
         loads: &[TerrainLoad],
     ) -> io::Result<()> {
+        if let (Some(t), Some(front)) = (self.wave, &mut self.front) {
+            let tick = t.saturating_sub(1);
+            front.advance(
+                tick,
+                scene.grid(self.grid).unwrap(),
+                self.grid,
+                &chips.materials,
+                &mut self.district,
+                &self.buildings,
+            )?;
+            front.push(tick, works, world)?;
+        }
         focus.radius = focus.radius.min(112.);
         let status = self
             .district
@@ -355,41 +416,51 @@ impl City {
             *ttl = ttl.saturating_sub(1);
         }
         for release in status.releases {
-            let i = self
-                .buildings
-                .iter()
-                .position(|&id| id == release.structure)
-                .unwrap();
-            self.start_settling(i);
-            if self.shock[i] > 0 {
-                for body in &release.bodies {
-                    blast(
-                        world,
-                        PLOTS[i],
-                        body,
-                        self.wave.is_some_and(|t| t > arrival(PLOTS[i])),
-                    )?;
-                }
+            self.release(world, works, release)?;
+        }
+        Ok(())
+    }
+
+    fn release(
+        &mut self,
+        world: &mut PhysicsWorld,
+        works: &mut Works,
+        release: roxlap_physics::Release,
+    ) -> io::Result<()> {
+        let i = self
+            .buildings
+            .iter()
+            .position(|&id| id == release.structure)
+            .unwrap();
+        self.start_settling(i);
+        if self.shock[i] > 0 {
+            for body in &release.bodies {
+                blast(
+                    world,
+                    PLOTS[i],
+                    body,
+                    self.front.is_none() && self.wave.is_some_and(|t| t > arrival(PLOTS[i])),
+                )?;
             }
-            if let (Some(dust), Some(v)) = (&mut works.dust, release.dust.first()) {
-                dust.emit(
-                    &release.dust,
-                    v.at.as_dvec3(),
-                    GridTransform::identity(),
-                    false,
-                );
-            }
-            works.add_shards(
-                world,
-                Kind::DEBRIS,
-                release.bodies.into_iter().map(|body| {
-                    (
-                        body.body,
-                        Volume::fragment(body.volume, body.shape, 1., body.kg_per_cell),
-                    )
-                }),
+        }
+        if let (Some(dust), Some(v)) = (&mut works.dust, release.dust.first()) {
+            dust.emit(
+                &release.dust,
+                v.at.as_dvec3(),
+                GridTransform::identity(),
+                false,
             );
         }
+        works.add_shards(
+            world,
+            Kind::DEBRIS,
+            release.bodies.into_iter().map(|body| {
+                (
+                    body.body,
+                    Volume::fragment(body.volume, body.shape, 1., body.kg_per_cell),
+                )
+            }),
+        );
         Ok(())
     }
 
@@ -398,7 +469,12 @@ impl City {
         out.write(&self.settling)?;
         out.write(&self.shock)?;
         self.district.save_damage(out)?;
-        out.write(&self.people)
+        out.write(&self.people)?;
+        out.write(&self.front)?;
+        for &id in &self.buildings {
+            out.write(&self.district.pending_forces(id))?;
+        }
+        Ok(())
     }
 
     fn extend_town(&self, scene: &mut Scene, version: u32) {
@@ -459,7 +535,27 @@ impl City {
         if version >= 6 {
             city.people = input.read::<people::People>()?.checked()?;
         }
+        if version >= 7 {
+            city.restore_pressure(input)?;
+        }
         Ok(city)
+    }
+
+    fn restore_pressure(&mut self, input: &mut Reader) -> io::Result<()> {
+        self.front = input
+            .read::<Option<pressure::Front>>()?
+            .map(pressure::Front::checked)
+            .transpose()?
+            .map(Box::new);
+        if self.front.is_some() && self.wave.is_none() {
+            return Err(io::Error::other("pressure without an eruption"));
+        }
+        for &id in &self.buildings {
+            for (at, force) in input.read::<Vec<(IVec3, glam::DVec3)>>()? {
+                self.district.apply_force(id, at, force)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -517,12 +613,27 @@ mod tests {
     }
 
     #[test]
+    fn city_pressure_wave_does_not_cut_a_hidden_foundation_on_arrival() {
+        let (mut scene, _, _) = build().unwrap();
+        let mut city = City::register(&scene).unwrap();
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let plot = PLOTS[4];
+        let pier = plot.at(-20, 13, 3);
+        assert!(scene.grid(city.grid).unwrap().voxel_solid(pier));
+        city.collapse();
+        city.wave = Some(arrival(plot));
+        city.commands(&mut world, &mut scene, None);
+        assert!(scene.grid(city.grid).unwrap().voxel_solid(pier));
+        assert_eq!(city.shock[4], 0);
+    }
+
+    #[test]
     fn city_surge_cuts_each_plot_once_then_returns_to_daylight() {
         let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
         let mut scene = Scene::new();
         scene.add_grid(GridTransform::identity());
         let mut city = City::register(&scene).unwrap();
-        city.collapse();
+        city.start_eruption(true);
         for tick in 0..END {
             assert_eq!(city.wave, Some(tick));
             city.commands(&mut world, &mut scene, None);

@@ -305,6 +305,7 @@ fn queued_side_blow_wakes_a_cold_structure_and_is_consumed_once() {
     let hit = IVec3::new(130, 0, 0);
     assert!(city.apply_force(id, hit, DVec3::NEG_Z).is_err());
     city.apply_force(id, hit, DVec3::Y * 12.).unwrap();
+    assert_eq!(city.pending_forces(id), &[(hit, DVec3::Y * 12.)]);
     let paint = TerrainMaterials::default();
     for _ in 0..500 {
         city.step(&mut world, &mut scene, &paint, &[], &[]).unwrap();
@@ -313,6 +314,7 @@ fn queued_side_blow_wakes_a_cold_structure_and_is_consumed_once() {
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+    assert!(city.pending_forces(id).is_empty());
     let b = &city.model(id).unwrap().bearings()[0];
     assert_eq!(b.shear_n.y, 12.);
     assert_eq!(b.torque_n_voxels, 60.);
@@ -511,4 +513,51 @@ fn seams_split_loose_stone_without_losing_any_voxels() {
         std::thread::sleep(Duration::from_millis(1));
     }
     panic!("no release");
+}
+
+#[test]
+fn one_pulse_releases_two_separate_piers_in_a_single_bounded_cut() {
+    let mut scene = Scene::new();
+    let grid = scene.add_grid(GridTransform::identity());
+    let mut world = PhysicsWorld::new(Config::default()).unwrap();
+    let mut city = Destruction::new(DestructionBudget {
+        max_cut_cells: 2,
+        ..Default::default()
+    })
+    .unwrap()
+    .with_simultaneous_failures();
+    for x in [0, 5, 10] {
+        let p = IVec3::X * x;
+        scene.grid_mut(grid).unwrap().set_rect(
+            p,
+            p + IVec3::Z * 4,
+            Some(VoxColor::rgb(110, 75, 58)),
+        );
+    }
+    let id = city
+        .register_structure(
+            &scene,
+            grid,
+            [IVec3::ZERO, IVec3::new(10, 0, 4)],
+            StructureConfig::new(STONE, 4),
+        )
+        .unwrap();
+    for x in [0, 5] {
+        city.apply_force(id, IVec3::X * x, DVec3::Y * 1e9).unwrap();
+    }
+    let paint = TerrainMaterials::default();
+    for _ in 0..500 {
+        let result = city.step(&mut world, &mut scene, &paint, &[], &[]).unwrap();
+        if let Some(first) = result.releases.first() {
+            assert_eq!(first.dust.len(), 2);
+            let g = scene.grid(grid).unwrap();
+            for x in [0, 5, 10] {
+                assert_eq!(g.voxel_solid(IVec3::new(x, 0, 3)), x == 10);
+                assert!(g.voxel_solid(IVec3::new(x, 0, 2)));
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("no simultaneous release");
 }

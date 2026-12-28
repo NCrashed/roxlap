@@ -124,6 +124,9 @@ struct Site {
     cut: Option<Cut>,
     damage: Vec<(IVec3, f64)>,
     forces: Vec<(IVec3, DVec3)>,
+    // Prefix used to prepare a cut. Until publication, damage holds
+    // the pre-pulse snapshot and the forces can be retried or saved.
+    staged_forces: usize,
     ongoing: bool,
     wake_all: bool,
     blocked: bool,
@@ -141,12 +144,20 @@ impl Site {
             .fold(f64::INFINITY, f64::min)
     }
 
-    fn clear(&mut self) {
-        if let Some(model) = self.model.take() {
+    fn record_damage(&mut self) {
+        if let Some(model) = &self.model {
             self.damage
                 .retain(|(p, _)| !self.scan.keys.contains(&voxel_split(*p).0));
             self.damage.extend(model.damage_record());
         }
+    }
+
+    fn clear(&mut self) {
+        if self.staged_forces == 0 {
+            self.record_damage();
+        }
+        self.model = None;
+        self.staged_forces = 0;
         if !self.ongoing {
             self.roots.clear();
         } else if self.scan.active() {
@@ -236,6 +247,7 @@ struct Tick<'a> {
     budget: DestructionBudget,
     pivot: IVec3,
     fragment_group: fn(IVec3) -> u16,
+    simultaneous: bool,
     out: &'a mut Vec<Release>,
 }
 
@@ -248,6 +260,7 @@ pub struct Destruction {
     budget: DestructionBudget,
     pivot: IVec3,
     fragment_group: fn(IVec3) -> u16,
+    simultaneous: bool,
     cursor: usize,
     out: Vec<Release>,
 }
@@ -289,6 +302,7 @@ impl Destruction {
             budget,
             pivot,
             fragment_group: |_| 1,
+            simultaneous: false,
             cursor: 0,
             out: Vec::new(),
         })
@@ -300,6 +314,17 @@ impl Destruction {
     #[must_use]
     pub fn with_fragment_groups(mut self, group: fn(IVec3) -> u16) -> Self {
         self.fragment_group = group;
+        self
+    }
+
+    /// Resolve concurrent failures from the supports upward. Use for
+    /// short pressure pulses that can break several independent piers in
+    /// one tick. Once every support of a course has failed, spare the
+    /// section above it until the next solve. The cell limit still applies.
+    /// The default breaks only the most overloaded joint per update.
+    #[must_use]
+    pub fn with_simultaneous_failures(mut self) -> Self {
+        self.simultaneous = true;
         self
     }
 
@@ -345,6 +370,7 @@ impl Destruction {
             cut: None,
             damage: Vec::new(),
             forces: Vec::new(),
+            staged_forces: 0,
             ongoing: false,
             wake_all: false,
             blocked: false,
@@ -373,6 +399,14 @@ impl Destruction {
             s.wake_all = true;
             s.ongoing = true;
         }
+    }
+
+    /// One-step loads awaiting a solve or publication of a simultaneous
+    /// failure. Checkpoint them separately from damage, then replay once with
+    /// [`Self::apply_force`]. Consumed loads are never returned.
+    #[must_use]
+    pub fn pending_forces(&self, id: StructureId) -> &[(IVec3, DVec3)] {
+        self.sites.get(id.0).map_or(&[], |s| s.forces.as_slice())
     }
 
     /// Queue a grid-local force (newtons) for the next successful solve,
@@ -462,6 +496,7 @@ impl Destruction {
             budget: self.budget,
             pivot: self.pivot,
             fragment_group: self.fragment_group,
+            simultaneous: self.simultaneous,
             out: &mut self.out,
         };
         status.deferred = Self::advance(
@@ -524,5 +559,58 @@ impl DestructionStep {
             self.pending += usize::from(s.ongoing || s.scan.active() && s.model.is_none());
             self.blocked += usize::from(s.blocked);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roxlap_scene::VoxColor;
+    #[test]
+    fn pulse_survives_a_stale_cut_until_publication() {
+        let mut scene = Scene::new();
+        let grid = scene.add_grid(GridTransform::identity());
+        scene.grid_mut(grid).unwrap().set_rect(
+            IVec3::ZERO,
+            IVec3::Z * 5,
+            Some(VoxColor::rgb(5, 6, 7)),
+        );
+        let mut city = Destruction::new(DestructionBudget::default())
+            .unwrap()
+            .with_simultaneous_failures();
+        let stone = MasonryMaterial {
+            mass_kg: 0.01,
+            compression_n: 500.,
+            tension_n: 450.,
+        };
+        let id = city
+            .register_structure(
+                &scene,
+                grid,
+                [IVec3::ZERO, IVec3::Z * 5],
+                StructureConfig::new(stone, 5),
+            )
+            .unwrap();
+        let mut world = PhysicsWorld::new(crate::Config::default()).unwrap();
+        let paint = TerrainMaterials::default();
+        city.apply_force(id, IVec3::ZERO, DVec3::X * 1e6).unwrap();
+        let mut retried = false;
+        for _ in 0..500 {
+            let result = city.step(&mut world, &mut scene, &paint, &[], &[]).unwrap();
+            if !retried && city.sites[id.0].cut.is_some() {
+                city.wake(id);
+                assert_eq!(city.pending_forces(id).len(), 1);
+                assert!(city.sites[id.0].damage.is_empty());
+                retried = true;
+            }
+            if !result.releases.is_empty() {
+                assert!(retried);
+                assert_eq!(result.releases[0].cells, 1);
+                assert!(city.pending_forces(id).is_empty());
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("no release");
     }
 }

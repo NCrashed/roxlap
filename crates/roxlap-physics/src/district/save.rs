@@ -23,7 +23,9 @@ impl State {
             s.roots.clone()
         };
         let mut damage = s.damage.clone();
-        if let Some(model) = &s.model {
+        if s.staged_forces == 0
+            && let Some(model) = &s.model
+        {
             damage.retain(|(p, _)| !s.scan.keys.contains(&voxel_split(*p).0));
             damage.extend(model.damage_record());
         }

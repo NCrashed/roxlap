@@ -81,12 +81,23 @@ impl Grove {
         Ok(())
     }
 
-    pub fn sweep(&mut self, world: &mut PhysicsWorld, scene: &mut Scene, id: GridId, tick: usize) {
+    pub fn sweep(
+        &mut self,
+        world: &mut PhysicsWorld,
+        scene: &mut Scene,
+        id: GridId,
+        tick: usize,
+        front: Option<&super::pressure::Front>,
+    ) {
         self.falling.retain_mut(|tree| {
             tree.age += 1;
             tree.age < FALL_TICKS
         });
         for tree in self.sites.iter().filter(|tree| tree.tick == tick) {
+            let trunk = tree.at.as_dvec3() - glam::DVec3::Z * 10.;
+            if front.is_some_and(|f| f.exposure(trunk) < 0.035) {
+                continue;
+            }
             if let Some(model) = tree.detach(world, scene, id) {
                 self.falling.push(Falling {
                     root: tree.at,
@@ -182,7 +193,7 @@ fn city_sweeps_both_species_and_never_resurrects_them() {
     assert_eq!(grid.voxel_color(at), Some(marker));
     let mut count = 0;
     for tick in 0..END {
-        grove.sweep(&mut world, &mut scene, id, tick);
+        grove.sweep(&mut world, &mut scene, id, tick, None);
         count += grove.falling.iter().filter(|t| t.age == 0).count();
     }
     let grid = scene.grid(id).unwrap();
@@ -199,7 +210,7 @@ fn city_sweeps_both_species_and_never_resurrects_them() {
         );
     }
     for tick in 0..END {
-        grove.sweep(&mut world, &mut scene, id, tick);
+        grove.sweep(&mut world, &mut scene, id, tick, None);
         assert!(grove.falling.is_empty(), "second fall at {tick}");
     }
 }

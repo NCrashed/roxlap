@@ -398,6 +398,26 @@ pub(super) struct Stack {
     updates: Vec<(usize, Bearing)>,
 }
 
+impl Masonry {
+    // Courses are bottom-up, bearings top-down. Once a section loses
+    // all its supports the same impulse cannot shear it at every layer.
+    pub(crate) fn step_simultaneous(&mut self, seconds: f64) {
+        let mut detached = vec![false; self.stack.courses.len()];
+        let mut bearings = self.bearings.iter_mut().rev();
+        for (i, c) in self.stack.courses.iter().enumerate() {
+            if c.faces.is_empty() {
+                continue;
+            }
+            let b = bearings.next().unwrap();
+            let free = c.footprint.supports.iter().all(|&s| detached[s]);
+            if !free {
+                b.accumulate(seconds);
+            }
+            detached[i] = free || b.damage() >= 1.;
+        }
+    }
+}
+
 impl Stack {
     fn bearing_course(&self, p: IVec3) -> Option<usize> {
         let id = self.indices.groups[self.indices.index.get(p)?];
@@ -627,4 +647,28 @@ fn returning_to_rated_capacity_clears_previous_damage() {
     m.set_loads([(IVec3::ZERO, 100.)]).unwrap();
     assert_eq!(m.bearings()[0].utilization, 1.);
     assert_eq!(m.bearings()[0].damage(), 0.);
+}
+
+#[test]
+fn pulse_severs_independent_feet_without_powdering_the_posts_above_them() {
+    let stone = MasonryMaterial {
+        mass_kg: 0.01,
+        compression_n: 500.,
+        tension_n: 450.,
+    };
+    let cells = [0, 5, 10]
+        .into_iter()
+        .flat_map(|x| (0..5).map(move |z| (IVec3::new(x, 0, z), stone)));
+    let mut m = Masonry::solve(cells, |p| p.z == 4).unwrap();
+    m.set_forces([0, 5].map(|x| (IVec3::new(x, 0, 0), DVec3::X * 1e6)))
+        .unwrap();
+    m.step_simultaneous(0.3);
+    let mut broken: Vec<_> = m
+        .bearings()
+        .iter()
+        .filter(|b| b.damage() >= 1.)
+        .map(|b| b.peak)
+        .collect();
+    broken.sort_by_key(|p| p.x);
+    assert_eq!(broken, [IVec3::new(0, 0, 3), IVec3::new(5, 0, 3)]);
 }

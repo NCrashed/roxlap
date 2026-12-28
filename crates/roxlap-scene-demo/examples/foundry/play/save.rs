@@ -144,7 +144,7 @@ impl Playground {
 
 impl Header {
     fn latest(location: Location) -> u32 {
-        if location == Location::City { 6 } else { 3 }
+        if location == Location::City { 7 } else { 3 }
     }
 
     fn scene(&self, input: &mut Reader) -> io::Result<Scene> {
