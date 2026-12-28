@@ -50,6 +50,7 @@ pub struct Atmosphere {
     rgba: Vec<u8>,
     shade: u8,
     ash: Option<ash::Clouds>,
+    sea: Option<crate::props::city::Sea>,
 }
 
 fn shade(tick: usize) -> u8 {
@@ -68,6 +69,9 @@ impl Atmosphere {
         let level = event.map_or(0, |e| shade(e.tick));
         if self.shade != level {
             self.shade = level;
+            if let Some(sea) = &self.sea {
+                sea.tint(r, f64::from(level) / 24.);
+            }
             for ((pixel, rgba), &(day, red)) in self
                 .map
                 .pixels
@@ -120,6 +124,8 @@ pub fn setup(renderer: &mut SceneRenderer, location: crate::play::Location) -> A
         rgba,
         shade: 0,
         ash: None,
+        sea: (location == crate::play::Location::City)
+            .then(|| crate::props::city::Sea::new(renderer)),
     }
 }
 
@@ -186,7 +192,14 @@ pub fn render(
     event: Option<&Eruption>,
 ) {
     let (w, h) = renderer.logical_dims();
-    let settings = OpticastSettings::for_oracle_framebuffer(w, h).with_fov_y(64_f32.to_radians());
+    let mut settings =
+        OpticastSettings::for_oracle_framebuffer(w, h).with_fov_y(64_f32.to_radians());
+    // The CPU scan must reach the far cliffs from the offshore cameras.
+    // Water sprites use a separate depth pass and otherwise show through.
+    if location == crate::play::Location::City && renderer.backend() == roxlap_render::Backend::Cpu
+    {
+        settings.max_scan_dist = 2304;
+    }
     let mut frame = FrameParams::new(&settings);
     let heat = sky.update(renderer, event);
     frame.sky = Some(&sky.map);

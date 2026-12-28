@@ -8,8 +8,10 @@ pub(crate) mod eruption;
 use eruption::{END, VENT, arrival};
 pub(crate) mod people;
 mod plan;
+mod sea;
 mod sky;
 pub(crate) use country::height;
+pub(crate) use sea::Sea;
 pub(crate) use sky::{ash_sky, panorama};
 
 use super::{

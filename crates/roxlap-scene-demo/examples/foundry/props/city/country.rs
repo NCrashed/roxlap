@@ -76,7 +76,7 @@ fn inland(x: i32, y: i32) -> i32 {
     (east - a).min(a - west).min(shore - b.abs()) as i32
 }
 
-fn bank(x: i32, y: i32) -> i32 {
+pub(super) fn bank(x: i32, y: i32) -> i32 {
     let rough = grain(x.div_euclid(5), y.div_euclid(5)) as i32;
     inland(x, y) - rough / 27 - ((x + y) as f64 * 0.095).sin().mul_add(4., 4.) as i32
 }
