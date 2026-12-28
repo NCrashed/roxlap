@@ -2,7 +2,7 @@
 //! Use [`render`] for a stereo mix or [`spatial`] for a positional source.
 //! Build a few variants on a worker before playback. Rendering allocates
 //! temporary filter buffers and is not suitable for an audio callback.
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::PI;
 
 /// Output sample rate in Hz.
 pub const RATE: u32 = 48_000;
@@ -23,40 +23,7 @@ use Pair::{Granite, Sandstone, Soil};
 #[cfg(test)]
 mod tests;
 
-use super::Noise;
-
-// A band-pass section driven by random pressure. Using a real bandwidth
-// keeps slow mass motion distinct from the buzz of a pitched oscillator.
-#[derive(Clone, Copy)]
-struct Band {
-    gain: f32,
-    p1: f32,
-    p2: f32,
-    z1: f32,
-    z2: f32,
-}
-impl Band {
-    fn new(hz: f32, q: f32) -> Self {
-        let omega = TAU * hz / (RATE as f32);
-        let alpha = omega.sin() / (2. * q);
-        Self {
-            gain: alpha / (1. + alpha),
-            p1: 2. * omega.cos() / (1. + alpha),
-            p2: (alpha - 1.) / (1. + alpha),
-            z1: 0.,
-            z2: 0.,
-        }
-    }
-    fn tick(&mut self, x: f32) -> f32 {
-        let y = self.gain * x + self.z1;
-        self.z1 = self.p1 * y + self.z2;
-        self.z2 = self.p2 * y - self.gain * x;
-        y
-    }
-}
-fn energy(x: &[f32]) -> f64 {
-    x.iter().map(|&v| f64::from(v).powi(2)).sum()
-}
+use super::{Band, Noise, energy};
 
 // Each pulse describes a physical phase, in milliseconds. Use a short
 // cosine attack and a smooth decay. Slide the event dates between takes.
@@ -102,11 +69,7 @@ impl Synth {
             Soil => (1.28, 0.049),
         };
         let mut rng = Noise::new(seed.wrapping_mul(0x9e37_79b9).wrapping_add(7097));
-        let size = if size.is_finite() {
-            size.clamp(0.5, 1.2)
-        } else {
-            1.
-        };
+        let size = super::piece_size(size);
         let pitch = rng.vary(0.047) * size.powf(-0.74);
         let scale = size.powf(0.78);
         Self {
@@ -536,18 +499,5 @@ impl Synth {
 /// stereo width. Scale the voice at playback according to impact energy.
 #[must_use]
 pub fn spatial(pair: Pair, size: f32, seed: u32) -> super::SoundBuffer {
-    let mut samples: Vec<_> = render(pair, size, seed)
-        .into_iter()
-        .map(|[l, r]| l.midpoint(r))
-        .collect();
-    let peak = samples.iter().copied().map(f32::abs).fold(0., f32::max);
-    let rms = (energy(&samples) / samples.len() as f64).sqrt() as f32;
-    let gain = (0.105 / rms).min(0.90 / peak);
-    for s in &mut samples {
-        *s *= gain;
-    }
-    super::SoundBuffer {
-        samples,
-        sample_rate: RATE,
-    }
+    super::downmix(render(pair, size, seed))
 }

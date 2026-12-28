@@ -7,7 +7,65 @@
 //! purpose. Real assets can replace them at the playback layer (the
 //! kira backend also accepts encoded files via its own loaders).
 
+pub mod contact;
 pub mod stone;
+#[cfg(test)]
+mod test_support;
+
+// A band-pass section driven by random pressure. Using a real bandwidth
+// keeps slow mass motion distinct from the buzz of a pitched oscillator.
+#[derive(Clone, Copy)]
+struct Band {
+    gain: f32,
+    p1: f32,
+    p2: f32,
+    z1: f32,
+    z2: f32,
+}
+impl Band {
+    fn new(hz: f32, q: f32) -> Self {
+        let omega = TAU * hz / (stone::RATE as f32);
+        let alpha = omega.sin() / (2. * q);
+        Self {
+            gain: alpha / (1. + alpha),
+            p1: 2. * omega.cos() / (1. + alpha),
+            p2: (alpha - 1.) / (1. + alpha),
+            z1: 0.,
+            z2: 0.,
+        }
+    }
+    fn tick(&mut self, x: f32) -> f32 {
+        let y = self.gain * x + self.z1;
+        self.z1 = self.p1 * y + self.z2;
+        self.z2 = self.p2 * y - self.gain * x;
+        y
+    }
+}
+fn energy(x: &[f32]) -> f64 {
+    x.iter().map(|&v| f64::from(v).powi(2)).sum()
+}
+
+fn piece_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(0.5, 1.2)
+    } else {
+        1.
+    }
+}
+
+fn downmix(frames: Vec<[f32; 2]>) -> SoundBuffer {
+    let mut samples: Vec<_> = frames.into_iter().map(|[l, r]| l.midpoint(r)).collect();
+    let peak = samples.iter().copied().map(f32::abs).fold(0., f32::max);
+    let rms = (energy(&samples) / samples.len() as f64).sqrt() as f32;
+    let gain = (0.105 / rms).min(0.90 / peak);
+    for s in &mut samples {
+        *s *= gain;
+    }
+    SoundBuffer {
+        samples,
+        sample_rate: stone::RATE,
+    }
+}
 
 /// Deterministic excitation for procedural sound effects. Seed each take
 /// independently so a change of playback order never changes its timbre.
