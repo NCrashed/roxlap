@@ -34,10 +34,14 @@ fn distant_support_across_a_seam_holds_until_cut_then_the_cascade_outlives_the_p
     let mut scene = Scene::new();
     let grid = scene.add_grid(GridTransform::identity());
     let mut world = PhysicsWorld::new(Config::default()).unwrap();
-    let mut city = Destruction::new(DestructionBudget {
-        max_cut_cells: 3,
-        ..Default::default()
-    })
+    let pivot = IVec3::splat(32);
+    let mut city = Destruction::new_with_pivot(
+        DestructionBudget {
+            max_cut_cells: 3,
+            ..Default::default()
+        },
+        pivot,
+    )
     .unwrap();
     let config = StructureConfig::new(STONE, 4);
     let a = site(&mut scene, grid, 125);
@@ -74,7 +78,11 @@ fn distant_support_across_a_seam_holds_until_cut_then_the_cascade_outlives_the_p
             assert_eq!(release.structure, home);
             assert!(release.cells <= 3);
             for part in release.bodies {
-                assert!(world.body(part.body).is_some());
+                let pose = world.body(part.body).unwrap();
+                assert!(part.volume.voxel_solid(pivot));
+                assert!(pose.position.x >= 125. && pose.position.x <= 130.);
+                assert_eq!(pose.position.y, 0.);
+                assert!(pose.position.z < 3.);
                 count += part.shape.count();
             }
         }
@@ -456,4 +464,51 @@ fn explicit_wake_refreshes_a_previously_empty_distant_registration() {
         std::thread::sleep(Duration::from_millis(1));
     }
     panic!("wake missed a newly created page");
+}
+
+#[test]
+fn structural_pivot_leaves_room_for_the_entire_connected_cut() {
+    let budget = DestructionBudget {
+        max_cut_cells: 4,
+        ..Default::default()
+    };
+    assert!(Destruction::new_with_pivot(budget, IVec3::splat(i32::MAX - 3)).is_ok());
+    assert!(Destruction::new_with_pivot(budget, IVec3::splat(i32::MAX - 2)).is_err());
+    assert!(Destruction::new_with_pivot(budget, IVec3::MIN).is_err());
+    assert!(
+        Destruction::new(DestructionBudget {
+            max_cut_cells: usize::MAX,
+            ..budget
+        })
+        .is_ok()
+    );
+}
+
+#[test]
+fn seams_split_loose_stone_without_losing_any_voxels() {
+    let mut scene = Scene::new();
+    let grid = scene.add_grid(GridTransform::identity());
+    let bounds = site(&mut scene, grid, 0);
+    scene.grid_mut(grid).unwrap().set_voxel(IVec3::Z, None);
+    let mut district = Destruction::new(DestructionBudget::default())
+        .unwrap()
+        .with_fragment_groups(|p| u16::from(p.x >= 3));
+    district
+        .register_structure(&scene, grid, bounds, StructureConfig::new(STONE, 4))
+        .unwrap();
+    let mut world = PhysicsWorld::new(Config::default()).unwrap();
+    let paint = TerrainMaterials::default();
+    for _ in 0..500 {
+        let step = district
+            .step(&mut world, &mut scene, &paint, &[anchor(0)], &[])
+            .unwrap();
+        if let Some(release) = step.releases.first() {
+            assert_eq!(release.cells, 6);
+            assert_eq!(release.bodies.len(), 2);
+            assert!(release.bodies.iter().all(|b| b.shape.count() == 3));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("no release");
 }
