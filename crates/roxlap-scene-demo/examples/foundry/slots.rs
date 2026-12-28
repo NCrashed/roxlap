@@ -34,6 +34,7 @@ impl Slots {
 
     fn path(&self, location: Location) -> PathBuf {
         self.0.join(match location {
+            Location::City => "city.rxsave",
             Location::Foundry => "workshop.rxsave",
             Location::Temple => "temple.rxsave",
             Location::Aqueduct => "aqueduct.rxsave",
@@ -41,16 +42,21 @@ impl Slots {
     }
 
     fn latest(&self) -> Option<Location> {
-        [Location::Foundry, Location::Aqueduct, Location::Temple]
-            .into_iter()
-            .filter_map(|location| {
-                Some((
-                    self.path(location).metadata().ok()?.modified().ok()?,
-                    location,
-                ))
-            })
-            .max_by_key(|(time, _)| *time)
-            .map(|(_, location)| location)
+        [
+            Location::Foundry,
+            Location::Aqueduct,
+            Location::Temple,
+            Location::City,
+        ]
+        .into_iter()
+        .filter_map(|location| {
+            Some((
+                self.path(location).metadata().ok()?.modified().ok()?,
+                location,
+            ))
+        })
+        .max_by_key(|(time, _)| *time)
+        .map(|(_, location)| location)
     }
 
     pub fn open(&self, location: Location) -> io::Result<Playground> {
@@ -180,6 +186,21 @@ impl Viewer<Live> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn city_slot_resumes_from_startup_without_overwriting_the_temple() {
+        let dir = tempfile::tempdir().unwrap();
+        let slots = Slots(dir.path().join("saves"));
+        let mut city = Playground::open(Location::City).unwrap();
+        city.yaw = 0.31;
+        city.save(&slots.path(Location::City)).unwrap();
+        drop(city);
+        let (resumed, notice) = slots.start(true).unwrap();
+        assert_eq!(resumed.location, Location::City);
+        assert_eq!(resumed.yaw, 0.31);
+        assert!(notice.is_empty());
+        assert!(!slots.path(Location::Temple).exists());
+    }
+
     #[test]
     fn selects_latest_slot_and_keeps_locations_separate() {
         let dir = tempfile::tempdir().unwrap();

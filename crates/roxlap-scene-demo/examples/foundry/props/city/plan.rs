@@ -1,0 +1,116 @@
+//! Independent building envelopes. Local +u points into the front door,
+//! +v runs along the facade and height is measured up from the paving.
+use crate::architecture::paint;
+use glam::IVec3;
+use roxlap_scene::ColumnSpan;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Design {
+    House(u8),
+    Temple,
+    Shrine,
+    Stoa,
+    Fountain,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Plot {
+    pub design: Design,
+    pub centre: IVec3,
+    turn: i32,
+}
+
+impl Plot {
+    const fn new(design: Design, at: [i32; 3], turn: i32) -> Self {
+        Self {
+            design,
+            centre: IVec3::from_array(at),
+            turn,
+        }
+    }
+
+    pub fn at(self, u: i32, v: i32, h: i32) -> IVec3 {
+        let (x, y) = match self.turn {
+            1 => (-v, u),
+            -1 => (v, -u),
+            2 => (-u, -v),
+            _ => (u, v),
+        };
+        self.centre + IVec3::new(x, y, -h)
+    }
+
+    pub fn cut_level(self) -> i32 {
+        self.centre.z
+            - match self.design {
+                Design::Temple | Design::Shrine => 11,
+                Design::Stoa => 7,
+                _ => 3,
+            }
+    }
+
+    pub fn contains(self, at: IVec3) -> bool {
+        let [lo, hi] = self.bounds();
+        at.cmpge(lo).all() && at.cmple(hi).all()
+    }
+
+    pub fn bounds(self) -> [IVec3; 2] {
+        let (a, b, top) = match self.design {
+            Design::House(_) => (26, 30, 83),
+            Design::Temple => (52, 52, 98),
+            Design::Shrine => (39, 37, 77),
+            Design::Stoa => (17, 65, 56),
+            Design::Fountain => (17, 17, 36),
+        };
+        let lo = self.at(-a, -b, top);
+        let hi = self.at(a, b, 0);
+        [lo.min(hi), lo.max(hi)]
+    }
+}
+
+use Design::{Fountain, House, Shrine, Stoa, Temple};
+// Stable order is part of city.rxsave. Leave alleys between registrations.
+pub(super) const PLOTS: [Plot; 15] = [
+    Plot::new(Temple, [139, -22, 154], 0),
+    Plot::new(Stoa, [7, -88, 154], -1),
+    Plot::new(Shrine, [34, 128, 154], 1),
+    Plot::new(Fountain, [2, 0, 154], 0),
+    Plot::new(House(0), [-146, -80, 114], -1),
+    Plot::new(House(1), [-146, 80, 114], 1),
+    Plot::new(House(2), [-146, -153, 114], -1),
+    Plot::new(House(3), [-146, 153, 114], 1),
+    Plot::new(House(4), [-73, -146, 143], 0),
+    Plot::new(House(5), [-73, 146, 143], 0),
+    Plot::new(House(6), [-4, -157, 154], -1),
+    Plot::new(House(7), [70, -157, 154], -1),
+    Plot::new(House(8), [147, -132, 154], 0),
+    Plot::new(House(9), [146, 122, 154], 0),
+    Plot::new(House(10), [-48, 81, 143], 1),
+];
+
+pub(super) struct Mason<'a> {
+    pub plot: Plot,
+    pub cols: &'a mut Vec<ColumnSpan>,
+}
+
+impl Mason<'_> {
+    pub fn block(&mut self, a: [i32; 3], b: [i32; 3], rgb: u32) {
+        let [u, v, h] = a;
+        let [end, w, top] = b;
+        for x in u..=end {
+            for y in v..=w {
+                let p = self.plot.at(x, y, h);
+                self.cols.push(ColumnSpan {
+                    x: p.x,
+                    y: p.y,
+                    z0: p.z,
+                    z1: self.plot.centre.z - top,
+                    color: paint(rgb),
+                });
+            }
+        }
+    }
+
+    pub fn dot(&mut self, at: [i32; 3], rgb: u32) {
+        self.block(at, at, rgb);
+    }
+}

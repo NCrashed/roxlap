@@ -59,6 +59,13 @@ fn report_commit(
 }
 
 fn report_collapse(play: &Playground) -> io::Result<()> {
+    if let Some(city) = &play.city {
+        let remaining = city.remaining(&play.scene);
+        println!("{}, {remaining} original cells above cuts", city.title());
+        if remaining != 0 && std::env::args().any(|a| a == "--settle") {
+            return Err(io::Error::other("city demolition incomplete"));
+        }
+    }
     if play.experiment == Experiment::Collapse {
         let a = play.arcade.as_ref().unwrap();
         println!(
@@ -137,16 +144,25 @@ impl DestructionPeaks {
     }
 }
 
+fn start_run(play: &mut Playground, input: &mut Controls) -> io::Result<usize> {
+    let mut retries = 0;
+    for _ in 0..180 {
+        step(play, input, &mut retries)?;
+    }
+    if play.city.is_some() {
+        play.cut(super::Cut::Collapse);
+        Ok(benchmark_ticks(Experiment::Collapse))
+    } else {
+        play.trigger_demo(input);
+        Ok(benchmark_ticks(play.experiment))
+    }
+}
+
 pub fn bench_demolition() -> io::Result<()> {
     let mut play = Playground::new()?;
     let mut input = Controls::default();
+    let ticks = start_run(&mut play, &mut input)?;
     let mut stalls = 0;
-    for _ in 0..180 {
-        step(&mut play, &mut input, &mut stalls)?;
-    }
-    stalls = 0;
-    play.trigger_demo(&mut input);
-    let ticks = benchmark_ticks(play.experiment);
     let mut times = Vec::with_capacity(ticks);
     let mut peak = 0;
     let mut standing = play.arcade.as_ref().map(|a| supported(&play, a).0);

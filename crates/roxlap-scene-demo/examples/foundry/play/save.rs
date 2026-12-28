@@ -49,7 +49,7 @@ impl Playground {
             player: self.centre(),
             yaw: self.yaw,
             pitch: self.pitch,
-            court_active: self.anchors.len() > 1,
+            court_active: self.location == Location::Temple && self.anchors.len() > 1,
         }
     }
 
@@ -71,6 +71,9 @@ impl Playground {
     }
 
     fn save_objects(&mut self, out: &mut roxlap_physics::checkpoint::Writer) -> io::Result<()> {
+        if let Some(city) = &self.city {
+            city.save(out)?;
+        }
         if let Some(arcade) = &self.arcade {
             arcade.save_damage(out)?;
         }
@@ -102,6 +105,13 @@ impl Playground {
             return Err(io::Error::other("misaligned saved foundation"));
         }
         *self.scene.grid_mut(ground).unwrap() = base;
+        self.restore_structures(input, header)
+    }
+
+    fn restore_structures(&mut self, input: &mut Reader, header: &Header) -> io::Result<()> {
+        if self.location == Location::City {
+            self.city = Some(super::City::load(&self.scene, input)?);
+        }
         if let Some(arcade) = &mut self.arcade {
             if header.version == 1 {
                 arcade.repair_legacy_ground(&mut self.scene);

@@ -10,7 +10,7 @@ use roxlap_render::{
 };
 use std::f64::consts::{PI, TAU};
 
-fn mix(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+pub(super) fn mix(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t.clamp(0., 1.))
 }
 fn skyline(u: f64, v: f64) -> [u8; 3] {
@@ -42,7 +42,12 @@ fn skyline(u: f64, v: f64) -> [u8; 3] {
     }
     sky.map(|c| c as u8)
 }
-pub fn setup(renderer: &mut SceneRenderer) -> Sky {
+pub fn setup(renderer: &mut SceneRenderer, location: crate::play::Location) -> Sky {
+    let panorama = if location == crate::play::Location::City {
+        crate::props::city::panorama
+    } else {
+        skyline
+    };
     let (w, h) = (512, 1024);
     let mut pixels = Vec::new();
     let mut rgba = Vec::new();
@@ -50,7 +55,7 @@ pub fn setup(renderer: &mut SceneRenderer) -> Sky {
         let u = TAU * (f64::from(y) / f64::from(h) - 0.5);
         for x in 0..w {
             let v = PI * (0.5 - f64::from(x) / f64::from(w));
-            let [r, g, b] = skyline(u, v);
+            let [r, g, b] = panorama(u, v);
             pixels.push(i32::from_be_bytes([0, r, g, b]));
             rgba.extend([r, g, b, 255]);
         }
@@ -131,21 +136,35 @@ pub fn render(
     frame.treat_z_max_as_air = !location.solidity().bedrock_blocks;
     let temple = location == crate::play::Location::Temple;
     let mut lights = [PointLight::default(); 11];
-    frame.lights = Some(LightRig {
-        sun: Some(DirectionalLight {
-            direction: if temple {
-                [0.67, 0.84, 0.64]
-            } else {
-                [-0.86, 0.8, 0.67]
-            },
-            color: [1., 0.68, 0.37],
-            intensity: if temple { 1.48 } else { 2.03 },
-            casts_shadow: shadows,
-        }),
-        ambient: [0.51, 0.50, 0.64],
-        points: point_lights(scene, temple, &mut lights),
-        shadow_strength: 0.94,
-        ..Default::default()
+    frame.lights = Some(if location == crate::play::Location::City {
+        LightRig {
+            sun: Some(DirectionalLight {
+                direction: [0.6, 0.5, 0.9],
+                color: [1., 0.9, 0.73],
+                intensity: 0.78,
+                casts_shadow: shadows,
+            }),
+            ambient: [0.52, 0.59, 0.69],
+            shadow_strength: 0.85,
+            ..Default::default()
+        }
+    } else {
+        LightRig {
+            sun: Some(DirectionalLight {
+                direction: if temple {
+                    [0.67, 0.84, 0.64]
+                } else {
+                    [-0.86, 0.8, 0.67]
+                },
+                color: [1., 0.68, 0.37],
+                intensity: if temple { 1.48 } else { 2.03 },
+                casts_shadow: shadows,
+            }),
+            ambient: [0.51, 0.50, 0.64],
+            points: point_lights(scene, temple, &mut lights),
+            shadow_strength: 0.94,
+            ..Default::default()
+        }
     });
     renderer.render(scene, camera, &frame);
 }
@@ -171,23 +190,27 @@ impl Hud {
         let held = p.drag_point();
         let aimed = (!p.editing && held.is_none()).then(|| p.aimed()).flatten();
         let mut gauges = Vec::new();
-        let title = p.arcade.as_ref().map(|arcade| {
-            let posts = arcade.columns().filter(|(at, b)| {
-                b.utilization >= 1. || b.damage() > 0. || (p.colonnade() && at.y > 60.)
-            });
-            gauges.extend(
-                arcade
-                    .piers()
-                    .chain(posts)
-                    .chain(arcade.gate_piers().filter(|(_, b)| {
-                        p.experiment == crate::play::Experiment::Gate
-                            || b.utilization >= 1.
-                            || b.damage() > 0.
-                    }))
-                    .map(|(at, b)| (at, b.utilization, b.damage())),
-            );
-            structure_title(p, arcade)
-        });
+        let title = p
+            .arcade
+            .as_ref()
+            .map(|arcade| {
+                let posts = arcade.columns().filter(|(at, b)| {
+                    b.utilization >= 1. || b.damage() > 0. || (p.colonnade() && at.y > 60.)
+                });
+                gauges.extend(
+                    arcade
+                        .piers()
+                        .chain(posts)
+                        .chain(arcade.gate_piers().filter(|(_, b)| {
+                            p.experiment == crate::play::Experiment::Gate
+                                || b.utilization >= 1.
+                                || b.damage() > 0.
+                        }))
+                        .map(|(at, b)| (at, b.utilization, b.damage())),
+                );
+                structure_title(p, arcade)
+            })
+            .or_else(|| p.city.as_ref().map(crate::props::city::City::title));
         Self {
             camera: p.camera(),
             location: p.location,
@@ -439,28 +462,52 @@ fn hint(
     if p.location == crate::play::Location::Temple {
         return (temple_hint(p.release).into(), false);
     }
+    if p.location == crate::play::Location::City {
+        return (
+            "B  Undermine     X  City wave     V  Edit     R  Reset     F4  Foundry".into(),
+            false,
+        );
+    }
+    (navigation(p, mouse, width).into(), false)
+}
+
+fn navigation(p: &Hud, mouse: bool, width: f32) -> &'static str {
     if p.title.is_some() {
         let text = if width <= 700. {
             "B  Notch     V  Cut     RMB  Shoot     R  Reset     F2  Foundry"
         } else {
             "B  Notch centre pier     V  Edit     Shift + RMB  Heavy shot     R  Reset     F2  Foundry     F3  Temple"
         };
-        return (text.into(), false);
+        return text;
     }
-    let text = if width <= 700. {
+    if width <= 700. {
         "WASD    LMB  Drag    RMB  Shoot    V  Edit    B  Blast    R    H"
     } else if mouse {
-        "WASD  Walk     Space  Jump     LMB  Drag     RMB  Shoot     E / Q  Push / Pull     V  Edit     B  Blast     F3  Temple     R  Reset     H  Hide"
+        "WASD  Walk     Space  Jump     LMB  Drag     RMB  Shoot     E / Q  Push / Pull     V  Edit     B  Blast     F3  Temple     F4  City     R  Reset     H  Hide"
     } else {
-        "Click to look around       WASD  Walk       Arrows  Look       B  Blast       F2  Aqueduct       F3  Temple       R  Reset       H  Hide"
-    };
-    (text.into(), false)
+        "Click to look around       WASD  Walk       Arrows  Look       B  Blast       F2  Aqueduct       F3  Temple       F4  City       R  Reset       H  Hide"
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::actions;
     use crate::props::Kind;
+
+    #[test]
+    fn city_hud_shows_wave_controls_and_the_seven_cell_brush() {
+        use crate::play::{Location, Playground};
+        let mut p = Playground::open(Location::City).unwrap();
+        let hud = super::Hud::read(&p);
+        assert!(super::hint(&hud, None, false, 640.).0.contains("City wave"));
+        assert!(hud.title.unwrap().contains("/15"));
+        p.editing = true;
+        p.scroll(-1.);
+        assert_eq!(p.brush, 2);
+        p.scroll(1.);
+        let hud = super::Hud::read(&p);
+        assert!(super::hint(&hud, None, true, 640.).0.contains("7 × 7"));
+    }
 
     #[test]
     fn court_controls_and_gauges_follow_the_scene() {

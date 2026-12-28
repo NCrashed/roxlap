@@ -14,7 +14,7 @@ use super::{
     stonework::{GRANITE, PreparedChips, SANDSTONE},
 };
 use crate::edit::DEBRIS_KG_PER_CELL;
-use crushing::Crushing;
+pub(crate) use crushing::Crushing;
 use dispatch::Job;
 use glam::{DVec3, IVec3};
 use roxlap_physics::{

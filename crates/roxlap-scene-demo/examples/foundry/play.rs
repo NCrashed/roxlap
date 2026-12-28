@@ -8,6 +8,7 @@ use crate::{
     props::{
         Kind, Works,
         cascade::{Arcade, Cut},
+        city::City,
     },
     quarry::Selection,
 };
@@ -58,6 +59,7 @@ pub enum Location {
     Foundry,
     Aqueduct,
     Temple,
+    City,
 }
 
 impl Location {
@@ -73,14 +75,33 @@ impl Location {
     pub fn selected() -> Option<Self> {
         std::env::args().find_map(|arg| match arg.as_str() {
             "--temple" | "--colonnade" | "--gate" | "--collapse" => Some(Self::Temple),
+            "--city" => Some(Self::City),
             "--cascade" => Some(Self::Aqueduct),
             "--foundry" => Some(Self::Foundry),
             _ => None,
         })
     }
 
+    fn stream(self) -> roxlap_physics::DebrisConfig {
+        if self == Self::City {
+            crate::props::city::STREAM
+        } else {
+            DEBRIS_STREAM
+        }
+    }
+
+    fn impacts(self) -> Impacts {
+        let impacts = Impacts::default();
+        match self {
+            Self::Temple | Self::City => impacts.with_terrain_loads(),
+            _ => impacts,
+        }
+    }
+
     fn start(self) -> DVec3 {
-        if self == Self::Temple {
+        if self == Self::City {
+            DVec3::new(-232., 0., 56.)
+        } else if self == Self::Temple {
             DVec3::new(-179., 0., 128.)
         } else {
             START
@@ -92,6 +113,7 @@ impl Location {
             Self::Foundry => 0.03,
             Self::Aqueduct => -0.10,
             Self::Temple => -0.245,
+            Self::City => 0.285,
         }
     }
 }
@@ -149,6 +171,7 @@ pub struct Playground {
     drag: Option<Drag>,
     pub scene: Scene,
     pub arcade: Option<Arcade>,
+    pub city: Option<City>,
     world: PhysicsWorld,
     pub works: Works,
     pub walker: BodyId,
@@ -210,6 +233,9 @@ fn build_scene(
     if location == Location::Temple {
         let (scene, chips, works, arcade) = Arcade::build_temple(world)?;
         Ok((scene, chips, works, Some(arcade)))
+    } else if location == Location::City {
+        let (scene, chips, works) = crate::props::city::build()?;
+        Ok((scene, chips, works, None))
     } else if location == Location::Aqueduct {
         let (scene, chips, arcade) = Arcade::build()?;
         Ok((scene, chips, Works::default(), Some(arcade)))
@@ -296,19 +322,18 @@ impl Playground {
             editing: false,
             location,
             experiment,
-            brush: if arcade.is_some() { 3 } else { 0 },
+            city: (location == Location::City)
+                .then(|| City::register(&scene))
+                .transpose()?,
+            brush: if location == Location::Foundry { 0 } else { 3 },
             strike: None,
-            impacts: if location == Location::Temple {
-                Impacts::default().with_terrain_loads()
-            } else {
-                Impacts::default()
-            },
+            impacts: location.impacts(),
             chips,
             anchors: vec![Anchor {
                 center: start,
                 radius: physics_radius,
             }],
-            debris: roxlap_physics::DebrisStream::new(DEBRIS_STREAM)?,
+            debris: roxlap_physics::DebrisStream::new(location.stream())?,
             cooldown: 0,
             touching: false,
             scene,
@@ -327,6 +352,11 @@ impl Playground {
     }
 
     pub fn cut(&mut self, cut: Cut) {
+        if let Some(city) = &mut self.city
+            && cut == Cut::Collapse
+        {
+            city.collapse();
+        }
         if let Some(arcade) = &mut self.arcade {
             arcade.request_cut(cut);
             // The gate can be outside the walker's sphere when viewed from
@@ -422,9 +452,11 @@ impl Playground {
                 if self.works.is_rubble(id) {
                     return Ok(!crate::quarry::cut(grid, hit, self.brush).is_empty());
                 }
-                // Only marked temple stone is detached by the course solver.
+                // The course solver detaches marked temple and city masonry.
                 // Other terrain keeps the ordinary island search.
-                if self.location == Location::Temple && self.chips.materials.at(id, hit.cell) != 0 {
+                if matches!(self.location, Location::Temple | Location::City)
+                    && self.chips.materials.at(id, hit.cell) != 0
+                {
                     Ok(self
                         .works
                         .carve_masonry(&mut self.world, grid, hit, self.brush))
@@ -512,7 +544,11 @@ impl Playground {
 
     pub fn scroll(&mut self, lines: f64) {
         if self.editing {
-            let max = if self.arcade.is_some() { 3 } else { 2 };
+            let max = if self.location == Location::Foundry {
+                2
+            } else {
+                3
+            };
             self.brush = (self.brush + lines.round().clamp(-1., 1.) as i32).clamp(0, max);
         } else if let Some(drag) = &mut self.drag {
             drag.depth = (drag.depth - lines * SCALE * 0.25).clamp(SCALE, REACH);
@@ -596,25 +632,46 @@ impl Playground {
         Ok(())
     }
 
-    fn resolve_damage(&mut self, demolish: bool) -> io::Result<()> {
+    fn resolve_impacts(&mut self) -> io::Result<()> {
         self.listen();
         let hits = self.impacts.as_slice();
-        if let Some(arcade) = &mut self.arcade {
+        if let Some(city) = &mut self.city {
+            city.crushing
+                .contacts(&mut self.world, &mut self.works, hits)
+        } else if let Some(arcade) = &mut self.arcade {
             arcade.landings(&self.works, self.impacts.terrain());
             arcade
                 .crushing
-                .contacts(&mut self.world, &mut self.works, hits)?;
+                .contacts(&mut self.world, &mut self.works, hits)
         } else {
-            self.works.fractures(&mut self.world, hits)?;
+            self.works.fractures(&mut self.world, hits)
         }
-        self.works.strike_terrain(
+    }
+
+    fn resolve_damage(&mut self, demolish: bool) -> io::Result<()> {
+        self.resolve_impacts()?;
+        let impact = self.works.strike_terrain(
             &mut self.world,
             &mut self.scene,
             &mut self.chips,
             self.impacts.terrain(),
             self.walker,
         )?;
-        if let Some(arcade) = &mut self.arcade {
+        let blast = demolish.then(|| self.camera());
+        if let Some(city) = &mut self.city {
+            if let Some(hit) = impact {
+                city.wake_hit(hit.grid, hit.cell);
+            }
+            city.commands(&mut self.scene, blast);
+            city.step(
+                &mut self.world,
+                &mut self.scene,
+                &mut self.works,
+                &self.chips,
+                self.anchors[0],
+                self.impacts.terrain_loads(),
+            )?;
+        } else if let Some(arcade) = &mut self.arcade {
             arcade.step(
                 &mut self.world,
                 &mut self.scene,
@@ -623,12 +680,13 @@ impl Playground {
                 self.impacts.terrain_loads(),
                 demolish,
             )?;
+        } else {
             return self
                 .works
-                .update_rubble(&mut self.world, &mut self.scene, &mut self.chips);
+                .demolish(&mut self.world, &mut self.scene, &self.chips, demolish);
         }
         self.works
-            .demolish(&mut self.world, &mut self.scene, &self.chips, demolish)
+            .update_rubble(&mut self.world, &mut self.scene, &mut self.chips)
     }
 
     pub fn debris_summary(&self) -> String {
@@ -647,6 +705,9 @@ impl Playground {
 
     fn prepare_step(&mut self, input: &mut Controls) -> io::Result<bool> {
         self.anchors[0].center = self.centre();
+        if let Some(city) = &self.city {
+            city.anchors(&mut self.anchors);
+        }
         if !self
             .works
             .stream_debris(&mut self.debris, &mut self.world, &self.anchors)?
@@ -719,6 +780,90 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
+    }
+
+    #[test]
+    fn city_walker_descends_to_the_forum_without_falling_or_sliding() {
+        let mut p = Playground::open(Location::City).unwrap();
+        let mut c = Controls {
+            forward: 1.,
+            ..Default::default()
+        };
+        run(&mut p, &mut c, 215);
+        let at = p.centre();
+        assert!(
+            (-55. ..-19.).contains(&at.x) && (139. ..141.).contains(&at.z),
+            "{at:?}"
+        );
+        run(&mut p, &mut Controls::default(), 60);
+        assert!(p.centre().distance(at) < 6.);
+        assert_eq!(p.works.fragments(), 0);
+    }
+
+    #[test]
+    fn city_blast_from_the_lookout_keeps_the_far_temple_falling() {
+        let mut p = Playground::open(Location::City).unwrap();
+        run(&mut p, &mut Controls::default(), 2);
+        assert_eq!(
+            p.anchors.len(),
+            1,
+            "intact town must use only the player anchor"
+        );
+        let mut c = Controls {
+            demolish: true,
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        while p.works.fragments() == 0 {
+            run(&mut p, &mut c, 1);
+            assert!(start.elapsed().as_secs() < 8);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        run(&mut p, &mut c, 6);
+        assert_eq!(
+            p.anchors.len(),
+            2,
+            "only the distant temple should be active"
+        );
+        assert!(p.works.bodies(Kind::DEBRIS).iter().any(|&id| {
+            p.world
+                .body(id)
+                .is_some_and(|b| b.position.x > 80. && !b.suspended)
+        }));
+        // A visible roof should remain drawn from the overlook when the
+        // temporary anchor expires. Only Rapier may suspend the pieces.
+        p.works
+            .stream_debris(&mut p.debris, &mut p.world, &p.anchors[..1])
+            .unwrap();
+        assert_eq!(p.debris.archived(), 0);
+    }
+
+    #[test]
+    fn city_wave_survives_a_checkpoint_and_releases_editable_stone() {
+        let mut p = Playground::open(Location::City).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("city.rxsave");
+        p.cut(Cut::Collapse);
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 8);
+        p.save(&path).unwrap();
+        let mut loaded = Playground::load(Location::City, &path).unwrap();
+        let title = |p: &Playground| p.city.as_ref().unwrap().title();
+        assert!(title(&loaded).contains("Wave 1/15"));
+        let start = std::time::Instant::now();
+        run(&mut loaded, &mut c, 51);
+        assert!(title(&loaded).contains("Wave 2/15"));
+        while loaded.works.fragments() == 0 {
+            run(&mut loaded, &mut c, 1);
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let parts = loaded.works.bodies(Kind::DEBRIS);
+        assert!(
+            parts
+                .iter()
+                .any(|&id| loaded.works.count(id) > 100 && loaded.world.body(id).is_some())
+        );
     }
 
     // Pending worker polls advance Rapier but cannot age a joint in the

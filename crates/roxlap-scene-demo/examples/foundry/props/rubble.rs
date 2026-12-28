@@ -1,4 +1,4 @@
-//! One reversible terrain layer for the court. Probe one prop per completed
+//! One reversible terrain layer per scene. Probe one prop per completed
 //! tick. Unsupported deposits take priority over adding new ones.
 use super::{Works, cascade::on_ground, shards::is_grit};
 use glam::DVec3;
@@ -11,15 +11,36 @@ pub(super) const MAX_STONE_CELLS: u32 = 8192;
 pub(super) struct Pile {
     pub(super) layer: RubbleLayer,
     cursor: usize,
+    ground: fn(glam::IVec3) -> bool,
 }
 
 impl Works {
     pub(super) fn enable_rubble(&mut self, scene: &mut Scene, grid: GridId) -> io::Result<()> {
+        self.enable_rubble_in(
+            scene,
+            grid,
+            super::cascade::rubble_region(),
+            on_ground,
+            crate::play::DEBRIS_STREAM,
+        )
+    }
+
+    pub(super) fn enable_rubble_in(
+        &mut self,
+        scene: &mut Scene,
+        grid: GridId,
+        region: ([i32; 3], [u32; 3]),
+        ground: fn(glam::IVec3) -> bool,
+        stream: roxlap_physics::DebrisConfig,
+    ) -> io::Result<()> {
         let mut layer = RubbleLayer::new(scene, grid)?;
-        layer.enable_streaming(crate::play::DEBRIS_STREAM)?;
-        scene.grid_mut(layer.grid()).unwrap().gpu_residency_hint =
-            Some(super::cascade::rubble_region());
-        self.rubble = Some(Pile { layer, cursor: 0 });
+        layer.enable_streaming(stream)?;
+        scene.grid_mut(layer.grid()).unwrap().gpu_residency_hint = Some(region);
+        self.rubble = Some(Pile {
+            layer,
+            cursor: 0,
+            ground,
+        });
         Ok(())
     }
 
@@ -135,7 +156,7 @@ impl Works {
                 scene,
                 &mut chips.materials,
                 &prop.debris(),
-                on_ground,
+                pile.ground,
             )?
         {
             self.props.swap_remove(index);
