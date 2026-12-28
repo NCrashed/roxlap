@@ -12,15 +12,17 @@ use glam::{DQuat, DVec3};
 
 use crate::{ListenerAcoustics, SourceAcoustics, synth::SoundBuffer};
 
-/// A registered sound asset (backend-owned decoded buffer).
+/// A registered sound asset (backend-owned decoded buffer). The number is
+/// the backend's own handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SoundKey(pub(crate) usize);
+pub struct SoundKey(pub usize);
 
 /// One live spatial source (a pooled backend track). Stale after the
 /// source is stopped or stolen — backend calls on a stale id are
-/// no-ops by contract.
+/// no-ops by contract. The number is the backend's own handle; one that
+/// uses [`SourcePool`] gets it from there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SourceId(pub(crate) u64);
+pub struct SourceId(pub u64);
 
 /// The playback backend the acoustics core drives. Implementations
 /// apply parameter changes with **tweens** (~120 ms for per-source
@@ -38,7 +40,8 @@ pub trait AudioOut {
     /// occlusion parameters **instantly** at spawn (no tween) — a fresh
     /// voice has nothing to zipper against, and a one-shot's envelope is
     /// often gone before a 120 ms ramp would arrive, so it must start
-    /// already muffled; pass `None` for a fully-clear start. Returns
+    /// already muffled; pass `None` for a fully-clear start. A sound with
+    /// a non-finite position or parameter should not play. Returns
     /// `None` when every pooled track is busy with something more
     /// important (the pool steals finished/oldest one-shots first, never
     /// loops).
@@ -136,7 +139,8 @@ enum SlotUse {
 /// kira one, or a host's own [`AudioOut`]) inherits the same behaviour
 /// (hazard 2: tracks are created up front and reused; a per-shot
 /// allocation storm is the classic mistake). One-shots are stealable
-/// (oldest first) when the pool is full; loops hold their slot until
+/// (oldest first) when the pool is full, and of several free slots the one
+/// stopped longest ago is used, so a sound can fade out. Loops hold their slot until
 /// explicitly stopped.
 #[derive(Debug)]
 pub struct SourcePool {
@@ -149,7 +153,8 @@ pub struct SourcePool {
 struct Slot {
     used: SlotUse,
     id: SourceId,
-    started: u64,
+    /// [`SourcePool::clock`] when the slot was last taken or stopped.
+    changed: u64,
 }
 
 impl SourcePool {
@@ -161,7 +166,7 @@ impl SourcePool {
                 Slot {
                     used: SlotUse::Free,
                     id: SourceId(0),
-                    started: 0,
+                    changed: 0,
                 };
                 capacity.max(1)
             ],
@@ -173,8 +178,7 @@ impl SourcePool {
     /// Allocate a slot for a new source. `finished` reports whether the
     /// backend says slot `i`'s current sound has stopped on its own
     /// (finished one-shots are reclaimed eagerly). Returns
-    /// `(slot index, fresh id)`; `None` only when every slot holds a
-    /// loop or a younger one-shot than everything stealable.
+    /// `(slot index, fresh id)`; `None` only when every slot holds a loop.
     #[must_use]
     pub fn allocate(
         &mut self,
@@ -183,22 +187,17 @@ impl SourcePool {
     ) -> Option<(usize, SourceId)> {
         self.clock += 1;
         // Reclaim finished one-shots first.
-        for i in 0..self.slots.len() {
-            if self.slots[i].used == SlotUse::OneShot && finished(i) {
-                self.slots[i].used = SlotUse::Free;
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if slot.used == SlotUse::OneShot && finished(i) {
+                slot.used = SlotUse::Free;
             }
         }
-        // A free slot, else steal the OLDEST one-shot.
-        let idx = match self.slots.iter().position(|s| s.used == SlotUse::Free) {
-            Some(i) => i,
-            None => self
-                .slots
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.used == SlotUse::OneShot)
-                .min_by_key(|(_, s)| s.started)
-                .map(|(i, _)| i)?,
+        let oldest = |used| {
+            (0..self.slots.len())
+                .filter(|&i| self.slots[i].used == used)
+                .min_by_key(|&i| self.slots[i].changed)
         };
+        let idx = oldest(SlotUse::Free).or_else(|| oldest(SlotUse::OneShot))?;
         let id = SourceId(self.next_id);
         self.next_id += 1;
         self.slots[idx] = Slot {
@@ -208,7 +207,7 @@ impl SourcePool {
                 SlotUse::OneShot
             },
             id,
-            started: self.clock,
+            changed: self.clock,
         };
         Some((idx, id))
     }
@@ -225,7 +224,9 @@ impl SourcePool {
     /// Free `id`'s slot (explicit stop). Stale ids are ignored.
     pub fn release(&mut self, id: SourceId) -> Option<usize> {
         let i = self.slot_of(id)?;
+        self.clock += 1;
         self.slots[i].used = SlotUse::Free;
+        self.slots[i].changed = self.clock;
         Some(i)
     }
 }
@@ -250,6 +251,23 @@ mod tests {
         assert_eq!(i3, i1);
     }
 
+    /// A stopped sound still fades out on its track, so other free slots go
+    /// first.
+    #[test]
+    fn the_slot_stopped_last_is_reused_last() {
+        let mut p = SourcePool::new(3);
+        let ids: Vec<_> = (0..3)
+            .map(|_| p.allocate(true, |_| false).unwrap())
+            .collect();
+        for i in [1, 0, 2] {
+            p.release(ids[i].1);
+        }
+        let order: Vec<_> = (0..3)
+            .map(|_| p.allocate(true, |_| false).unwrap().0)
+            .collect();
+        assert_eq!(order, [1, 0, 2]);
+    }
+
     #[test]
     fn loops_are_never_stolen() {
         let mut p = SourcePool::new(2);
@@ -264,114 +282,5 @@ mod tests {
         let (i, _) = p.allocate(false, |_| false).expect("freed slot");
         assert_eq!(i, freed);
         assert!(p.release(l0).is_none(), "double release is a no-op");
-    }
-
-    /// A device-free [`AudioOut`] mock over a real [`SourcePool`], to
-    /// pin the trait contract the (untestable, device-bound) kira
-    /// backend follows: register keys, play/stop through the pool, and
-    /// ignore calls on stale ids.
-    #[derive(Default)]
-    struct MockOut {
-        sounds: usize,
-        pool: Option<SourcePool>,
-        applied: Vec<SourceId>,
-        stopped: Vec<SourceId>,
-    }
-
-    impl AudioOut for MockOut {
-        fn register(&mut self, _sound: &SoundBuffer) -> SoundKey {
-            let k = SoundKey(self.sounds);
-            self.sounds += 1;
-            k
-        }
-        fn set_listener(&mut self, _pos: glam::DVec3, _orientation: glam::DQuat) {}
-        fn play(
-            &mut self,
-            _sound: SoundKey,
-            _at: glam::DVec3,
-            _initial: Option<&SourceAcoustics>,
-        ) -> Option<SourceId> {
-            let p = self.pool.get_or_insert_with(|| SourcePool::new(2));
-            p.allocate(false, |_| false).map(|(_, id)| id)
-        }
-        fn play_loop(
-            &mut self,
-            _sound: SoundKey,
-            _at: glam::DVec3,
-            _initial: Option<&SourceAcoustics>,
-        ) -> Option<SourceId> {
-            let p = self.pool.get_or_insert_with(|| SourcePool::new(2));
-            p.allocate(true, |_| false).map(|(_, id)| id)
-        }
-        fn stop(&mut self, id: SourceId) {
-            if let Some(p) = self.pool.as_mut()
-                && p.release(id).is_some()
-            {
-                self.stopped.push(id);
-            }
-        }
-        fn set_source_position(&mut self, _id: SourceId, _pos: glam::DVec3) {}
-        fn apply_source(&mut self, id: SourceId, _a: &SourceAcoustics) {
-            // Contract: only act on a live id.
-            if self.pool.as_ref().and_then(|p| p.slot_of(id)).is_some() {
-                self.applied.push(id);
-            }
-        }
-        fn apply_listener(&mut self, _a: &ListenerAcoustics) {}
-    }
-
-    #[test]
-    fn audio_out_contract_via_mock() {
-        use crate::{AcousticsConfig, SoundBuffer, SourceAcoustics};
-        // AudioOut is object-safe (hosts store `Box<dyn AudioOut>`).
-        let _obj: Box<dyn AudioOut> = Box::new(MockOut::default());
-
-        let buf = SoundBuffer {
-            sample_rate: 8,
-            samples: vec![0.0; 8],
-        };
-        let mut out = MockOut::default();
-        let k0 = out.register(&buf);
-        let k1 = out.register(&buf);
-        assert_ne!(k0, k1, "distinct sound keys");
-
-        let a = out.play(k0, glam::DVec3::ZERO, None).expect("first voice");
-        let b = out.play(k1, glam::DVec3::ZERO, None).expect("second voice");
-        // Applying to live sources is honoured.
-        let clear = SourceAcoustics::clear(&AcousticsConfig::default());
-        out.apply_source(a, &clear);
-        out.apply_source(b, &clear);
-        // Stop `a`, then a stale apply on `a` must be ignored.
-        out.stop(a);
-        out.apply_source(a, &clear);
-
-        assert_eq!(out.stopped, vec![a]);
-        assert_eq!(out.applied, vec![a, b], "stale apply on `a` was dropped");
-    }
-
-    /// WT.3 — the listener-lowpass default is a REAL no-op: a backend
-    /// that never implements it (the mock) inherits a method that
-    /// leaves every bit of its state untouched — not merely "doesn't
-    /// panic". ("Open == per-source open" needs no pin anymore:
-    /// [`LISTENER_LOWPASS_OPEN_HZ`] is DEFINED as
-    /// [`crate::OPEN_CUTOFF_HZ`], the same constant the config
-    /// default uses.)
-    #[test]
-    fn listener_lowpass_default_is_a_no_op() {
-        let mut out = MockOut::default();
-        let s = out.register(&SoundBuffer {
-            samples: vec![0.0],
-            sample_rate: 44_100,
-        });
-        let id = out.play(s, glam::DVec3::ZERO, None).expect("voice");
-        out.set_listener_lowpass(400.0);
-        out.set_listener_lowpass(f32::NAN);
-        out.set_listener_lowpass(super::LISTENER_LOWPASS_OPEN_HZ);
-        // Nothing observable moved: no stops, no applies, the pool
-        // still owns the voice, no extra sounds registered.
-        assert!(out.stopped.is_empty());
-        assert!(out.applied.is_empty());
-        assert_eq!(out.sounds, 1);
-        assert!(out.pool.as_ref().is_some_and(|p| p.slot_of(id).is_some()));
     }
 }

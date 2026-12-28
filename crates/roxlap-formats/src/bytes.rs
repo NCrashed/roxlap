@@ -130,6 +130,13 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Write a count or byte length in the four bytes the formats give it.
+/// Panics on longer data, which none of them can store.
+pub(crate) fn put_u32_len(out: &mut Vec<u8>, len: usize) {
+    let len = u32::try_from(len).expect("length must fit in u32");
+    out.extend_from_slice(&len.to_le_bytes());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

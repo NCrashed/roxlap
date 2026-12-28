@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `GridTransform::world_to_local` and `GridTransform::world_dir_to_local`.
 - `roxlap_audio::listener_orientation`.
+- The numbers inside `roxlap_audio::SoundKey` and `SourceId` are public. An
+  `AudioOut` written outside the crate had no way to make a `SoundKey`.
+- `VoxFile::try_from_kv6` returns an `ExportError` for models that don't fit
+  the `.vox` format.
 
 ### Changed
 
@@ -66,6 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The CPU backend draws the UI, images, supersampling, posterize and scaling on
   all cores, 5 to 25 times faster. UI colours are now rounded, not truncated,
   so they can differ by a few levels.
+- Empty chunks are created about 5x faster, and building or updating the mips
+  of a `Vxl` takes less time.
 - The procedural `Kv6` builders call `fill` once per coordinate in file order.
   Shaded models and voxel clips reuse the direction for each distinct
   neighbourhood gradient.
@@ -100,6 +106,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   removed.
 - On the CPU, a mirrored frame (`set_flip_x`) no longer flips back if it is
   presented twice, and UI meshes with additive colours are drawn.
+- Editing a `Vxl` no longer panics when its slab pool is full. The pool grows,
+  up to 4 GiB. `Vxl::from_dense` panicked on very detailed models, and
+  repeated edits and mip rebuilds could use up the pool too.
+- `.rvc` clips with more than 64 MiB of frames can be loaded after saving.
+  Such files saved by older versions are still rejected.
+- `.rkc` characters with a clip that has no frames can be loaded after saving,
+  including files saved by older versions. Frames without bones no longer
+  make a tiny file use gigabytes of memory.
+- Bad frame or jump indices in an animation no longer panic during playback.
+- APNG import skips a default image that isn't part of the animation. It was
+  shown as the first frame, and the last frame was lost.
+- `VoxFile::from_kv6` panics on models over 256 voxels per side. It wrapped
+  their coordinates and wrote a file that couldn't be read.
+- `VoxelFrame::from_kv6` keeps the last of several voxels at one height
+  instead of building an invalid frame.
+- `Vxl::empty` no longer panics for maps of 4096 columns per side and more.
+  Those over 1024 start with less room for edits, which grows on demand.
+- Sphere edits with a radius over 46340 no longer overflow.
+- `roxlap-cli kv62vox` reports models that don't fit a `.vox`.
+- `StreamingClip` shows the right frames after a failed seek in a damaged clip.
 - A cave seed gives the same cave on the web as on 64-bit platforms. Existing
   seeds look different on the web now.
 - `pack_dense_grid_to_vxl` no longer panics on very detailed grids, and huge
@@ -212,6 +238,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   positions outside `i32` voxel space.
 - On the CPU, voxels added while a grid is drawn at a coarser mip now cast
   shadows.
+- `KiraAudio`: a muffled source is no longer muffled twice in the reverb, so
+  sounds behind walls echo more, as `send_occlusion_frac` describes. A new
+  sound no longer starts at the loudness of the voice it replaces, not even
+  when it is updated right away, and doesn't play with invalid settings. A loop
+  that fails to start no longer takes up a voice for good, and NaN or
+  infinite parameters are ignored instead of silencing the output for good.
+- `SourcePool` reuses the slot that was stopped longest ago, so a stopped
+  sound can fade out.
+- `CavityEstimator` keeps the last room size and wall damping while no wall is
+  in reach. Leaving for open space, or coming back, briefly sounded like a
+  huge hall.
+- `hear_source` ignores sources beyond `AcousticsConfig::max_distance`. They
+  were heard at full loudness through any wall.
+- An infinite absorption in `AcousticsConfig` makes walls soundproof instead
+  of giving NaN.
 
 ## [0.33.0] — 2026-12-10
 

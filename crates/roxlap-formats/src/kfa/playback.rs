@@ -12,6 +12,9 @@ impl KfaSprite {
     /// 16.16 fractions and [`BoneXform::blend`] for the local transforms.
     /// Root transforms and the host's previous animation time stay untouched.
     ///
+    /// Files can hold bad indices: a jump past the sequence stops playback
+    /// and a frame past the table plays the last one.
+    ///
     /// Without both tables from [`Self::set_animation`] this is a no-op.
     pub fn animsprite(&mut self, ti: i32) {
         if self.seq.is_empty() || self.frmval.is_empty() {
@@ -25,7 +28,7 @@ impl KfaSprite {
             if hinge.parent < 0 {
                 continue;
             }
-            let mut pose = self.frmval[base][i];
+            let mut pose = frame(&self.frmval, base)[i];
             if let Some(segment) = previous {
                 pose = segment.blend(pose, &self.frmval, i);
             }
@@ -34,15 +37,19 @@ impl KfaSprite {
     }
 }
 
-impl Seq {
-    /// Index reached on crossing this key. A jump to itself stops playback.
-    fn destination(self, index: usize) -> Option<usize> {
-        if self.frm >= 0 {
-            return Some(index);
-        }
-        let target = (!self.frm) as usize;
-        (target != index).then_some(target)
+fn frame(frames: &[Vec<BoneXform>], index: usize) -> &[BoneXform] {
+    &frames[index.min(frames.len() - 1)]
+}
+
+/// Index reached on crossing a key. A jump to itself or past the sequence
+/// stops playback.
+fn destination(seq: &[Seq], index: usize) -> Option<usize> {
+    let frm = seq[index].frm;
+    if frm >= 0 {
+        return Some(index);
     }
+    let target = (!frm) as usize;
+    (target != index && target < seq.len()).then_some(target)
 }
 
 fn advance(seq: &[Seq], mut time: i32, mut remaining: i32) -> i32 {
@@ -50,17 +57,17 @@ fn advance(seq: &[Seq], mut time: i32, mut remaining: i32) -> i32 {
     while remaining > 0 {
         let next = index + 1;
         let Some(key) = seq.get(next) else { break };
-        let delta = key.tim - time;
+        let delta = i64::from(key.tim) - i64::from(time);
         if delta <= 0 {
             break;
         }
-        if remaining < delta {
+        if i64::from(remaining) < delta {
             return time + remaining;
         }
-        let Some(target) = key.destination(next) else {
+        let Some(target) = destination(seq, next) else {
             break;
         };
-        remaining -= delta;
+        remaining -= delta as i32;
         index = target;
         time = seq[index].tim;
     }
@@ -87,11 +94,13 @@ impl Segment {
             weight: 0.0,
         };
         if let Some(&upper) = seq.get(next)
-            && let Some(target) = upper.destination(next)
+            && let Some(target) = destination(seq, next)
+            && let Ok(end) = usize::try_from(seq[target].frm)
         {
             // A jump changes the destination pose, but its own timestamp
-            // still marks the end of the segment.
-            segment.end = seq[target].frm as usize;
+            // still marks the end of the segment. A jump to another jump
+            // has no pose to blend to.
+            segment.end = end;
             segment.weight = fraction(time, key.tim, upper.tim);
         }
         segment
@@ -111,7 +120,7 @@ impl Segment {
 
     fn blend(self, pose: BoneXform, frames: &[Vec<BoneXform>], bone: usize) -> BoneXform {
         if self.weight > 0.0 {
-            pose.blend(frames[self.end][bone], self.weight)
+            pose.blend(frame(frames, self.end)[bone], self.weight)
         } else {
             pose
         }
@@ -120,11 +129,11 @@ impl Segment {
 
 /// Voxlap's signed shldiv16 truncates toward zero before conversion to float.
 fn fraction(time: i32, start: i32, end: i32) -> f32 {
-    let span = end - start;
-    if span == 0 {
+    let [time, start, end] = [time, start, end].map(i64::from);
+    if end == start {
         return 0.0;
     }
-    let fixed = ((i64::from(time - start) << 16) / i64::from(span)) as i32;
+    let fixed = (((time - start) << 16) / (end - start)) as i32;
     fixed as f32 / 65536.0
 }
 
@@ -155,5 +164,54 @@ mod tests {
         // Never returns the final index: the last entry is always the
         // *upper* bracket, so beyond it we stay on the last segment.
         assert_eq!(kfatime2seq(&seq, 9999), 2, "last segment's lower bracket");
+    }
+
+    /// One child bone. Frame `n` moves it to `x = n`.
+    fn play(seq: &[(i32, i32)], ti: i32) -> f32 {
+        let point = super::super::Point3 {
+            x: 0.0,
+            y: 0.0,
+            z: 1.0,
+        };
+        let hinge = |parent| super::super::Hinge {
+            parent,
+            p: [point; 2],
+            v: [point; 2],
+            vmin: 0,
+            vmax: 0,
+            htype: 0,
+            filler: [0; 7],
+        };
+        let mesh = || {
+            let kv6 = crate::kv6::Kv6::from_fn(1, 1, 1, |_, _, _| None);
+            crate::sprite::Sprite::axis_aligned(kv6, [0.0; 3])
+        };
+        let mut sprite = KfaSprite::new(vec![mesh(), mesh()], vec![hinge(-1), hinge(0)], [0.0; 3]);
+        let frames = [0.0, 1.0].map(|x| {
+            let mut pose = BoneXform::IDENTITY;
+            pose.t[0] = x;
+            vec![pose; 2]
+        });
+        let seq = seq.iter().map(|&(tim, frm)| Seq { tim, frm }).collect();
+        sprite.set_animation(frames.to_vec(), seq);
+        sprite.animsprite(ti);
+        sprite.kfaval[1].t[0]
+    }
+
+    #[test]
+    fn bad_indices_from_files_do_not_panic() {
+        assert_eq!(play(&[(0, 0), (100, 9)], 50), 0.5, "past the frames");
+        assert_eq!(play(&[(0, 1), (100, !9)], 500), 1.0, "past the sequence");
+        assert_eq!(play(&[(0, !1), (50, !0)], 10), 0.0, "jump to a jump");
+        assert_eq!(
+            play(&[(0, 1), (50, !2), (60, !0)], 25),
+            1.0,
+            "jump to a jump"
+        );
+    }
+
+    #[test]
+    fn keys_can_span_the_whole_clock() {
+        assert_eq!(play(&[(i32::MIN, 0), (i32::MAX, 1)], 0), 0.5);
     }
 }
