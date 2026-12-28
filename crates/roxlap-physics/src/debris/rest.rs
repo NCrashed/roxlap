@@ -20,19 +20,6 @@ impl Rest {
     }
 }
 
-fn carries(m: &rp::ContactManifold, body: rp::RigidBodyHandle) -> bool {
-    let up = if m.data.rigid_body1 == Some(body) {
-        m.data.normal.z
-    } else {
-        -m.data.normal.z
-    };
-    up > 0.55
-        && m.data
-            .solver_contacts
-            .iter()
-            .any(|c| m.points[c.contact_indices()[0] as usize].data.impulse > 0.)
-}
-
 impl PhysicsWorld {
     /// Is this stone at rest on a tracked set of supports?
     #[must_use]
@@ -63,7 +50,11 @@ impl PhysicsWorld {
         let mut supports = Vec::new();
         for &h in b.colliders() {
             for pair in self.sim.contact_pairs_with(h) {
-                if !pair.solver_manifolds().iter().any(|m| carries(m, id.0)) {
+                if !pair
+                    .solver_manifolds()
+                    .iter()
+                    .any(|m| crate::carries(m, id.0, 0.55))
+                {
                     continue;
                 }
                 let other = if pair.collider1 == h {

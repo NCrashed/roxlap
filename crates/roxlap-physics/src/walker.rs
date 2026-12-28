@@ -51,7 +51,21 @@ impl WalkerDrive {
 }
 
 fn grounded(sim: &rp::PhysicsWorld, id: rp::RigidBodyHandle, distance: f64) -> bool {
-    let ray = rp::Ray::new(sim.bodies[id].translation(), rp::Vector::Z);
+    // A round foot can rest on an uphill edge while the centre ray
+    // falls into the lower tread. A 45° staircase can have an individual
+    // contact as steep as 60° where it touches the next riser.
+    let body = &sim.bodies[id];
+    let foot = body.colliders()[0];
+    let capsule = sim.colliders[foot].shape().as_capsule().unwrap();
+    if distance >= capsule.half_height() + capsule.radius
+        && sim
+            .contact_pairs_with(foot)
+            .flat_map(rp::ContactPair::solver_manifolds)
+            .any(|m| crate::carries(m, id, 0.5))
+    {
+        return true;
+    }
+    let ray = rp::Ray::new(body.translation(), rp::Vector::Z);
     sim.cast_ray_and_get_normal(
         &ray,
         distance,
@@ -74,7 +88,19 @@ fn drive_capsule(
     let body = &mut sim.bodies[walker];
     let grip = supported && drive.target == DVec2::ZERO && jump == 0.;
     let collider = &mut sim.colliders[body.colliders()[0]];
-    collider.set_friction(if grip { crate::SOLID_FRICTION } else { 0. });
+    // Hold even the steepest supported tread (tan 60° ≈ 1.73).
+    let friction = if grip { 1.8 } else { 0. };
+    if collider.friction() != friction {
+        collider.set_friction(friction);
+        collider.set_friction_combine_rule(if grip {
+            rp::CoefficientCombineRule::Max
+        } else {
+            rp::CoefficientCombineRule::Min
+        });
+        // Rapier 0.36 recycles manifolds even after set_friction. Invalidate
+        // just this foot on transitions so the solver drops the old brake.
+        collider.set_shape(collider.shared_shape().clone());
+    }
     let mut delta = drive.delta(vec(body.linvel()), supported);
     if supported {
         delta.z = -jump;
@@ -277,6 +303,73 @@ mod tests {
         assert_eq!(DRIVE.delta(v, true), DVec3::new(-0.5, 0., 0.));
         assert_eq!(DRIVE.delta(v, false), DVec3::new(-0.2, 0., 0.));
         assert_eq!(DRIVE.delta(DVec3::ZERO, true), DVec3::X);
+    }
+
+    #[test]
+    fn climb_voxel_slope_from_rest_and_stop_at_wall() {
+        let mut scene = Scene::new();
+        let grid = scene.add_grid(GridTransform::identity());
+        let solid = Some(VoxColor::rgb(190, 160, 105));
+        let g = scene.grid_mut(grid).unwrap();
+        for x in -18i32..=62 {
+            let z = 60 - x.clamp(0, 40);
+            g.set_rect(IVec3::new(x, -10, z), IVec3::new(x, 10, 64), solid);
+        }
+        g.set_rect(IVec3::new(56, -10, -20), IVec3::new(60, 10, 20), solid);
+        let mut world = PhysicsWorld::with_paged_terrain(Config {
+            units_per_meter: 16.,
+            ..Default::default()
+        })
+        .unwrap();
+        let id = world
+            .spawn(Body {
+                shape: Shape::UprightCapsule {
+                    radius: 5.,
+                    half_segment: 9.,
+                },
+                ..Body::ball(DVec3::new(8., 0., 34.5), 5., 70.)
+            })
+            .unwrap();
+        let drive = WalkerDrive {
+            target: DVec2::X * 57.6,
+            ground_reach: 15.5,
+            ground_acceleration: 448.,
+            air_acceleration: 96.,
+        };
+        let area = Anchor {
+            center: DVec3::new(20., 0., 30.),
+            radius: 95.,
+        };
+        while !world.pump(&scene, &[area]).unwrap().is_ready() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let idle = WalkerDrive {
+            target: DVec2::ZERO,
+            ..drive
+        };
+        for _ in 0..30 {
+            world.drive_walker(id, idle, 0.).unwrap();
+            assert!(world.step(&scene, &[area]).unwrap().advanced);
+        }
+        let stop = world.body(id).unwrap().position;
+        for _ in 0..120 {
+            world.drive_walker(id, idle, 0.).unwrap();
+            assert!(world.step(&scene, &[area]).unwrap().advanced);
+        }
+        assert!(
+            stop.x > 7. && stop.distance(world.body(id).unwrap().position) < 0.2,
+            "slid downhill at rest: {stop:?} -> {:?}",
+            world.body(id).unwrap().position
+        );
+        for _ in 0..150 {
+            world.drive_walker(id, drive, 0.).unwrap();
+            assert!(world.step(&scene, &[area]).unwrap().advanced);
+        }
+        let at = world.body(id).unwrap().position;
+        assert!(
+            (50.5..51.2).contains(&at.x) && (5.8..6.2).contains(&at.z),
+            "{at:?}"
+        );
     }
 
     #[test]

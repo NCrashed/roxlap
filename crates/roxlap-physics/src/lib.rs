@@ -65,6 +65,20 @@ pub use terrain::TerrainStatus;
 pub const DT: f64 = 1.0 / 60.0;
 const GRAVITY: f64 = 9.81;
 
+// An upward normal only counts when this contact actually carried load.
+fn carries(m: &rp::ContactManifold, body: rp::RigidBodyHandle, min_up: f64) -> bool {
+    let up = if m.data.rigid_body1 == Some(body) {
+        m.data.normal.z
+    } else {
+        -m.data.normal.z
+    };
+    up > min_up
+        && m.data
+            .solver_contacts
+            .iter()
+            .any(|c| m.points[c.contact_indices()[0] as usize].data.impulse > 0.)
+}
+
 /// One world-space sphere. Overlapping anchors share terrain and bodies.
 /// A zero radius requests the point and any chunks touching it.
 #[derive(Clone, Copy, Debug)]
