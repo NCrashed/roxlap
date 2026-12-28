@@ -255,9 +255,15 @@ pub fn voxel_clip_from_apng(
     let info = reader.info();
     let dims = opts.checked_dims([info.width, info.height])?;
     let count = info.animation_control().map_or(1, |a| a.num_frames);
+    // Without a frame control before its data, the first image is only a
+    // fallback for viewers that can't animate. The count leaves it out.
+    let fallback = info.animation_control().is_some() && info.frame_control().is_none();
     let mut canvas = slab::Canvas::new(dims, opts.alpha_cutoff);
     let mut frames = Vec::new();
     let mut durations = Vec::new();
+    if fallback {
+        next_image(&mut reader)?;
+    }
     for _ in 0..count {
         let image = next_image(&mut reader)?;
         // A plain PNG replaces the full canvas and uses the caller's delay.
@@ -593,5 +599,30 @@ mod tests {
         assert_eq!(solid(&dec.frames[0]), 1); // one opaque pixel
         assert_eq!(solid(&dec.frames[1]), 2);
         assert!(dec.durations.iter().all(|&d| d == 50));
+    }
+
+    /// The default image can be a fallback that is not a frame.
+    #[test]
+    fn apng_skips_a_separate_default_image() {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, 1, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_animated(2, 0).unwrap();
+            enc.set_sep_def_img(true).unwrap();
+            enc.set_frame_delay(5, 100).unwrap();
+            let mut writer = enc.write_header().unwrap();
+            for pixel in [[9, 0, 0, 255], [0, 9, 0, 255], [0, 0, 9, 255]] {
+                writer.write_image_data(&pixel).unwrap();
+            }
+        }
+        let clip = voxel_clip_from_apng(&out, &PngImportOpts::default())
+            .unwrap()
+            .decode()
+            .unwrap();
+        let colors: Vec<_> = clip.frames.iter().map(|f| f.colors[0]).collect();
+        assert_eq!(colors, [0x8000_0900, 0x8000_0009]);
+        assert_eq!(clip.durations, [50, 50]);
     }
 }

@@ -63,15 +63,14 @@ pub fn kv62vox(input: &Path, output: &Path) -> Result<(), String> {
     write(output, &kv6_to_vox(&kv6).map_err(in_file(input))?)
 }
 
-/// `.vox` stores coordinates as bytes, so readers reject longer models.
 pub fn kv6_to_vox(kv6: &Kv6) -> Result<Vec<u8>, String> {
-    let (x, y, z) = (kv6.xsiz, kv6.ysiz, kv6.zsiz);
-    if [x, y, z].iter().any(|size| !(1..=256).contains(size)) {
-        return Err(format!(
-            "a {x}x{y}x{z} model doesn't fit a .vox, which holds 1 to 256 voxels per side"
-        ));
-    }
-    Ok(vox::serialize(&vox::VoxFile::from_kv6(kv6)))
+    let file = vox::VoxFile::try_from_kv6(kv6).map_err(|e| match e {
+        vox::ExportError::BadModelSize { x, y, z } => {
+            format!("a {x}x{y}x{z} model doesn't fit a .vox, which holds 1 to 256 voxels per side")
+        }
+        other => other.to_string(),
+    })?;
+    Ok(vox::serialize(&file))
 }
 
 pub fn gif2rvc(input: &Path, output: &Path, thickness: u32) -> Result<(), String> {
@@ -144,6 +143,13 @@ mod tests {
         // Round-trip through the .rvc wire format.
         let reparsed = VoxelClip::parse(&clip.serialize()).expect("self-authored rvc");
         assert_eq!(reparsed.decode().expect("decodes").frame_count(), 3);
+    }
+
+    #[test]
+    fn a_kv6_with_a_voxel_outside_is_not_exported() {
+        let mut kv6 = Kv6::solid_cube(1, roxlap_formats::VoxColor(0x80ff_0000));
+        kv6.voxels[0].z = 1;
+        kv6_to_vox(&kv6).expect_err("z = 1 in a model one voxel high");
     }
 
     #[test]

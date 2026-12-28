@@ -128,6 +128,36 @@ impl From<OutOfBounds> for ParseError {
     }
 }
 
+/// Why [`VoxFile::try_from_kv6`] could not export a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExportError {
+    /// A side is zero or over [`MAX_MODEL_DIM`].
+    BadModelSize {
+        /// Model extent along x, in voxels.
+        x: u32,
+        /// Model extent along y, in voxels.
+        y: u32,
+        /// Model extent along z, in voxels.
+        z: u32,
+    },
+    /// The column tables don't match the model's size or its voxels.
+    BadColumns,
+}
+
+impl fmt::Display for ExportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::BadModelSize { x, y, z } => {
+                write!(f, "vox: model size {x}x{y}x{z} outside 1..={MAX_MODEL_DIM}")
+            }
+            Self::BadColumns => write!(f, "vox: the kv6 column tables are inconsistent"),
+        }
+    }
+}
+
+impl std::error::Error for ExportError {}
+
 /// One model: its size plus the sparse voxel list, exactly as stored
 /// (MagicaVoxel coordinates, palette indices).
 #[derive(Debug, Clone)]
