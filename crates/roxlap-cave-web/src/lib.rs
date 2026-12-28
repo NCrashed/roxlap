@@ -270,8 +270,8 @@ fn listen_to_keyboard(document: &Document, state: &Shared) -> Result<(), JsValue
     listen(document, "keydown", move |event: KeyboardEvent| {
         let mut state = shared.borrow_mut();
         let code = event.code();
-        let known = if let Some(key) = movement_key(&code) {
-            state.game.player.set_key(key, true);
+        let known = if let Some((key, button)) = movement_key(&code) {
+            state.game.player.set_button(key, button, true);
             true
         } else {
             // A held key repeats, but should act only once.
@@ -283,8 +283,9 @@ fn listen_to_keyboard(document: &Document, state: &Shared) -> Result<(), JsValue
     })?;
     let shared = state.clone();
     listen(document, "keyup", move |event: KeyboardEvent| {
-        if let Some(key) = movement_key(&event.code()) {
-            shared.borrow_mut().game.player.set_key(key, false);
+        if let Some((key, button)) = movement_key(&event.code()) {
+            let player = &mut shared.borrow_mut().game.player;
+            player.set_button(key, button, false);
             event.prevent_default();
         }
     })?;
@@ -297,15 +298,22 @@ fn listen_to_keyboard(document: &Document, state: &Shared) -> Result<(), JsValue
     })
 }
 
-fn movement_key(code: &str) -> Option<Key> {
+/// The control, and which of its two buttons this is.
+fn movement_key(code: &str) -> Option<(Key, u8)> {
     Some(match code {
-        "KeyW" | "ArrowUp" => Key::Forward,
-        "KeyS" | "ArrowDown" => Key::Back,
-        "KeyA" | "ArrowLeft" => Key::Left,
-        "KeyD" | "ArrowRight" => Key::Right,
-        "Space" => Key::Up,
-        "ShiftLeft" | "ShiftRight" => Key::Down,
-        "ControlLeft" | "ControlRight" => Key::Fast,
+        "KeyW" => (Key::Forward, 0),
+        "ArrowUp" => (Key::Forward, 1),
+        "KeyS" => (Key::Back, 0),
+        "ArrowDown" => (Key::Back, 1),
+        "KeyA" => (Key::Left, 0),
+        "ArrowLeft" => (Key::Left, 1),
+        "KeyD" => (Key::Right, 0),
+        "ArrowRight" => (Key::Right, 1),
+        "Space" => (Key::Up, 0),
+        "ShiftLeft" => (Key::Down, 0),
+        "ShiftRight" => (Key::Down, 1),
+        "ControlLeft" => (Key::Fast, 0),
+        "ControlRight" => (Key::Fast, 1),
         _ => return None,
     })
 }

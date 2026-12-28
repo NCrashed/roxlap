@@ -11,8 +11,6 @@ use crate::world::{DEPTH, SIDE, is_water};
 const SPEED: f64 = 60.0;
 /// A bullet disappears after flying this far.
 const RANGE: f64 = 96.0;
-/// Longest move between two collision checks, in voxels.
-const MAX_STEP: f64 = 0.5;
 
 const RADIUS: u32 = 3;
 /// Bright pink, which stands out in both caves.
@@ -38,8 +36,7 @@ impl Bullet {
     /// `direction` has unit length.
     pub(crate) fn new(eye: DVec3, direction: DVec3) -> Self {
         Self {
-            // A little ahead, clear of a wall the player touches.
-            pos: eye + direction * 0.5,
+            pos: eye,
             direction,
             travelled: 0.0,
         }
@@ -47,23 +44,44 @@ impl Bullet {
 
     /// Fly on for `dt` seconds. Water doesn't stop a bullet.
     pub(crate) fn advance(&mut self, grid: &Grid, dt: f64) -> Flight {
-        let distance = SPEED * dt;
-        let steps = (distance / MAX_STEP).ceil().max(1.0);
-        let step = distance / steps;
-        for _ in 0..steps as u32 {
-            self.pos += self.direction * step;
-            self.travelled += step;
-            let voxel = self.pos.floor().as_ivec3();
+        let distance = (SPEED * dt).min(RANGE - self.travelled);
+        let start = self.pos;
+        let side = self.direction.cmpge(DVec3::ZERO);
+        let step = DVec3::select(side, DVec3::ONE, DVec3::NEG_ONE).as_ivec3();
+        let mut voxel = start.floor().as_ivec3();
+        let mut entered = 0.0;
+        // Visit every voxel on the way, even if only a corner is crossed.
+        loop {
             let inside =
                 voxel.cmpge(IVec3::ZERO).all() && voxel.cmplt(IVec3::new(SIDE, SIDE, DEPTH)).all();
-            if !inside || self.travelled >= RANGE {
+            if !inside {
                 return Flight::Gone;
             }
             if grid.voxel_solid(voxel) && !grid.voxel_color(voxel).is_some_and(is_water) {
+                self.pos = start + self.direction * entered;
                 return Flight::Hit(voxel);
             }
+            // The distance to the voxel's far side along each axis.
+            let far = voxel.as_dvec3() + DVec3::select(side, DVec3::ONE, DVec3::ZERO);
+            let exit = DVec3::select(
+                self.direction.cmpeq(DVec3::ZERO),
+                DVec3::INFINITY,
+                (far - start) / self.direction,
+            );
+            let axis = exit.min_position();
+            entered = exit[axis];
+            if entered > distance {
+                break;
+            }
+            voxel[axis] += step[axis];
         }
-        Flight::Flying
+        self.pos = start + self.direction * distance;
+        self.travelled += distance;
+        if self.travelled >= RANGE {
+            Flight::Gone
+        } else {
+            Flight::Flying
+        }
     }
 
     pub(crate) fn pose(&self) -> DynSpriteTransform {
@@ -122,6 +140,29 @@ mod tests {
         }
     }
 
+    /// The bullet crosses only a corner of each voxel of the wall.
+    #[test]
+    fn a_diagonal_wall_stops_a_bullet_at_any_frame_rate() {
+        let mut grid = Grid::new(GridTransform::identity());
+        for x in 7..=15 {
+            grid.set_voxel(IVec3::new(x, 22 - x, 60), Some(ROCK));
+        }
+        let ahead = DVec3::new(1.0, 1.0, 0.0).normalize();
+        for (eye, direction, hit) in [
+            ([9.9, 10.72], ahead, [11, 11]),
+            ([12.6, 11.92], -ahead, [11, 11]),
+        ] {
+            for dt in [0.001, 1.0 / 240.0, 1.0 / 120.0, 1.0 / 60.0, 0.1] {
+                let mut bullet = Bullet::new(DVec3::new(eye[0], eye[1], 60.5), direction);
+                let flight = (0..100)
+                    .map(|_| bullet.advance(&grid, dt))
+                    .find(|&flight| flight != Flight::Flying);
+                let hit = IVec3::new(hit[0], hit[1], 60);
+                assert_eq!(flight, Some(Flight::Hit(hit)), "{eye:?} dt {dt}");
+            }
+        }
+    }
+
     #[test]
     fn water_doesn_t_stop_a_bullet() {
         let mut grid = wall(30, WATER_COLOR);
@@ -136,7 +177,7 @@ mod tests {
         let air = Grid::new(GridTransform::identity());
         let (flight, x) = shoot(&air, 1.0 / 60.0);
         assert_eq!(flight, Flight::Gone);
-        assert!((x - 10.5 - RANGE).abs() <= MAX_STEP, "{x}");
+        assert!((x - 10.0 - RANGE).abs() < 1e-9, "{x}");
 
         let mut bullet = Bullet::new(DVec3::new(10.0, 60.5, 60.5), DVec3::NEG_X);
         assert_eq!(bullet.advance(&air, 0.1), Flight::Flying);

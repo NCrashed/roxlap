@@ -48,8 +48,8 @@ pub struct Player {
     body: CharacterBody,
     yaw: f64,
     pitch: f64,
-    /// Held keys, one bit per [`Key`].
-    keys: u8,
+    /// The held buttons of each [`Key`], one bit per button.
+    keys: [u8; 7],
     stick: DVec2,
     /// Whether [`Key::Up`] was held in the last frame.
     up_was_held: bool,
@@ -74,7 +74,7 @@ impl Player {
             body,
             yaw: 0.0,
             pitch: 0.0,
-            keys: 0,
+            keys: [0; 7],
             stick: DVec2::ZERO,
             up_was_held: false,
         };
@@ -102,11 +102,17 @@ impl Player {
 
     /// Press or release a control.
     pub fn set_key(&mut self, key: Key, held: bool) {
-        let bit = 1 << key as u8;
+        self.set_button(key, 0, held);
+    }
+
+    /// Press or release one of up to 8 buttons for the same control. It is
+    /// held until all of them are released.
+    pub fn set_button(&mut self, key: Key, button: u8, held: bool) {
+        let (buttons, bit) = (&mut self.keys[key as usize], 1 << button);
         if held {
-            self.keys |= bit;
+            *buttons |= bit;
         } else {
-            self.keys &= !bit;
+            *buttons &= !bit;
         }
     }
 
@@ -118,7 +124,7 @@ impl Player {
 
     /// Let go of everything, for example when the window loses the keyboard.
     pub fn release_all(&mut self) {
-        self.keys = 0;
+        self.keys = [0; 7];
         self.stick = DVec2::ZERO;
     }
 
@@ -143,7 +149,7 @@ impl Player {
     }
 
     fn held(&self, key: Key) -> bool {
-        self.keys & (1 << key as u8) != 0
+        self.keys[key as usize] != 0
     }
 
     /// -1, 0 or 1 from a pair of opposite controls.
@@ -290,6 +296,20 @@ mod tests {
         player.release_all();
         run(&mut player, &Scene::new());
         assert_eq!(run(&mut player, &Scene::new()), DVec3::ZERO);
+    }
+
+    #[test]
+    fn a_control_is_held_until_its_last_button_is_released() {
+        let mut player = Player::new();
+        player.set_button(Key::Forward, 0, true);
+        // A held key repeats.
+        for _ in 0..3 {
+            player.set_button(Key::Forward, 1, true);
+        }
+        player.set_button(Key::Forward, 1, false);
+        assert!(player.held(Key::Forward));
+        player.set_button(Key::Forward, 0, false);
+        assert!(!player.held(Key::Forward));
     }
 
     #[test]
