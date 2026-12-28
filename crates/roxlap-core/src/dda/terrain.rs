@@ -1,10 +1,28 @@
 //! Primary terrain rays. A pass shares immutable grid and lighting data
 //! across the viewport. Each worker keeps its own chunk and face caches.
 
-use super::*;
-use crate::face_cache::FaceCache;
-use crate::grid_walk::BoxSkip;
+use glam::{IVec3, Vec3};
 use roxlap_formats::material::{Material, material_for_color};
+
+use super::cutout::Keyhole;
+use super::fow::fow_verdict_at;
+use super::sampler::{Cursor, Sampler};
+use super::shade::{apply_fog, casts_shadows, shade_lit_cpu, side_shade_sub};
+use super::shadow::SamplerShadow;
+use super::sky::sample_sky;
+#[cfg(test)]
+use super::tests::prof;
+use super::{
+    DdaEnv, FowStyler, FowVerdict, Hit, ShadowTester, WorldShadow, emissive_shade, fow_style,
+    intersect_aabb, pixel_ray, shade,
+};
+use crate::Camera;
+use crate::camera_math::{self, CameraState};
+use crate::color::{f32_to_rgb, full_bright};
+use crate::face_cache::FaceCache;
+use crate::grid_walk::{BoxSkip, GridWalk};
+use crate::layers::Layers;
+use crate::opticast::OpticastSettings;
 
 pub(super) struct TerrainPass<'a> {
     camera: CameraState,
@@ -20,6 +38,8 @@ pub(super) struct TerrainPass<'a> {
     max_steps: i32,
     max_dist: f32,
     keyhole: Option<Keyhole>,
+    // See `FowStyler::accepts_air`.
+    fog_first: bool,
     shadows: Shadows<'a>,
 }
 
@@ -69,6 +89,7 @@ impl<'a> TerrainPass<'a> {
             max_steps: (hi_c - lo_c).element_sum(),
             max_dist: settings.max_scan_dist.max(1) as f32,
             keyhole: env.cutout.map(|c| Keyhole::new(c, camera.pos, mip)),
+            fog_first: env.fow.is_some_and(FowStyler::accepts_air),
             shadows,
         }
     }
@@ -218,26 +239,20 @@ impl Worker<'_> {
     #[inline]
     fn surface(&mut self, walk: &GridWalk, depth: f32) -> Option<(u32, Material, u8)> {
         let p = self.pass;
+        let verdict = || match p.env.fow {
+            Some(styler) => fog_verdict(styler, walk.cell, p.sampler.mip),
+            None => Some((true, 1.0, 0.0)),
+        };
+        let early = if p.fog_first { Some(verdict()?) } else { None };
         let color = self.cursor.hit(walk.cell)?;
-        // The keyhole only hides primary hits. Check it before querying
-        // fog of war, which can require a band scan and a tile lookup.
+        // The keyhole only hides primary hits.
         if p.keyhole
             .as_ref()
             .is_some_and(|k| k.hides(walk.cell, p.cell_size))
         {
             return None;
         }
-        let verdict = p.env.fow.map_or(FowVerdict::LIVE, |styler| {
-            fow_verdict_at(styler, walk.cell, p.sampler.mip)
-        });
-        let FowVerdict::Show {
-            dynamic,
-            dim,
-            desaturate,
-        } = verdict
-        else {
-            return None;
-        };
+        let (dynamic, dim, desaturate) = early.or_else(verdict)?;
         let (material, id) = p.material(color);
         let shaded = self.shade(walk, color, material.emissive, dynamic);
         let styled = fow_style(shaded, dim, desaturate);
@@ -280,4 +295,37 @@ fn background(layers: &Layers, color: u32, dist: f32) -> Hit {
         color
     };
     Hit { color, dist }
+}
+
+/// Finalize a translucent terrain ray that exited the grid (sky). Returns
+/// `None` when nothing was accumulated (the opaque first-hit path — the
+/// caller's sky handling stands, bit-identical), else the accumulated
+/// layers composited over the sky at `dist`.
+#[inline]
+fn finalize_exit(layers: &Layers, env: &DdaEnv<'_>, dir: [f32; 3], dist: f32) -> Option<Hit> {
+    if !layers.touched {
+        return None;
+    }
+    let bg = match env.sky {
+        Some(s) => sample_sky(s, dir),
+        None => full_bright(env.fog_color),
+    };
+    Some(Hit {
+        color: layers.over(bg),
+        dist,
+    })
+}
+
+/// `(dynamic, dim, desaturate)` of a cell the fog of war shows. Not inlined,
+/// so the loop stays small for grids without fog.
+#[inline(never)]
+fn fog_verdict(styler: &dyn FowStyler, cell: [i32; 3], mip: u32) -> Option<(bool, f32, f32)> {
+    match fow_verdict_at(styler, cell, mip) {
+        FowVerdict::Hide => None,
+        FowVerdict::Show {
+            dynamic,
+            dim,
+            desaturate,
+        } => Some((dynamic, dim, desaturate)),
+    }
 }

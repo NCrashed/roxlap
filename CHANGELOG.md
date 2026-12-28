@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `roxlap_audio::listener_orientation`.
 - The numbers inside `roxlap_audio::SoundKey` and `SourceId` are public. An
   `AudioOut` written outside the crate had no way to make a `SoundKey`.
+- `FowStyler::accepts_air`: a fog of war styler can let rays ask about a cell
+  before they know that it holds a voxel, which is faster for hidden terrain.
 - `VoxFile::try_from_kv6` returns an `ExportError` for models that don't fit
   the `.vox` format.
 
@@ -67,6 +69,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Uploading a scene to the GPU needs less memory, and decoding its chunks
   takes about half the time. Building sprite models and their mips is about
   3x faster.
+- CPU frames with fog of war take about 30 to 40% less time.
 - The CPU backend draws the UI, images, supersampling, posterize and scaling on
   all cores, 5 to 25 times faster. UI colours are now rounded, not truncated,
   so they can differ by a few levels.
@@ -126,6 +129,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sphere edits with a radius over 46340 no longer overflow.
 - `roxlap-cli kv62vox` reports models that don't fit a `.vox`.
 - `StreamingClip` shows the right frames after a failed seek in a damaged clip.
+- On the CPU without fog, translucent terrain in front of a plain sky was
+  blended over black instead of the sky colour.
+- A cutaway plane near `i32::MAX` panicked in debug builds, and hid nothing at
+  coarse mips in release builds.
+- `FogOfWar::gpu_mask` could leave out the last columns of a rectangle that
+  starts inside a mask cell wider than one column.
 - A cave seed gives the same cave on the web as on 64-bit platforms. Existing
   seeds look different on the web now.
 - `pack_dense_grid_to_vxl` no longer panics on very detailed grids, and huge
