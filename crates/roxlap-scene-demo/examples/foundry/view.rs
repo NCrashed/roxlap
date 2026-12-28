@@ -575,7 +575,7 @@ mod tests {
                 .0
                 .contains("Erupt volcano")
         );
-        assert!(hud.title.unwrap().contains("/15"));
+        assert!(hud.title.unwrap().contains("/23"));
         p.editing = true;
         p.scroll(-1.);
         assert_eq!(p.brush, 2);

@@ -277,7 +277,10 @@ impl Viewer {
     }
 
     fn render(&mut self) {
-        let camera = self.play.camera();
+        self.render_from(self.play.camera());
+    }
+
+    fn render_from(&mut self, camera: roxlap_core::Camera) {
         let event = self.play.eruption();
         view::render(
             &mut self.screen.renderer,
@@ -415,12 +418,27 @@ impl Viewer {
     fn tour(&mut self, dir: &std::path::Path) {
         std::fs::create_dir(dir).expect("choose a new directory for the tour");
         self.advance(180);
-        if self.play.city.is_some() {
+        if self.play.city.is_some() && std::env::args().any(|a| a == "--colosseum") {
+            self.arena_tour(dir);
+        } else if self.play.city.is_some() {
             self.city_tour(dir);
         } else if self.play.arcade.is_some() {
             self.cascade_tour(dir);
         } else {
             self.foundry_tour(dir);
+        }
+    }
+
+    // Three shots of the same running world. Keep the walker on the
+    // causeway so the camera never doubles as a moving physics anchor.
+    fn arena_tour(&mut self, dir: &std::path::Path) {
+        for i in 0..900 {
+            if i == 310 {
+                self.play.cut(props::cascade::Cut::Collapse);
+            }
+            self.advance(2);
+            let camera = props::city::tour_camera(f64::from(i) / 30.);
+            self.capture_from(&dir.join(format!("{i:04}.png")), camera);
         }
     }
 
@@ -502,9 +520,13 @@ impl Viewer {
     }
 
     fn capture(&mut self, path: &std::path::Path) {
+        self.capture_from(path, self.play.camera());
+    }
+
+    fn capture_from(&mut self, path: &std::path::Path, camera: roxlap_core::Camera) {
         self.sync();
         self.screen.renderer.request_capture();
-        self.render();
+        self.render_from(camera);
         self.screen.renderer.present();
         let (pixels, w, h) = self.screen.renderer.take_capture().expect("native capture");
         let out = std::io::BufWriter::new(std::fs::File::create(path).unwrap());

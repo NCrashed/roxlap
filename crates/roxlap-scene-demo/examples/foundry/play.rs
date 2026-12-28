@@ -75,7 +75,7 @@ impl Location {
     pub fn selected() -> Option<Self> {
         std::env::args().find_map(|arg| match arg.as_str() {
             "--temple" | "--colonnade" | "--gate" | "--collapse" => Some(Self::Temple),
-            "--city" => Some(Self::City),
+            "--city" | "--colosseum" => Some(Self::City),
             "--cascade" => Some(Self::Aqueduct),
             "--foundry" => Some(Self::Foundry),
             _ => None,
@@ -150,6 +150,15 @@ impl Experiment {
             Self::Colonnade => (DVec3::new(-191., -32., 128.), 0.77, -0.16),
             Self::Collapse => (DVec3::new(-191., 0., 128.), 0., -0.19),
             Self::Gate => (DVec3::new(-32., 0., 146.), 0., -0.355),
+            Self::Default
+                if location == Location::City && std::env::args().any(|a| a == "--colosseum") =>
+            {
+                (
+                    DVec3::new(88., 99., 140.),
+                    std::f64::consts::FRAC_PI_2,
+                    -0.27,
+                )
+            }
             Self::Default => (location.start(), 0., location.pitch()),
         }
     }
@@ -812,6 +821,34 @@ mod tests {
     }
 
     #[test]
+    fn city_walker_can_reach_the_sand_and_climb_the_east_stands() {
+        let mut p = Playground::open(Location::City).unwrap();
+        p.world.remove(p.walker);
+        p.walker = walker(&mut p.world, DVec3::new(88., 99., 140.)).unwrap();
+        p.yaw = std::f64::consts::FRAC_PI_2;
+        let mut move_on = Controls {
+            forward: 1.,
+            ..Default::default()
+        };
+        for _ in 0..340 {
+            if p.centre().y >= 324. {
+                break;
+            }
+            run(&mut p, &mut move_on, 1);
+        }
+        let sand = p.centre();
+        assert!(
+            (324. ..330.).contains(&sand.y) && (107. ..109.).contains(&sand.z),
+            "sand {sand:?}"
+        );
+        p.yaw = 0.;
+        run(&mut p, &mut move_on, 161);
+        let top = p.centre();
+        assert!(top.x > 182. && top.z < 81., "stands {top:?}");
+        assert_eq!(p.works.fragments(), 0);
+    }
+
+    #[test]
     fn city_blast_from_the_lookout_keeps_the_far_temple_falling() {
         let mut p = Playground::open(Location::City).unwrap();
         run(&mut p, &mut Controls::default(), 2);
@@ -873,13 +910,13 @@ mod tests {
         assert_eq!(loaded.eruption().unwrap().tick, 95);
         run(&mut loaded, &mut c, 245);
         let left = loaded.city.as_ref().unwrap().remaining(&loaded.scene);
-        assert!(title(&loaded).contains("0/15 swept"));
+        assert!(title(&loaded).contains("0/23 swept"));
         assert!(
             intact > left + 100,
             "the first impacts should break roofs before the surge"
         );
         run(&mut loaded, &mut c, 165);
-        assert!(title(&loaded).contains(" 2/15 swept"));
+        assert!(title(&loaded).contains(" 2/23 swept"));
         let parts = loaded.works.bodies(Kind::DEBRIS);
         assert!(
             parts

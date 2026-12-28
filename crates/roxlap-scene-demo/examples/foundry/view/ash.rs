@@ -148,16 +148,20 @@ fn surge(out: &mut Vec<Puff>, tick: f64) {
     }
     // Fan out from the vent, then wrap around the terraces on the same
     // circle that determines the instant each foundation gives way.
-    for i in -7..=7 {
+    let extent = (radius * 0.037).clamp(7., 16.);
+    for i in -16..=16 {
         let lane = f64::from(i);
+        if lane.abs() >= extent {
+            continue;
+        }
         let a = lane * (34. / radius).min(0.15);
         let dir = DVec3::new(a.cos(), a.sin(), 0.);
         let at = VENT + dir * radius;
-        let floor = 70. + (at.x + 220.).clamp(0., 168.) * 0.5;
+        let floor = f64::from(crate::props::city::height(at.x as i32, at.y as i32));
         let ground = (-63. + (radius - 23.).max(0.) * 1.95).min(floor);
         let phase = tick * 0.045 + lane * 2.39 + 0.8 * (lane * 3.1).cos();
         let base = at.with_z(ground - 11.) + dir * (phase.sin() * 8.);
-        let alpha = strength * ramp((8. - lane.abs()) * 0.51);
+        let alpha = strength * ramp((extent - lane.abs()) * 0.51);
         out.push(Puff::fire(
             base - dir * 4.,
             20. + phase.cos() * 6.,

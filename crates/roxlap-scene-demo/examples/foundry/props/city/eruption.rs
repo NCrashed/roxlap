@@ -20,7 +20,8 @@ pub(super) fn arrival(plot: Plot) -> usize {
 // v3 used one charge every 54 ticks. Resume at the earliest foundation
 // still awaiting a charge, without launching a second salvo over the town.
 pub(super) fn resume(tick: usize, version: u32) -> io::Result<usize> {
-    const CHARGES: [usize; PLOTS.len()] = [4, 5, 6, 7, 8, 9, 14, 1, 3, 10, 11, 2, 13, 12, 0];
+    const CHARGES: [usize; super::plan::OLD_TOWN] =
+        [4, 5, 6, 7, 8, 9, 14, 1, 3, 10, 11, 2, 13, 12, 0];
     if version < 4 && tick < 54 * CHARGES.len() {
         return Ok(CHARGES[tick.div_ceil(54)..]
             .iter()

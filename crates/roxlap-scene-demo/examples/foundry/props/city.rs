@@ -1,10 +1,14 @@
 //! An island town. Buildings share one editable grid, never a global support graph.
+mod arena;
+pub(crate) use arena::tour_camera;
 mod buildings;
 mod coast;
+mod country;
 pub(crate) mod eruption;
 use eruption::{END, VENT, arrival};
 mod plan;
 mod sky;
+pub(crate) use country::height;
 pub(crate) use sky::{ash_sky, panorama};
 
 use super::{
@@ -17,7 +21,7 @@ use crate::{
     edit::{DEBRIS_KG_PER_CELL, PIVOT, Volume},
 };
 use glam::IVec3;
-use plan::{Design, Mason, PLOTS};
+use plan::{Design, Mason, OLD_TOWN, PLOTS};
 use roxlap_core::Camera;
 use roxlap_physics::{
     Anchor, Destruction, DestructionBudget, Fallen, MasonryMaterial, PhysicsWorld, StructureConfig,
@@ -38,7 +42,7 @@ pub(crate) const STREAM: roxlap_physics::DebrisConfig = roxlap_physics::DebrisCo
 pub(crate) fn build() -> io::Result<(Scene, TerrainChipping, Works)> {
     let mut scene = Scene::new();
     let grid = scene.add_grid(GridTransform::identity());
-    let mut cols = coast::landscape();
+    let mut cols = coast::landscape(false);
     eruption::island(&mut cols);
     let mut chips = TerrainChipping::default();
     chips.limits.loose = 0;
@@ -66,8 +70,7 @@ pub(crate) fn build() -> io::Result<(Scene, TerrainChipping, Works)> {
         ..Works::default()
     };
     if !std::env::args().any(|arg| arg == "--no-rubble") {
-        let [a, b] = [IVec3::new(-287, -212, 0), IVec3::new(230, 212, 228)]
-            .map(|p| roxlap_scene::voxel_split(p).0);
+        let [a, b] = country::REGION.map(|p| roxlap_scene::voxel_split(p).0);
         works.enable_rubble_in(
             &mut scene,
             grid,
@@ -117,8 +120,31 @@ pub(crate) struct City {
 
 impl City {
     pub fn register(scene: &Scene) -> io::Result<Self> {
+        let mut city = Self::empty(scene)?;
+        city.include(scene, &PLOTS)?;
+        Ok(city)
+    }
+
+    fn include(&mut self, scene: &Scene, plots: &[plan::Plot]) -> io::Result<()> {
+        for plot in plots {
+            let stone = MasonryMaterial {
+                mass_kg: DEBRIS_KG_PER_CELL,
+                compression_n: 500.,
+                tension_n: 450.,
+            };
+            self.buildings.push(self.district.register_structure(
+                scene,
+                self.grid,
+                plot.bounds(),
+                StructureConfig::new(stone, plot.centre.z),
+            )?);
+        }
+        Ok(())
+    }
+
+    fn empty(scene: &Scene) -> io::Result<Self> {
         let grid = scene.grids().next().unwrap().0;
-        let mut district = Destruction::new_with_pivot(
+        let district = Destruction::new_with_pivot(
             DestructionBudget {
                 max_commits: 1,
                 max_cut_cells: 24_576,
@@ -128,24 +154,10 @@ impl City {
             PIVOT,
         )?
         .with_fragment_groups(seam);
-        let mut buildings = Vec::new();
-        for plot in PLOTS {
-            let stone = MasonryMaterial {
-                mass_kg: DEBRIS_KG_PER_CELL,
-                compression_n: 500.,
-                tension_n: 450.,
-            };
-            buildings.push(district.register_structure(
-                scene,
-                grid,
-                plot.bounds(),
-                StructureConfig::new(stone, plot.centre.z),
-            )?);
-        }
         Ok(Self {
             grid,
             district,
-            buildings,
+            buildings: Vec::new(),
             crushing: Crushing::default(),
             wave: None,
             settling: [0; PLOTS.len()],
@@ -310,21 +322,50 @@ impl City {
         self.district.save_damage(out)
     }
 
-    pub fn load(scene: &mut Scene, input: &mut Reader, version: u32) -> io::Result<Self> {
+    fn extend_town(&self, scene: &mut Scene, version: u32) {
+        let mut cols = coast::landscape(true);
         if version < 4 {
-            let mut cols = Vec::new();
             eruption::island(&mut cols);
-            let id = scene.grids().next().unwrap().0;
-            scene.grid_mut(id).unwrap().set_columns(&cols);
         }
-        let mut city = Self::register(scene)?;
-        city.wave = input.read()?;
-        city.settling = input.read()?;
-        city.shock = input.read()?;
-        if let Some(tick) = city.wave {
-            city.wave = Some(eruption::resume(tick, version)?);
+        for &plot in &PLOTS[OLD_TOWN..] {
+            Mason {
+                plot,
+                cols: &mut cols,
+            }
+            .build();
         }
+        cols.reverse();
+        scene.grid_mut(self.grid).unwrap().set_columns(&cols);
+    }
+
+    // One byte per structural model in each array. Earlier saves end at
+    // the old town, leaving the new quarters and farms undisturbed.
+    fn read_timers(&mut self, input: &mut Reader, version: u32) -> io::Result<usize> {
+        if version < 5 {
+            self.settling[..OLD_TOWN].copy_from_slice(&input.read::<[u8; OLD_TOWN]>()?);
+            self.shock[..OLD_TOWN].copy_from_slice(&input.read::<[u8; OLD_TOWN]>()?);
+            Ok(OLD_TOWN)
+        } else {
+            self.settling = input.read()?;
+            self.shock = input.read()?;
+            Ok(PLOTS.len())
+        }
+    }
+
+    pub fn load(scene: &mut Scene, input: &mut Reader, version: u32) -> io::Result<Self> {
+        let mut city = Self::empty(scene)?;
+        city.wave = input
+            .read::<Option<usize>>()?
+            .map(|tick| eruption::resume(tick, version))
+            .transpose()?;
+        let saved = city.read_timers(input, version)?;
+        if saved < PLOTS.len() {
+            city.extend_town(scene, version);
+        }
+        // Damage records must match the structure IDs in the original save.
+        city.include(scene, &PLOTS[..saved])?;
         city.district.load_damage(input)?;
+        city.include(scene, &PLOTS[saved..])?;
         Ok(city)
     }
 }
@@ -362,18 +403,24 @@ mod tests {
             .grid_mut(grid)
             .unwrap()
             .set_voxel(mark, Some(paint(0xa6_5a_10)));
-        let mut city = City::register(&scene).unwrap();
+        let mut city = City::empty(&scene).unwrap();
+        city.include(&scene, &PLOTS[..OLD_TOWN]).unwrap();
         city.wave = Some(108);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("v3");
         let mut saved = Writer::create(&path).unwrap();
-        city.save(&mut saved).unwrap();
+        saved.write(&city.wave).unwrap();
+        saved.write(&[0u8; OLD_TOWN]).unwrap();
+        saved.write(&[0u8; OLD_TOWN]).unwrap();
+        city.district.save_damage(&mut saved).unwrap();
         saved.commit().unwrap();
         let mut reader = Reader::open(path).unwrap();
         let restored = City::load(&mut scene, &mut reader, 3).unwrap();
         reader.finish().unwrap();
         let ground = scene.grid(grid).unwrap();
         assert!(ground.voxel_solid(mark));
+        assert!(ground.voxel_solid(IVec3::new(88, 228, 84)));
+        assert_eq!(restored.buildings.len(), PLOTS.len());
         assert!(ground.voxel_solid(VENT.as_ivec3().with_z(0)));
         assert_eq!(restored.wave, Some(arrival(PLOTS[6])));
     }
@@ -475,12 +522,67 @@ mod tests {
     }
 
     #[test]
+    fn city_avenue_reaches_the_arena_floor_and_the_far_gate() {
+        let (scene, _, _) = build().unwrap();
+        let grid = scene.grids().next().unwrap().1;
+        let outskirts = grid
+            .chunk_indices()
+            .filter(|c| c.y.abs() >= 3 && c.x >= -2 && c.x <= 2)
+            .count();
+        assert!(outskirts >= 8);
+        let mut last = 154i32;
+        for y in 35..=445 {
+            let at = IVec3::new(88, y, 0);
+            let floor = (96..=160)
+                .find(|&z| grid.voxel_solid(at.with_z(z)))
+                .unwrap_or_else(|| panic!("no paving at {at:?}"));
+            assert!(
+                last.abs_diff(floor) <= 1,
+                "ledge at {at:?}: {last} -> {floor}"
+            );
+            for x in 83..=93 {
+                for z in floor - 28..floor {
+                    assert!(
+                        !grid.voxel_solid(IVec3::new(x, y, z)),
+                        "blocked at {x},{y},{z}"
+                    );
+                }
+            }
+            last = floor;
+        }
+        assert_eq!(last, 122);
+        assert!(
+            grid.voxel_solid(IVec3::new(88, 228, 84)),
+            "gate has a vaulted roof"
+        );
+        assert!(grid.voxel_solid(IVec3::new(88, 326, 122)), "sand");
+        assert!(grid.voxel_solid(IVec3::new(-80, -400, 210)), "farmland");
+    }
+
+    #[test]
+    fn city_arena_blast_only_severs_the_aimed_quarter() {
+        let (mut scene, _, _) = build().unwrap();
+        let mut city = City::register(&scene).unwrap();
+        let camera = Camera::from_yaw_pitch([104., 157., 104.], std::f64::consts::FRAC_PI_2, 0.);
+        let index = city.target(&scene, camera).unwrap();
+        assert_eq!(PLOTS[index].centre, IVec3::new(154, 272, 122));
+        let piers = [IVec3::new(104, 228, 119), IVec3::new(73, 228, 119)];
+        let stands = |scene: &Scene| piers.map(|p| scene.grid(city.grid).unwrap().voxel_solid(p));
+        assert_eq!(stands(&scene), [true, true]);
+        city.commands(&mut scene, Some(camera));
+        assert_eq!(
+            piers.map(|p| scene.grid(city.grid).unwrap().voxel_solid(p)),
+            [false, true]
+        );
+    }
+
+    #[test]
     fn city_entries_fit_the_walker_and_the_blast_only_hits_the_target() {
         let (mut scene, _, _) = build().unwrap();
         let mut city = City::register(&scene).unwrap();
         let grid = scene.grid(city.grid).unwrap();
         for p in PLOTS {
-            if matches!(p.design, Design::Stoa | Design::Fountain) {
+            if matches!(p.design, Design::Stoa | Design::Fountain | Design::Arena) {
                 continue;
             }
             let podium = if matches!(p.design, Design::House(_)) {

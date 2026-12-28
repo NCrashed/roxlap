@@ -11,6 +11,7 @@ pub(super) enum Design {
     Shrine,
     Stoa,
     Fountain,
+    Arena,
 }
 
 #[derive(Clone, Copy)]
@@ -60,6 +61,7 @@ impl Plot {
             Design::Shrine => (39, 37, 77),
             Design::Stoa => (17, 65, 56),
             Design::Fountain => (17, 17, 36),
+            Design::Arena => (65, 54, 118),
         };
         let lo = self.at(-a, -b, top);
         let hi = self.at(a, b, 0);
@@ -67,9 +69,10 @@ impl Plot {
     }
 }
 
-use Design::{Fountain, House, Shrine, Stoa, Temple};
+use Design::{Arena, Fountain, House, Shrine, Stoa, Temple};
 // Stable order is part of city.rxsave. Leave alleys between registrations.
-pub(super) const PLOTS: [Plot; 15] = [
+pub(super) const OLD_TOWN: usize = 15;
+pub(super) const PLOTS: [Plot; OLD_TOWN + 8] = [
     Plot::new(Temple, [139, -22, 154], 0),
     Plot::new(Stoa, [7, -88, 154], -1),
     Plot::new(Shrine, [34, 128, 154], 1),
@@ -85,6 +88,15 @@ pub(super) const PLOTS: [Plot; 15] = [
     Plot::new(House(8), [147, -132, 154], 0),
     Plot::new(House(9), [146, 122, 154], 0),
     Plot::new(House(10), [-48, 81, 143], 1),
+    // Expansion joints on the two axes keep each quarter independently editable.
+    Plot::new(Arena, [23, 272, 122], 0),
+    Plot::new(Arena, [23, 381, 122], 0),
+    Plot::new(Arena, [154, 272, 122], 0),
+    Plot::new(Arena, [154, 381, 122], 0),
+    Plot::new(House(11), [-112, -259, 142], 2),
+    Plot::new(House(12), [-28, -259, 142], 0),
+    Plot::new(House(13), [-112, -341, 142], 2),
+    Plot::new(House(14), [-28, -341, 142], 0),
 ];
 
 pub(super) struct Mason<'a> {

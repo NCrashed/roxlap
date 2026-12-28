@@ -1,5 +1,8 @@
 //! The garden terraces, processional steps and limestone headland.
-use super::plan::PLOTS;
+use super::{
+    country::{self, height},
+    plan::{OLD_TOWN, PLOTS},
+};
 use crate::architecture::paint;
 use glam::IVec3;
 use roxlap_scene::ColumnSpan;
@@ -11,14 +14,14 @@ pub(super) fn grain(x: i32, y: i32) -> u32 {
 
 // Grade the side streets towards the closest terrace. Every foundation
 // (including its fixed bottom course) is level across the whole plot.
-fn height(x: i32, y: i32) -> i32 {
+pub(super) fn town(x: i32, y: i32) -> i32 {
     let stair = 70 + (x + 220).clamp(0, 168) / 2;
     if y.abs() <= 25 {
         return stair;
     }
     let mut z = stair;
     let mut best = 50;
-    for plot in PLOTS {
+    for &plot in &PLOTS[..OLD_TOWN] {
         let [lo, hi] = plot.bounds();
         let d = (x - x.clamp(lo.x, hi.x))
             .abs()
@@ -40,7 +43,7 @@ pub(super) fn ground(p: IVec3) -> bool {
     p.z >= height(p.x, p.y) && p.z <= 225
 }
 
-fn paving(x: i32, y: i32) -> u32 {
+pub(super) fn paving(x: i32, y: i32) -> u32 {
     let joint = x.rem_euclid(10) == 0 || (y + 5 * x.div_euclid(10)).rem_euclid(13) == 0;
     let n = grain(x.div_euclid(10), y.div_euclid(13)) % 13;
     if joint {
@@ -62,7 +65,10 @@ fn forum(x: i32, y: i32) -> u32 {
     }
 }
 
-fn surface(x: i32, y: i32) -> u32 {
+pub(super) fn surface(x: i32, y: i32) -> u32 {
+    if !country::in_town(x, y) || country::avenue(x, y) {
+        return country::surface(x, y);
+    }
     let v = y.abs();
     if (-59..=83).contains(&x) && v <= 67 {
         return forum(x, y);
@@ -82,7 +88,7 @@ fn surface(x: i32, y: i32) -> u32 {
     }
 }
 
-fn span(cols: &mut Vec<ColumnSpan>, x: i32, y: i32, z0: i32, z1: i32, c: u32) {
+pub(super) fn span(cols: &mut Vec<ColumnSpan>, x: i32, y: i32, z0: i32, z1: i32, c: u32) {
     cols.push(ColumnSpan {
         x,
         y,
@@ -92,7 +98,7 @@ fn span(cols: &mut Vec<ColumnSpan>, x: i32, y: i32, z0: i32, z1: i32, c: u32) {
     });
 }
 
-fn cypress(cols: &mut Vec<ColumnSpan>, x: i32, y: i32) {
+pub(super) fn cypress(cols: &mut Vec<ColumnSpan>, x: i32, y: i32) {
     let z = height(x, y);
     let h = 37 + (grain(x, y) % 19) as i32;
     span(cols, x, y, z - h + 2, z, 0x6d_48_2b);
@@ -119,39 +125,27 @@ fn cypress(cols: &mut Vec<ColumnSpan>, x: i32, y: i32) {
     }
 }
 
-fn headland(cols: &mut Vec<ColumnSpan>, x: i32, y: i32) {
-    let z = height(x, y);
-    let edge = (230 - x).min(212 - y.abs()).min(x + 287);
-    let noise = grain(x.div_euclid(5), y.div_euclid(5)) as i32;
-    let bank = edge - (noise / 31) - ((x + y) as f64 * 0.069).sin().mul_add(6., 6.) as i32;
-    if bank < 0 {
-        return;
-    }
-    let lip = (15 - bank).max(0);
-    let top = z + lip * 4;
-    let rock = 0xbc_94_72 + (noise as u32 % 32) * 0x01_01_01;
-    span(cols, x, y, top + 1, 228, rock);
-    span(
-        cols,
-        x,
-        y,
-        top,
-        top,
-        if lip == 0 {
-            surface(x, y)
-        } else {
-            rock + 0x15_15_15
-        },
-    );
-}
-
-pub(super) fn landscape() -> Vec<ColumnSpan> {
+// v3 and v4 saves have the old headland. Grow the shore beyond its
+// last full-height row without regenerating the edited town centre.
+pub(super) fn landscape(upgrade: bool) -> Vec<ColumnSpan> {
     let mut cols = Vec::new();
-    for x in -287..=230 {
-        for y in -212..=212 {
-            headland(&mut cols, x, y);
+    let [lo, hi] = country::REGION;
+    for x in lo.x..=hi.x {
+        for y in lo.y..=hi.y {
+            if upgrade && country::in_town(x, y) && !country::steps(x, y) {
+                continue;
+            }
+            country::shore(&mut cols, x, y);
         }
     }
+    country::groves(&mut cols);
+    if !upgrade {
+        gardens(&mut cols);
+    }
+    cols
+}
+
+fn gardens(cols: &mut Vec<ColumnSpan>) {
     for side in [-1, 1] {
         for (x, y) in [
             (-209, 57),
@@ -162,16 +156,15 @@ pub(super) fn landscape() -> Vec<ColumnSpan> {
             (-89, 42),
             (-35, 43),
             (68, 47),
-            (80, 66),
+            (if side > 0 { 71 } else { 80 }, 66),
             (109, 87),
             (182, 63),
             (199, 43),
             (196, 169),
         ] {
-            cypress(&mut cols, x, y * side);
+            cypress(cols, x, y * side);
         }
     }
-    cols
 }
 
 fn stair(x: i32, y: i32) -> u32 {
