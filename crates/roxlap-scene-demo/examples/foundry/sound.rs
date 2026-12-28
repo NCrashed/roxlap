@@ -46,6 +46,7 @@ struct Device {
     bell: SoundKey,
     city: city::Bank<SoundKey>,
     passage: city::Passage,
+    started: std::time::Instant,
     voices: std::collections::VecDeque<roxlap_audio::SourceId>,
 }
 
@@ -67,6 +68,7 @@ impl Playback {
                 bell,
                 city,
                 passage: city::Passage::default(),
+                started: std::time::Instant::now(),
                 voices: std::collections::VecDeque::default(),
             })
         })
@@ -78,6 +80,7 @@ impl Playback {
     pub fn reset(&mut self) {
         if let Some(device) = self.output.get() {
             device.passage = city::Passage::default();
+            device.city.reset();
             for id in device.voices.drain(..) {
                 device.audio.stop(id);
             }
@@ -136,11 +139,11 @@ impl Device {
             if gain < 0.008 {
                 continue;
             }
+            let Some(&key) = self.city.at(cue.effect, self.started.elapsed()) else {
+                continue;
+            };
             let params = response(scene, listener, Strike { at: cue.at, gain });
-            if let Some(id) =
-                self.audio
-                    .play(*self.city.next(cue.effect), metres(cue.at), Some(&params))
-            {
+            if let Some(id) = self.audio.play(key, metres(cue.at), Some(&params)) {
                 // Keep only the latest pool of short-lived sources for R/F9.
                 if self.voices.len() >= roxlap_audio::DEFAULT_POOL {
                     self.voices.pop_front();

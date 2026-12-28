@@ -1,6 +1,7 @@
 //! Short, overlapping spatial events. No long-lived sources to strand on load.
 use crate::props::city::eruption::{VENT, arrival_at};
 use glam::DVec3;
+use std::time::Duration;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
     Market,
@@ -86,22 +87,46 @@ const ALL: [Effect; 8] = [
 ];
 
 pub(super) struct Bank<T> {
-    clips: [[T; 2]; ALL.len()],
+    clips: [Vec<T>; ALL.len()],
     variant: [usize; ALL.len()],
+    next_cry: Duration,
 }
 
 impl<T> Bank<T> {
     pub fn new(mut register: impl FnMut(SoundBuffer) -> T) -> Self {
-        let clips = ALL.map(|effect| std::array::from_fn(|i| register(synth::clip(effect, i))));
+        let clips = ALL.map(|effect| {
+            (0..synth::takes(effect))
+                .map(|i| register(synth::clip(effect, i)))
+                .collect()
+        });
         Self {
             clips,
             variant: [0; ALL.len()],
+            next_cry: Duration::ZERO,
         }
     }
-    pub fn next(&mut self, kind: Effect) -> &T {
+    #[cfg(feature = "foundry-audio")]
+    pub fn reset(&mut self) {
+        self.variant.fill(0);
+        self.next_cry = Duration::ZERO;
+    }
+
+    // A single ball can hit several people. A late render frame can also
+    // deliver several simulation ticks together. Do not stack their voices.
+    pub fn at(&mut self, kind: Effect, now: Duration) -> Option<&T> {
+        if kind == Effect::Cry {
+            if now < self.next_cry {
+                return None;
+            }
+            self.next_cry = now + Duration::from_secs(1);
+        }
+        Some(self.next(kind))
+    }
+
+    fn next(&mut self, kind: Effect) -> &T {
         let index = kind as usize;
         let v = self.variant[index];
-        self.variant[index] ^= 1;
+        self.variant[index] = (v + 1) % self.clips[index].len();
         &self.clips[index][v]
     }
 }
@@ -113,11 +138,16 @@ impl Cue {
             Effect::Ash => 520.,
             Effect::Stone => 280.,
             Effect::Cry => 225.,
-            Effect::Market => 138.,
+            Effect::Market => 105.,
             _ => 154.,
         };
         let distance = eye.distance(self.at) as f32 / radius;
-        0.68 * self.gain / (1. + distance * distance)
+        let mut gain = 0.68 * self.gain / (1. + distance * distance);
+        if matches!(self.effect, Effect::Cheer | Effect::Steel) {
+            // Let the arena recede behind the market's quiet intervals.
+            gain /= distance.max(1.).powi(2);
+        }
+        gain
     }
 }
 
@@ -135,6 +165,28 @@ mod tests {
             assert_eq!(sound.samples[0], 0.);
             assert_eq!(*sound.samples.last().unwrap(), 0.);
             assert!(sound.samples.iter().any(|v| v.abs() > 0.2));
+        }
+    }
+
+    #[test]
+    fn one_ball_cannot_start_a_chorus_or_silence_the_surge() {
+        let mut bank = Bank::new(|_| ());
+        assert!(bank.at(Effect::Cry, Duration::ZERO).is_some());
+        assert!(bank.at(Effect::Cry, Duration::from_millis(999)).is_none());
+        assert!(bank.at(Effect::Rush, Duration::from_millis(999)).is_some());
+        assert!(bank.at(Effect::Cry, Duration::from_secs(1)).is_some());
+    }
+
+    #[test]
+    fn short_voices_vary_before_repeating() {
+        let mut bank = Bank::new(|clip| clip);
+        for (effect, count) in [(Effect::Market, 6), (Effect::Cry, 8)] {
+            let takes: Vec<_> = (0..count).map(|_| bank.next(effect).clone()).collect();
+            assert_eq!(bank.next(effect), &takes[0]);
+            for (i, sound) in takes.iter().enumerate() {
+                assert!(!takes[..i].contains(sound));
+                assert!(sound.samples.len() <= if effect == Effect::Cry { 48000 } else { 67200 });
+            }
         }
     }
 

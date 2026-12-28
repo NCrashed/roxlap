@@ -105,8 +105,13 @@ impl People {
             let before = motion::actor(i, self.clock.wrapping_sub(1), self.alarm).pose();
             self.down[i] = Some(Box::new(Doll::new(&actor.pose(), before, gust, i)));
         }
-        if i % 3 == 0 && wave.is_some_and(|t| t + 45 + i * 3 == front) {
-            sounds.push(Cue::new(Effect::Cry, actor.at - DVec3::Z * 18., 0.48));
+        // A single call at a time, starting uphill and reaching the
+        // stands last. The wave can catch a speaker before their turn.
+        if !swept
+            && let Some(tick) = wave
+            && let Some(gain) = warning(i, tick)
+        {
+            sounds.push(Cue::new(Effect::Cry, actor.at - DVec3::Z * 18., gain));
         }
     }
 
@@ -115,9 +120,18 @@ impl People {
             return;
         }
         let tick = self.clock;
-        if tick % 67 == 1 && self.down[..4].iter().any(Option::is_none) {
-            let x = (tick / 67 % 4) as f64 * 24. - 30.;
-            out.push(Cue::new(Effect::Market, DVec3::new(x, -75., 133.), 0.48));
+        // A vendor calls out, then a different stall or customer answers.
+        // Leave quiet gaps even when the camera is inside the market.
+        let turns = [(1, 0), (102, 5), (241, 3), (355, 7), (523, 1), (637, 6)];
+        if let Some(&(_, i)) = turns.iter().find(|&&(t, _)| t == tick % 789)
+            && self.down[i].is_none()
+        {
+            let at = motion::actor(i, tick, false).at - DVec3::Z * 21.;
+            out.push(Cue::new(
+                Effect::Market,
+                at,
+                if i < 4 { 0.26 } else { 0.19 },
+            ));
         }
         if self.down[12..14].iter().any(Option::is_some) {
             return;
@@ -138,5 +152,14 @@ impl People {
             }
             _ => {}
         }
+    }
+}
+
+fn warning(actor: usize, tick: usize) -> Option<f32> {
+    match (tick, actor) {
+        (178, 8) | (409, 1) | (684, 12) => Some(0.39),
+        (254, 5) | (593, 7) | (757, 16) => Some(0.31),
+        (340, 9) | (503, 10) => Some(0.43),
+        _ => None,
     }
 }

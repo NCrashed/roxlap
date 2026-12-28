@@ -146,3 +146,31 @@ fn the_sweep_counts_a_tangent_head_hit_but_not_a_near_miss() {
     assert_eq!(sweep(6.), Some(DVec3::ZERO));
     assert_eq!(sweep(6.001), None);
 }
+
+#[test]
+fn the_stalls_leave_room_between_phrases_and_alarms_are_staggered() {
+    let (scene, _, _) = build().unwrap();
+    let ground = scene.grids().next().unwrap().1;
+    let mut group = People::default();
+    let mut events = Vec::new();
+    let mut times = |effect, alarm| {
+        let mut ticks = Vec::new();
+        for t in 0..900 {
+            events.clear();
+            group.advance(ground, if alarm { Some(t) } else { None }, &mut events);
+            for cue in &events {
+                if cue.effect == effect {
+                    ticks.push(t);
+                }
+            }
+        }
+        ticks
+    };
+    let market = times(Effect::Market, false);
+    assert!((5..=8).contains(&market.len()));
+    assert!(market.windows(2).all(|p| p[1] - p[0] >= 90));
+    let calls = times(Effect::Cry, true);
+    assert!((5..=9).contains(&calls.len()));
+    assert!(calls.windows(2).all(|p| p[1] - p[0] >= 60));
+    assert!(calls.last().unwrap() - calls[0] > 420);
+}

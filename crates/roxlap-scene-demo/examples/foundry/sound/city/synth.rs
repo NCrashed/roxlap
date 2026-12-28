@@ -1,5 +1,6 @@
 //! Offline synthesis, reused for device playback and the tour soundtrack.
-//! The voice source is an irregular pulse train through two vowel formants.
+//! Short individual voices and a separate massed cheer for the arena.
+mod voices;
 use super::{Effect, RATE, SoundBuffer};
 use std::f32::consts::{PI, TAU};
 const HZ: f32 = RATE as f32;
@@ -68,33 +69,24 @@ fn syllable(
     }
 }
 
-fn crowd(buf: &mut [f32], noise: &mut Noise, cheering: bool) {
-    let (count, words, spread, register) = if cheering {
-        (32, 1, 0.47, 1.8)
-    } else {
-        (17, 5, 1.35, 1.)
-    };
-    for _ in 0..count {
+fn cheer(buf: &mut [f32], noise: &mut Noise) {
+    for _ in 0..32 {
         let pitch = 105. + noise.unit() * 123.;
-        let mut start = noise.unit() * spread;
-        for _ in 0..words {
-            let length = if cheering {
-                0.44 + noise.unit() * 0.83
-            } else {
-                0.08 + noise.unit() * 0.16
-            };
-            let vowel = [420. + noise.unit() * 460., 1080. + noise.unit() * 1210.];
-            let f = pitch * (register + noise.white() * 0.17);
-            let gain = 0.4 + noise.unit() * 0.6;
-            if let Some(tail) = buf.get_mut((start * HZ) as usize..) {
-                syllable(tail, noise, f, length, vowel, gain);
-            }
-            start += length + noise.unit() * 0.08;
-        }
+        let start = noise.unit() * 0.47;
+        let length = 0.44 + noise.unit() * 0.83;
+        let vowel = [420. + noise.unit() * 460., 1080. + noise.unit() * 1210.];
+        let f = pitch * (1.8 + noise.white() * 0.17);
+        let gain = 0.4 + noise.unit() * 0.6;
+        syllable(
+            &mut buf[(start * HZ) as usize..],
+            noise,
+            f,
+            length,
+            vowel,
+            gain,
+        );
     }
-    if cheering {
-        clap(buf, noise);
-    }
+    clap(buf, noise);
 }
 
 fn clap(buf: &mut [f32], noise: &mut Noise) {
@@ -178,33 +170,31 @@ fn rush(buf: &mut [f32], noise: &mut Noise) {
     }
 }
 
-fn duration(effect: Effect) -> f32 {
+pub(super) fn takes(effect: Effect) -> usize {
     match effect {
-        Effect::Market => 2.65,
+        Effect::Market => voices::TRADERS.len(),
+        Effect::Cry => voices::CALLS.len(),
+        _ => 2,
+    }
+}
+
+fn duration(effect: Effect, variant: usize) -> f32 {
+    match effect {
+        Effect::Market => 1.36,
         Effect::Steel => 0.75,
-        Effect::Cry => 1.35,
+        Effect::Cry => voices::CALLS[variant].seconds,
         _ => 2.25,
     }
 }
 
 pub(super) fn clip(effect: Effect, variant: usize) -> SoundBuffer {
     let mut noise = Noise(1987 + variant as u32 * 777);
-    let secs = duration(effect);
+    let secs = duration(effect, variant);
     let mut samples = vec![0.; (HZ * secs) as usize];
     match effect {
-        Effect::Market | Effect::Cheer => crowd(&mut samples, &mut noise, effect == Effect::Cheer),
-        Effect::Cry => {
-            let pitch = 330. + variant as f32 * 63.;
-            syllable(&mut samples, &mut noise, pitch, 1.14, [886., 1430.], 1.);
-            syllable(
-                &mut samples[14000..],
-                &mut noise,
-                pitch * 0.72,
-                0.9,
-                [720., 1960.],
-                0.5,
-            );
-        }
+        Effect::Cheer => cheer(&mut samples, &mut noise),
+        Effect::Market => voices::phrase(&mut samples, &mut noise, variant),
+        Effect::Cry => voices::CALLS[variant].render(&mut samples, &mut noise),
         Effect::Steel => {
             for (i, v) in samples.iter_mut().enumerate() {
                 *v = steel(i as f32 / HZ, &mut noise, 0.92 + variant as f32 * 0.135);

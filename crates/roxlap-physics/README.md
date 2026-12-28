@@ -731,7 +731,11 @@ KV6 parts for each outfit.
 
 Market chatter, steel, applause, cries, the vent, rushing ash and stone
 impacts come from [procedural synthesis](../roxlap-scene-demo/examples/foundry/sound/city/synth.rs).
-Voices use pitched pulses and vowel resonances without spoken dialogue.
+Six market voices take turns in short phrases with quiet intervals.
+During the eruption, eight different calls progress from the uphill street
+to the stands. The mixer keeps cries at least a second apart, even when
+one shot catches several people. Breathy onsets, pitch changes and vowel
+resonances suggest speech without words.
 The interactive mix follows the player and accounts for walls. The rush of
 ash crosses from the volcano side to the far side of the listener as the
 front passes. A recorded tour uses its own camera for that timing. Pass

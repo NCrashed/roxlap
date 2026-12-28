@@ -30,7 +30,10 @@ impl Mix {
                 (1. - pan * 0.86).sqrt() * gain,
                 (1. + pan * 0.86).sqrt() * gain,
             ];
-            let clip = self.bank.next(cue.effect);
+            let now = std::time::Duration::from_secs_f64(self.cursor as f64 / f64::from(RATE));
+            let Some(clip) = self.bank.at(cue.effect, now) else {
+                continue;
+            };
             for (out, &v) in self.samples[self.cursor..].iter_mut().zip(&clip.samples) {
                 out[0] += v * weights[0];
                 out[1] += v * weights[1];
