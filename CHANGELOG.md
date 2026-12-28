@@ -133,6 +133,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   visits only the pixels on screen.
 - The CPU renderer no longer drops grids near the screen edges that are still
   within `max_scan_dist`. Range is measured by view depth, as the rays do.
+- `roxlap-cli`:
+  - `png2rvc *.png` without an output name overwrote the last frame. Outputs
+    that are an input, also through a link, or have its format are now refused.
+  - `kv62vox` wrote unreadable files for models over 256 voxels long.
+  - `chunks` left out chunks that were never edited.
+  - `info` wrapped the length of very long clips, and only knew `.vxl` files
+    by extension.
+  - A closed pipe (`| head`) or a file name that isn't UTF-8 no longer panics.
+  - A thickness of 0 for `png2rvc` is reported instead of read as a file name,
+    and errors name the file or argument at fault. `--help` works.
 - `Grid::mip_levels_override` now caps the mip of `Lod::Mid` grids on the CPU
   renderer. It previously had no effect.
 - `roxlap-host`: fast flight went through walls and the ground.
