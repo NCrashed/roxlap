@@ -243,7 +243,8 @@ fn mag_cave_color(
     }
     let d_air = d_air_sq.sqrt();
     let d_solid = d_solid_sq.sqrt();
-    let edge_factor = (1.0 - (d_air - d_solid).abs() / EDGE_THRESHOLD).clamp(0.0, 1.0);
+    // `max` also turns the NaN of a cave without any seeds into 0.
+    let edge_factor = (1.0 - (d_air - d_solid).abs() / EDGE_THRESHOLD).max(0.0);
     let base = lerp_rgb(MAGENTA, YELLOW_GREEN, edge_factor);
 
     let perlin_val = perlin.sample(
@@ -294,6 +295,26 @@ mod tests {
         assert_eq!(a.vsid, b.vsid);
         assert_eq!(a.column_offset.as_ref(), b.column_offset.as_ref());
         assert_eq!(a.data.as_ref(), b.data.as_ref());
+    }
+
+    #[test]
+    fn caves_never_change() {
+        /// FNV-1a over all columns.
+        fn hash(vxl: &Vxl) -> u64 {
+            let columns = (0..256).flat_map(|i| vxl.column_data(i).iter().chain(&[0xff]));
+            columns.fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            })
+        }
+        let small = |params| CaveParams {
+            seed_count: 16,
+            ..params
+        };
+        let blue = BlueCaveGenerator.generate(&small(BlueCaveGenerator::default_params()), 16);
+        let mag = MagCaveGenerator.generate(&small(MagCaveGenerator::default_params()), 16);
+        // Saved worlds rely on a seed giving the same cave everywhere.
+        assert_eq!(hash(&blue), 0x32e0_ae78_efda_d987);
+        assert_eq!(hash(&mag), 0xb244_9a3a_aa74_ef3c);
     }
 
     #[test]
@@ -529,6 +550,12 @@ mod tests {
             (i32::from(b) - 0x20).abs() <= 2,
             "B yellow-green-ish: got {b:#04x}"
         );
+    }
+
+    #[test]
+    fn mag_without_seeds_is_plain_magenta() {
+        let perlin = PerlinNoise3D::new(0);
+        assert_eq!(mag_cave_color(0, 0, 0, &perlin, &[], 1.0), 0x80_a0_40_a0);
     }
 
     #[test]

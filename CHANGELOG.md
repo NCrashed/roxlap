@@ -67,6 +67,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A cave seed gives the same cave on the web as on 64-bit platforms. Existing
+  seeds look different on the web now.
+- `pack_dense_grid_to_vxl` no longer panics on very detailed grids.
+- Magenta caves without any seeds are no longer black.
 - Repeated debris bursts no longer grow the emitter table indefinitely
   or slow down subsequent particle updates.
 - APNG import now keeps every row of interlaced frames narrower than the canvas.

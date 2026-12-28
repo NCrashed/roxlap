@@ -38,10 +38,7 @@ pub const MAXZDIM: i32 = 256;
 ///
 /// # Panics
 ///
-/// - Panics if `grid.len() != vsid² × MAXZDIM` (or `color`).
-/// - Panics if a column's solid voxels cannot fit in the slab pool;
-///   the headroom estimate (256 bytes per column on average) is
-///   generous for typical cave geometry.
+/// Panics if `grid.len() != vsid² × MAXZDIM` (or `color`).
 ///
 /// [`set_spans`]: roxlap_formats::edit::set_spans
 #[must_use]
@@ -90,10 +87,10 @@ pub fn pack_dense_grid_to_vxl(grid: &[u8], color: &[u32], vsid: u32) -> Vxl {
         vbiti: 0,
     };
 
-    // 2. Reserve edit capacity. Cave columns post-carve average ~50-
-    //    150 bytes (multi-slab with sparse colour lists); 512 bytes
-    //    per column is comfortable headroom.
-    vxl.reserve_edit_capacity(n_cols * 512);
+    // 2. Reserve edit capacity. Cave columns average ~50-150 bytes, so
+    //    512 per column leaves room for later edits. Noisier grids need
+    //    more, and twice their size covers gaps in the pool.
+    vxl.reserve_edit_capacity((n_cols * 512).max(2 * packed_size_bound(grid, vsid_u)));
 
     // 3. Build sorted air-span list ((y, x) ascending; within each
     //    column, z runs are naturally ascending).
@@ -131,6 +128,44 @@ pub fn pack_dense_grid_to_vxl(grid: &[u8], color: &[u32], vsid: u32) -> Vxl {
     }
 
     vxl
+}
+
+/// Upper bound for the packed columns in bytes: one word per solid voxel
+/// that touches air and one header per stretch of them.
+fn packed_size_bound(grid: &[u8], vsid: usize) -> usize {
+    const HEIGHT: usize = MAXZDIM as usize;
+    /// Header and colour of an unexposed top voxel, the closing air slab,
+    /// the split of a slab too long for its length byte, and the
+    /// one-voxel slab that closes a ceiling at the world bottom.
+    const EXTRA_WORDS: usize = 5;
+    let columns = grid.as_chunks::<HEIGHT>().0;
+    // Voxels outside the world count as solid, like in the carve.
+    let solid = [1; HEIGHT];
+    let mut words = 0;
+    for (i, column) in columns.iter().enumerate() {
+        let (x, y) = (i % vsid, i / vsid);
+        let sides = [
+            if x > 0 { &columns[i - 1] } else { &solid },
+            if x + 1 < vsid {
+                &columns[i + 1]
+            } else {
+                &solid
+            },
+            if y > 0 { &columns[i - vsid] } else { &solid },
+            columns.get(i + vsid).unwrap_or(&solid),
+        ];
+        let mut inside = false;
+        for z in 0..HEIGHT {
+            let above = z > 0 && column[z - 1] == 0;
+            let below = z + 1 < HEIGHT && column[z + 1] == 0;
+            let exposed =
+                column[z] != 0 && (above || below || sides.iter().any(|side| side[z] == 0));
+            words += usize::from(exposed) + usize::from(exposed && !inside);
+            inside = exposed;
+        }
+        words += EXTRA_WORDS;
+    }
+    words * 4
 }
 
 #[cfg(test)]
@@ -301,6 +336,48 @@ mod tests {
                 );
                 i += 2;
             }
+        }
+    }
+
+    #[test]
+    fn detailed_grids_fit_in_the_pool() {
+        let mut state = 1u32;
+        let mut noise = [0u8; 1 << 16];
+        for v in &mut noise {
+            state = state.wrapping_mul(0x915f_77f5).wrapping_add(1);
+            *v = (state >> 24) as u8;
+        }
+        let vsid = 16;
+        let at = |x: u32, y: u32, z: i32| noise[((y * vsid + x) * 256 + z as u32) as usize];
+        let patterns: [&dyn Fn(u32, u32, i32) -> bool; 5] = [
+            &|_, _, z| z % 2 == 0,
+            &|x, y, z| (x + y + z as u32).is_multiple_of(2),
+            &|x, y, _| (x + y).is_multiple_of(2),
+            &|x, y, z| at(x, y, z) < 128,
+            &|x, y, z| at(x, y, z) < 230,
+        ];
+        for (n, solid) in patterns.into_iter().enumerate() {
+            let colour = |x: u32, y: u32, z: i32| 0x8001_0000 | (y << 12) | (x << 8) | z as u32;
+            let (grid, color) = build_test_grid(vsid, solid, colour);
+            let vxl = pack_dense_grid_to_vxl(&grid, &color, vsid);
+            let mut packed = 0;
+            for (i, column) in grid.as_chunks::<256>().0.iter().enumerate() {
+                packed += vxl.column_data(i).len();
+                let mut runs = [0; 260];
+                expandrle(vxl.column_data(i), &mut runs);
+                let mut decoded = [0; 256];
+                for &[top, end] in runs.as_chunks::<2>().0 {
+                    if top >= MAXZDIM {
+                        break;
+                    }
+                    decoded[top as usize..end as usize].fill(1);
+                    if end >= MAXZDIM {
+                        break;
+                    }
+                }
+                assert_eq!(&decoded, column, "pattern {n}, column {i}");
+            }
+            assert!(packed <= packed_size_bound(&grid, 16), "pattern {n}");
         }
     }
 

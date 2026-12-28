@@ -46,8 +46,9 @@ impl PerlinNoise3D {
             }
         }
         for i in (1..PERM_SIZE).rev() {
-            #[allow(clippy::cast_possible_truncation)]
-            let j = (rng.next_u64() as usize) % (i + 1);
+            // Reduce in u64: `usize` is 32 bits on wasm and would shuffle
+            // the table differently there.
+            let j = (rng.next_u64() % (i as u64 + 1)) as usize;
             p.swap(i, j);
         }
         let mut perm = [0u8; PERM_SIZE * 2];
@@ -194,6 +195,14 @@ mod tests {
                 "Perlin sample at {p:?} should match across instances"
             );
         }
+    }
+
+    #[test]
+    fn the_shuffle_uses_all_64_random_bits() {
+        // Fixed values, so 32-bit targets have to match them too.
+        let n = PerlinNoise3D::new(7);
+        assert_eq!(n.perm[..8], [195, 60, 70, 118, 207, 100, 109, 1]);
+        assert_eq!(n.perm[..PERM_SIZE], n.perm[PERM_SIZE..]);
     }
 
     #[test]
