@@ -377,13 +377,19 @@ pub(crate) fn read_words(
     words: u64,
 ) -> Option<Vec<u32>> {
     let staging = stage(device, queue, source, offset, words * 4);
+    finish_read(device, &staging)
+}
+
+// The copy belongs to the submitting thread. Mapping and waiting can be
+// deferred to an encoder thread, even if the source is resized meanwhile.
+pub(crate) fn finish_read(device: &wgpu::Device, staging: &wgpu::Buffer) -> Option<Vec<u32>> {
     let (tx, rx) = std::sync::mpsc::channel();
     staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
         let _ = tx.send(r);
     });
-    device.poll(wgpu::PollType::wait_indefinitely()).ok();
+    device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
     rx.recv().ok()?.ok()?;
-    mapped_words(&staging)
+    mapped_words(staging)
 }
 
 /// The contents of a buffer from [`stage`], once it is mapped.

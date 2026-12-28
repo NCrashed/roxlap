@@ -40,7 +40,7 @@ pub use backend::{
 pub use cavity::{CavityConfig, CavityEstimator, CavityProbe, ListenerAcoustics, probe_cavity};
 pub use doppler::{DEFAULT_SPEED_OF_SOUND, doppler_factor};
 #[cfg(feature = "kira")]
-pub use kira_out::{DEFAULT_POOL, KiraAudio};
+pub use kira_out::{DEFAULT_POOL, KiraAudio, MixBlock, MixCapture};
 pub use occlusion::{
     AcousticsConfig, SourceAcoustics, hear_source, path_thickness, path_thickness_weighted,
     source_acoustics,

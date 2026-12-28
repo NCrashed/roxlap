@@ -13,6 +13,8 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use kira::backend::cpal::cpal::ErrorKind;
+mod capture;
+pub use capture::{MixBlock, MixCapture};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -160,6 +162,7 @@ pub struct KiraAudio {
     // thread. Native hosts can also poll it for output errors.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     manager: AudioManager<Backend>,
+    capture: capture::Control,
     /// The reverb aux send — its VOLUME is the room wetness (the reverb
     /// itself runs fully wet on the bus). Driven by `apply_listener`.
     send: SendTrackHandle,
@@ -303,6 +306,7 @@ impl KiraAudio {
             )
         });
         settings.main_track_builder.add_effect(FilterGuard::Silence);
+        let capture = settings.main_track_builder.add_effect(capture::Tap);
         let mut manager = AudioManager::<Backend>::new(settings)?;
         let listener = manager.add_listener(
             mint_pos(DVec3::ZERO),
@@ -357,6 +361,7 @@ impl KiraAudio {
         let pool_len = tracks.len();
         Ok(Self {
             manager,
+            capture,
             send,
             listener,
             send_id,
@@ -367,6 +372,13 @@ impl KiraAudio {
             pool: SourcePool::new(pool_len),
             sounds: Vec::new(),
         })
+    }
+
+    /// Record the spatial stereo mix, including the reverb return, starting
+    /// with the next audio callback. A new capture replaces the previous
+    /// reader. Returns None if an earlier request is still in flight.
+    pub fn capture_mix(&mut self) -> Option<MixCapture> {
+        self.capture.capture()
     }
 
     /// Drain recoverable notifications and return the first output failure
@@ -626,6 +638,57 @@ mod tests {
             renderer.process(block, 2);
         }
         out
+    }
+
+    #[test]
+    fn capture_matches_the_stereo_master_and_restarts_at_zero() {
+        let mut audio = KiraAudio::new().unwrap();
+        let k = audio.register(&crate::synth::bell(RATE));
+        audio.play(k, DVec3::X, None).unwrap();
+        render(&mut audio, 30);
+        for _ in 0..2 {
+            let mut mix = audio.capture_mix().unwrap();
+            let played = render(&mut audio, 125);
+            let mut got = Vec::new();
+            while let Some(block) = mix.pop() {
+                assert_eq!(block.sample_rate(), RATE);
+                assert_eq!(block.position(), got.len() as u64 / 2);
+                got.extend_from_slice(block.stereo().as_flattened());
+            }
+            assert!(rms(&played) > 0.001);
+            assert_eq!(played, got);
+            drop(mix);
+            render(&mut audio, 20);
+        }
+    }
+
+    #[test]
+    fn capture_can_replace_a_live_reader_and_rejects_pending_requests() {
+        let mut audio = KiraAudio::new().unwrap();
+        let mut first = audio.capture_mix().unwrap();
+        assert!(audio.capture_mix().is_none());
+        render(&mut audio, 10);
+        assert!(first.pop().is_some());
+        while first.pop().is_some() {}
+        let mut next = audio.capture_mix().unwrap();
+        render(&mut audio, 10);
+        assert_eq!(next.pop().unwrap().position(), 0);
+        assert!(first.pop().is_none());
+    }
+
+    #[test]
+    fn capture_overrun_preserves_the_next_block_timestamp() {
+        let mut audio = KiraAudio::new().unwrap();
+        let mut mix = audio.capture_mix().unwrap();
+        render(&mut audio, 2300);
+        let mut buffered = 0;
+        while let Some(block) = mix.pop() {
+            buffered += block.stereo().len();
+        }
+        let elapsed = RATE as usize * 23 / 10;
+        assert!(buffered > 0 && buffered < elapsed);
+        render(&mut audio, 10);
+        assert_eq!(mix.pop().unwrap().position(), elapsed as u64);
     }
 
     fn rms(samples: &[f32]) -> f32 {

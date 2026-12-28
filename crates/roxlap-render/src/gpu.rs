@@ -295,10 +295,9 @@ impl GpuBackend {
     /// [`Self::request_capture`], before the first render, or on wasm
     /// (WebGPU's poll can't block the browser thread).
     pub(crate) fn take_capture(&mut self) -> Option<(Vec<u32>, u32, u32)> {
-        if !self.capture_armed {
+        if !std::mem::take(&mut self.capture_armed) {
             return None;
         }
-        self.capture_armed = false;
         #[cfg(target_arch = "wasm32")]
         {
             None
@@ -307,6 +306,14 @@ impl GpuBackend {
         {
             self.gpu.read_frame_pixels()
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn defer_capture(&mut self) -> Option<roxlap_gpu::FrameReadback> {
+        if !std::mem::take(&mut self.capture_armed) {
+            return None;
+        }
+        self.gpu.stage_frame_pixels()
     }
 
     pub(crate) fn adapter_info(&self) -> &str {

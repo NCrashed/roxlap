@@ -220,6 +220,29 @@ enum BackendImpl {
     Gpu(Box<GpuBackend>),
 }
 
+/// Owned logical scene, with no GUI. Move this to a bounded worker queue
+/// and call [`CapturedFrame::read`] there to avoid waiting on the render thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub enum CapturedFrame {
+    /// CPU pixels are already available.
+    Cpu(Vec<u32>, u32, u32),
+    /// A frame in flight, independent of subsequent renders and resizes.
+    Gpu(roxlap_gpu::FrameReadback),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CapturedFrame {
+    /// Return the same format as [`SceneRenderer::take_capture`], waiting for
+    /// a pending GPU copy if necessary.
+    #[must_use]
+    pub fn read(self) -> Option<(Vec<u32>, u32, u32)> {
+        match self {
+            Self::Cpu(data, w, h) => Some((data, w, h)),
+            Self::Gpu(pending) => pending.read(),
+        }
+    }
+}
+
 /// Unified renderer over the CPU and GPU paths. See the crate docs.
 pub struct SceneRenderer {
     inner: BackendImpl,
@@ -716,6 +739,18 @@ impl SceneRenderer {
     /// most recent frame.
     pub fn request_capture(&mut self) {
         on_backend!(&mut self.inner, b => b.request_capture());
+    }
+
+    /// Consume [`Self::request_capture`] after presentation and enqueue the
+    /// readback without waiting. The CPU backend hands over its snapshot.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn defer_capture(&mut self) -> Option<CapturedFrame> {
+        match &mut self.inner {
+            BackendImpl::Cpu(c) => c
+                .take_capture()
+                .map(|(data, w, h)| CapturedFrame::Cpu(data, w, h)),
+            BackendImpl::Gpu(g) => g.defer_capture().map(CapturedFrame::Gpu),
+        }
     }
 
     /// Take the captured frame as packed `0x00RRGGBB` pixels +

@@ -14,6 +14,29 @@ fn hit_distance(bits: u32) -> Option<f32> {
     Some(f32::from_bits(bits)).filter(|t| t.is_finite() && *t < 1.0e29)
 }
 
+/// Owned copy of one logical frame. Finish the read on a worker thread.
+/// The source may be reused as soon as the copy has been submitted.
+pub struct FrameReadback {
+    device: wgpu::Device,
+    staging: wgpu::Buffer,
+    size: (u32, u32),
+}
+
+impl FrameReadback {
+    /// Wait for this copy and return packed `0x00RRGGBB` pixels and dimensions.
+    /// Returns None on a mapping failure. Native only in practice, since
+    /// blocking a browser thread prevents its GPU callbacks from running.
+    #[must_use]
+    pub fn read(self) -> Option<(Vec<u32>, u32, u32)> {
+        let mut pixels = crate::bindings::finish_read(&self.device, &self.staging)?;
+        for pixel in &mut pixels {
+            // The shaders pack red into the low byte.
+            *pixel = pixel.swap_bytes() >> 8;
+        }
+        Some((pixels, self.size.0, self.size.1))
+    }
+}
+
 impl GpuRenderer {
     /// The depth buffer and the byte offset of a marched pixel.
     fn depth_at(&self, x: u32, y: u32) -> Option<(&wgpu::Buffer, u64)> {
@@ -86,15 +109,27 @@ impl GpuRenderer {
     /// Blocks, so it is for screenshots, and not for the browser.
     #[must_use]
     pub fn read_frame_pixels(&self) -> Option<(Vec<u32>, u32, u32)> {
+        self.stage_frame_pixels()?.read()
+    }
+
+    /// Enqueue a copy of the pre-upscale scene without waiting for the GPU.
+    /// Retain only a bounded number of outstanding copies.
+    #[must_use]
+    pub fn stage_frame_pixels(&self) -> Option<FrameReadback> {
         let targets = self.targets.as_ref()?;
         let (w, h) = targets.logical_size;
-        let words = u64::from(w) * u64::from(h);
-        let mut pixels = read_words(&self.device, &self.queue, targets.frame_pixels(), 0, words)?;
-        for pixel in &mut pixels {
-            // The shaders pack red into the low byte.
-            *pixel = pixel.swap_bytes() >> 8;
-        }
-        Some((pixels, w, h))
+        let staging = stage(
+            &self.device,
+            &self.queue,
+            targets.frame_pixels(),
+            0,
+            u64::from(w) * u64::from(h) * 4,
+        );
+        Some(FrameReadback {
+            device: self.device.clone(),
+            staging,
+            size: (w, h),
+        })
     }
 
     /// World-space direction of the ray through marched pixel `(x, y)` of

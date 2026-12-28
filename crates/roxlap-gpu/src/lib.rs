@@ -76,7 +76,7 @@ pub use headless::HeadlessGpu;
 pub use headless_scene::HeadlessSceneRenderer;
 pub use lights::{GpuLight, MAX_POINT_LIGHTS, MAX_SHADOW_CASTERS, SceneLights};
 pub use overlay::{GpuImageQuad, GpuLine, GpuLineCamera};
-pub use readback::pinhole_pixel_ray;
+pub use readback::{FrameReadback, pinhole_pixel_ray};
 pub use renderer::GpuRenderer;
 pub use resident::GpuChunkResident;
 pub use scene::{
