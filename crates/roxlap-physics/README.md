@@ -694,12 +694,28 @@ Walk between the houses to the mosaic around the fountain. The market
 portico is on the left. Turn right for the smaller sanctuary or cross the
 square to the seafront temple. Use the same editing tools, projectiles
 and grabs as in the workshop. **B** cuts one course out of the building
-under the reticle. **X** triggers successive charges from the upper
-street to the waterfront. Each charge removes a single layer and kicks
-the released stone sideways. The solver finds the unsupported masonry.
-**F5** and **F9** preserve the player, holes, debris, pending structural
-work, wave position and temporary simulation regions. **F4** returns to
-the workshop. **R** restores the intact town in memory.
+under the reticle. **F4** returns to the workshop. **R** restores the
+intact town in memory.
+
+Turn around at the overlook and press **X**. The sky turns red, lava
+lights up the cone and the vent fires ten spinning rocks. Turn back
+towards the forum as they pass overhead. Each rock has a moving physics
+anchor. The launch velocity aims for a roof. Rapier determines where the
+rock actually lands. The first hard hit on a building punches out a
+crater and wakes its structural solver.
+
+![The vent throwing hot basalt above the lookout](../../docs/gallery/city-eruption.png)
+
+The pyroclastic surge follows the rocks downhill. Filled translucent KV6
+sprites form a rolling wall of ash with a glowing lower edge. The demo
+uses distance from the vent to time the surge. As the front reaches a
+building it cuts one load-bearing course and pushes released masonry
+away from the volcano. The flow is scripted and does not simulate gas
+pressure or heat damage to the player. **X** during an eruption leaves
+it running. **F5** and **F9** preserve the eruption clock, airborne rocks,
+player, holes, debris, pending work and temporary simulation regions.
+
+![The surge rolls through the streets towards the forum](../../docs/gallery/city-surge.png)
 
 ![The pediment breaks over the forum as the wave reaches the last temple](../../docs/gallery/city-collapse.png)
 
@@ -708,7 +724,7 @@ defines 15 independent load domains on one editable grid. They include
 eleven houses, two temples, the portico and the fountain. The HUD counts
 loaded structural models, so a low count can mean that the player is
 far away. The model radius is the smaller of 112 voxels and the physics
-radius. Hits and charges wake distant structures. A local physics anchor
+radius. Hits and the surge wake distant structures. A local physics anchor
 keeps falling pieces active for three seconds after the latest release.
 The city prefetches debris and rubble 208 voxels beyond active physics
 and retains them for 256. Ruins remain visible from the overlook after
@@ -720,7 +736,8 @@ To time rendering during the wave, append
 `--bench-demolition --settle` for 2,400 headless ticks. The final audit
 counts original voxels above every cut in the source grid and fails if
 any remain. It excludes the separate layer of settled rubble. Use
-`--tour helios-frames` with a new directory for the 30-second walking tour.
+`--tour helios-frames` with a new directory for a 30-second tour of the
+eruption and its aftermath.
 
 ### Scaling beyond this district
 

@@ -60,8 +60,9 @@ cargo run --release -p roxlap-scene-demo --example foundry
 ```
 
 Press **F4** for [Helios](crates/roxlap-physics/README.md#helios-on-the-coast).
-Walk down the avenue to the forum. Aim at a building and press **B** to
-undermine it, or press **X** to send a demolition wave down to the sea.
+Turn around at the overlook and press **X** to wake the volcano. Follow
+the falling rocks back towards the forum and watch a pyroclastic surge
+sweep down the avenue. Aim at one building and press **B** to undermine it.
 
 ![The forum, tiled houses and seafront temple from the top of the avenue](docs/gallery/city.png)
 
