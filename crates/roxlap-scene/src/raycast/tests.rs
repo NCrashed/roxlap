@@ -14,6 +14,23 @@ fn scene_with(voxels: &[IVec3]) -> Scene {
 }
 
 #[test]
+fn a_distant_ray_enters_the_grid_without_revisiting_empty_chunks() {
+    let start = DVec3::new(-3_903_119_677_054_435.0, -4_503_599_627_370_502.0, 0.5);
+    let dir = DVec3::new(13.0, 15.0, 0.0);
+    for size in [1.0, 0.125] {
+        let scene = scaled_scene(IVec3::ZERO, size);
+        let origin = start * size;
+        let grid = scene.grids().next().unwrap().1;
+        let bounds = grid.voxel_bounds().unwrap();
+        // At y = 0, x is 1/15 of a voxel. The projection puts it at -0.5.
+        // Check the first cell before running a walk that could loop forever.
+        let walk = super::Walk::new(origin, dir, size, bounds, 1e16 / dir.length()).unwrap();
+        assert_eq!(walk.cell, IVec3::ZERO);
+        assert_eq!(scene.raycast(origin, dir, 1e16).unwrap().voxel, IVec3::ZERO);
+    }
+}
+
+#[test]
 fn empty_chunks_preserve_the_inclusive_distance_limit() {
     // The off-ray voxel keeps the gap inside the populated bounding box.
     for (x, start, dir, face) in [
@@ -106,6 +123,24 @@ fn diagonal_chunk_exit_visits_x_before_y() {
         )
         .unwrap();
     assert_eq!(hit.voxel, target);
+}
+
+#[test]
+fn distant_chunk_exits_keep_x_before_y_in_both_directions() {
+    // The first chunk is empty. Crossing its corner visits the last row
+    // of the next chunk even when the projected point rounds to the origin.
+    for sign in [1, -1] {
+        let cell = |x, y| {
+            let mirror = |n| if sign > 0 { n } else { -1 - n };
+            IVec3::new(mirror(x), mirror(y), 0)
+        };
+        let target = cell(128, 127);
+        let scene = scene_with(&[cell(0, 128), cell(128, 0), target]);
+        let dir = DVec3::new(f64::from(sign), f64::from(sign), 0.0);
+        let origin = (-dir * 2.0_f64.powi(61)).with_z(0.5);
+        let hit = scene.raycast(origin, dir, f64::INFINITY).unwrap();
+        assert_eq!(hit.voxel, target);
+    }
 }
 
 #[test]
@@ -935,6 +970,24 @@ fn a_ray_past_the_corner_of_all_cells_hits_nothing() {
     assert!(hit(inside).is_some());
     assert!(hit(inside.next_down()).is_some());
     assert_eq!(hit(edge.next_up() - way), None);
+}
+
+#[test]
+fn distant_rays_do_not_clamp_to_the_last_cell() {
+    let size = 0.5;
+    let far = 2.0_f64.powi(52);
+    let edge = 2.0_f64.powi(31);
+    for (sign, y) in [(1.0, i32::MAX), (-1.0, i32::MIN)] {
+        let target = IVec3::new(0, y, 0);
+        let scene = scaled_scene(target, size);
+        let hit = |offset| {
+            let origin = DVec3::new(-far, sign * (edge + offset - far), 0.5) * size;
+            scene.raycast(origin, DVec3::new(1.0, sign, 0.0), 1e16)
+        };
+        // X crosses first on the edge. One cell farther out, Y has already left.
+        assert_eq!(hit(0.0).unwrap().voxel, target);
+        assert_eq!(hit(1.0), None);
+    }
 }
 
 #[test]

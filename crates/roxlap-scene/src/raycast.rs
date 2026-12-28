@@ -208,8 +208,9 @@ fn sign_of_sum(terms: [f64; 8]) -> f64 {
     last.unwrap_or(0.0)
 }
 
-/// Rounding moves a time or a distance by less than this factor.
-const SLACK: f64 = 1.0 + 16.0 * f64::EPSILON;
+/// Bound on the relative error of crossing times and distances.
+const RELATIVE_ERROR: f64 = 16.0 * f64::EPSILON;
+const SLACK: f64 = 1.0 + RELATIVE_ERROR;
 
 /// Amanatides–Woo traversal. The faces between cells are at `n * size`, as
 /// `f64` rounds it. A ray crosses them in a strict order: by time, and X before
@@ -376,29 +377,51 @@ impl Walk {
         self.settle(Some((axis, faces[axis])))
     }
 
+    /// Find the last plane at or below the ray, preserving the axis order
+    /// at ties. The two extra cells let us reject rays outside the i32 range.
+    #[cold]
+    fn distant_cell(&self, axis: usize, entry: (usize, f64)) -> Option<i32> {
+        let backward = self.step[axis] < 0;
+        let mut lo = i64::from(i32::MIN) - 1;
+        let mut hi = i64::from(i32::MAX) + 2;
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if self.before((axis, mid as f64 * self.size), entry) == backward {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        i32::try_from(lo).ok()
+    }
+
     /// Find the cell on the other axes when the ray crosses the face `entry`, or
     /// on all of them where it starts. `None` if an `i32` cannot hold it.
     fn settle(&mut self, entry: Option<(usize, f64)>) -> Option<()> {
-        let at = self.origin + self.dir * self.t;
+        let travel = self.dir * self.t;
+        let at = self.origin + travel;
         for axis in 0..3 {
             if entry.is_some_and(|(crossed, _)| crossed == axis) {
                 continue;
             }
-            // `at` is rounded, but by far less than half a cell. So only the
-            // nearest face is in doubt.
             let nearest = (at[axis] / self.size).round();
             let face = nearest * self.size;
             let backward = self.step[axis] < 0;
             let crossed = match entry {
-                Some(entry) if self.step[axis] != 0 => self.before((axis, face), entry),
+                Some(entry) if self.step[axis] != 0 => {
+                    // Cancellation can put a distant ray back in a chunk it
+                    // already left. Only trust the nearest plane if the
+                    // projection is accurate to within half a cell.
+                    if travel[axis].abs() * RELATIVE_ERROR >= 0.5 * self.size {
+                        self.cell[axis] = self.distant_cell(axis, entry)?;
+                        continue;
+                    }
+                    self.before((axis, face), entry)
+                }
                 _ if backward => self.origin[axis] <= face,
                 _ => self.origin[axis] >= face,
             };
-            let cell = if crossed == backward {
-                nearest - 1.0
-            } else {
-                nearest
-            };
+            let cell = nearest - f64::from(crossed == backward);
             self.cell[axis] = cell as i32;
             if f64::from(self.cell[axis]) != cell {
                 return None;
