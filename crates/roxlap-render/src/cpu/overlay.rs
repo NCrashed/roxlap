@@ -7,7 +7,7 @@ mod tests;
 use glam::{DVec3, Vec2, Vec3};
 use roxlap_core::{Camera, camera_math};
 
-use super::{CpuBackend, CpuImage, blend_rgb};
+use super::{CpuBackend, CpuImage, blend_rgb, raster::Triangle};
 use crate::{Line3, QuadDraw, camera_coords};
 
 /// Clip before the pinhole divide, in camera-forward voxel units.
@@ -42,7 +42,7 @@ struct Overlay<'a> {
     images: &'a [Option<CpuImage>],
 }
 
-impl<P> CpuBackend<P> {
+impl CpuBackend {
     fn overlay_projection(&self, camera: &Camera) -> Option<Projection> {
         let (w, h) = self.last_dims;
         let (hx, hy, hz) = self.last_hxyz;
@@ -144,7 +144,10 @@ impl Overlay<'_> {
         let steps = delta.abs().max_element().ceil().max(1.);
         let perp = delta.perp() / delta.length().max(1e-6);
         let half = ((line.width_px - 1.).max(0.) * 0.5).round() as i32;
-        for i in 0..=steps as i32 {
+        let Some(visible) = self.visible_steps(start, delta, steps, half) else {
+            return;
+        };
+        for i in visible {
             let t = i as f32 / steps;
             let depth = (inv_a + (inv_b - inv_a) * t).recip();
             let centre = start + delta * t;
@@ -157,6 +160,38 @@ impl Overlay<'_> {
                 }
             }
         }
+    }
+
+    /// The steps of a line that may touch the screen. Close to the camera its
+    /// ends project billions of pixels away.
+    fn visible_steps(
+        &self,
+        start: Vec2,
+        delta: Vec2,
+        steps: f32,
+        half: i32,
+    ) -> Option<std::ops::RangeInclusive<i64>> {
+        let margin = half as f32 + 2.;
+        let size = Vec2::new(self.width as f32, self.height as f32);
+        let (mut from, mut to) = (0f32, 1f32);
+        for axis in 0..2 {
+            let (lo, hi) = (-margin - start[axis], size[axis] + margin - start[axis]);
+            if delta[axis] == 0. {
+                if lo > 0. || hi < 0. {
+                    return None;
+                }
+                continue;
+            }
+            let (a, b) = (lo / delta[axis], hi / delta[axis]);
+            from = from.max(a.min(b));
+            to = to.min(a.max(b));
+        }
+        // Rounding may cost a step on either side.
+        (steps.is_finite() && from <= to).then(|| {
+            let first = (from * steps).floor() as i64 - 1;
+            let last = (to * steps).ceil() as i64 + 1;
+            first.max(0)..=last.min(steps as i64)
+        })
     }
 
     fn index(&self, x: i32, y: i32) -> Option<usize> {
@@ -244,11 +279,9 @@ impl Overlay<'_> {
     }
 
     fn triangle(&mut self, [a, b, c]: [ScreenVert; 3], quad: &QuadDraw, image: &CpuImage) {
-        let det = (b.pos - a.pos).perp_dot(c.pos - a.pos);
-        if det.abs() < 1e-6 {
+        let Some(tri) = Triangle::new([a.pos, b.pos, c.pos], 1e-6) else {
             return;
-        }
-        let inv_det = det.recip();
+        };
         let lo = a
             .pos
             .min(b.pos)
@@ -262,15 +295,10 @@ impl Overlay<'_> {
         let tint = quad.tint.0.to_be_bytes().map(u32::from);
         for y in lo.y..=hi.y {
             for x in lo.x..=hi.x {
-                let p = Vec2::new(x as f32, y as f32) + 0.5 - c.pos;
-                // Signed areas handle either winding. The small tolerance
-                // keeps shared triangle edges covered.
-                let u = p.perp_dot(b.pos - c.pos) * inv_det;
-                let v = (a.pos - c.pos).perp_dot(p) * inv_det;
-                let w = 1. - u - v;
-                if u.min(v).min(w) < -1e-4 {
+                let p = Vec2::new(x as f32, y as f32) + 0.5;
+                let Some([u, v, w]) = tri.weights(p) else {
                     continue;
-                }
+                };
                 let inv_z = u * a.inv_z + v * b.inv_z + w * c.inv_z;
                 if inv_z <= 0. {
                     continue;

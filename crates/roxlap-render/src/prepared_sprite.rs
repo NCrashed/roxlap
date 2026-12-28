@@ -62,7 +62,7 @@ impl SceneRenderer {
             BackendImpl::Gpu(gpu) => {
                 let chains = models.into_iter().map(|m| {
                     let levels = m.levels.unwrap_or_else(|| lod(&m.kv6, &m.materials));
-                    (levels, m.kv6)
+                    (levels, m.materials)
                 });
                 gpu.add_model_chains(chains)
                     .map(|idx| self.model_map.alloc(idx as u32))

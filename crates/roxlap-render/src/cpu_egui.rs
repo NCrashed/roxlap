@@ -24,6 +24,9 @@ use std::collections::HashMap;
 
 use egui::epaint::{ClippedPrimitive, Primitive, Vertex};
 use egui::{Color32, ImageData, TextureId, TexturesDelta};
+use glam::Vec2;
+
+use crate::cpu::raster::Triangle;
 
 /// One cached egui texture: premultiplied sRGBA pixels, row-major
 /// (top-to-bottom), `w × h`.
@@ -167,12 +170,6 @@ struct ClipRect {
     max_y: i32,
 }
 
-/// 2D edge function: signed area of the triangle `(a, b, p)` × 2.
-#[inline]
-fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
-    (bx - ax) * (py - ay) - (by - ay) * (px - ax)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn raster_tri(
     fb: &mut [u32],
@@ -190,11 +187,10 @@ fn raster_tri(
     let (x1, y1) = (v1.pos.x * ppp, v1.pos.y * ppp);
     let (x2, y2) = (v2.pos.x * ppp, v2.pos.y * ppp);
 
-    let area = edge(x0, y0, x1, y1, x2, y2);
-    if area == 0.0 {
+    let corners = [Vec2::new(x0, y0), Vec2::new(x1, y1), Vec2::new(x2, y2)];
+    let Some(tri) = Triangle::new(corners, 0.0) else {
         return;
-    }
-    let inv_area = 1.0 / area;
+    };
 
     // Triangle bounding box, clamped to clip ∩ framebuffer.
     let min_x = x0.min(x1).min(x2).floor() as i32;
@@ -220,14 +216,9 @@ fn raster_tri(
         let row = (y as usize) * (width as usize);
         for x in lo_x..hi_x {
             let px = x as f32 + 0.5;
-            // Barycentric weights (sub-areas / total area). Sign-agnostic
-            // inside test — egui doesn't fix its winding order.
-            let w0 = edge(x1, y1, x2, y2, px, py) * inv_area;
-            let w1 = edge(x2, y2, x0, y0, px, py) * inv_area;
-            let w2 = edge(x0, y0, x1, y1, px, py) * inv_area;
-            if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+            let Some([w0, w1, w2]) = tri.weights(Vec2::new(px, py)) else {
                 continue;
-            }
+            };
 
             // Interpolate UV + per-vertex colour.
             let u = w0 * v0.uv.x + w1 * v1.uv.x + w2 * v2.uv.x;

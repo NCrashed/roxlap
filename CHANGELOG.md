@@ -67,6 +67,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On the CPU backend, `SceneRenderer::pick` and `pick_depth` missed the clicked
+  surface away from the centre of the screen.
+- `ImageFacing::Billboard` images were mirrored. They now extend from `origin`
+  to the right of the screen, not to the left.
+- Characters no longer animate too slowly at high frame rates, or freeze above
+  1000 fps.
+- `set_sprites` and `clear_sprites` make every old handle stale, as documented.
+  An old instance or model handle could match a new one. On the CPU they also
+  remove KFA sprites, like on the GPU.
+- Registering KFA sprites again on the GPU left the old limbs on screen, and
+  crashed if a removed model still had instances. `update_kfa_poses` now also
+  applies changed limb tints, materials, alpha and flags there.
+- `refresh_sprite_model` and `set_sprites` keep a model's per-voxel materials
+  on the GPU.
+- A clip instance can be given another clip after its own was removed, and a
+  frame number past the end of a clip shows the last frame.
+- Playing a streaming clip twice no longer runs two clocks, and its instances
+  disappear on the CPU too once the clip is removed.
+- Resizing the window or changing the render resolution between `render` and
+  `present` could garble or drop the frame on the CPU, and crash `paint_egui`.
+- Picks outside the window return `None` at scaled render resolutions.
+- `draw_lines` could hang on the CPU if a line passed close to the camera.
+- Translucent images and UI panels no longer show a diagonal seam on the CPU.
 - `Scene::raycast` and `raycast_clipped` report the exact chunk face
   when crossing empty space. Hits at the distance limit and grazing
   hits are preserved. Infinite ranges no longer overflow the step count.

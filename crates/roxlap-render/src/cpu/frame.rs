@@ -353,11 +353,12 @@ impl Target<'_> {
     }
 }
 
-impl<P> CpuBackend<P> {
+impl CpuBackend {
     fn begin_frame(&mut self, frame: &FrameParams) -> Option<OpticastSettings> {
         let (width, height) = self.render_dims();
         let settings = projection(frame.settings, width, height)?;
         self.last_dims = (width, height);
+        self.last_ssaa = self.ssaa;
         self.last_hxyz = (settings.hx, settings.hy, settings.hz);
         self.tint = frame.tint.and_then(crate::Tint::quantized);
         let len = width as usize * height as usize;

@@ -8,6 +8,7 @@
 
 mod frame;
 mod overlay;
+pub(crate) mod raster;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::num::NonZeroU32;
@@ -30,7 +31,7 @@ use crate::{DynSpriteTransform, KfaSprite, RenderOptions, Rgb, SpriteSet};
 
 /// An empty (zero-voxel) KV6 — the placeholder a removed CPU model
 /// template holds so its slot stays put while its geometry is freed.
-fn empty_kv6() -> Kv6 {
+pub(crate) fn empty_kv6() -> Kv6 {
     Kv6 {
         xsiz: 0,
         ysiz: 0,
@@ -86,13 +87,44 @@ impl CpuImage {
     }
 }
 
-/// The CPU backend's framebuffer presenter. Native blits into a
-/// `softbuffer` window surface; wasm uploads to a WebGL2 texture +
-/// fullscreen quad on the canvas (no softbuffer in the browser).
+/// Shows finished frames. A window surface on native, a WebGL2 canvas in
+/// the browser, and plain memory in the tests.
+pub(crate) trait Present {
+    /// Allocate for a new size ahead of the next frame, where needed.
+    fn resize(&mut self, _width: u32, _height: u32) {}
+    /// Show `width * height` pixels packed as `0x00RRGGBB`.
+    fn present(&mut self, pixels: &[u32], width: u32, height: u32);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
-type Presenter = softbuffer::Surface<Arc<DynDisplay>, Arc<DynWindow>>;
+type Presenter = Box<dyn Present + Send>;
 #[cfg(target_arch = "wasm32")]
-type Presenter = crate::cpu_blit::WebGlBlit;
+type Presenter = Box<dyn Present>;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Present for softbuffer::Surface<Arc<DynDisplay>, Arc<DynWindow>> {
+    fn present(&mut self, pixels: &[u32], width: u32, height: u32) {
+        let (Some(w), Some(h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) else {
+            return;
+        };
+        softbuffer::Surface::resize(self, w, h).expect("softbuffer: resize");
+        let mut buffer = self.buffer_mut().expect("softbuffer: buffer_mut");
+        buffer[..pixels.len()].copy_from_slice(pixels);
+        buffer.present().expect("softbuffer: present");
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Present for crate::cpu_blit::WebGlBlit {
+    fn resize(&mut self, width: u32, height: u32) {
+        crate::cpu_blit::WebGlBlit::resize(self, width, height);
+    }
+
+    fn present(&mut self, pixels: &[u32], width: u32, height: u32) {
+        crate::cpu_blit::WebGlBlit::resize(self, width, height);
+        crate::cpu_blit::WebGlBlit::present(self, pixels);
+    }
+}
 
 /// World-space view-ray direction (un-normalised) for window pixel
 /// `(x, y)` under the CPU opticast projection (voxlap `setcamera`):
@@ -257,16 +289,14 @@ fn dense_or_decode(
     std::sync::Arc::new(decode_dense(sprite))
 }
 
-// Rendering only needs memory. Keep the platform presenter generic so
-// tests can exercise real frames with () and no window or display server.
-pub(crate) struct CpuBackend<P = Presenter> {
+pub(crate) struct CpuBackend {
     /// Framebuffer presenter — native `softbuffer` window surface, or
     /// the wasm WebGL2 canvas blitter (see [`Presenter`]). On native,
     /// `softbuffer::Context` is dropped after surface creation; the
     /// surface keeps its own clone of the type-erased `Arc<dyn …>`
     /// display/window handles so the backend stays generic-free over
     /// the host's windowing library.
-    present_target: P,
+    present_target: Presenter,
     /// Current **window** (native) size in physical pixels. Seeded at
     /// construction, updated by [`Self::resize`] — replaces the old
     /// per-frame `window.inner_size()` poll so the backend never
@@ -304,6 +334,9 @@ pub(crate) struct CpuBackend<P = Presenter> {
     /// Framebuffer dimensions of the last `render` — the `zbuffer`
     /// stride for [`Self::pick_depth`].
     last_dims: (u32, u32),
+    /// [`Self::ssaa`] of the last `render`. The setting may change before
+    /// that frame is presented.
+    last_ssaa: u32,
     /// Opticast projection params `(hx, hy, hz)` of the last `render`,
     /// from its [`OpticastSettings`] — the CPU unproject for
     /// [`Self::pixel_ray`].
@@ -382,11 +415,15 @@ pub(crate) struct CpuBackend<P = Presenter> {
     egui_raster: crate::cpu_egui::EguiRaster,
 }
 
-impl<P> CpuBackend<P> {
+impl CpuBackend {
     /// Shared construction: build the pool / z-buffer / framebuffer
     /// around an already-created `present_target` (native softbuffer
     /// surface or wasm WebGL2 blitter).
-    fn assemble(present_target: P, size: (u32, u32), opts: &RenderOptions) -> Self {
+    pub(crate) fn assemble(
+        present_target: Presenter,
+        size: (u32, u32),
+        opts: &RenderOptions,
+    ) -> Self {
         let (w, h) = (size.0.max(1), size.1.max(1));
         let zbuffer = vec![f32::INFINITY; (w as usize) * (h as usize)];
         let framebuffer = vec![opts.clear_sky.0; (w as usize) * (h as usize)];
@@ -402,6 +439,7 @@ impl<P> CpuBackend<P> {
             output: Vec::new(),
             zbuffer,
             last_dims: (w, h),
+            last_ssaa: 1,
             last_hxyz: (0.0, 0.0, 0.0),
             clear_sky: opts.clear_sky.0,
             sprites: Vec::new(),
@@ -469,7 +507,7 @@ impl CpuBackend {
             .map_err(|e| crate::RenderError::CpuSurface(format!("softbuffer context: {e}")))?;
         let surface = softbuffer::Surface::new(&context, window)
             .map_err(|e| crate::RenderError::CpuSurface(format!("softbuffer surface: {e}")))?;
-        Ok(Self::assemble(surface, size, opts))
+        Ok(Self::assemble(Box::new(surface), size, opts))
     }
 
     /// wasm: present into a WebGL2 blitter over `canvas` (no softbuffer
@@ -483,11 +521,11 @@ impl CpuBackend {
         let (w, h) = (size.0.max(1), size.1.max(1));
         let blit =
             crate::cpu_blit::WebGlBlit::new(canvas, w, h).expect("roxlap-render: WebGL2 blit init");
-        Self::assemble(blit, size, opts)
+        Self::assemble(Box::new(blit), size, opts)
     }
 }
 
-impl<P> CpuBackend<P> {
+impl CpuBackend {
     /// Request that the next rendered frame be captured for readback.
     pub(crate) fn request_capture(&mut self) {
         self.capture_next = true;
@@ -542,28 +580,23 @@ impl<P> CpuBackend<P> {
         (wx as f32, wy as f32)
     }
 
-    /// World-t depth at window pixel `(x, y)` from the last frame's z-buffer
-    /// (already in CPU memory — no readback). `None` for out-of-bounds
-    /// or sky (`+INF`). See [`SceneRenderer::pick_depth`].
+    /// Distance along the view ray to the surface at window pixel `(x, y)` of
+    /// the last frame. `None` for out-of-bounds pixels or sky (`+INF`). See
+    /// [`SceneRenderer::pick_depth`].
     pub(crate) fn pick_depth(&self, x: u32, y: u32) -> Option<f32> {
-        let (lw, lh) = self.last_dims;
-        let (nw, nh) = self.current_dims;
-        // Map the window pixel to the logical z-buffer grid (RP.0).
-        let (lx, ly) = if (lw, lh) == (nw, nh) {
-            (x, y)
-        } else if nw == 0 || nh == 0 {
-            return None;
-        } else {
-            (
-                (x * lw / nw).min(lw.saturating_sub(1)),
-                (y * lh / nh).min(lh.saturating_sub(1)),
-            )
-        };
-        if lx >= lw || ly >= lh {
-            return None;
-        }
-        let t = *self.zbuffer.get((ly * lw + lx) as usize)?;
-        if t.is_finite() { Some(t) } else { None }
+        let (lx, ly) = crate::window_to_render((x, y), self.current_dims, self.last_dims)?;
+        let depth = *self.zbuffer.get((ly * self.last_dims.0 + lx) as usize)?;
+        // The buffer holds the distance along the camera's forward axis.
+        let (hx, hy, hz) = self.last_hxyz;
+        let (x, y) = self.window_to_logical_f(x.into(), y.into());
+        let ray = DVec3::new(x - f64::from(hx), y - f64::from(hy), f64::from(hz));
+        depth
+            .is_finite()
+            .then(|| depth * (ray.length() / ray.z) as f32)
+    }
+
+    pub(crate) fn window_dims(&self) -> (u32, u32) {
+        self.current_dims
     }
 
     /// Pre-build one [`Sprite`] per instance (model KV6 cloned, the
@@ -585,6 +618,9 @@ impl<P> CpuBackend<P> {
         self.models.clone_from(&set.models);
         self.dyn_sprites.clear();
         self.dyn_models.clear();
+        self.kfa_limbs.clear();
+        self.kfa_limb_root.clear();
+        self.limb_dense.clear();
         // Mirror the GPU backend: drop the registered clip flipbooks too, so
         // clip indices restart at 0 on both backends (and the old volumes
         // don't leak).
@@ -947,13 +983,12 @@ impl CpuBackend {
         // **native** size, since the present surface is the window (the
         // logical→native upscale happens before the blitter sees pixels).
         self.current_dims = (width.max(1), height.max(1));
-        #[cfg(target_arch = "wasm32")]
         self.present_target
             .resize(self.current_dims.0, self.current_dims.1);
     }
 }
 
-impl<P> CpuBackend<P> {
+impl CpuBackend {
     /// RP.0 — set the logical render resolution policy.
     pub(crate) fn set_render_resolution(&mut self, res: crate::RenderResolution) {
         self.render_res = res;
@@ -972,7 +1007,7 @@ impl<P> CpuBackend<P> {
     /// Whether the resolve step has work to do (SSAA downfilter,
     /// posterize, or a WT.2 tint this frame).
     fn resolve_active(&self) -> bool {
-        self.ssaa > 1 || self.posterize.is_some() || self.tint.is_some()
+        self.last_ssaa > 1 || self.posterize.is_some() || self.tint.is_some()
     }
 
     /// RP.1 — the resolution the raycaster actually marches at:
@@ -980,6 +1015,12 @@ impl<P> CpuBackend<P> {
     pub(crate) fn render_dims(&self) -> (u32, u32) {
         let (lw, lh) = self.logical_dims();
         (lw * self.ssaa, lh * self.ssaa)
+    }
+
+    /// Logical size of the frame waiting to be presented.
+    fn frame_dims(&self) -> (u32, u32) {
+        let (w, h) = self.last_dims;
+        (w / self.last_ssaa, h / self.last_ssaa)
     }
 
     /// RP.0 — the logical (retro) grid size the scene resolves to before the
@@ -999,7 +1040,7 @@ impl CpuBackend {
         if self.flip_x {
             self.flip_framebuffer();
         }
-        let logical = self.logical_dims();
+        let logical = self.frame_dims();
         let native = self.current_dims;
         // RP.1 — resolve march → logical (box downfilter) when supersampling;
         // otherwise the framebuffer is already the logical image.
@@ -1051,7 +1092,7 @@ impl CpuBackend {
             return CpuSrc::Frame;
         }
         let (lw, lh) = (logical.0 as usize, logical.1 as usize);
-        let s = self.ssaa as usize;
+        let s = self.last_ssaa as usize;
         let (mw, mh) = (lw * s, lh * s);
         let lpc = lw * lh;
         if self.framebuffer.len() < mw * mh {
@@ -1106,7 +1147,7 @@ impl CpuBackend {
     pub(crate) fn wait_idle(&mut self) {}
 }
 
-impl<P> CpuBackend<P> {
+impl CpuBackend {
     /// Upload (or replace) an RGBA8 image; reuses a freed slot when one
     /// exists, else appends. See [`SceneRenderer::upload_image`].
     /// Returns the SLOT the image landed in (append or reuse); the
@@ -1211,12 +1252,8 @@ impl CpuBackend {
     /// Shared tail of `present` / `paint_egui`: copy the [`CpuSrc`] buffer to
     /// the window surface at `(width, height)` and present. The destructure
     /// gives disjoint borrows of `present_target` and the source slice.
-    #[cfg(not(target_arch = "wasm32"))]
     fn blit_and_present_from(&mut self, src: CpuSrc, dims: (u32, u32)) {
         let (width, height) = dims;
-        let (Some(w_nz), Some(h_nz)) = (NonZeroU32::new(width), NonZeroU32::new(height)) else {
-            return;
-        };
         let pixel_count = (width as usize) * (height as usize);
         let Self {
             present_target,
@@ -1226,41 +1263,10 @@ impl CpuBackend {
             ..
         } = self;
         let src: &[u32] = Self::src_slice(framebuffer, resolve, output, src);
-        if src.len() < pixel_count {
+        if pixel_count == 0 || src.len() < pixel_count {
             return;
         }
-        present_target
-            .resize(w_nz, h_nz)
-            .expect("softbuffer: resize");
-        let mut buffer = present_target.buffer_mut().expect("softbuffer: buffer_mut");
-        buffer[..pixel_count].copy_from_slice(&src[..pixel_count]);
-        buffer.present().expect("softbuffer: present");
-    }
-
-    /// wasm counterpart: upload the source buffer to the WebGL2 texture
-    /// and draw the fullscreen quad on the canvas.
-    #[cfg(target_arch = "wasm32")]
-    fn blit_and_present_from(&mut self, src: CpuSrc, dims: (u32, u32)) {
-        let (width, height) = dims;
-        let pixel_count = (width as usize) * (height as usize);
-        if width == 0 || height == 0 {
-            return;
-        }
-        self.present_target.resize(width, height);
-        // Destructure so `present_target` (mut) and the source buffer
-        // (shared) don't alias through `self`.
-        let Self {
-            present_target,
-            framebuffer,
-            resolve,
-            output,
-            ..
-        } = self;
-        let src: &[u32] = Self::src_slice(framebuffer, resolve, output, src);
-        if src.len() < pixel_count {
-            return;
-        }
-        present_target.present(&src[..pixel_count]);
+        present_target.present(&src[..pixel_count], width, height);
     }
 
     /// Software-rasterise the egui `jobs` over the composited
@@ -1273,7 +1279,7 @@ impl CpuBackend {
         textures: &egui::TexturesDelta,
         pixels_per_point: f32,
     ) {
-        let logical = self.logical_dims();
+        let logical = self.frame_dims();
         let native = self.current_dims;
         let lpc = (logical.0 as usize) * (logical.1 as usize);
         // Mirror the 3D scene (in render space) before the UI is drawn over
@@ -1318,6 +1324,33 @@ impl CpuBackend {
             self.egui_raster.free_textures(textures);
             self.blit_and_present_from(CpuSrc::Output, native);
         }
+    }
+}
+
+#[cfg(test)]
+impl CpuBackend {
+    /// Replace the drawn frame with one colour per column.
+    pub(crate) fn paint_test_columns(&mut self, w: u32, h: u32, color: impl Fn(u32) -> u32) {
+        self.framebuffer = (0..w * h).map(|i| color(i % w)).collect();
+    }
+}
+
+/// Keeps the last presented frame where a test can look at it.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct Shown(Arc<std::sync::Mutex<(Vec<u32>, u32, u32)>>);
+
+#[cfg(test)]
+impl Shown {
+    pub(crate) fn frame(&self) -> (Vec<u32>, u32, u32) {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+#[cfg(test)]
+impl Present for Shown {
+    fn present(&mut self, pixels: &[u32], width: u32, height: u32) {
+        *self.0.lock().unwrap() = (pixels.to_vec(), width, height);
     }
 }
 

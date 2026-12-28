@@ -14,6 +14,7 @@
 // transform) and prints a u64 byte count as MiB — both deliberate.
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 
+use crate::cpu::empty_kv6;
 use roxlap_gpu::sprite_model::SpriteLod;
 use std::collections::HashMap;
 pub(crate) mod detail;
@@ -97,24 +98,13 @@ pub(crate) struct GpuBackend {
     /// until [`set_sprites`](Self::set_sprites).
     sprite_registry: Option<SpriteModelRegistry>,
     sprite_instances: Vec<SpriteInstance>,
-    /// Forward-basis [`Sprite`] per instance, parallel to
-    /// [`sprite_instances`](Self::sprite_instances) (static then KFA
-    /// limbs). Kept so [`render`](Self::render) can rebuild each
-    /// instance's `kv6colmul` lighting table from its current pose +
-    /// the frame's [`FrameParams::sprite_lighting`]. The kv6 is cloned
-    /// once at registration; per-frame KFA updates only copy the basis.
-    sprite_basis: Vec<Sprite>,
-    /// GPU.10 KFA — per registered KFA sprite, the registry model id of
-    /// each limb (in limb order). Built once by [`set_kfa_sprites`].
-    kfa_limb_models: Vec<Vec<u32>>,
+    /// GPU.10 KFA — the registry model id of each limb, in instance order.
+    kfa_limb_models: Vec<u32>,
     /// Index into [`sprite_instances`] where the KFA limb instances
     /// begin (static [`SpriteSet`] instances occupy `[0, kfa_base)`).
     kfa_base: usize,
-    /// Model templates from the last [`SpriteSet`] (`set.models`), kept so
-    /// [`Self::add_dyn_instance_posed`] can clone a model's base pose/kv6 for the
-    /// per-instance lighting basis. The CPU backend keeps the analogous
-    /// `models`.
-    sprite_models_tpl: Vec<Sprite>,
+    /// What a new instance of each host model starts with.
+    templates: Vec<ModelTemplate>,
     /// Count of dynamically added instances (see [`Self::add_dyn_instance_posed`]),
     /// which occupy the tail of [`sprite_instances`] after the static set +
     /// KFA limbs. Their base index is `sprite_instances.len() - dyn_count`.
@@ -172,6 +162,44 @@ pub(crate) struct GpuBackend {
     /// QE.7a - armed by `request_capture`; `take_capture` then reads
     /// back the most recent frame (and disarms).
     capture_armed: bool,
+}
+
+/// The display settings a host model gives its instances.
+struct ModelTemplate {
+    material: u8,
+    alpha_mul: u8,
+    flags: u32,
+    tint: u32,
+    material_map: Vec<(Rgb, u8)>,
+}
+
+impl ModelTemplate {
+    fn new(model: &Sprite) -> Self {
+        Self {
+            material: model.material,
+            alpha_mul: model.alpha_mul,
+            flags: model.flags,
+            tint: model.tint,
+            material_map: model.material_map.clone(),
+        }
+    }
+}
+
+fn instance_of(model_id: u32, sprite: &Sprite) -> SpriteInstance {
+    SpriteInstance {
+        model_id,
+        transform: SpriteInstanceTransform::from_sprite(sprite),
+        material: sprite.material,
+        alpha_mul: sprite.alpha_mul,
+        flags: sprite.flags,
+        tint: sprite.tint,
+    }
+}
+
+fn transform_of(xf: DynSpriteTransform) -> SpriteInstanceTransform {
+    let mut pose = Sprite::axis_aligned(empty_kv6(), [0.; 3]);
+    xf.apply_to(&mut pose);
+    SpriteInstanceTransform::from_sprite(&pose)
 }
 
 /// What the GPU resident has synced from one grid (QE.3b): the
@@ -255,10 +283,9 @@ impl GpuBackend {
             detail: detail::Cache::default(),
             sprite_registry: None,
             sprite_instances: Vec::new(),
-            sprite_basis: Vec::new(),
             kfa_limb_models: Vec::new(),
             kfa_base: 0,
-            sprite_models_tpl: Vec::new(),
+            templates: Vec::new(),
             dyn_count: 0,
             clips: Vec::new(),
             sprite_model_ids: Vec::new(),
@@ -310,28 +337,19 @@ impl GpuBackend {
         let model_ids: Vec<u32> = set
             .models
             .iter()
-            .map(|m| registry.add_lod(build_sprite_model(&m.kv6), 4))
+            .map(|m| {
+                registry.add_prepared_lod(crate::prepared_sprite::lod(&m.kv6, &m.material_map))
+            })
             .collect();
 
         let mut instances = Vec::with_capacity(set.instances.len());
-        let mut basis = Vec::with_capacity(set.instances.len());
         for inst in &set.instances {
             let Some(&model_id) = model_ids.get(inst.model) else {
                 continue;
             };
-            // Per-instance Sprite = model template with the instance
-            // position, so the GPU transform matches the CPU draw.
-            let mut s = set.models[inst.model].clone();
-            s.p = inst.pos;
-            instances.push(SpriteInstance {
-                model_id,
-                transform: SpriteInstanceTransform::from_sprite(&s),
-                material: s.material,
-                alpha_mul: s.alpha_mul,
-                flags: s.flags,
-                tint: s.tint,
-            });
-            basis.push(s);
+            let mut instance = instance_of(model_id, &set.models[inst.model]);
+            instance.transform.pos = inst.pos;
+            instances.push(instance);
         }
         self.gpu.set_sprite_instances(&registry, &instances);
         self.carve_model_id = set.carve_model.and_then(|i| model_ids.get(i).copied());
@@ -342,12 +360,11 @@ impl GpuBackend {
         self.kfa_limb_models.clear();
         self.sprite_registry = Some(registry);
         self.sprite_instances = instances;
-        self.sprite_basis = basis;
         // Retain model templates for dynamic adds; a new set drops dynamics
         // (including animated-clip instances + the clip chains, which lived
         // in the now-replaced registry — the host re-registers clips after
         // a `set_sprites`, like the streamed sprite models).
-        self.sprite_models_tpl.clone_from(&set.models);
+        self.templates = set.models.iter().map(ModelTemplate::new).collect();
         self.dyn_count = 0;
         self.clips.clear();
     }
@@ -357,9 +374,8 @@ impl GpuBackend {
     /// appending nothing — when the model/registry is missing, so the
     /// facade never books a handle for an instance that was not
     /// created (QE.3a). Uses the incremental `append_sprite_instances`
-    /// (no registry rebuild) and mirrors the instance into the parallel
-    /// `sprite_instances`/`sprite_basis` so the per-frame lighting +
-    /// transform updates keep covering it.
+    /// (no registry rebuild) and mirrors the instance into
+    /// `sprite_instances`.
     pub(crate) fn add_dyn_instance_posed(
         &mut self,
         model_index: usize,
@@ -368,136 +384,83 @@ impl GpuBackend {
         let idx = self.dyn_count;
         let (Some(&chain_id), Some(model), Some(registry)) = (
             self.sprite_model_ids.get(model_index),
-            self.sprite_models_tpl.get(model_index),
+            self.templates.get(model_index),
             self.sprite_registry.as_ref(),
         ) else {
             return None;
         };
-        let mut s = model.clone();
-        xf.apply_to(&mut s);
         let inst = SpriteInstance {
             model_id: chain_id,
-            transform: SpriteInstanceTransform::from_sprite(&s),
-            material: s.material,
-            alpha_mul: s.alpha_mul,
-            flags: s.flags,
-            tint: s.tint,
+            transform: transform_of(xf),
+            material: model.material,
+            alpha_mul: model.alpha_mul,
+            flags: model.flags,
+            tint: model.tint,
         };
         self.gpu.append_sprite_instances(registry, &[inst]);
         self.sprite_instances.push(inst);
-        self.sprite_basis.push(s);
         self.dyn_count += 1;
         Some(idx)
     }
 
-    /// Update dynamic instance `idx`'s pose (position + orientation) in
-    /// the parallel CPU-side mirrors and flag the instance buffer dirty;
-    /// the new transform is flushed to the GPU once per [`Self::render`]
-    /// (so spinning a whole cluster of instances is a single device
-    /// upload, not one per instance). No-op if `idx` is out of range.
+    /// Dynamic instance `idx`, about to be changed. The device gets all
+    /// changes at once in the next [`Self::render`], so moving a whole
+    /// cluster is a single upload.
+    pub(crate) fn dyn_instance_mut(&mut self, idx: usize) -> Option<&mut SpriteInstance> {
+        let base = self.sprite_instances.len() - self.dyn_count;
+        let instance = self.sprite_instances.get_mut(base + idx)?;
+        self.transforms_dirty = true;
+        Some(instance)
+    }
+
     pub(crate) fn set_dyn_instance_transform(&mut self, idx: usize, xf: DynSpriteTransform) {
-        if idx >= self.dyn_count {
-            return;
-        }
-        let gpu_index = (self.sprite_instances.len() - self.dyn_count) + idx;
-        if let Some(b) = self.sprite_basis.get_mut(gpu_index) {
-            xf.apply_to(b);
-            let t = SpriteInstanceTransform::from_sprite(b);
-            self.sprite_instances[gpu_index].transform = t;
-            self.transforms_dirty = true;
+        if let Some(instance) = self.dyn_instance_mut(idx) {
+            instance.transform = transform_of(xf);
         }
     }
 
-    /// Set dynamic instance `idx`'s voxel-material id (TV stage). Updates the
-    /// host-side `sprite_basis` + `sprite_instances` mirrors and flags the
-    /// instance buffer dirty; the new material rides the next [`Self::render`]
-    /// flush (coalesced with pose updates) and the per-frame cull. No-op if
-    /// out of range.
     pub(crate) fn set_dyn_instance_material(&mut self, idx: usize, material: u8) {
-        if idx >= self.dyn_count {
-            return;
+        if let Some(instance) = self.dyn_instance_mut(idx) {
+            instance.material = material;
         }
-        let gpu_index = (self.sprite_instances.len() - self.dyn_count) + idx;
-        if let Some(b) = self.sprite_basis.get_mut(gpu_index) {
-            b.material = material;
-        }
-        self.sprite_instances[gpu_index].material = material;
-        self.transforms_dirty = true;
     }
 
-    /// Set dynamic instance `idx`'s per-instance alpha multiplier (TV stage,
-    /// `255` = unscaled). Same coalesced-flush path as
-    /// [`Self::set_dyn_instance_material`]. No-op if out of range.
     pub(crate) fn set_dyn_instance_alpha(&mut self, idx: usize, alpha_mul: u8) {
-        if idx >= self.dyn_count {
-            return;
+        if let Some(instance) = self.dyn_instance_mut(idx) {
+            instance.alpha_mul = alpha_mul;
         }
-        let gpu_index = (self.sprite_instances.len() - self.dyn_count) + idx;
-        if let Some(b) = self.sprite_basis.get_mut(gpu_index) {
-            b.alpha_mul = alpha_mul;
-        }
-        self.sprite_instances[gpu_index].alpha_mul = alpha_mul;
-        self.transforms_dirty = true;
     }
 
-    /// Set dynamic instance `idx`'s per-instance RGB tint (`0x00RRGGBB`, white
-    /// = no-op). Same coalesced-flush path as the alpha/material setters.
     pub(crate) fn set_dyn_instance_tint(&mut self, idx: usize, tint: u32) {
-        if idx >= self.dyn_count {
-            return;
+        if let Some(instance) = self.dyn_instance_mut(idx) {
+            instance.tint = tint & 0x00FF_FFFF;
         }
-        let gpu_index = (self.sprite_instances.len() - self.dyn_count) + idx;
-        let tint = tint & 0x00FF_FFFF;
-        if let Some(b) = self.sprite_basis.get_mut(gpu_index) {
-            b.tint = tint;
-        }
-        self.sprite_instances[gpu_index].tint = tint;
-        self.transforms_dirty = true;
     }
 
-    /// Set dynamic instance `idx`'s shadow cast/receive flags live (XS.4 /
-    /// BB.3), preserving its other flag bits. The change rides the next
-    /// [`Self::render`] flush (the per-instance `flags` are re-uploaded with
-    /// the coalesced transform write). No-op if out of range.
     pub(crate) fn set_dyn_instance_shadow_flags(
         &mut self,
         idx: usize,
         casts: bool,
         receives: bool,
     ) {
-        if idx >= self.dyn_count {
-            return;
+        if let Some(instance) = self.dyn_instance_mut(idx) {
+            crate::apply_shadow_flags(&mut instance.flags, casts, receives);
         }
-        let gpu_index = (self.sprite_instances.len() - self.dyn_count) + idx;
-        if let Some(b) = self.sprite_basis.get_mut(gpu_index) {
-            crate::apply_shadow_flags(&mut b.flags, casts, receives);
-        }
-        crate::apply_shadow_flags(&mut self.sprite_instances[gpu_index].flags, casts, receives);
-        self.transforms_dirty = true;
     }
 
-    /// Set dynamic instance `idx`'s lighting mode live (BB.2b), preserving its
-    /// other flag bits. Rides the coalesced transform flush (the per-instance
-    /// `flags` are re-uploaded with it). No-op if out of range.
     pub(crate) fn set_dyn_instance_lighting(&mut self, idx: usize, mode: crate::BillboardLighting) {
-        if idx >= self.dyn_count {
-            return;
+        if let Some(instance) = self.dyn_instance_mut(idx) {
+            crate::apply_lighting_flags(&mut instance.flags, mode);
         }
-        let gpu_index = (self.sprite_instances.len() - self.dyn_count) + idx;
-        if let Some(b) = self.sprite_basis.get_mut(gpu_index) {
-            crate::apply_lighting_flags(&mut b.flags, mode);
-        }
-        crate::apply_lighting_flags(&mut self.sprite_instances[gpu_index].flags, mode);
-        self.transforms_dirty = true;
     }
 
     /// Register a new sprite model incrementally (its full LOD chain),
     /// returning its positional host index (== registry chain id). Lazily
     /// creates the registry + resident if none exists yet, so this works
     /// before any `set_sprites`. Mirrors the new chain into the host-side
-    /// `sprite_model_ids` / `sprite_models_tpl`.
+    /// `sprite_model_ids` / `templates`.
     pub(crate) fn add_model(&mut self, kv6: &Kv6) -> usize {
-        self.add_model_chain(SpriteLod::new(build_sprite_model(kv6), 4), kv6)
+        self.add_model_with_materials(kv6, &[])
     }
 
     /// Register a model whose voxels carry per-voxel material ids (TV.3),
@@ -510,30 +473,25 @@ impl GpuBackend {
         kv6: &Kv6,
         material_map: &[(Rgb, u8)],
     ) -> usize {
-        self.add_model_chain(crate::prepared_sprite::lod(kv6, material_map), kv6)
-    }
-
-    /// Shared body of [`Self::add_model`] / [`Self::add_model_with_materials`]:
-    /// add the model's LOD chain to the resident registry + mirror the host
-    /// template.
-    pub(crate) fn add_model_chain(&mut self, model: SpriteLod, kv6: &Kv6) -> usize {
-        self.add_model_chains(std::iter::once((model, kv6.clone())))
+        let levels = crate::prepared_sprite::lod(kv6, material_map);
+        self.add_model_chains([(levels, material_map.to_vec())])
             .start
     }
 
-    /// Keep host templates in input order. The registry owns the LODs,
-    /// while the host takes ownership of the original KV6 data.
+    /// Add each model's LOD chain with its colour→material map. Returns the
+    /// host indices, in input order.
     pub(crate) fn add_model_chains(
         &mut self,
-        models: impl IntoIterator<Item = (SpriteLod, Kv6)>,
+        models: impl IntoIterator<Item = (SpriteLod, Vec<(Rgb, u8)>)>,
     ) -> std::ops::Range<usize> {
         let start = self.sprite_model_ids.len();
         let registry = self.sprite_registry.get_or_insert_default();
-        for (levels, kv6) in models {
+        for (levels, material_map) in models {
             self.sprite_model_ids
                 .push(registry.add_prepared_lod(levels));
-            self.sprite_models_tpl
-                .push(Sprite::axis_aligned(kv6, [0.; 3]));
+            let mut model = Sprite::axis_aligned(empty_kv6(), [0.; 3]);
+            model.material_map = material_map;
+            self.templates.push(ModelTemplate::new(&model));
         }
         self.gpu.add_sprite_models(registry);
         start..self.sprite_model_ids.len()
@@ -541,7 +499,7 @@ impl GpuBackend {
 
     /// Remove host model `host_idx`: tombstone its chain on the GPU
     /// resident **first** (sets the `dead` flags), then free its voxel
-    /// data in the CPU-side registry, then drop the host-side template.
+    /// data in the CPU-side registry.
     /// Ordering matters — `gpu.remove_sprite_model` must run before
     /// `registry.remove` so the resident's dead-aware compact only ever
     /// reads live entries. No-op if `host_idx` is unknown.
@@ -554,10 +512,6 @@ impl GpuBackend {
         // 2. CPU registry free (must follow step 1 — see method doc).
         if let Some(reg) = self.sprite_registry.as_mut() {
             reg.remove(chain_id);
-        }
-        // 3. Drop the host template's kv6; keep the slot (id never reused).
-        if let Some(t) = self.sprite_models_tpl.get_mut(host_idx) {
-            *t = Sprite::axis_aligned(Kv6::from_fn(1, 1, 1, |_, _, _| None), [0.0, 0.0, 0.0]);
         }
     }
 
@@ -581,11 +535,10 @@ impl GpuBackend {
         let base = self.sprite_instances.len() - self.dyn_count;
         let gpu_index = base + idx;
         let moved = self.gpu.remove_sprite_instance(gpu_index);
-        // Mirror the swap-remove on the parallel arrays (swap_remove on a
+        // Mirror the swap-remove (swap_remove on a
         // Vec swaps with the last element — the last dynamic instance,
         // since dynamics are the tail — exactly as the GPU cull does).
         self.sprite_instances.swap_remove(gpu_index);
-        self.sprite_basis.swap_remove(gpu_index);
         self.dyn_count -= 1;
         moved.map(|m| m - base)
     }
@@ -673,20 +626,11 @@ impl GpuBackend {
             // facade books no handle either (QE.3a).
             return None;
         };
-        // Pose carrier — only `s/h/f/p` matter (the volume is the chain's).
-        let mut s = Sprite::axis_aligned(Kv6::from_fn(1, 1, 1, |_, _, _| None), [0.0, 0.0, 0.0]);
-        xf.apply_to(&mut s);
-        let inst = SpriteInstance {
-            model_id: chain0,
-            transform: SpriteInstanceTransform::from_sprite(&s),
-            material: s.material,
-            alpha_mul: s.alpha_mul,
-            flags: s.flags,
-            tint: s.tint,
-        };
+        let mut pose = Sprite::axis_aligned(empty_kv6(), [0.; 3]);
+        xf.apply_to(&mut pose);
+        let inst = instance_of(chain0, &pose);
         self.gpu.append_sprite_instances(registry, &[inst]);
         self.sprite_instances.push(inst);
-        self.sprite_basis.push(s);
         self.dyn_count += 1;
         Some(idx)
     }
@@ -775,67 +719,45 @@ impl GpuBackend {
     /// instance per limb at its current pose. Volumes upload once here;
     /// [`update_kfa_poses`](Self::update_kfa_poses) only moves them.
     pub(crate) fn set_kfa_sprites(&mut self, kfas: &mut [KfaSprite]) {
-        // Build on top of whatever static sprites already exist so the
-        // single GPU sprite pass draws both. `set_sprites` left
-        // `kfa_base` at the static instance count.
         let mut registry = self.sprite_registry.take().unwrap_or_default();
-        let mut instances = std::mem::take(&mut self.sprite_instances);
-        // Truncate any prior KFA basis; static basis stays in [0, kfa_base).
-        self.sprite_basis.truncate(self.kfa_base);
-        self.kfa_base = instances.len();
-        self.kfa_limb_models.clear();
-
+        for chain in self.kfa_limb_models.drain(..) {
+            registry.remove(chain);
+        }
+        let mut limbs = Vec::new();
         for kfa in kfas.iter_mut() {
             // Pose the limbs so the seed instances are correct frame 0.
             solve_kfa_limbs(kfa);
-            let mut limb_models = Vec::with_capacity(kfa.limbs.len());
             for limb in &kfa.limbs {
                 let id = registry.add_lod(build_sprite_model(&limb.kv6), 4);
-                limb_models.push(id);
-                instances.push(SpriteInstance {
-                    model_id: id,
-                    transform: SpriteInstanceTransform::from_sprite(limb),
-                    material: limb.material,
-                    alpha_mul: limb.alpha_mul,
-                    flags: limb.flags,
-                    tint: limb.tint,
-                });
-                self.sprite_basis.push(limb.clone());
+                self.kfa_limb_models.push(id);
+                limbs.push(instance_of(id, limb));
             }
-            self.kfa_limb_models.push(limb_models);
         }
-
-        self.gpu.set_sprite_instances(&registry, &instances);
+        // Replace the previous limbs, between the static and the dynamic
+        // instances.
+        let dynamic = self.sprite_instances.len() - self.dyn_count;
+        self.sprite_instances.splice(self.kfa_base..dynamic, limbs);
+        self.gpu
+            .set_sprite_instances(&registry, &self.sprite_instances);
         self.sprite_registry = Some(registry);
-        self.sprite_instances = instances;
     }
 
     /// Re-pose registered KFA limbs and push the new transforms to the
     /// GPU without re-uploading any model volume (GPU.10 cheap path).
+    /// Another number of limbs means other sprites, so register those.
     pub(crate) fn update_kfa_poses(&mut self, kfas: &mut [KfaSprite]) {
-        if self.kfa_limb_models.is_empty() {
+        if kfas.iter().map(|k| k.limbs.len()).sum::<usize>() != self.kfa_limb_models.len() {
+            self.set_kfa_sprites(kfas);
             return;
         }
-        let mut idx = self.kfa_base;
         for kfa in kfas.iter_mut() {
             solve_kfa_limbs(kfa);
-            for limb in &kfa.limbs {
-                if let Some(inst) = self.sprite_instances.get_mut(idx) {
-                    inst.transform = SpriteInstanceTransform::from_sprite(limb);
-                }
-                // Copy only the posed basis (no kv6 re-clone) so the
-                // next `render` rebuilds this limb's lighting table.
-                if let Some(b) = self.sprite_basis.get_mut(idx) {
-                    b.p = limb.p;
-                    b.s = limb.s;
-                    b.h = limb.h;
-                    b.f = limb.f;
-                }
-                idx += 1;
-            }
         }
-        self.gpu
-            .update_sprite_instance_transforms(&self.sprite_instances);
+        let limbs = kfas.iter().flat_map(|k| &k.limbs);
+        for (i, (limb, &model)) in limbs.zip(&self.kfa_limb_models).enumerate() {
+            self.sprite_instances[self.kfa_base + i] = instance_of(model, limb);
+        }
+        self.transforms_dirty = true;
     }
 
     /// QE.7a — arm the next [`Self::take_capture`].
@@ -899,18 +821,18 @@ impl GpuBackend {
     /// chain's GPU data. The instance set is untouched. No-op if no
     /// registry is resident or `model_index` is unknown.
     pub(crate) fn update_sprite_model(&mut self, model_index: usize, kv6: &Kv6) {
-        self.update_sprite_model_with_materials(model_index, kv6, &[]);
+        self.update_sprite_model_with_materials(model_index, kv6, None);
     }
 
     /// Like [`Self::update_sprite_model`] but classifies the rebuilt voxels
     /// into per-voxel material ids by colour (TV.3) via `material_map` — the
-    /// material-aware refresh behind the streaming-clip path. An empty map is
-    /// identical to [`Self::update_sprite_model`].
+    /// material-aware refresh behind the streaming-clip path. `None` keeps the
+    /// model's map.
     pub(crate) fn update_sprite_model_with_materials(
         &mut self,
         model_index: usize,
         kv6: &Kv6,
-        material_map: &[(Rgb, u8)],
+        material_map: Option<&[(Rgb, u8)]>,
     ) {
         let Some(&chain_id) = self.sprite_model_ids.get(model_index) else {
             return;
@@ -918,9 +840,13 @@ impl GpuBackend {
         let Some(reg) = self.sprite_registry.as_mut() else {
             return;
         };
+        let template = &mut self.templates[model_index];
+        if let Some(map) = material_map {
+            template.material_map = map.to_vec();
+        }
         // Rebuild mip-0 from the edited kv6, then refresh the coarse mips
         // so every LOD level matches before the single-chain re-upload.
-        *reg.model_mut(chain_id) = build_sprite_model_with_materials(kv6, material_map);
+        *reg.model_mut(chain_id) = build_sprite_model_with_materials(kv6, &template.material_map);
         reg.rebuild_lod(chain_id);
         self.gpu.update_sprite_model(reg, chain_id);
     }
@@ -939,7 +865,8 @@ impl GpuBackend {
     pub(crate) fn pick_depth(&self, x: u32, y: u32) -> Option<f32> {
         // RP.0 — map the window pixel to the render-target (logical) grid the
         // depth buffer is stored at.
-        let (rx, ry) = self.window_to_render_u(x, y);
+        let (rx, ry) =
+            crate::window_to_render((x, y), self.gpu.surface_dims(), self.gpu.render_dims())?;
         self.gpu.read_depth_pixel(rx, ry)
     }
 
@@ -951,7 +878,8 @@ impl GpuBackend {
     /// call it again next frame. The CPU fallback picks synchronously.
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn pick_depth(&self, x: u32, y: u32) -> Option<f32> {
-        let (rx, ry) = self.window_to_render_u(x, y);
+        let (rx, ry) =
+            crate::window_to_render((x, y), self.gpu.surface_dims(), self.gpu.render_dims())?;
         self.gpu.read_depth_pixel_async(rx, ry)
     }
 
@@ -969,16 +897,8 @@ impl GpuBackend {
         crate::rescale_pixel(x, y, self.gpu.surface_dims(), self.gpu.render_dims())
     }
 
-    fn window_to_render_u(&self, x: u32, y: u32) -> (u32, u32) {
-        let (rw, rh) = self.gpu.render_dims();
-        let (nw, nh) = self.gpu.surface_dims();
-        if nw == 0 || nh == 0 || (rw, rh) == (nw, nh) {
-            return (x, y);
-        }
-        (
-            (x * rw / nw).min(rw.saturating_sub(1)),
-            (y * rh / nh).min(rh.saturating_sub(1)),
-        )
+    pub(crate) fn window_dims(&self) -> (u32, u32) {
+        self.gpu.surface_dims()
     }
 
     pub(crate) fn resize(&mut self, width: u32, height: u32) {

@@ -119,7 +119,7 @@ pub use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 #[cfg(feature = "hud")]
 pub use egui;
 
-use crate::cpu::CpuBackend;
+use crate::cpu::{CpuBackend, empty_kv6};
 use crate::gpu::GpuBackend;
 
 /// Type-erased display handle stored by the CPU backend's softbuffer
@@ -154,10 +154,8 @@ pub struct SpriteInstanceDesc {
 /// incrementally registered model, and accepted by
 /// [`remove_sprite_model`](SceneRenderer::remove_sprite_model). A handle
 /// to a removed model is **stale**: it resolves to nothing, so passing
-/// it anywhere is a safe no-op. The `generation` field guards a
-/// future compacting registry; it stays `0` today because model slots
-/// are tombstoned in place and never reused (GPU chain ids are
-/// append-only).
+/// it anywhere is a safe no-op. [`SceneRenderer::set_sprites`] makes all
+/// earlier handles stale.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct SpriteModelId {
     pub(crate) slot: u32,
@@ -228,6 +226,17 @@ impl DynInstanceMap {
             self.order[removed as usize] = moved_slot;
         }
         self.order.pop();
+    }
+
+    /// Drop every instance. The slots stay, so no old handle can match a
+    /// later instance.
+    fn reset(&mut self) {
+        for slot in self.order.drain(..) {
+            let (generation, index) = &mut self.slots[slot as usize];
+            *generation = generation.wrapping_add(1);
+            *index = None;
+            self.free.push(slot);
+        }
     }
 }
 
@@ -319,6 +328,10 @@ impl<I: SlotHandle> EpochSlotMap<I> {
         (epoch == generation && live).then_some(slot as usize)
     }
 
+    fn is_live(&self, index: usize) -> bool {
+        self.slots.get(index).is_some_and(|&(_, live)| live)
+    }
+
     /// Tombstone a slot in place. Returns `false` if the handle is
     /// stale / already removed.
     fn remove(&mut self, id: I) -> bool {
@@ -350,13 +363,9 @@ impl<I: SlotHandle> EpochSlotMap<I> {
             .filter_map(|(i, &(_, live))| live.then_some(i))
     }
 
-    /// Re-seat `n` live entries with positional ids `0..n` **without**
-    /// bumping the epoch — [`SceneRenderer::set_sprites`]' model-map
-    /// semantics, where model index = chain id on both backends and a
-    /// pre-rebuild positional id deliberately keeps meaning "model
-    /// `i` of the current set".
+    /// [`reset`](Self::reset), then register entries `0..n`.
     fn reset_live(&mut self, n: usize) {
-        self.slots.clear();
+        self.reset();
         self.slots.resize(n, (self.epoch, true));
     }
 }
@@ -557,6 +566,8 @@ struct AttachInst {
 /// solver) + one [`AttachInst`] per bone attachment.
 struct CharInstance {
     skeleton: KfaSprite,
+    /// Animation time below a millisecond, the skeleton's own unit.
+    pending_ms: f64,
     attaches: Vec<AttachInst>,
     /// Sprite models + voxel clips this character registered, so
     /// [`remove_character`](SceneRenderer::remove_character) can free them
@@ -1922,6 +1933,18 @@ fn ray_quad_uv(
     Some(([a, b], t))
 }
 
+/// The rendered pixel shown at window pixel `(x, y)`, or `None` outside.
+pub(crate) fn window_to_render(
+    (x, y): (u32, u32),
+    window: (u32, u32),
+    render: (u32, u32),
+) -> Option<(u32, u32)> {
+    let map = |at: u32, from: u32, to: u32| {
+        (at < from).then(|| (u64::from(at) * u64::from(to) / u64::from(from)) as u32)
+    };
+    Some((map(x, window.0, render.0)?, map(y, window.1, render.1)?))
+}
+
 /// Resolve an [`ImageSprite`] into its four world corners (`TL, TR, BL,
 /// BR`), or `None` when a `double_sided == false` world quad faces away
 /// from the camera (back-face cull) or its plane is degenerate. The
@@ -1937,7 +1960,7 @@ fn resolve_quad(sprite: &ImageSprite, camera: &Camera) -> Option<QuadDraw> {
             // Horizontal axis ⟂ both the view direction and `up`; fall
             // back to the camera right when `up` is parallel to the view.
             let up = Vec3::from_array(up);
-            let mut u_hat = v_norm(up.cross(cam_fwd));
+            let mut u_hat = v_norm(cam_fwd.cross(up));
             if u_hat.dot(u_hat) < 1e-12 {
                 u_hat = v_norm(narrow(camera.right));
             }
@@ -2098,8 +2121,9 @@ pub struct SceneRenderer {
     /// Handles for registered animated characters (see
     /// [`Self::add_character`]). Reset by [`Self::set_sprites`].
     char_map: EpochSlotMap<CharacterId>,
-    /// Live character runtimes, parallel to `char_map` slots (VCL.6).
-    char_instances: Vec<CharInstance>,
+    /// Character runtimes, parallel to `char_map` slots (VCL.6). `None` once
+    /// removed.
+    char_instances: Vec<Option<CharInstance>>,
     /// Handles for registered streaming clips (see
     /// [`Self::add_streaming_clip`]). Reset by [`Self::set_sprites`].
     streaming_map: EpochSlotMap<StreamingClipId>,
@@ -2537,7 +2561,10 @@ impl SceneRenderer {
     /// (`!= width·height·4`) or a zero dimension — so a bad upload can't be
     /// confused with the first valid id (`ImageId(0)`).
     pub fn upload_image(&mut self, rgba: &[u8], width: u32, height: u32) -> Option<ImageId> {
-        if width == 0 || height == 0 || rgba.len() != (width as usize) * (height as usize) * 4 {
+        let bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4));
+        if rgba.is_empty() || bytes != Some(rgba.len()) {
             return None;
         }
         let slot = match &mut self.inner {
@@ -2636,7 +2663,13 @@ impl SceneRenderer {
         y: f64,
         sprites: &[ImageSprite],
     ) -> Option<ImagePickHit> {
-        if sprites.is_empty() {
+        let (width, height) = match &self.inner {
+            BackendImpl::Cpu(c) => c.window_dims(),
+            BackendImpl::Gpu(g) => g.window_dims(),
+        };
+        let on_screen =
+            (0.0..f64::from(width)).contains(&x) && (0.0..f64::from(height)).contains(&y);
+        if sprites.is_empty() || !on_screen {
             return None;
         }
         let dir = self.pixel_ray(camera, x, y)?;
@@ -2853,7 +2886,7 @@ impl SceneRenderer {
         // previously added dynamic instances + models are gone — drop their
         // handles and re-seat the model slotmap with `set.models.len()`
         // live ids `0..n` (model index = chain id on both backends).
-        self.dyn_map = DynInstanceMap::default();
+        self.dyn_map.reset();
         self.model_map.reset_live(set.models.len());
         // A full sprite rebuild drops the dynamic + clip layers on both
         // backends (the GPU registry is replaced), so reset the clip +
@@ -2918,7 +2951,9 @@ impl SceneRenderer {
             BackendImpl::Cpu(c) => {
                 c.update_sprite_model_with_materials(idx, kv6, Some(material_map));
             }
-            BackendImpl::Gpu(g) => g.update_sprite_model_with_materials(idx, kv6, material_map),
+            BackendImpl::Gpu(g) => {
+                g.update_sprite_model_with_materials(idx, kv6, Some(material_map));
+            }
         }
     }
 
@@ -3314,7 +3349,9 @@ impl SceneRenderer {
 
     /// Remove a registered clip, freeing its per-frame volumes. Instances
     /// of it linger but draw nothing until removed via
-    /// [`remove_sprite_instance`](Self::remove_sprite_instance). Returns
+    /// [`remove_sprite_instance`](Self::remove_sprite_instance) or given
+    /// another clip with
+    /// [`set_clip_instance_clip`](Self::set_clip_instance_clip). Returns
     /// `false` if `id` is stale / already removed.
     pub fn remove_voxel_clip(&mut self, id: VoxelClipId) -> bool {
         let Some(clip_index) = self.clip_map.index(id) else {
@@ -3324,14 +3361,8 @@ impl SceneRenderer {
             BackendImpl::Cpu(c) => c.remove_voxel_clip(clip_index),
             BackendImpl::Gpu(g) => g.remove_voxel_clip(clip_index),
         }
-        // Detach instances that were playing this clip so they stop
-        // being treated as clip instances (QE.3a — facade bookkeeping;
-        // was duplicated in both backends).
-        for slot in &mut self.state.dyn_clip {
-            if matches!(slot, Some((c, _)) if *c == clip_index) {
-                *slot = None;
-            }
-        }
+        // Its instances stay clip instances, so they can still be given
+        // another clip.
         self.clip_map.remove(id)
     }
 
@@ -3371,7 +3402,8 @@ impl SceneRenderer {
     /// CPU: select the cached frame grid), with no volume re-upload. Drive
     /// it from a playback clock via
     /// [`DecodedClip::frame_at`](roxlap_formats::voxel_clip::DecodedClip::frame_at).
-    /// No-op on a stale id or a non-clip instance.
+    /// A `frame` past the end shows the last one. No-op on a stale id or a
+    /// non-clip instance.
     pub fn set_clip_instance_frame(&mut self, id: SpriteInstanceId, frame: u32) {
         let Some(dyn_index) = self.dyn_map.dyn_index(id) else {
             return;
@@ -3381,13 +3413,15 @@ impl SceneRenderer {
         else {
             return; // not a clip instance
         };
+        let clip_index = *clip_index;
         // PF.5 — same-frame guard: a player ticking at render rate
         // re-applies the same frame most ticks; skip the bookkeeping +
         // GPU writes (QE.3a: the guard now covers both backends).
+        let last = self.clip_meta[clip_index].durations.len().saturating_sub(1);
+        let frame = frame.min(last);
         if *cur_frame == frame {
             return;
         }
-        let clip_index = *clip_index;
         *cur_frame = frame;
         // The CPU render reads the frame from `state.dyn_clip`; only
         // the GPU keeps device-side state (the instance's model id).
@@ -3827,6 +3861,7 @@ impl SceneRenderer {
     /// instance was removed are pruned.
     pub fn update_billboard_actors(&mut self, camera: &Camera, dt: f64) {
         struct Action {
+            actor: usize,
             inst: SpriteInstanceId,
             set_clip: Option<VoxelClipId>,
             frame: u32,
@@ -3835,7 +3870,7 @@ impl SceneRenderer {
         let cam = camera.pos;
         let dyn_map = &self.dyn_map;
         let mut actions: Vec<Action> = Vec::new();
-        for slot in &mut self.billboard_actors {
+        for (actor, slot) in self.billboard_actors.iter_mut().enumerate() {
             let Some(a) = slot.as_mut() else {
                 continue;
             };
@@ -3845,13 +3880,11 @@ impl SceneRenderer {
             }
             let dir = a.pick_dir(cam);
             let desired = a.states[a.cur_state].dirs[dir];
-            let set_clip = (a.showing != Some(desired)).then(|| {
-                a.showing = Some(desired);
-                desired
-            });
+            let set_clip = (a.showing != Some(desired)).then_some(desired);
             let frame = a.clock.tick(dt);
             let xf = a.pose(camera);
             actions.push(Action {
+                actor,
                 inst: a.inst,
                 set_clip,
                 frame,
@@ -3861,8 +3894,11 @@ impl SceneRenderer {
         // Apply (each call borrows self mutably; disjoint from the loop above).
         let mut xforms: Vec<(SpriteInstanceId, DynSpriteTransform)> = Vec::new();
         for act in actions {
-            if let Some(clip) = act.set_clip {
-                self.set_clip_instance_clip(act.inst, clip);
+            if let Some(clip) = act.set_clip
+                && self.set_clip_instance_clip(act.inst, clip)
+                && let Some(actor) = &mut self.billboard_actors[act.actor]
+            {
+                actor.showing = Some(clip);
             }
             // After a clip swap the backend reset the frame to 0; set the
             // clock's frame so the walk cycle stays continuous across turns.
@@ -3910,7 +3946,10 @@ impl SceneRenderer {
     #[must_use]
     pub fn clip_instance_frame(&self, id: SpriteInstanceId) -> Option<u32> {
         let dyn_index = self.dyn_map.dyn_index(id)? as usize;
-        let (_, frame) = (*self.state.dyn_clip.get(dyn_index)?)?;
+        let (clip, frame) = (*self.state.dyn_clip.get(dyn_index)?)?;
+        if !self.clip_map.is_live(clip) {
+            return None;
+        }
         u32::try_from(frame).ok()
     }
 
@@ -4084,6 +4123,10 @@ impl SceneRenderer {
         let model = self.streaming_clips[idx].as_ref().map(|s| s.model);
         self.streaming_clips[idx] = None;
         if let Some(model) = model {
+            // On the CPU every instance has its own copy of the last frame.
+            if self.backend() == Backend::Cpu {
+                self.refresh_sprite_model(model, &empty_kv6());
+            }
             self.remove_sprite_model(model);
         }
         self.streaming_map.remove(id)
@@ -4133,7 +4176,7 @@ impl SceneRenderer {
     /// keyed on the clip, not an instance — register instances separately
     /// with
     /// [`add_streaming_clip_instance`](Self::add_streaming_clip_instance).
-    /// No-op on a stale `clip`.
+    /// Playing a clip again replaces its clock. No-op on a stale `clip`.
     ///
     /// Control the player (play/pause/scrub) via
     /// [`set_streaming_clip_paused`](Self::set_streaming_clip_paused) /
@@ -4154,6 +4197,8 @@ impl SceneRenderer {
             speed_to_q8(speed),
             f64::from(start_phase_ms),
         );
+        self.clip_players
+            .retain(|p| !matches!(p.target, PlayerTarget::Streaming(id) if id == clip));
         self.clip_players.push(ClipPlayer {
             target: PlayerTarget::Streaming(clip),
             clock,
@@ -4409,12 +4454,13 @@ impl SceneRenderer {
             .filter_map(|r| r.as_ref().map(|(cid, _, _)| *cid))
             .collect();
         let idx = self.char_instances.len();
-        self.char_instances.push(CharInstance {
+        self.char_instances.push(Some(CharInstance {
             skeleton,
+            pending_ms: 0.0,
             attaches,
             models: model_ids,
             clips,
-        });
+        }));
         self.char_map.alloc(idx as u32)
     }
 
@@ -4436,10 +4482,19 @@ impl SceneRenderer {
         // Phase 1: solve the skeleton + compute each attachment's update,
         // borrowing only `char_instances[idx]`.
         let updates: Vec<(SpriteInstanceId, DynSpriteTransform, Option<u32>)> = {
-            let CharInstance {
-                skeleton, attaches, ..
-            } = &mut self.char_instances[idx];
-            skeleton.animsprite((dt * 1000.0) as i32);
+            let Some(CharInstance {
+                skeleton,
+                pending_ms,
+                attaches,
+                ..
+            }) = &mut self.char_instances[idx]
+            else {
+                return;
+            };
+            *pending_ms += dt * 1000.0;
+            let whole = pending_ms.trunc();
+            *pending_ms -= whole;
+            skeleton.animsprite(whole as i32);
             solve_kfa_limbs(skeleton);
             attaches
                 .iter_mut()
@@ -4481,9 +4536,12 @@ impl SceneRenderer {
         // Phase 1: set the root pose + re-solve (no animsprite), then compute
         // each attachment's new transform — borrowing only `char_instances`.
         let updates: Vec<(SpriteInstanceId, DynSpriteTransform)> = {
-            let CharInstance {
+            let Some(CharInstance {
                 skeleton, attaches, ..
-            } = &mut self.char_instances[idx];
+            }) = &mut self.char_instances[idx]
+            else {
+                return;
+            };
             skeleton.p = xf.pos;
             skeleton.s = xf.right;
             skeleton.h = xf.up;
@@ -4520,25 +4578,19 @@ impl SceneRenderer {
         let Some(idx) = self.char_map.index(id) else {
             return false;
         };
-        let insts: Vec<SpriteInstanceId> = self.char_instances[idx]
-            .attaches
-            .iter()
-            .map(|a| a.inst)
-            .collect();
-        for inst in insts {
-            self.remove_sprite_instance(inst);
-        }
-        self.char_instances[idx].attaches.clear();
         // Free the models + clips this character registered (else they leak
         // until a `set_sprites` — costly for an editor hot-swapping all
-        // session). `mem::take` so the per-id frees can borrow `self`.
-        let models = std::mem::take(&mut self.char_instances[idx].models);
-        let clips = std::mem::take(&mut self.char_instances[idx].clips);
-        for model in models {
-            self.remove_sprite_model(model);
-        }
-        for clip in clips {
-            self.remove_voxel_clip(clip);
+        // session).
+        if let Some(character) = self.char_instances[idx].take() {
+            for attach in character.attaches {
+                self.remove_sprite_instance(attach.inst);
+            }
+            for model in character.models {
+                self.remove_sprite_model(model);
+            }
+            for clip in character.clips {
+                self.remove_voxel_clip(clip);
+            }
         }
         self.char_map.remove(id)
     }
@@ -4802,7 +4854,10 @@ pub(crate) fn rescale_pixel(x: f64, y: f64, from: (u32, u32), to: (u32, u32)) ->
 }
 
 #[cfg(test)]
-mod tests {
+mod tests;
+
+#[cfg(test)]
+mod unit_tests {
     use super::*;
 
     /// RP.0 — a pixel carried between the window and the march grid comes
@@ -4917,12 +4972,7 @@ mod tests {
         let mut map = EpochSlotMap::default();
         // `set_sprites(3 models)` seeds ids 0..3, all live.
         map.reset_live(3);
-        let ids: Vec<SpriteModelId> = (0..3)
-            .map(|s| SpriteModelId {
-                slot: s,
-                generation: 0,
-            })
-            .collect();
+        let ids: Vec<SpriteModelId> = (0..3).map(|s| map.minted(s)).collect();
         for (i, &id) in ids.iter().enumerate() {
             assert_eq!(map.index(id), Some(i));
         }
@@ -4933,7 +4983,7 @@ mod tests {
             extra,
             SpriteModelId {
                 slot: 3,
-                generation: 0
+                generation: 1
             }
         );
         assert_eq!(map.index(extra), Some(3));

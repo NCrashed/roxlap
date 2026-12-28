@@ -24,8 +24,12 @@ const CAMERA: Camera = Camera {
     forward: [0., 0., 1.],
 };
 
-fn backend() -> CpuBackend<()> {
-    CpuBackend::assemble((), (SIZE, SIZE), &RenderOptions::default())
+fn backend() -> CpuBackend {
+    CpuBackend::assemble(
+        Box::new(crate::cpu::Shown::default()),
+        (SIZE, SIZE),
+        &RenderOptions::default(),
+    )
 }
 
 fn sprite_set() -> SpriteSet {

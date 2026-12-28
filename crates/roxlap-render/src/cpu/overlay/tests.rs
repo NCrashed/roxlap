@@ -19,11 +19,15 @@ const CORNERS: [u8; 16] = [
 const BG: u32 = 0x0010_2030;
 const RED: u32 = 0x00ff_0000;
 
-fn backend() -> CpuBackend<()> {
-    CpuBackend::assemble((), (16, 12), &RenderOptions::default())
+fn backend() -> CpuBackend {
+    CpuBackend::assemble(
+        Box::new(crate::cpu::Shown::default()),
+        (16, 12),
+        &RenderOptions::default(),
+    )
 }
 
-fn frame() -> CpuBackend<()> {
+fn frame() -> CpuBackend {
     let mut cpu = backend();
     let mut settings = OpticastSettings::for_oracle_framebuffer(16, 12);
     settings.hz = 8.;
@@ -57,7 +61,7 @@ fn quad(image: usize) -> QuadDraw {
     }
 }
 
-fn changed(cpu: &CpuBackend<()>) -> Vec<(usize, usize)> {
+fn changed(cpu: &CpuBackend) -> Vec<(usize, usize)> {
     cpu.framebuffer
         .iter()
         .enumerate()
@@ -374,29 +378,27 @@ fn first_pixel(vertices: [(Vec2, f32); 3]) -> u32 {
 }
 
 #[test]
-fn tiny_triangles_at_the_area_threshold_cover_their_corner() {
-    let draw = |width| {
+fn slivers_above_the_area_threshold_are_drawn() {
+    let draw = |h: f32| {
         first_pixel([
-            (Vec2::ZERO, 1.),
-            (Vec2::X * width, 1.),
-            (Vec2::splat(0.5), 1.),
+            (Vec2::new(0., 0.5 - h), 1.),
+            (Vec2::new(1., 0.5 - h), 1.),
+            (Vec2::new(0.5, 0.5 + h), 1.),
         ])
     };
-    assert_eq!(draw(2e-6), 0xff_ffff);
-    assert_eq!(draw(1e-6), BG);
+    assert_eq!(draw(1e-6), 0xff_ffff);
+    assert_eq!(draw(4e-7), BG);
 }
 
 #[test]
-fn shared_edges_allow_roundoff_but_still_require_positive_reciprocal_depth() {
-    // At pixel centre (0.5, 0.5) the first weight is exactly -1/10000.
-    // The edge tolerance keeps this sample unless its depth is invalid.
-    let draw = |ratio: f32| {
+fn a_pixel_without_a_positive_depth_is_skipped() {
+    let draw = |inv_z| {
         first_pixel([
-            (Vec2::new(2500.75, 0.5), ratio / 1024.),
-            (Vec2::new(0.75, 1.5), 1. / 1024.),
-            (Vec2::new(0.75, 0.5), 1. / 1024.),
+            (Vec2::new(-1., -1.), inv_z),
+            (Vec2::new(4., -1.), 1.),
+            (Vec2::new(-1., 4.), 1.),
         ])
     };
     assert_eq!(draw(1.), 0xff_ffff);
-    assert_eq!(draw(10001.), BG);
+    assert_eq!(draw(-10.), BG);
 }
