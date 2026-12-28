@@ -118,10 +118,18 @@ fn colonnade_releases_whole_bays_bottom_first_and_removes_hanging_vines() {
         }
     }
     assert_eq!(seen.len(), loose.len());
+    // A disconnected bay should fall before its neighbours have all
+    // lost their ground floors. Otherwise the roof hovers for seconds.
+    for x in [-82, -46, -10, 16] {
+        let foot = seen[&IVec3::new(x, 73, 142)];
+        let cap = seen[&IVec3::new(x, 73, 18)];
+        assert!(cap >= foot && cap - foot <= 8, "bay {x}: {foot}..{cap}");
+    }
     let deck = seen[&IVec3::new(-101, 73, 126)];
     assert!(seen[&IVec3::new(-82, 73, 142)] < deck);
     assert!(deck < seen[&IVec3::new(-82, 73, 103)]);
     assert_eq!(deck, seen[&IVec3::new(-117, 87, 129)]);
+    assert_eq!(deck, seen[&IVec3::new(-83, 60, 126)]);
     assert!(
         queue[deck]
             .iter()
@@ -279,7 +287,7 @@ fn solid_gate_resists_chips_but_a_deep_undercut_overloads_the_remaining_toe() {
     let chunks = batches::stone(severed.loose());
     let mut seen = std::collections::HashSet::new();
     for mask in chunks {
-        assert!(mask.len() <= 4800, "oversize piece of {} cells", mask.len());
+        assert!(mask.len() <= 8192, "oversize piece of {} cells", mask.len());
         for (p, action) in mask {
             if matches!(action, FractureAction::Detach(_)) {
                 assert!(seen.insert(p));
@@ -304,16 +312,16 @@ fn a_small_solid_flake_crosses_storey_and_centre_lines_in_one_piece() {
 #[test]
 fn the_batch_limit_keeps_a_whole_block_and_splits_the_next_larger_one() {
     let mut stone = Vec::new();
-    for x in 31..41 {
-        for y in 25..49 {
-            for z in 100..120 {
+    for x in 31..47 {
+        for y in 25..57 {
+            for z in 100..116 {
                 stone.push(IVec3::new(x, y, z));
             }
         }
     }
-    assert_eq!(stone.len(), 4800);
+    assert_eq!(stone.len(), 8192);
     assert_eq!(batches::stone(&stone).len(), 1);
-    stone.push(IVec3::new(41, 25, 100));
+    stone.push(IVec3::new(47, 25, 100));
     assert_eq!(batches::stone(&stone).len(), 2);
 }
 

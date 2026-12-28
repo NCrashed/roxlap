@@ -12,6 +12,7 @@ use std::io;
 
 mod budget;
 pub(crate) mod cascade;
+mod contact;
 mod demolition;
 mod presentation;
 pub use presentation::{Drawing, Models};
@@ -72,6 +73,7 @@ pub struct Works {
     props: Vec<Prop>,
     demolition: Option<roxlap_physics::AsyncDemolition<stonework::PreparedChips>>,
     budget: budget::Budget,
+    pub exact_debris: bool,
     pub fracture_budget: roxlap_physics::FractureBudget,
     fractures: roxlap_physics::FractureQueue,
     splitting: std::collections::VecDeque<roxlap_physics::AsyncFracture<Volume>>,

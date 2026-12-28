@@ -220,7 +220,7 @@ impl Works {
                     let mut part = Volume::fragment(grid, shape, scale, density);
                     // A tiny piece with a live grip will get its tiles at sync.
                     if let Some(backend) = backend
-                        && !super::shards::is_grit(kind, &part, min)
+                        && !super::shards::particle(kind, &part, min)
                     {
                         part.tiles.prepare(&part.grid, backend);
                     }

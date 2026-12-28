@@ -128,7 +128,7 @@ pub fn render(
     let mut frame = FrameParams::new(&settings);
     frame.sky = Some(sky);
     frame.sky_color = Rgb(0xfc_ba_8a);
-    frame.treat_z_max_as_air = true;
+    frame.treat_z_max_as_air = !location.solidity().bedrock_blocks;
     let temple = location == crate::play::Location::Temple;
     let mut lights = [PointLight::default(); 11];
     frame.lights = Some(LightRig {
@@ -161,6 +161,7 @@ pub struct Hud {
     held: Option<glam::DVec3>,
     aimed: Option<crate::props::Kind>,
     title: Option<String>,
+    pub foundation: Option<(roxlap_scene::GridId, i32)>,
     gauges: Vec<(glam::DVec3, f64, f64)>,
 }
 
@@ -197,6 +198,10 @@ impl Hud {
             held,
             aimed,
             title,
+            foundation: p
+                .arcade
+                .as_ref()
+                .and_then(crate::props::cascade::Arcade::foundation),
             gauges,
         }
     }
@@ -282,7 +287,18 @@ fn pier_gauges(pen: &egui::Painter, renderer: &SceneRenderer, p: &Hud, mint: Col
 }
 
 fn structure_title(p: &Playground, arcade: &crate::props::cascade::Arcade) -> String {
-    if p.location == crate::play::Location::Temple {
+    if let Some(progress) = arcade.collapse_progress() {
+        let state = match (progress, arcade.pending()) {
+            (100, false) => "Court in ruins    •    R  Reset".to_owned(),
+            (100, true) => "Foundation gone    •    Masonry falling".to_owned(),
+            _ => format!("Foundation failure    •    {progress}%"),
+        };
+        format!(
+            "{state}    •    {} columns    •    {} fragments",
+            arcade.columns().count(),
+            p.works.fragments()
+        )
+    } else if p.location == crate::play::Location::Temple {
         format!(
             "Court of the Sun    •    {}/3 galleries    •    {}/20 columns    •    {:.0} N    •    {} secondary hits",
             arcade.standing(),

@@ -61,6 +61,15 @@ pub enum Location {
 }
 
 impl Location {
+    // The solar disc crosses z=-1. This is authored stone at the bottom
+    // of the upper chunk. Treat that row identically for drawing and cuts.
+    pub fn solidity(self) -> roxlap_scene::Solidity {
+        roxlap_scene::Solidity {
+            bedrock_blocks: self == Self::Temple,
+            ..Default::default()
+        }
+    }
+
     pub fn selected() -> Option<Self> {
         std::env::args().find_map(|arg| match arg.as_str() {
             "--temple" | "--colonnade" | "--gate" | "--collapse" => Some(Self::Temple),
@@ -233,11 +242,11 @@ fn destruction_options(
     Ok((workers, commits))
 }
 
-fn physics_world() -> io::Result<PhysicsWorld> {
+fn physics_world(location: Location) -> io::Result<PhysicsWorld> {
     let mut world = PhysicsWorld::with_paged_terrain(Config {
         units_per_meter: SCALE,
         max_in_flight: 4,
-        ..Config::default()
+        solidity: location.solidity(),
     })?;
     let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     let (workers, commits) = destruction_options(std::env::args(), cores)?;
@@ -248,6 +257,7 @@ fn physics_world() -> io::Result<PhysicsWorld> {
 
 fn apply_budgets(works: &mut Works) -> io::Result<()> {
     works.fracture_budget = fracture_budget(std::env::args())?;
+    works.exact_debris = std::env::args().any(|a| a == "--exact-debris");
     if std::env::args().any(|s| s == "--fixed-debris") {
         works.fix_debris_budget();
     }
@@ -273,7 +283,7 @@ impl Playground {
 
     pub fn open(location: Location) -> io::Result<Self> {
         let physics_radius = physics_radius(std::env::args())?;
-        let mut world = physics_world()?;
+        let mut world = physics_world(location)?;
         let (scene, chips, mut works, arcade) = build_scene(location, &mut world)?;
         apply_budgets(&mut works)?;
         let experiment = Experiment::selected(location);
@@ -452,6 +462,7 @@ impl Playground {
     // restores the selected stone, using the same point as the terrain hit.
     fn interact(&mut self) -> io::Result<Option<(BodyId, DVec3)>> {
         if let Some((id, hit)) = self.target() {
+            self.works.exact_contact(&mut self.world, id)?;
             return Ok(Some((id, hit.point)));
         }
         if self.works.rubble_count() == 0 {
@@ -651,6 +662,8 @@ impl Playground {
         {
             return Ok(false);
         }
+        self.works
+            .update_contacts(&mut self.world, self.anchors[0].center)?;
         self.prepare_input(input)?;
         // Shots and impulses affect which piles the next step can reach.
         self.works
@@ -831,6 +844,83 @@ mod tests {
         p.cut(Cut::Gate);
         p.cut(Cut::Collapse);
         assert_eq!(p.anchors.len(), 2, "multiple cuts share one court anchor");
+    }
+
+    #[test]
+    fn temple_demolition_cuts_the_solar_disc_across_the_chunk_seam() {
+        use roxlap_physics::{ChipLimits, FractureAction, TerrainDemolition};
+        let mut p = Playground::open(Location::Temple).unwrap();
+        let id = p.scene.grids().next().unwrap().0;
+        let cells = [-2, -1, 0].map(|z| glam::IVec3::new(-54, 0, z));
+        assert!(
+            cells
+                .iter()
+                .all(|&at| p.scene.grid(id).unwrap().voxel_solid(at))
+        );
+        let mut cut = TerrainDemolition::new(
+            &p.scene,
+            id,
+            cells.map(|at| (at, FractureAction::Crush)),
+            ChipLimits {
+                loose: 0,
+                ..ChipLimits::default()
+            },
+        )
+        .unwrap();
+        cut.poll(&mut p.world, &mut p.scene, &p.chips.materials, 32)
+            .unwrap()
+            .unwrap();
+        for at in cells {
+            assert!(
+                !p.scene.grid(id).unwrap().voxel_solid(at),
+                "uncut disc cell at {at}"
+            );
+        }
+    }
+
+    #[test]
+    fn collapse_streams_the_paving_and_resumes_the_front_after_a_checkpoint() {
+        let mut p = Playground::open(Location::Temple).unwrap();
+        p.experiment = Experiment::Collapse;
+        let mut c = Controls::default();
+        p.trigger_demo(&mut c);
+        let id = p.scene.grids().next().unwrap().0;
+        let floor = glam::IVec3::new(52, 0, 160);
+        let outside = glam::IVec3::new(-200, 0, 160);
+        assert!(p.scene.grid(id).unwrap().voxel_solid(floor));
+        for _ in 0..220 {
+            run(&mut p, &mut c, 1);
+            if !p.scene.grid(id).unwrap().voxel_solid(floor) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let g = p.scene.grid(id).unwrap();
+        assert!(!g.voxel_solid(floor), "X left the far foundation intact");
+        assert!(g.voxel_solid(outside));
+        assert!(g.voxel_solid(floor.with_z(176)));
+        let path = tempfile::tempdir().unwrap();
+        let slot = path.path().join("collapse");
+        p.save(&slot).unwrap();
+        let progress = p.arcade.as_ref().unwrap().collapse_progress().unwrap();
+        let mut loaded = Playground::load(Location::Temple, &slot).unwrap();
+        assert_eq!(
+            loaded.arcade.as_ref().unwrap().collapse_progress(),
+            Some(progress)
+        );
+        loaded.cut(Cut::Collapse);
+        assert_eq!(
+            loaded.arcade.as_ref().unwrap().collapse_progress(),
+            Some(progress)
+        );
+        for _ in 0..150 {
+            run(&mut loaded, &mut c, 1);
+            if loaded.arcade.as_ref().unwrap().collapse_progress().unwrap() > progress {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!("loaded collapse did not advance");
     }
 
     #[test]

@@ -104,6 +104,16 @@ impl Crushing {
         works: &mut Works,
         hits: &[Impact],
     ) -> io::Result<()> {
+        if works.limit_secondary_splits() {
+            self.previous.clear();
+            // Always drain pending work and process the player's projectile.
+            let direct: Vec<_> = hits
+                .iter()
+                .copied()
+                .filter(|h| h.other.is_some() && h.other == works.shot)
+                .collect();
+            return works.fractures(world, &direct);
+        }
         // Zero budget pauses dispatch. Keep sampling so a loaded face
         // does not sleep forever while its cut is waiting for a slot.
         let cut = self.sample(world, works);

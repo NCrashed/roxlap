@@ -34,7 +34,7 @@ impl Playground {
     pub fn save(&mut self, path: &Path) -> io::Result<()> {
         let mut out = Writer::create(path)?;
         out.write(&Header {
-            version: 1,
+            version: 2,
             location: self.location,
             experiment: self.experiment,
             seed: self.arcade.as_ref().and_then(Arcade::seed),
@@ -57,7 +57,7 @@ impl Playground {
         let mut input = Reader::open(path)?;
         let header = Header::read(&mut input, location)?;
         let mut p = Self::open(location)?;
-        p.restore_ground(&mut input, header.seed)?;
+        p.restore_ground(&mut input, &header)?;
         p.works.load_pile(&mut p.scene, &mut p.chips, &mut input)?;
         p.works
             .load_props(&mut p.world, &mut p.debris, &mut input)?;
@@ -66,7 +66,7 @@ impl Playground {
         Ok(p)
     }
 
-    fn restore_ground(&mut self, input: &mut Reader, seed: Option<u32>) -> io::Result<()> {
+    fn restore_ground(&mut self, input: &mut Reader, header: &Header) -> io::Result<()> {
         let mut saved =
             Scene::load_snapshot_compact(&input.read::<Vec<u8>>()?).map_err(io::Error::other)?;
         let ground = self.ground();
@@ -78,8 +78,11 @@ impl Playground {
         }
         *self.scene.grid_mut(ground).unwrap() = base;
         if let Some(arcade) = &mut self.arcade {
-            arcade.rebind(&mut self.scene, seed)?;
-            arcade.load_damage(input)?;
+            if header.version == 1 {
+                arcade.repair_legacy_ground(&mut self.scene);
+            }
+            arcade.rebind(&mut self.scene, header.seed)?;
+            arcade.load_damage(input, header.version)?;
         }
         Ok(())
     }
@@ -107,7 +110,7 @@ impl Playground {
 impl Header {
     fn read(input: &mut Reader, location: Location) -> io::Result<Self> {
         let header = input.read::<Header>()?;
-        if header.version != 1
+        if !matches!(header.version, 1 | 2)
             || header.location != location
             || !header.player.is_finite()
             || !header.yaw.is_finite()
@@ -128,7 +131,7 @@ mod tests {
         let path = dir.path().join("slot");
         let mut out = Writer::create(&path).unwrap();
         out.write(&Header {
-            version: 2,
+            version: 3,
             location: Location::Temple,
             experiment: Experiment::Default,
             seed: None,
