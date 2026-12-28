@@ -48,7 +48,7 @@ mod tests {
     #[test]
     fn a_remote_destination_outside_chunk_coordinates_finds_nothing() {
         for eye in [DVec3::splat(f64::MAX), DVec3::splat(f64::MIN)] {
-            crate::for_each_chunk_in_radius(eye, 280., |_| panic!("unexpected chunk"));
+            crate::streaming::for_each_chunk_in_radius(eye, 280., |_| panic!("unexpected chunk"));
         }
     }
 

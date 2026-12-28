@@ -1,11 +1,147 @@
-//! Grid-local ray traversal for scene queries. All distances are in voxels.
+//! World queries: [`Scene::raycast`] and [`Scene::resolve_voxel`].
+//!
+//! Below them is the ray traversal of one grid, with all distances in
+//! voxels.
 
 use glam::{DVec3, IVec3};
 
-use crate::{Grid, addr::CHUNK_SIZE, voxel_split};
+use crate::addr::{CHUNK_SIZE, voxel_split};
+use crate::{Grid, GridId, Scene, VoxColor};
 
 #[cfg(test)]
 mod tests;
+
+/// A solid-voxel hit from [`Scene::raycast`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RayHit {
+    /// The grid the ray hit.
+    pub grid: GridId,
+    /// Grid-local integer voxel coordinate of the hit cell.
+    pub voxel: IVec3,
+    /// World-space hit point (`origin + t · normalize(dir)`).
+    pub world: DVec3,
+    /// World distance from the ray origin to the hit.
+    pub t: f64,
+    /// Packed colour of the hit voxel, or `None` if it's an untextured
+    /// (bedrock / interior) cell. See [`Grid::voxel_color`].
+    pub color: Option<VoxColor>,
+}
+
+impl Scene {
+    /// Cast a world-space ray and return the nearest solid voxel hit
+    /// across all grids, or `None` if nothing solid lies within
+    /// `max_dist`. Renderer-independent (no depth buffer, no camera) —
+    /// the primitive for line-of-sight, projectiles, AI probing, and
+    /// off-screen / backend-agnostic picking.
+    ///
+    /// `dir` need not be normalised. Each grid's ray is transformed
+    /// into the grid's local frame (so rotated / translated grids are
+    /// handled exactly) and marched with a voxel DDA against
+    /// [`Grid::voxel_solid`]; the closest hit by world distance `t`
+    /// wins. The distance limit is inclusive. The walk skips absent
+    /// chunks and stops at the grid bounds even for an infinite range.
+    #[must_use]
+    pub fn raycast(&self, origin: DVec3, dir: DVec3, max_dist: f64) -> Option<RayHit> {
+        self.raycast_impl(origin, dir, max_dist, false)
+    }
+
+    /// CA.4 — clip-aware [`Self::raycast`] variant for click-to-select
+    /// on decks: voxels each grid's [`Grid::z_clip`] hides read as air,
+    /// so the ray lands on what the CUT render shows (the exposed
+    /// interior) instead of the hidden hull above it. Grids without a
+    /// clip behave exactly as in `raycast`. Use the plain `raycast`
+    /// for gameplay traces — hidden decks still block projectiles and
+    /// line-of-sight (the clip is render/picking-only).
+    #[must_use]
+    pub fn raycast_clipped(&self, origin: DVec3, dir: DVec3, max_dist: f64) -> Option<RayHit> {
+        self.raycast_impl(origin, dir, max_dist, true)
+    }
+
+    fn raycast_impl(
+        &self,
+        origin: DVec3,
+        dir: DVec3,
+        max_dist: f64,
+        apply_clip: bool,
+    ) -> Option<RayHit> {
+        let len = dir.length();
+        if len < 1e-12 || max_dist <= 0.0 {
+            return None;
+        }
+        let dn = dir / len; // unit world direction → t is world distance
+        let mut best: Option<RayHit> = None;
+        for (id, grid) in self.query_grids() {
+            // World ray → grid-local voxel space. `ld` stays
+            // UNIT (rotation preserves length), so `voxel_dda` marches
+            // in voxel units and returns a voxel-distance `t`. SC — the
+            // grid's `voxel_world_size` scales the boundary both ways:
+            // the origin divides into voxel coords, the world march cap
+            // divides into voxel units, and the returned voxel `t`
+            // multiplies back to a WORLD distance so it stays
+            // comparable across grids of different scale. `vws == 1.0`
+            // is the pre-SC path, bit-for-bit.
+            let vws = grid.transform.voxel_world_size;
+            let lo = grid.transform.world_to_local(origin);
+            let ld = grid.transform.world_dir_to_local(dn);
+            // CA.4 — the clipped variant applies each grid's OWN clip.
+            let z_clip = if apply_clip {
+                grid.z_clip.unwrap_or(i32::MIN)
+            } else {
+                i32::MIN
+            };
+            if let Some((voxel, t_local)) = voxel_dda(grid, lo, ld, max_dist / vws, z_clip) {
+                let t = t_local * vws;
+                if best.as_ref().is_none_or(|b| t < b.t) {
+                    best = Some(RayHit {
+                        grid: id,
+                        voxel,
+                        world: origin + dn * t,
+                        t,
+                        color: grid.voxel_color(voxel),
+                    });
+                }
+            }
+        }
+        best
+    }
+
+    /// Resolve a world-space surface hit to the owning grid + its
+    /// grid-local voxel — the picking back half. `ray_dir` is the view
+    /// direction the hit was found along (need not be normalised). The
+    /// search starts just past `world` and follows it for half a voxel
+    /// of each grid, but at most half a world unit. Returns the solid
+    /// voxel nearest to `world`, or `None` if there is none.
+    ///
+    /// Backend-agnostic: pair with a renderer depth read to turn a
+    /// click into a voxel — `world = cam.pos + t · normalize(ray_dir)`,
+    /// then `resolve_voxel(world, ray_dir)`. `roxlap-render`'s
+    /// `SceneRenderer::pick` wires exactly that.
+    #[must_use]
+    pub fn resolve_voxel(&self, world: DVec3, ray_dir: DVec3) -> Option<(GridId, IVec3)> {
+        let len = ray_dir.length();
+        if len < 1e-9 || !(world.is_finite() && len.is_finite()) {
+            return None;
+        }
+        let dir = ray_dir / len;
+        let mut best: Option<(f64, GridId, IVec3)> = None;
+        for (id, grid) in self.query_grids() {
+            let vws = grid.transform.voxel_world_size;
+            let reach = 0.5 * vws.recip().min(1.0);
+            // Depth isn't exact, and the voxel in front of the surface may
+            // be solid but cut away. The offset keeps the start out of it.
+            let start = reach / 32.0;
+            let local_dir = grid.transform.world_dir_to_local(dir);
+            let origin = grid.transform.world_to_local(world) + local_dir * start;
+            if let Some((voxel, t)) = first_solid_near(grid, origin, local_dir, reach - start) {
+                let distance = (start + t) * vws;
+                if best.is_none_or(|(nearest, ..)| distance < nearest) {
+                    best = Some((distance, id, voxel));
+                }
+            }
+        }
+        best.map(|(_, id, voxel)| (id, voxel))
+    }
+}
 
 /// Clip to the half-open populated bounds before converting to i32.
 /// The upper face can lie one past the largest representable cell.
@@ -117,7 +253,7 @@ impl Walk {
 }
 
 /// Look up each chunk once, then walk its slabs in place or jump across air.
-pub(super) fn voxel_dda(
+fn voxel_dda(
     grid: &Grid,
     origin: DVec3,
     dir: DVec3,
@@ -146,12 +282,7 @@ pub(super) fn voxel_dda(
 
 /// [`voxel_dda`] for a path shorter than one voxel, where each axis can
 /// cross only one face. Needs neither the grid's bounds nor a walk.
-pub(super) fn first_solid_near(
-    grid: &Grid,
-    origin: DVec3,
-    dir: DVec3,
-    limit: f64,
-) -> Option<(IVec3, f64)> {
+fn first_solid_near(grid: &Grid, origin: DVec3, dir: DVec3, limit: f64) -> Option<(IVec3, f64)> {
     // The path rarely leaves its first chunk, so look that up only once.
     let mut cell = origin.floor().as_ivec3();
     let (first, _) = voxel_split(cell);

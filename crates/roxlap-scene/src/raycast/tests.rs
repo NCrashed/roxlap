@@ -1,6 +1,7 @@
-use super::{first_solid_near, voxel_dda};
-use crate::{GridTransform, Scene, VoxColor};
 use glam::{DVec3, IVec3};
+
+use super::{first_solid_near, voxel_dda};
+use crate::{GridId, GridTransform, Scene, VoxColor};
 
 fn scene_with(voxels: &[IVec3]) -> Scene {
     let mut scene = Scene::new();
@@ -173,6 +174,180 @@ fn invalid_local_rays_cannot_start_a_walk() {
     assert!(start(DVec3::NAN, DVec3::X, 1.0).is_none());
     assert!(start(DVec3::ZERO, DVec3::NAN, 1.0).is_none());
     assert!(start(DVec3::ZERO, DVec3::X, f64::NAN).is_none());
+}
+
+#[test]
+fn raycast_hits_axis_aligned_voxel() {
+    let mut scene = Scene::new();
+    let id = scene.add_grid(GridTransform::identity());
+    scene
+        .grid_mut(id)
+        .unwrap()
+        .set_voxel(IVec3::new(5, 5, 10), Some(VoxColor(0x80_aa_bb_cc)));
+
+    // Straight down the +z column through (5,5): hits z=10 at t≈10.
+    let hit = scene
+        .raycast(DVec3::new(5.5, 5.5, 0.0), DVec3::new(0.0, 0.0, 1.0), 64.0)
+        .expect("ray hits the voxel");
+    assert_eq!(hit.grid, id);
+    assert_eq!(hit.voxel, IVec3::new(5, 5, 10));
+    assert!((hit.t - 10.0).abs() < 1e-6, "t≈10, got {}", hit.t);
+    assert!(hit.color.is_some(), "textured voxel has a colour");
+
+    // A column with no voxel misses.
+    assert!(
+        scene
+            .raycast(DVec3::new(0.5, 0.5, 0.0), DVec3::new(0.0, 0.0, 1.0), 64.0)
+            .is_none(),
+        "empty column → no hit",
+    );
+}
+
+#[test]
+fn raycast_respects_grid_transform() {
+    // A translated grid: the hit voxel is reported in GRID-LOCAL
+    // coords, and the world hit point is back in world space — so a
+    // host gets the true voxel regardless of where the grid sits.
+    let mut scene = Scene::new();
+    let id = scene.add_grid(GridTransform::at(DVec3::new(100.0, 0.0, 0.0)));
+    scene
+        .grid_mut(id)
+        .unwrap()
+        .set_voxel(IVec3::new(5, 5, 10), Some(VoxColor(0x80_11_22_33)));
+
+    let hit = scene
+        .raycast(DVec3::new(105.5, 5.5, 0.0), DVec3::new(0.0, 0.0, 1.0), 64.0)
+        .expect("ray hits the translated voxel");
+    assert_eq!(hit.voxel, IVec3::new(5, 5, 10), "grid-local voxel");
+    assert!((hit.world.x - 105.5).abs() < 1e-6, "world x preserved");
+    assert!((hit.t - 10.0).abs() < 1e-6, "t≈10, got {}", hit.t);
+}
+
+#[test]
+fn raycast_picks_nearest_grid() {
+    // Two grids with a voxel each along the same world column; the
+    // raycast must return the closer one.
+    let mut scene = Scene::new();
+    let near = scene.add_grid(GridTransform::identity());
+    let far = scene.add_grid(GridTransform::identity());
+    scene
+        .grid_mut(near)
+        .unwrap()
+        .set_voxel(IVec3::new(1, 1, 20), Some(VoxColor(0x80_00_ff_00)));
+    scene
+        .grid_mut(far)
+        .unwrap()
+        .set_voxel(IVec3::new(1, 1, 40), Some(VoxColor(0x80_ff_00_00)));
+
+    let hit = scene
+        .raycast(DVec3::new(1.5, 1.5, 0.0), DVec3::new(0.0, 0.0, 1.0), 64.0)
+        .expect("hits the nearer voxel");
+    assert_eq!(hit.grid, near);
+    assert_eq!(hit.voxel, IVec3::new(1, 1, 20));
+}
+
+#[test]
+fn raycast_into_scaled_grid_returns_world_t() {
+    // SC — a grid at voxel_world_size 2.0: the voxel at grid-local
+    // (5,5,10) sits at WORLD z = 20 (10 voxels × 2 units). The ray
+    // must hit at world t ≈ 20 and report the grid-local voxel.
+    let mut scene = Scene::new();
+    let id = scene.add_grid(GridTransform::at_scale(DVec3::ZERO, 2.0));
+    scene
+        .grid_mut(id)
+        .unwrap()
+        .set_voxel(IVec3::new(5, 5, 10), Some(VoxColor(0x80_aa_bb_cc)));
+    // World column through grid-local (5,5): world x/y = 11 (5.5 vox × 2).
+    let hit = scene
+        .raycast(DVec3::new(11.0, 11.0, 0.0), DVec3::new(0.0, 0.0, 1.0), 64.0)
+        .expect("ray hits the scaled voxel");
+    assert_eq!(hit.voxel, IVec3::new(5, 5, 10), "grid-local voxel");
+    assert!((hit.t - 20.0).abs() < 1e-4, "world t≈20, got {}", hit.t);
+    assert!((hit.world.z - 20.0).abs() < 1e-4, "world hit z≈20");
+}
+
+#[test]
+fn raycast_nearest_is_by_world_distance_across_scales() {
+    // SC — the two metrics DISAGREE, so a missing `* vws` on `t`
+    // flips the winner. Both voxels on the world column at xy = 1.0:
+    //  - grid A (vws 2.0): voxel (0,0,6) → WORLD z 12, voxel-LOCAL 6.
+    //  - grid B (vws 0.5): voxel (2,2,20) → WORLD z 10, voxel-LOCAL 20.
+    // Correct (world t): B(10) < A(12) → hit B.
+    // Broken (voxel-local t, no `* vws`): A(6) < B(20) → hit A.
+    // So `hit.grid == B` bites iff the conversion is applied.
+    let mut scene = Scene::new();
+    let a = scene.add_grid(GridTransform::at_scale(DVec3::ZERO, 2.0));
+    let b = scene.add_grid(GridTransform::at_scale(DVec3::ZERO, 0.5));
+    scene
+        .grid_mut(a)
+        .unwrap()
+        .set_voxel(IVec3::new(0, 0, 6), Some(VoxColor(0x80_ff_00_00)));
+    scene
+        .grid_mut(b)
+        .unwrap()
+        .set_voxel(IVec3::new(2, 2, 20), Some(VoxColor(0x80_00_ff_00)));
+    let hit = scene
+        .raycast(DVec3::new(1.0, 1.0, 0.0), DVec3::new(0.0, 0.0, 1.0), 64.0)
+        .expect("hits the world-nearer voxel");
+    assert_eq!(
+        hit.grid, b,
+        "grid B is nearer in WORLD units (10 < 12) though FARTHER in \
+         voxel-local units (20 > 6) — the t-conversion must decide by world"
+    );
+    assert!((hit.t - 10.0).abs() < 1e-4, "world t≈10, got {}", hit.t);
+}
+
+/// A one-voxel floor at z = 10 in a grid of the given scale.
+fn thin_floor(scene: &mut Scene, origin: DVec3, voxel_world_size: f64) -> GridId {
+    let id = scene.add_grid(GridTransform::at_scale(origin, voxel_world_size));
+    scene.grid_mut(id).unwrap().set_rect(
+        IVec3::new(0, 0, 10),
+        IVec3::new(15, 15, 10),
+        Some(VoxColor(0x80ff_ffff)),
+    );
+    id
+}
+
+#[test]
+fn resolve_voxel_finds_the_voxel_under_the_point_at_any_scale() {
+    for scale in [0.0625, 0.25, 1.0, 4.0] {
+        let mut scene = Scene::new();
+        let id = thin_floor(&mut scene, DVec3::ZERO, scale);
+        // The last ray is nearly level with the floor.
+        for dir in [
+            DVec3::Z,
+            DVec3::new(1.0, 0.0, 1.0),
+            DVec3::new(3.0, -1.0, 0.1),
+        ] {
+            // A renderer's depth is not exact: try both sides of the surface.
+            for error in [-1e-3, 0.0, 1e-3] {
+                let surface = DVec3::new(5.75, 5.25, 10.0) + dir.normalize() * error;
+                let hit = scene.resolve_voxel(surface * scale, dir);
+                let want = Some((id, IVec3::new(5, 5, 10)));
+                assert_eq!(hit, want, "scale {scale}, ray {dir}, error {error}");
+            }
+        }
+        let above = DVec3::new(5.5, 5.5, 9.0) * scale;
+        assert_eq!(scene.resolve_voxel(above, DVec3::Z), None, "scale {scale}");
+        assert_eq!(scene.resolve_voxel(above, DVec3::ZERO), None);
+        assert_eq!(scene.resolve_voxel(above, DVec3::NAN), None);
+        // Voxel 0 is solid, and a bad point must not be taken for it.
+        let grid = scene.grid_mut(id).unwrap();
+        grid.set_voxel(IVec3::ZERO, Some(VoxColor(0x80ff_ffff)));
+        for bad in [f64::NAN, f64::INFINITY, -1e300] {
+            assert_eq!(scene.resolve_voxel(DVec3::splat(bad), DVec3::Z), None);
+        }
+    }
+}
+
+#[test]
+fn resolve_voxel_prefers_the_grid_at_the_point() {
+    let mut scene = Scene::new();
+    // The coarse floor starts 0.3 units below the fine one.
+    thin_floor(&mut scene, DVec3::new(0.0, 0.0, -37.2), 4.0);
+    let fine = thin_floor(&mut scene, DVec3::ZERO, 0.25);
+    let hit = scene.resolve_voxel(DVec3::new(1.1, 1.1, 2.5), DVec3::Z);
+    assert_eq!(hit, Some((fine, IVec3::new(4, 4, 10))));
 }
 
 /// The short walk agrees with the full one, also on voxel borders, exact
