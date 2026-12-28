@@ -79,6 +79,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Shaded models and voxel clips reuse the direction for each distinct
   neighbourhood gradient.
 - `roxlap-cavegen` generates the same caves more than 10x faster.
+- A short `Scene::raycast` no longer scans all chunks of each grid.
 
 ### Fixed
 

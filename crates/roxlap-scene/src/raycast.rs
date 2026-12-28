@@ -264,7 +264,25 @@ impl Walk {
     }
 }
 
-/// Look up each chunk once, then walk its slabs in place or jump across air.
+/// Every cell an `IVec3` can hold.
+fn cell_range() -> (DVec3, DVec3) {
+    let (min, max) = (f64::from(i32::MIN), f64::from(i32::MAX));
+    (DVec3::splat(min), DVec3::splat(max + 1.0))
+}
+
+/// Bounds for a walk of `limit` voxels. The grid's own bounds take a scan of
+/// all its chunks. A ray that crosses few chunks is faster without them.
+fn walk_bounds(grid: &Grid, dir: DVec3, limit: f64) -> Option<(DVec3, DVec3)> {
+    /// Chunks scanned in the time it takes to jump across an absent one.
+    const SCANNED_PER_JUMP: f64 = 16.0;
+    let jumps = limit * (dir.abs() / CHUNK_SIZE.as_dvec3()).element_sum();
+    if jumps * SCANNED_PER_JUMP < grid.chunk_count() as f64 {
+        Some(cell_range())
+    } else {
+        grid.voxel_bounds()
+    }
+}
+
 fn voxel_dda(
     grid: &Grid,
     origin: DVec3,
@@ -272,7 +290,12 @@ fn voxel_dda(
     limit: f64,
     z_clip: i32,
 ) -> Option<(IVec3, f64)> {
-    let mut walk = Walk::new(origin, dir, grid.voxel_bounds()?, limit)?;
+    let bounds = walk_bounds(grid, dir, limit)?;
+    walk_grid(grid, Walk::new(origin, dir, bounds, limit)?, z_clip)
+}
+
+/// Look up each chunk once, then walk its slabs in place or jump across air.
+fn walk_grid(grid: &Grid, mut walk: Walk, z_clip: i32) -> Option<(IVec3, f64)> {
     loop {
         let (index, offset) = voxel_split(walk.cell);
         let base = walk.cell - offset.as_ivec3();
@@ -301,11 +324,7 @@ fn first_solid_near(
     limit: f64,
     z_min: i32,
 ) -> Option<(IVec3, f64)> {
-    let range = (
-        DVec3::splat(i32::MIN.into()),
-        DVec3::splat(f64::from(i32::MAX) + 1.0),
-    );
-    let (start, end) = clip(origin, dir, range, limit)?;
+    let (start, end) = clip(origin, dir, cell_range(), limit)?;
     // The path rarely leaves its first chunk, so look that up only once.
     let mut cell = cell_at(origin + dir * start, dir);
     let (first, _) = voxel_split(cell);

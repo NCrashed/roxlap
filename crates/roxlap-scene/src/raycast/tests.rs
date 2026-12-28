@@ -478,3 +478,46 @@ fn a_ray_leaving_a_surface_does_not_hit_it() {
         }
     }
 }
+
+/// Short rays walk without the grid's bounds. That must not change the hit.
+#[test]
+fn a_walk_does_not_need_the_bounds_of_the_grid() {
+    let mut state = 1_u64;
+    let mut random = |n: u64| {
+        // Xorshift.
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n) as i32
+    };
+    let size = crate::addr::CHUNK_SIZE;
+    // Boxes on chunk corners, some of them without a chunk between them.
+    let mut scene = Scene::new();
+    let id = scene.add_grid(GridTransform::identity());
+    let grid = scene.grid_mut(id).unwrap();
+    let mut corner = || (IVec3::new(random(6), random(6), random(4)) - 2) * size;
+    let corners: Vec<_> = (0..40).map(|_| corner()).collect();
+    for &corner in &corners {
+        grid.set_rect(corner - 9, corner + 9, Some(VoxColor(0x80ff_ffff)));
+    }
+    let (mut hits, mut short) = (0, 0);
+    for _ in 0..20_000 {
+        let origin = IVec3::new(random(3000), random(3000), random(4000)).as_dvec3() * 0.5
+            - DVec3::new(600.0, 600.0, 800.0);
+        // Aimed near a box, often at a voxel border.
+        let aim =
+            corners[random(40) as usize] + IVec3::new(random(24), random(24), random(24)) - 12;
+        let dir = (aim.as_dvec3() - origin).normalize();
+        let limit = f64::from(random(2000));
+        let hit = |bounds| {
+            let walk = super::Walk::new(origin, dir, bounds, limit)?;
+            super::walk_grid(grid, walk, i32::MIN)
+        };
+        let expected = hit(grid.voxel_bounds().unwrap());
+        assert_eq!(hit(super::cell_range()), expected, "{origin} {dir} {limit}");
+        assert_eq!(voxel_dda(grid, origin, dir, limit, i32::MIN), expected);
+        hits += u32::from(expected.is_some());
+        short += u32::from(super::walk_bounds(grid, dir, limit) == Some(super::cell_range()));
+    }
+    assert!(hits > 500 && short > 500, "{hits} hits, {short} short rays");
+}
