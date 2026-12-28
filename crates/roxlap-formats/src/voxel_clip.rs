@@ -104,8 +104,9 @@ impl VoxelFrame {
     /// from the kv6's x-major column order (`x · ysiz + y`) to the frame's
     /// `col = x + y · xsiz`, packing each column's z's into the occupancy
     /// bitmask. Each column is sorted by z so the colour run is ascending
-    /// even if the source isn't strictly ordered; voxels with `z >= zsiz`
-    /// are dropped (defensive against malformed input).
+    /// even if the source isn't strictly ordered. For malformed input,
+    /// voxels with `z >= zsiz` are dropped and the last of several voxels
+    /// at one height wins.
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn from_kv6(kv6: &Kv6) -> Self {
@@ -147,8 +148,15 @@ impl VoxelFrame {
             run.sort_by_key(|&(z, _)| z);
             for &(z, c) in run.iter() {
                 let zi = z as usize;
-                occupancy[col * owpc + zi / 32] |= 1u32 << (zi % 32);
-                colors.push(c);
+                let word = &mut occupancy[col * owpc + zi / 32];
+                let bit = 1u32 << (zi % 32);
+                if *word & bit == 0 {
+                    *word |= bit;
+                    colors.push(c);
+                } else if let Some(last) = colors.last_mut() {
+                    // A repeated height overwrites, as in the sprite renderer.
+                    *last = c;
+                }
             }
             color_offsets.push(colors.len() as u32);
         }
@@ -2132,5 +2140,14 @@ mod tests {
         let short = Some(DecodeError::Frame(FrameError::OccupancyLen));
         assert_eq!(clip.decode().err(), short);
         assert_eq!(StreamingClip::new(&clip).err(), short);
+    }
+
+    #[test]
+    fn repeated_heights_in_a_kv6_column_keep_the_last_colour() {
+        let mut kv6 = Kv6::from_fn(1, 1, 4, |_, _, z| (z < 2).then_some(VoxColor(z + 1)));
+        kv6.voxels[1].z = 0;
+        let frame = VoxelFrame::from_kv6(&kv6);
+        frame.validate([1, 1, 4]).unwrap();
+        assert_eq!((&*frame.occupancy, &*frame.colors), (&[1][..], &[2][..]));
     }
 }

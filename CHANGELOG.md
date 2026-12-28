@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `GridTransform::world_to_local` and `GridTransform::world_dir_to_local`.
 - `roxlap_audio::listener_orientation`.
+- `VoxFile::try_from_kv6` returns an `ExportError` for models that don't fit
+  the `.vox` format.
 
 ### Changed
 
@@ -67,6 +69,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Editing a `Vxl` no longer panics when its slab pool is full. The pool grows,
+  up to 4 GiB. `Vxl::from_dense` panicked on very detailed models, and
+  repeated edits and mip rebuilds could use up the pool too.
+- `.rvc` clips with more than 64 MiB of frames can be loaded after saving.
+  Such files saved by older versions are still rejected.
+- `.rkc` characters with a clip that has no frames can be loaded after saving,
+  including files saved by older versions. Frames without bones no longer
+  make a tiny file use gigabytes of memory.
+- Bad frame or jump indices in an animation no longer panic during playback.
+- APNG import skips a default image that isn't part of the animation. It was
+  shown as the first frame, and the last frame was lost.
+- `VoxFile::from_kv6` panics on models over 256 voxels per side. It wrapped
+  their coordinates and wrote a file that couldn't be read.
+- `VoxelFrame::from_kv6` keeps the last of several voxels at one height
+  instead of building an invalid frame.
+- Sphere edits with a radius over 46340 no longer overflow.
 - `Scene::raycast` and `raycast_clipped` report the exact chunk face
   when crossing empty space. Hits at the distance limit and grazing
   hits are preserved. Infinite ranges no longer overflow the step count.

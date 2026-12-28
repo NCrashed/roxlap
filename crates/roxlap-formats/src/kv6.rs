@@ -512,13 +512,11 @@ impl Kv6 {
         let (xpiv, ypiv, zpiv) = (self.xpiv, self.ypiv, self.zpiv);
         let palette = self.palette;
 
-        #[allow(clippy::cast_possible_wrap)]
-        let r = radius as i32;
-        let r_sq = r * r;
-        let (cx, cy, cz) = (centre[0], centre[1], centre[2]);
+        // u32 radii and distances squared need 128 bits when summed.
+        let r_sq = u128::from(radius).pow(2);
         let inside = |x: i32, y: i32, z: i32| {
-            let (dx, dy, dz) = (x - cx, y - cy, z - cz);
-            dx * dx + dy * dy + dz * dz <= r_sq
+            let square = |a: i32, b: i32| u128::from(a.abs_diff(b)).pow(2);
+            square(x, centre[0]) + square(y, centre[1]) + square(z, centre[2]) <= r_sq
         };
 
         let rebuilt = Kv6::from_fn_shaded(self.xsiz, self.ysiz, self.zsiz, |x, y, z| {
@@ -1287,5 +1285,14 @@ mod tests {
         let err = parse(&bytes).unwrap_err();
         assert!(matches!(err, ParseError::Truncated { .. }));
         assert!(err.to_string().contains("offset 32"));
+    }
+
+    #[test]
+    fn carving_with_a_huge_radius_empties_the_model() {
+        for radius in [50_000, u32::MAX] {
+            let mut kv6 = Kv6::solid_cube(3, VoxColor(0x8012_3456));
+            kv6.carve_sphere_with_colfunc([1; 3], radius, |_, _, _| true, |_, _, _| VoxColor(0));
+            assert!(kv6.voxels.is_empty(), "radius {radius}");
+        }
     }
 }

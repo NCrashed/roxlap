@@ -842,13 +842,19 @@ pub fn set_sphere_with_colfunc<F>(
     let cx = center[0];
     let cy = center[1];
     let cz = center[2];
-    let r = radius as i32;
-    let xs = (cx - r).max(0);
-    let xe = (cx + r).min(vsid - 1);
-    let ys = (cy - r).max(0);
-    let ye = (cy + r).min(vsid - 1);
-    let zs = (cz - r).max(0);
-    let ze = (cz + r).min(MAXZDIM - 1);
+    // Squares of large radii and distant centres need 64 bits. The cap
+    // keeps them in range and still reaches across any world.
+    let r = i64::from(radius).min(i64::from(i32::MAX));
+    let clip = |c: i32, size: i32| {
+        let (c, last) = (i64::from(c), i64::from(size) - 1);
+        (
+            (c - r).clamp(0, last + 1) as i32,
+            (c + r).clamp(-1, last) as i32,
+        )
+    };
+    let (xs, xe) = clip(cx, vsid);
+    let (ys, ye) = clip(cy, vsid);
+    let (zs, ze) = clip(cz, MAXZDIM);
     if xs > xe || ys > ye || zs > ze {
         return;
     }
@@ -856,24 +862,21 @@ pub fn set_sphere_with_colfunc<F>(
     let mut ctx = ScumCtx::new(world);
     ctx.set_colfunc(colfunc);
     for y in ys..=ye {
-        let dy = y - cy;
+        let dy = i64::from(y) - i64::from(cy);
         let dy_sq = dy * dy;
         if dy_sq > r_sq {
             continue;
         }
         for x in xs..=xe {
-            let dx = x - cx;
-            let dx_sq = dx * dx;
-            let xy_sq = dx_sq + dy_sq;
-            if xy_sq > r_sq {
+            let dx = i64::from(x) - i64::from(cx);
+            let Some(dz_max_sq) = (r_sq - dy_sq).checked_sub(dx * dx).filter(|&d| d >= 0) else {
                 continue;
-            }
+            };
             // dz_max satisfies dx² + dy² + dz² <= r²; voxel range is
             // z = cz - dz_max ..= cz + dz_max.
-            let dz_max_sq = r_sq - xy_sq;
-            let dz_max = (dz_max_sq as f32).sqrt() as i32;
-            let z_lo = (cz - dz_max).max(zs);
-            let z_hi = (cz + dz_max).min(ze);
+            let dz_max = dz_max_sq.isqrt();
+            let z_lo = (i64::from(cz) - dz_max).max(i64::from(zs)) as i32;
+            let z_hi = (i64::from(cz) + dz_max).min(i64::from(ze)) as i32;
             if z_lo > z_hi {
                 continue;
             }
@@ -2161,5 +2164,27 @@ mod tests {
             assert_eq!(spans[2], 100, "col {idx}");
             assert_eq!(spans[3], MAXZDIM, "col {idx}");
         }
+    }
+
+    #[test]
+    fn set_sphere_handles_extreme_radii_and_centres() {
+        let colour = VoxColor(0x8012_3456);
+        for (centre, radius) in [
+            ([0, 0, 0], 50_000),
+            ([1, 1, 1], u32::MAX),
+            ([i32::MAX, 0, 0], i32::MAX as u32),
+        ] {
+            let mut vxl = Vxl::empty(4);
+            set_sphere(&mut vxl, centre, radius, Some(colour));
+            assert_eq!(
+                vxl.voxel_color(1, 0, 0),
+                Some(colour),
+                "{centre:?} {radius}"
+            );
+        }
+        // Far outside the world.
+        let mut vxl = Vxl::empty(4);
+        set_sphere(&mut vxl, [i32::MIN, i32::MAX, 0], 9, Some(colour));
+        assert!((0..16).all(|i| vxl.column_is_empty(i)));
     }
 }

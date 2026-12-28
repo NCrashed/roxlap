@@ -5,7 +5,7 @@ use std::collections::{HashMap, hash_map::Entry};
 
 use crate::kv6::Voxel;
 
-use super::{Kv6, VoxFile, VoxModel};
+use super::{ExportError, Kv6, MAX_MODEL_DIM, VoxFile, VoxModel};
 
 impl VoxFile {
     /// Build a single-model file from a kv6 sprite — the inverse of
@@ -17,10 +17,24 @@ impl VoxFile {
     /// colours quantise to 6-bit-per-channel buckets and the 255 most
     /// frequent buckets win (the rest snap to their nearest kept
     /// entry). The kv6 pivot has no `.vox` counterpart and is lost.
+    ///
+    /// # Panics
+    /// If the model has no `.vox` form. Use [`Self::try_from_kv6`] for
+    /// models that come from files.
     #[must_use]
     pub fn from_kv6(kv6: &Kv6) -> Self {
+        Self::try_from_kv6(kv6).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// [`Self::from_kv6`] for models of unknown size or origin.
+    ///
+    /// # Errors
+    /// [`ExportError::BadModelSize`] if a side is zero or over
+    /// [`MAX_MODEL_DIM`], [`ExportError::BadColumns`] if the column tables
+    /// don't match the size or the stored voxels.
+    pub fn try_from_kv6(kv6: &Kv6) -> Result<Self, ExportError> {
+        let count = check(kv6)?;
         // Only voxels referenced by column runs contribute to the palette.
-        let count = columns(kv6).map(|(_, _, len)| len).sum::<usize>();
         let mut source = &kv6.voxels[..count];
         let palette = Palette::exact(source).unwrap_or_else(|| Palette::quantized(source));
 
@@ -34,7 +48,7 @@ impl VoxFile {
             }
         }
 
-        Self {
+        Ok(Self {
             models: vec![VoxModel {
                 size_x: kv6.xsiz,
                 size_y: kv6.ysiz,
@@ -42,7 +56,21 @@ impl VoxFile {
                 voxels,
             }],
             palette: palette.entries,
-        }
+        })
+    }
+}
+
+/// Return the number of voxels in the column runs.
+fn check(kv6: &Kv6) -> Result<usize, ExportError> {
+    let [x, y, z] = [kv6.xsiz, kv6.ysiz, kv6.zsiz];
+    if [x, y, z].iter().any(|n| !(1..=MAX_MODEL_DIM).contains(n)) {
+        return Err(ExportError::BadModelSize { x, y, z });
+    }
+    let shape = kv6.ylen.len() == x as usize && kv6.ylen.iter().all(|r| r.len() == y as usize);
+    let count = kv6.ylen.iter().flatten().map(|&n| usize::from(n)).sum();
+    match kv6.voxels.get(..count) {
+        Some(voxels) if shape && voxels.iter().all(|v| u32::from(v.z) < z) => Ok(count),
+        _ => Err(ExportError::BadColumns),
     }
 }
 

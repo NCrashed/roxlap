@@ -248,7 +248,8 @@ pub enum ParseError {
     /// A bone references a `mesh_kind` this build can't render. Hard
     /// error — you can't render what you can't decode.
     UnsupportedMeshKind(u16),
-    /// A `Skeletal` clip's `numhin` does not equal `bones.len()`.
+    /// A `Skeletal` clip's `numhin` does not equal `bones.len()`, or it
+    /// has frames for a character without bones.
     ClipBoneCountMismatch,
     /// A required chunk (`META` / `MSHS` / `BONS`) was absent.
     MissingChunk([u8; 4]),
@@ -683,7 +684,10 @@ fn parse_skeletal(body: &[u8], numbone: usize) -> Result<ClipData, ParseError> {
     let mut cur = Cursor::new(body);
     let numfrm = cur.read_u32()? as usize;
     let numhin = cur.read_u32()? as usize;
-    if numhin != numbone {
+    // Older builds wrote zero bones for a clip without frames. Frames
+    // without bones take no bytes, so nothing would bound their count.
+    let no_frames = numfrm == 0 && numhin == 0;
+    if numhin != numbone && !no_frames || numhin == 0 && numfrm != 0 {
         return Err(ParseError::ClipBoneCountMismatch);
     }
     // QE.6b - a BoneXform row is 40 B per bone.
@@ -811,7 +815,7 @@ fn write_clps(out: &mut Vec<u8>, c: &Character) {
         match &clip.data {
             ClipData::Skeletal { frmval, seq } => {
                 out.extend_from_slice(&CLIP_KIND_SKELETAL.to_le_bytes());
-                write_chunk_body(out, |b| write_skeletal(b, frmval, seq));
+                write_chunk_body(out, |b| write_skeletal(b, frmval, c.bones.len(), seq));
             }
             ClipData::Unknown { kind, bytes } => {
                 out.extend_from_slice(&kind.to_le_bytes());
@@ -831,8 +835,7 @@ fn write_chunk_body(out: &mut Vec<u8>, body: impl FnOnce(&mut Vec<u8>)) {
     out[len_pos..len_pos + 4].copy_from_slice(&len.to_le_bytes());
 }
 
-fn write_skeletal(out: &mut Vec<u8>, frmval: &[Vec<BoneXform>], seq: &[Seq]) {
-    let numhin = frmval.first().map_or(0, Vec::len);
+fn write_skeletal(out: &mut Vec<u8>, frmval: &[Vec<BoneXform>], numhin: usize, seq: &[Seq]) {
     for (i, row) in frmval.iter().enumerate() {
         assert!(
             row.len() == numhin,
@@ -840,7 +843,9 @@ fn write_skeletal(out: &mut Vec<u8>, frmval: &[Vec<BoneXform>], seq: &[Seq]) {
             row.len(),
         );
     }
-    let numfrm = u32::try_from(frmval.len()).expect("numfrm must fit in u32");
+    // Without bones the rows are empty, and the parser rejects them.
+    let rows = if numhin == 0 { 0 } else { frmval.len() };
+    let numfrm = u32::try_from(rows).expect("numfrm must fit in u32");
     let numhin_u32 = u32::try_from(numhin).expect("numhin must fit in u32");
     out.extend_from_slice(&numfrm.to_le_bytes());
     out.extend_from_slice(&numhin_u32.to_le_bytes());
@@ -1266,13 +1271,54 @@ mod tests {
 
     #[test]
     fn clip_bone_count_mismatch_errors() {
-        // Build a character whose skeletal clip has the wrong bone count
-        // by hand-serialising bones=1 but clip numhin=2.
+        let c = synthetic_character();
+        let mut bytes = serialize(&c);
+        let numhin = first_clip_body(&bytes, &c) + 4;
+        assert_eq!(bytes[numhin], 2);
+        bytes[numhin] = 1;
+        assert!(matches!(
+            parse(&bytes),
+            Err(ParseError::ClipBoneCountMismatch)
+        ));
+    }
+
+    /// Offset of the first clip's frame count, followed by its bone count.
+    fn first_clip_body(bytes: &[u8], c: &Character) -> usize {
+        // tag, length and clip count, then the name, kind and body length.
+        find_tag(bytes, *b"CLPS") + 12 + 2 + c.clips[0].name.len() + 2 + 4
+    }
+
+    #[test]
+    fn clip_without_frames_round_trips() {
         let mut c = synthetic_character();
-        c.bones.pop(); // now 1 bone
-        c.bones[0].attachments = vec![Attachment::static_mesh(0)];
-        // frmval rows still have width 2 → numhin 2 != bones 1.
-        let bytes = serialize(&c);
+        c.clips.truncate(1);
+        c.clips[0].data = ClipData::Skeletal {
+            frmval: Vec::new(),
+            seq: Vec::new(),
+        };
+        let mut bytes = serialize(&c);
+        assert_eq!(parse(&bytes).unwrap().clips[0].data, c.clips[0].data);
+        // Older builds stored zero bones here.
+        let numhin = first_clip_body(&bytes, &c) + 4;
+        assert_eq!(bytes[numhin], 2);
+        bytes[numhin] = 0;
+        assert_eq!(parse(&bytes).unwrap().clips[0].data, c.clips[0].data);
+    }
+
+    /// Such frames take no bytes, so a tiny file could ask for billions.
+    #[test]
+    fn frames_without_bones_are_rejected() {
+        let mut c = synthetic_character();
+        c.bones.clear();
+        c.clips.truncate(1);
+        c.clips[0].data = ClipData::Skeletal {
+            frmval: vec![Vec::new(); 3],
+            seq: Vec::new(),
+        };
+        let mut bytes = serialize(&c);
+        assert!(parse(&bytes).is_ok(), "the writer drops empty rows");
+        let numfrm = first_clip_body(&bytes, &c);
+        bytes[numfrm..numfrm + 4].fill(0xff);
         assert!(matches!(
             parse(&bytes),
             Err(ParseError::ClipBoneCountMismatch)

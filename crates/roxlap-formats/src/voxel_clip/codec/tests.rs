@@ -124,3 +124,28 @@ fn compression_must_save_space_including_the_length_prefix() {
     clip.extra_chunks.push((*b"XTRA", vec![b'*'; 9]));
     assert!(clip.serialize().ends_with(b"XTRA\0\x09\0\0\0*********"));
 }
+
+/// The parser refuses to inflate more than `MAX_CHUNK_INFLATE`.
+#[test]
+fn clips_over_the_inflate_limit_round_trip() {
+    let dims = [256, 256, 256];
+    let frame = VoxelFrame {
+        occupancy: vec![0; 256 * 256 * 8],
+        color_offsets: vec![0; 256 * 256 + 1],
+        colors: Vec::new(),
+    };
+    let clip = VoxelClip::from_frames(
+        dims,
+        [0.0; 3],
+        1.0,
+        LoopMode::Loop,
+        &vec![frame; 30],
+        &[],
+        100,
+        1,
+    );
+    let bytes = clip.serialize();
+    assert!(bytes.len() > super::MAX_CHUNK_INFLATE);
+    let same = VoxelClip::parse(&bytes).unwrap() == clip;
+    assert!(same, "the clip changed");
+}

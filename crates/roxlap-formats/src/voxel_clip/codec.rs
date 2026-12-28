@@ -25,8 +25,8 @@ const TAG_TIME: [u8; 4] = *b"TIME";
 /// Chunk `flags` bit: the payload is raw-deflated (`raw_len(u32) | data`).
 const CHUNK_FLAG_DEFLATED: u8 = 0x01;
 /// Cap on a deflated chunk's claimed uncompressed size (decompression-bomb
-/// guard). A real `.rvc` chunk never approaches this; a larger claim is
-/// rejected before it can drive a giant allocation.
+/// guard). A larger claim is rejected before it can drive a giant
+/// allocation, so the writer stores larger chunks raw.
 const MAX_CHUNK_INFLATE: usize = 64 << 20; // 64 MiB
 
 /// QE.6b - per-axis clip dimension cap. Keeps `cols * owpc` far from usize
@@ -267,9 +267,12 @@ fn write_chunk(out: &mut Vec<u8>, tag: [u8; 4], body: impl FnOnce(&mut Vec<u8>))
     body(&mut raw);
     out.extend_from_slice(&tag);
 
-    let deflated = miniz_oxide::deflate::compress_to_vec(&raw, DEFLATE_LEVEL);
-    // `+4` accounts for the raw-length prefix a deflated payload carries.
-    if deflated.len() + 4 < raw.len() {
+    // The parser refuses to inflate anything larger.
+    let deflated = (raw.len() <= MAX_CHUNK_INFLATE)
+        .then(|| miniz_oxide::deflate::compress_to_vec(&raw, DEFLATE_LEVEL))
+        // `+4` accounts for the raw-length prefix a deflated payload carries.
+        .filter(|deflated| deflated.len() + 4 < raw.len());
+    if let Some(deflated) = deflated {
         out.push(CHUNK_FLAG_DEFLATED);
         let len = u32::try_from(deflated.len() + 4).expect("chunk length fits u32");
         out.extend_from_slice(&len.to_le_bytes());

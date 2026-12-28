@@ -68,6 +68,7 @@
 mod mip;
 
 use core::fmt;
+use core::ops::Range;
 
 use mip::build_mip_level;
 
@@ -164,6 +165,7 @@ impl Vxl {
     /// This is the one-call "dense model → `.vxl`" path: no slab-format
     /// reimplementation. Internally an [`Vxl::empty`] world with each
     /// column's solid runs inserted via the colour-callback edit path.
+    /// The pool grows for models that need more than the default headroom.
     #[must_use]
     pub fn from_dense<F: Fn(u32, u32, u32) -> Option<VoxColor>>(vsid: u32, occupied: F) -> Vxl {
         let mut vxl = Self::seeded_air(vsid, DEFAULT_EDIT_HEADROOM_PER_COLUMN);
@@ -631,9 +633,7 @@ impl Vxl {
             for &off in &table[..table.len() - 1] {
                 let start = off as usize;
                 let len = slng(&self.data[start..]);
-                for d in start / 4..(start + len).div_ceil(4) {
-                    vbit[d >> 5] |= 1u32 << (d & 31);
-                }
+                mark_used(&mut vbit, off / 4..(start + len).div_ceil(4) as u32);
             }
         }
         self.vbit = vbit;
@@ -705,11 +705,8 @@ impl Vxl {
         for mip in 0..self.mip_count() {
             let table = self.column_offset_for_mip(mip);
             for &off in &table[..table.len() - 1] {
-                let lo = (off / 4) as usize;
                 let len = slng(&self.data[off as usize..]);
-                for d in lo..lo + len.div_ceil(4) {
-                    vbit[d >> 5] |= 1u32 << (d & 31);
-                }
+                mark_used(&mut vbit, off / 4..off / 4 + len.div_ceil(4) as u32);
             }
         }
 
@@ -718,7 +715,8 @@ impl Vxl {
     }
 
     /// Allocate `n_bytes` of slab pool, returning a byte offset into
-    /// [`Vxl::data`]. Voxlap's `voxalloc` (``).
+    /// [`Vxl::data`]. Voxlap's `voxalloc` (``), except that a full pool
+    /// grows. Reserving enough up front avoids the copies.
     ///
     /// `n_bytes` MUST be a positive multiple of 4 (slab records are
     /// dword-aligned).
@@ -728,9 +726,8 @@ impl Vxl {
     /// - Panics if [`Vxl::reserve_edit_capacity`] was not called first
     ///   (`vbit` is empty).
     /// - Panics if `n_bytes == 0` or not a multiple of 4.
-    /// - Panics if the pool is full (after two scan passes from
-    ///   `vbiti` and from 0). Callers should size the headroom in
-    ///   `reserve_edit_capacity` to absorb expected churn.
+    /// - Panics if the pool would have to grow past 4 GiB, the reach of
+    ///   the `u32` column offsets.
     pub fn voxalloc(&mut self, n_bytes: u32) -> u32 {
         assert!(
             !self.vbit.is_empty(),
@@ -741,53 +738,67 @@ impl Vxl {
             "voxalloc n_bytes must be a positive multiple of 4 (got {n_bytes})"
         );
 
-        let danum = n_bytes / 4;
-        let total_dwords = u32::try_from(self.data.len() / 4).expect("pool dwords fit in u32");
-        assert!(
-            danum <= total_dwords,
-            "voxalloc: requested span > pool size"
-        );
-        let vend = total_dwords - danum;
+        let words = n_bytes / 4;
+        loop {
+            if let Some(start) = self.find_free(words) {
+                self.vbiti = start + words;
+                mark_used(&mut self.vbit, start..self.vbiti);
+                return start * 4;
+            }
+            self.grow_pool(n_bytes as usize);
+        }
+    }
 
-        for _badcnt in 0..2 {
-            while self.vbiti < vend {
-                if vbit_is_set(&self.vbit, self.vbiti) {
-                    self.vbiti += danum;
-                    continue;
-                }
-                // Walk back to the first dword of the surrounding
-                // free run.
-                let mut p0 = self.vbiti;
-                while p0 > 0 && !vbit_is_set(&self.vbit, p0 - 1) {
-                    p0 -= 1;
-                }
-                // Verify [p0, p0+danum) is entirely free by probing
-                // backward from p0+danum-1 down to vbiti+1 (the
-                // [p0..=vbiti] half is already proven free by the walk
-                // above, plus vbiti's own bit which we know is clear).
-                let mut p1 = p0 + danum - 1;
-                let mut found = true;
-                while p1 > self.vbiti {
-                    if vbit_is_set(&self.vbit, p1) {
-                        found = false;
-                        break;
+    /// First dword of a free run of `words`, searched from the roving
+    /// index and then once more from the start of the pool.
+    #[inline]
+    fn find_free(&mut self, words: u32) -> Option<u32> {
+        let total = u32::try_from(self.data.len() / 4).expect("pool dwords fit in u32");
+        let last = total.checked_sub(words)?;
+        for _ in 0..2 {
+            while self.vbiti < total {
+                if !vbit_is_set(&self.vbit, self.vbiti) {
+                    // Walk back to the first dword of this free run.
+                    let mut start = self.vbiti;
+                    while start > 0 && !vbit_is_set(&self.vbit, start - 1) {
+                        start -= 1;
                     }
-                    p1 -= 1;
+                    if start <= last
+                        && word_masks(start..start + words)
+                            .all(|(w, mask)| self.vbit[w] & mask == 0)
+                    {
+                        return Some(start);
+                    }
                 }
-                if !found {
-                    self.vbiti += danum;
-                    continue;
-                }
-
-                self.vbiti = p0 + danum;
-                for k in p0..self.vbiti {
-                    self.vbit[(k >> 5) as usize] |= 1u32 << (k & 31);
-                }
-                return p0 * 4;
+                self.vbiti += words;
             }
             self.vbiti = 0;
         }
-        panic!("voxalloc: vbuf full (cannot allocate {n_bytes} bytes)");
+        None
+    }
+
+    /// Append free space for at least `n_bytes`. Growing by half the pool
+    /// keeps the copying cheap over many allocations.
+    #[cold]
+    #[inline(never)]
+    fn grow_pool(&mut self, n_bytes: usize) {
+        const MAX_POOL: usize = u32::MAX as usize & !3;
+        let old_len = self.data.len();
+        let new_len = (old_len + n_bytes.max(old_len / 2))
+            .next_multiple_of(4)
+            .min(MAX_POOL);
+        assert!(
+            new_len >= old_len + n_bytes,
+            "voxalloc: slab pool cannot exceed 4 GiB"
+        );
+        let mut data = std::mem::take(&mut self.data).into_vec();
+        data.reserve_exact(new_len - old_len);
+        data.resize(new_len, 0);
+        self.data = data.into_boxed_slice();
+        let mut vbit = std::mem::take(&mut self.vbit).into_vec();
+        vbit.resize((new_len / 4).div_ceil(32), 0);
+        self.vbit = vbit.into_boxed_slice();
+        self.vbiti = (old_len / 4) as u32;
     }
 
     /// Free the slab at `byte_offset` (which must point at the start
@@ -801,6 +812,7 @@ impl Vxl {
     /// # Panics
     ///
     /// Panics if [`Vxl::reserve_edit_capacity`] was not called first.
+    #[inline]
     pub fn voxdealloc(&mut self, byte_offset: u32) {
         assert!(
             !self.vbit.is_empty(),
@@ -808,23 +820,9 @@ impl Vxl {
         );
         let len_bytes = u32::try_from(slng(&self.data[byte_offset as usize..]))
             .expect("slab length fits in u32");
-        let i = byte_offset / 4;
-        let j = (byte_offset + len_bytes) / 4;
-        let i_word = (i >> 5) as usize;
-        let j_word = (j >> 5) as usize;
-        let i_bit = i & 31;
-        let j_bit = j & 31;
-
-        if i_word == j_word {
-            // Range fits in a single word.
-            let mask = p2m(j_bit) ^ p2m(i_bit);
-            self.vbit[i_word] &= !mask;
-        } else {
-            self.vbit[i_word] &= p2m(i_bit);
-            self.vbit[j_word] &= !p2m(j_bit);
-            for w in (i_word + 1)..j_word {
-                self.vbit[w] = 0;
-            }
+        let start = byte_offset / 4;
+        for (w, mask) in word_masks(start..start + len_bytes / 4) {
+            self.vbit[w] &= !mask;
         }
     }
 }
@@ -850,7 +848,7 @@ pub fn slng(slab: &[u8]) -> usize {
 /// Walk in dwords, the unit of a slab's next pointer. Return the range
 /// declared by the terminal slab, or the index of a missing header.
 /// Only the file parser needs to check that the final colours are present.
-fn terminal_slab(words: &[[u8; 4]], mut at: usize) -> Result<core::ops::Range<usize>, usize> {
+fn terminal_slab(words: &[[u8; 4]], mut at: usize) -> Result<Range<usize>, usize> {
     loop {
         let &[next, first, last, _] = words.get(at).ok_or(at)?;
         if next == 0 {
@@ -893,13 +891,22 @@ pub fn slab_is_empty_column(slab: &[u8]) -> bool {
     slab.len() >= 4 && slab[0] == 0 && i32::from(slab[2]) + 1 < i32::from(slab[1])
 }
 
-/// `p2m[k]` — bitmask with the low `k` bits set (`(1 << k) - 1`).
-/// Voxlap's `p2m` table (a 32-entry static array). `k` MUST be in
-/// `0..=31`.
+/// The bitmap words covering a dword range, each with a mask of its bits.
 #[inline]
-fn p2m(k: u32) -> u32 {
-    debug_assert!(k <= 31, "p2m takes 0..=31 (got {k})");
-    if k == 0 { 0 } else { (1u32 << k) - 1 }
+fn word_masks(range: Range<u32>) -> impl Iterator<Item = (usize, u32)> {
+    let Range { start, end } = range;
+    let (first, last) = (start / 32, (end - 1) / 32);
+    (first..end.div_ceil(32)).map(move |w| {
+        let from = if w == first { start % 32 } else { 0 };
+        let to = if w == last { (end - 1) % 32 } else { 31 };
+        (w as usize, (u32::MAX << from) & (u32::MAX >> (31 - to)))
+    })
+}
+
+fn mark_used(vbit: &mut [u32], range: Range<u32>) {
+    for (w, mask) in word_masks(range) {
+        vbit[w] |= mask;
+    }
 }
 
 #[inline]
@@ -1726,12 +1733,12 @@ mod tests {
 
     #[test]
     fn voxdealloc_freed_region_reused_after_full_scan() {
-        // Pool: 32 (existing) + 32 headroom = 64 bytes = 16 dwords.
-        // Three 8-byte allocs fill dwords 8..14; vbiti reaches vend=14.
+        // Pool: 32 (existing) + 24 headroom = 56 bytes = 14 dwords.
+        // Three 8-byte allocs fill it completely.
         // After freeing alloc #1, the next voxalloc resets vbiti to 0
         // and finds the freed dwords on the second pass.
         let mut vxl = build_synthetic_2x2([1, 2, 3, 4]);
-        vxl.reserve_edit_capacity(32);
+        vxl.reserve_edit_capacity(24);
         let a = vxl.voxalloc(8);
         let _b = vxl.voxalloc(8);
         let _c = vxl.voxalloc(8);
@@ -1739,6 +1746,19 @@ mod tests {
         vxl.voxdealloc(a);
         let reused = vxl.voxalloc(8);
         assert_eq!(reused, a, "freed region should be reused on rescan");
+    }
+
+    #[test]
+    fn voxdealloc_frees_a_slab_at_the_very_end() {
+        // 32 bytes of columns + 96 free = 32 dwords, one whole bitmap word.
+        let mut vxl = build_synthetic_2x2([1, 2, 3, 4]);
+        vxl.reserve_edit_capacity(96);
+        let at = vxl.voxalloc(96);
+        assert_eq!((at, vxl.vbit[0]), (32, u32::MAX));
+        // A terminal slab with 23 colours fills it.
+        vxl.data[32..36].copy_from_slice(&[0, 1, 23, 0]);
+        vxl.voxdealloc(at);
+        assert_eq!(vxl.vbit[..], [0xff]);
     }
 
     #[test]
@@ -1810,15 +1830,67 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "voxalloc: vbuf full")]
-    fn voxalloc_panics_when_pool_full() {
+    fn voxalloc_fills_the_pool_then_grows() {
         let mut vxl = build_synthetic_2x2([1, 2, 3, 4]);
-        // Headroom = 16 bytes = 4 dwords. Alloc 8 bytes twice → 4 dwords used,
-        // 0 left. Third alloc must fail.
+        let columns: Vec<_> = (0..4).map(|i| vxl.column_data(i).to_vec()).collect();
+        let used = vxl.data.len() as u32;
         vxl.reserve_edit_capacity(16);
-        let _ = vxl.voxalloc(8);
-        let _ = vxl.voxalloc(8);
-        let _ = vxl.voxalloc(8); // panics
+        assert_eq!([vxl.voxalloc(8), vxl.voxalloc(8)], [used, used + 8]);
+        assert_eq!(vxl.data.len() as u32, used + 16, "an exact fit stays put");
+        // A request larger than half the pool must still fit.
+        assert_eq!(vxl.voxalloc(400), used + 16);
+        assert!(vxl.data.len() as u32 >= used + 416);
+        assert_eq!(vxl.vbit.len(), (vxl.data.len() / 4).div_ceil(32));
+        for (i, column) in columns.iter().enumerate() {
+            assert_eq!(vxl.column_data(i), column, "column {i}");
+        }
+    }
+
+    /// Detailed columns need up to four times the default headroom.
+    #[test]
+    fn from_dense_fits_the_most_detailed_columns() {
+        const C: VoxColor = VoxColor(0x80_12_34_56);
+        type Solid = fn(u32, u32, u32) -> bool;
+        let models: [(&str, Solid); 3] = [
+            ("stripes", |_, _, z| z % 2 == 0),
+            ("checkerboard", |x, y, z| (x + y + z) % 2 == 0),
+            ("noise", |x, y, z| {
+                let h = (x * 73 + y * 179 + z * 283).wrapping_mul(0x9E37_79B1);
+                (h ^ (h >> 15)) & 0x100 != 0
+            }),
+        ];
+        for (name, solid) in models {
+            let mut vxl = Vxl::from_dense(32, |x, y, z| solid(x, y, z).then_some(C));
+            vxl.generate_mips(5);
+            for y in 0..32 {
+                for x in 0..32 {
+                    let mut spans = [0; crate::edit::SPAN_STRIDE];
+                    crate::edit::expandrle(vxl.column_data((y * 32 + x) as usize), &mut spans);
+                    let mut runs = spans.as_chunks::<2>().0.iter().peekable();
+                    for z in 0..256 {
+                        while runs.peek().is_some_and(|r| r[1] <= z && r[1] < MAXZDIM) {
+                            runs.next();
+                        }
+                        let run = runs.peek().expect("terminated column");
+                        let got = (run[0]..run[1]).contains(&z);
+                        assert_eq!(got, solid(x, y, z as u32), "{name} ({x}, {y}, {z})");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rebuilding the mips trims the spare space behind the last column.
+    #[test]
+    fn edits_and_mip_rebuilds_can_alternate() {
+        use crate::edit::set_sphere;
+        let mut vxl = Vxl::empty(16);
+        for i in 0..200 {
+            let colour = (i % 3 != 0).then_some(VoxColor(0x80_12_34_56));
+            set_sphere(&mut vxl, [8, 8, 20 + i], 5, colour);
+            vxl.generate_mips(4);
+        }
+        assert_eq!(vxl.voxel_color(8, 8, 214), Some(VoxColor(0x80_12_34_56)));
     }
 
     #[test]

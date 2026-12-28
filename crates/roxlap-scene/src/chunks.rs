@@ -17,9 +17,8 @@ use crate::{CHUNK_SIZE_XY, Grid};
 
 /// Bytes of edit-pool headroom reserved per chunk on creation.
 /// 256 bytes/column × 128² columns ≈ 4 MiB; a generous budget for
-/// runtime edits within a single chunk before [`voxalloc`] starts
-/// returning out-of-space. Tunable later if memory becomes an
-/// issue.
+/// runtime edits within a single chunk before [`voxalloc`] has to
+/// grow the pool. Tunable later if memory becomes an issue.
 ///
 /// [`voxalloc`]: roxlap_formats::vxl::Vxl::voxalloc
 const CHUNK_EDIT_HEADROOM_PER_COLUMN: usize = 256;
