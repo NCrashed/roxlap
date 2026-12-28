@@ -66,9 +66,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The procedural `Kv6` builders call `fill` once per coordinate in file order.
   Shaded models and voxel clips reuse the direction for each distinct
   neighbourhood gradient.
+- `roxlap-cavegen` generates the same caves more than 10x faster.
 
 ### Fixed
 
+- A cave seed gives the same cave on the web as on 64-bit platforms. Existing
+  seeds look different on the web now.
+- `pack_dense_grid_to_vxl` no longer panics on very detailed grids, and huge
+  worlds keep room for their mips.
+- Magenta caves without any seeds are no longer black.
 - `Scene::raycast` and `raycast_clipped` report the exact chunk face
   when crossing empty space. Hits at the distance limit and grazing
   hits are preserved. Infinite ranges no longer overflow the step count.
