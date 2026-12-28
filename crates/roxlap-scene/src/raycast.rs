@@ -5,7 +5,7 @@
 
 use std::cmp::Ordering;
 
-use glam::{DQuat, DVec3, IVec3};
+use glam::{BVec3, DQuat, DVec3, IVec3};
 
 use crate::addr::{CHUNK_SIZE, voxel_split};
 use crate::{Grid, GridId, Scene, VoxColor};
@@ -249,7 +249,10 @@ impl Crossing {
 
     fn exact_gap(self) -> Option<f64> {
         let [gap, rest, offset] = self.gap;
-        (rest + offset == 0.0).then_some(gap)
+        // Near a translated face the offset can span several ulps of
+        // the gap and still add to it exactly.
+        let (gap, error) = two_sum(gap, offset);
+        (rest + error == 0.0).then_some(gap)
     }
 
     fn point(self, origin: DVec3, dir: DVec3) -> DVec3 {
@@ -315,12 +318,19 @@ impl Walk {
 
         // The bounds are half-open.
         let (lo, hi) = (bounds.0 * size, bounds.1 * size);
-        let beside = origin.cmplt(lo) | origin.cmpge(hi);
-        let leaving = (origin.cmple(lo) & backward) | (origin.cmpge(hi) & dir.cmpgt(DVec3::ZERO));
+        // Subtract the translation remainder last. A rounded origin can
+        // land exactly on a face from either side of it.
+        let to_lo = (lo - origin) - origin_error;
+        let to_hi = (hi - origin) - origin_error;
+        let below = to_lo.cmpgt(DVec3::ZERO);
+        let at_or_above = to_hi.cmple(DVec3::ZERO);
+        let beside = below | at_or_above;
+        let leaving =
+            (to_lo.cmpge(DVec3::ZERO) & backward) | (at_or_above & dir.cmpgt(DVec3::ZERO));
         if ((still & beside) | leaving).any() {
             return None;
         }
-        let far = (DVec3::select(backward, lo, hi) - origin) / dir;
+        let far = DVec3::select(backward, to_lo, to_hi) / dir;
         let far = DVec3::select(still, DVec3::INFINITY, far).min_element();
 
         let mut walk = Self {
@@ -341,29 +351,33 @@ impl Walk {
             next: DVec3::INFINITY,
             after: DVec3::INFINITY,
         };
-        walk.enter(lo, hi)?;
+        let outside = below | to_hi.cmplt(DVec3::ZERO);
+        walk.enter(DVec3::select(backward, hi, lo), outside)?;
         Some(walk)
     }
 
-    fn enter(&mut self, lo: DVec3, hi: DVec3) -> Option<()> {
-        let backward = self.step.cmplt(IVec3::ZERO);
-        let near = DVec3::select(backward, hi, lo);
-        // The ray is in the bounds once it has crossed the last of these.
-        let outside = (self.origin.cmplt(lo) & !backward) | (self.origin.cmpgt(hi) & backward);
+    fn enter(&mut self, near: DVec3, outside: BVec3) -> Option<()> {
+        // The ray is in the bounds once it has crossed the last near face.
         let entry = (0..3)
             .filter(|&axis| outside.test(axis))
             .map(|axis| (axis, near[axis]))
             .reduce(|a, b| if self.before(a, b) { b } else { a });
         if let Some((axis, face)) = entry {
+            let backward = self.step.cmplt(IVec3::ZERO);
             self.cell[axis] = IVec3::select(backward, self.bounds.1, self.bounds.0)[axis];
             self.reach(axis, self.time((axis, face)))?;
         }
         self.settle(entry)
     }
 
+    /// Signed distance along an axis, including the grid translation.
+    fn gap(&self, axis: usize, face: f64) -> f64 {
+        (face - self.origin[axis]) - self.origin_error[axis]
+    }
+
     /// When the ray crosses a face, given as its axis and position.
     fn time(&self, (axis, face): (usize, f64)) -> f64 {
-        (face - self.origin[axis]) / self.dir[axis]
+        self.gap(axis, face) / self.dir[axis]
     }
 
     /// Whether the ray crosses face `a` before face `b`, on two different axes.
@@ -406,7 +420,8 @@ impl Walk {
 
     fn times(&self, faces: DVec3) -> DVec3 {
         let still = self.step.cmpeq(IVec3::ZERO);
-        DVec3::select(still, DVec3::INFINITY, (faces - self.origin) / self.dir)
+        let gaps = (faces - self.origin) - self.origin_error;
+        DVec3::select(still, DVec3::INFINITY, gaps / self.dir)
     }
 
     /// The axis on which the ray leaves `cell`. `times` are its crossings.
@@ -476,7 +491,7 @@ impl Walk {
     /// on all of them where it starts. `None` if an `i32` cannot hold it.
     fn settle(&mut self, entry: Option<(usize, f64)>) -> Option<()> {
         let travel = self.dir * self.t;
-        let at = self.origin + travel;
+        let at = (self.origin + travel) + self.origin_error;
         for axis in 0..3 {
             if entry.is_some_and(|(crossed, _)| crossed == axis) {
                 continue;
@@ -495,8 +510,8 @@ impl Walk {
                     }
                     self.before((axis, face), entry)
                 }
-                _ if backward => self.origin[axis] <= face,
-                _ => self.origin[axis] >= face,
+                _ if backward => self.gap(axis, face) >= 0.0,
+                _ => self.gap(axis, face) <= 0.0,
             };
             let cell = nearest - f64::from(crossed == backward);
             self.cell[axis] = cell as i32;
@@ -514,8 +529,13 @@ impl Walk {
     fn distance(&self, entry: Crossing) -> f64 {
         // The caller may have the limit as a plain number or as the length of
         // the way. Both have to match.
-        let way = || (self.dir * self.t).length();
-        self.whole_distance(entry).unwrap_or_else(way)
+        self.whole_distance(entry).unwrap_or_else(|| {
+            // The walk's time is approximate. Combine both remainders before
+            // rounding the gap for the inclusive distance check.
+            let [gap, rest, offset] = entry.gap;
+            let time = (gap + (rest + offset)) / entry.speed;
+            (self.dir * time).length()
+        })
     }
 
     /// The distance if `f64` holds it without rounding. For that `dir` needs a

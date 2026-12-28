@@ -14,13 +14,17 @@ fn local_walk(
 }
 
 fn scene_with(voxels: &[IVec3]) -> Scene {
+    scene_with_grid(GridTransform::identity(), voxels).0
+}
+
+fn scene_with_grid(transform: GridTransform, voxels: &[IVec3]) -> (Scene, GridId) {
     let mut scene = Scene::new();
-    let id = scene.add_grid(GridTransform::identity());
+    let id = scene.add_grid(transform);
     let grid = scene.grid_mut(id).unwrap();
     for &voxel in voxels {
         grid.set_voxel(voxel, Some(VoxColor(0x80_ab_cd_ef)));
     }
-    scene
+    (scene, id)
 }
 
 #[test]
@@ -1259,4 +1263,117 @@ fn the_sign_of_a_sum_survives_cancellation() {
     assert_eq!(sign([big, 1.0, -tiny, 0.0, -big, 0.0, -1.0, 0.0]), Less);
     assert_eq!(sign([tiny, big, 1.0, -big, -1.0, 0.0, 0.0, 0.0]), Greater);
     assert_eq!(sign([0.1, 0.2, 0.3, -0.3, -0.2, -0.1, big, -big]), Equal);
+}
+
+#[test]
+fn translated_faces_obey_the_inclusive_world_range() {
+    // All three grids place the same voxel at world (0, 0, 0).
+    for x in [0, 2, 1024] {
+        let grid = GridTransform::at(-DVec3::X * f64::from(x));
+        let (scene, _) = scene_with_grid(grid, &[IVec3::new(x, 0, 0)]);
+        for distance in [0.1_f64, 0.3] {
+            let from = DVec3::new(-distance, 0.5, 0.5);
+            let cast = |limit| scene.raycast(from, DVec3::X, limit);
+            assert_eq!(cast(distance).map(|h| h.t), Some(distance), "offset {}", -x);
+            assert!(cast(distance.next_down()).is_none());
+        }
+    }
+}
+
+#[test]
+fn shortening_a_ray_cannot_replace_the_nearest_hit_with_a_farther_one() {
+    let grid = GridTransform::at(-DVec3::X * 1024.0);
+    let (mut scene, near) = scene_with_grid(grid, &[IVec3::new(1024, 0, 0)]);
+    let far = scene.add_grid(GridTransform::at(DVec3::X * 1.0e-14));
+    scene
+        .grid_mut(far)
+        .unwrap()
+        .set_voxel(IVec3::ZERO, Some(VoxColor(0x80_ab_cd_ef)));
+    let from = DVec3::new(-0.1, 0.5, 0.5);
+    let cast = |limit| scene.raycast(from, DVec3::X, limit).unwrap();
+    let hit = cast(1.0);
+    assert_eq!(hit.grid, near);
+    assert_eq!(cast(0.100_000_000_000_015), hit);
+}
+
+#[test]
+fn translating_grid_coordinates_preserves_x_before_y() {
+    for shift in [0, 1024] {
+        let grid = GridTransform::at(-DVec3::X * f64::from(shift));
+        let x_first = IVec3::new(shift, -1, 0);
+        let y_first = IVec3::new(shift - 1, 0, 0);
+        let (scene, id) = scene_with_grid(grid, &[x_first, y_first]);
+        let from = DVec3::new(-0.1, -0.1, 0.5);
+        let dir = DVec3::new(1.0, 1.0, 0.0);
+        let hit = scene.raycast(from, dir, 2.0).unwrap();
+        assert_eq!(hit.voxel, x_first);
+        assert_eq!(scene.resolve_voxel(from, dir), Some((id, x_first)));
+    }
+}
+
+#[test]
+fn translated_distance_rounds_once_when_both_subtractions_lose_precision() {
+    // Translating the start and subtracting it from the face each round.
+    let (scene, _) = scene_with_grid(GridTransform::at(-DVec3::X), &[IVec3::new(2, 0, 0)]);
+    for x in [-0.09, -0.16] {
+        let from = DVec3::new(x, 0.5, 0.5);
+        let distance = 1.0 - x;
+        let cast = |limit| scene.raycast(from, DVec3::X, limit);
+        assert_eq!(cast(distance).map(|h| h.t), Some(distance));
+        assert!(cast(distance.next_down()).is_none());
+    }
+}
+
+#[test]
+fn translated_diagonal_keeps_an_exact_distance() {
+    // The direction has length 3. Translation rounds the starting X, but
+    // the exact gap and the distance both fit in an f64.
+    let grid = GridTransform::at(-DVec3::X * 1024.0);
+    let (scene, _) = scene_with_grid(grid, &[IVec3::new(1024, 0, 0)]);
+    let from = DVec3::new(-0.001, 0.5, 0.5);
+    let dir = DVec3::new(2.0, 1.0, 2.0);
+    let cast = |limit| scene.raycast(from, dir, limit).map(|h| h.t);
+    assert_eq!(cast(0.0015), Some(0.0015));
+    assert!(cast(0.0015_f64.next_down()).is_none());
+}
+
+#[test]
+fn translated_starts_stay_on_the_right_side_of_both_faces() {
+    // At this shift both sides of the face round to the same local origin.
+    let tiny = 1.0e-14_f64;
+    for shift in [1024, 1025, -1024, -1025] {
+        for sign in [1, -1] {
+            let grid = GridTransform::at(-DVec3::X * f64::from(shift));
+            let cell = IVec3::new(shift - i32::from(sign < 0), 0, 0);
+            let (scene, _) = scene_with_grid(grid, &[cell]);
+            let inward = DVec3::X * f64::from(sign);
+            let face = DVec3::new(0.0, 0.5, 0.5);
+            let inside = face + tiny * inward;
+            let outside = face - tiny * inward;
+            let cast = |pos, dir, limit| scene.raycast(pos, dir, limit).map(|h| (h.voxel, h.t));
+            assert_eq!(cast(inside, DVec3::Y, 100.0), Some((cell, 0.0)));
+            assert_eq!(cast(inside, -inward, 100.0), Some((cell, 0.0)));
+            assert_eq!(cast(outside, DVec3::Y, 100.0), None);
+            assert_eq!(cast(outside, -inward, 100.0), None);
+            assert_eq!(cast(outside, inward, tiny.next_down()), None);
+            assert_eq!(cast(outside, inward, tiny), Some((cell, tiny)));
+        }
+    }
+}
+
+#[test]
+fn translated_distant_ray_keeps_its_height_on_a_rotated_grid() {
+    // Half a turn about (1, 1, sqrt(2)) keeps the ray parallel to local XY.
+    // The grid shift contributes all of local Z. 3 * sqrt(2) is in cell 4.
+    let grid = GridTransform {
+        rotation: DQuat::from_xyzw(0.5, 0.5, std::f64::consts::FRAC_1_SQRT_2, 0.0),
+        ..GridTransform::at(DVec3::new(-3.0, -3.0, 0.0))
+    };
+    let target = IVec3::new(0, -1, 4);
+    let (scene, _) = scene_with_grid(grid, &[target]);
+    let dir = DVec3::new(-1.0, 1.0, 0.0);
+    for distance in [128.0, 2.0_f64.powi(60)] {
+        let hit = scene.raycast(-dir * distance, dir, f64::INFINITY);
+        assert_eq!(hit.map(|h| h.voxel), Some(target), "{distance}");
+    }
 }
