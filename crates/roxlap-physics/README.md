@@ -81,9 +81,11 @@ posed KV6 instances. One collision grid holds the masonry. The title shows
 measured FPS, internal resolution and **Auto** or **Fixed** mode. GPU rendering
 starts at 360 pixels high on discrete GPUs and 180 on low-power GPUs.
 After two slow half-second samples, Auto reduces the scene resolution to
-fit the measured frame time. It raises detail one step at a time after at
-least 2.5 seconds of spare capacity. The automatic steps are 180, 216, 270
-and 360 pixels high. The HUD stays at window resolution and shadows stay on.
+fit the measured frame time. A sample is slow if the average exceeds 21 ms,
+or if it exceeds 18 ms and at least three frames take 40 ms or more.
+Auto raises detail one step at a time after at least 2.5 seconds of spare
+capacity. The automatic steps are 180, 216, 270 and 360 pixels high.
+The HUD stays at window resolution and shadows stay on.
 
 Use `-- --fixed-resolution` to hold the starting preset, `-- --native` for
 window resolution, or `-- --no-shadows` to skip direct sun shadows.
@@ -124,9 +126,22 @@ colliders on load. Shots, mouse springs, dust, transient contact forces
 and unfinished fracture jobs are discarded. The next impacts may differ
 from a continuous run. Leave rubble enabled for saves with a pile layer.
 
-Saving takes place on the simulation thread after a completed tick.
-The window can keep drawing while the simulation pauses for the write.
-The old file is replaced only after the new one has been written and synced.
+Foundry reads existing version 1 and 2 saves. The next **F5** upgrades
+that slot to version 3. Keep a backup if you plan to use an older binary.
+Terrain is stored in independent chunks. A second save in the same scene
+skips capturing unchanged chunks. After a reload, the first save compares
+the captured bytes against records in the slot. Identical records for
+props, rubble and damage can also be reused.
+
+The simulation captures the changed terrain, damage and dynamic objects
+after a completed tick. Capturing a large pile or many moving props can
+still take time. A worker encodes voxel pages, verifies reused data,
+appends changed records and syncs the new index before switching one of
+two commit pointers. An interrupted append leaves the previous index
+readable. Old data is compacted into a new file once the payload area
+exceeds twice the live data plus 1 MiB. The first save, upgrades and
+compactions use a temporary file next to the destination.
+
 A failed **F9** keeps the current scene. At launch a failed load starts a
 clean scene and leaves the original file in place. Check stderr for the
 path and error before saving over it.
@@ -136,17 +151,23 @@ path and error before saving over it.
 See [Foundry's save order](../roxlap-scene-demo/examples/foundry/play/save.rs)
 and [body and link mapping](../roxlap-scene-demo/examples/foundry/props/save.rs).
 
-1. At a tick boundary, create a [checkpoint writer](src/checkpoint.rs).
-   Write a host version, scene identity and terrain snapshot. Use
-   `Masonry::save_damage` for each structural model in a stable order.
+1. Keep a [checkpoint::Journal](src/checkpoint/journal.rs) per save queue.
+   Call `begin(path)` at a tick boundary. Write a host version, scene
+   identity and `out.write_scene(&scene, |id| id == ground)?`. Omitting
+   the rubble grid avoids duplicating the pile records. Direct VXL edits
+   must bump chunk versions. For structures use `Destruction::save_damage`
+   or `Masonry::save_damage` for individual models in a stable order.
 2. Finish releasing cut stones. Save the [rubble layer](src/chips/rubble/streaming/save.rs)
    and the [editable bodies](src/debris/save.rs) with `PhysicsWorld::save_voxels`.
    Pass the same ordered body IDs to [`save_joints`](src/joint/save.rs).
    Encode gameplay roles as indices into the returned joint list.
-3. Save the cold `DebrisStream` with stable tags. Call `Writer::commit` only
-   on success. Each record has a CRC and a 256 MiB limit. Export visits
-   archived stones and bodies one group at a time without waking them.
-4. Build a fresh world and read the records in order. Rebuild masonry from
+3. Save the cold `DebrisStream` with stable tags. Submit the writer with
+   `journal.submit(out, callback)?`. The callback receives the write
+   result and record counts on the worker thread. Drop the writer to
+   abort before submission. Each record has a CRC and a 256 MiB limit.
+   For a synchronous linear file use `Writer::create` and `Writer::commit`.
+4. Read the records in order, using `Reader::read_scene` for the terrain.
+   Restore materials and register the same domains in order. Rebuild masonry from
    the saved terrain before calling `load_damage`. Enable streaming on the
    empty layer before loading to keep far deposits on disk. Use fresh body
    IDs in file order for `load_joints`. Publish the candidate only after
@@ -590,9 +611,10 @@ pieces kept solid. Audio stays off during benchmarks.
 When an impact or sustained compression splits detached masonry, Foundry
 turns small, free sandstone and granite chips into short-lived particles.
 At full detail the cutoff is 32 voxels in the workshop and aqueduct.
-In the Court of the Sun it starts at 512, so large shards from the first
-slab can still hit the floor below. At 16 detached bodies it rises to
-1,024 voxels and above 80 to 2,048.
+In the Court of the Sun it starts at 192. A long fragment can be a
+column or a beam even at low volume. Stones with at least 32 occupied
+cells and an extent over 12 cells on any axis keep their geometry and
+collider. Foundry measures the occupied bounds after each fracture.
 
 The [Foundry host](../roxlap-scene-demo/examples/foundry/props/budget.rs)
 also adjusts these limits to the cost of completed simulation steps. If
@@ -602,24 +624,28 @@ at least six ticks each below 70% of the budget. Rendering, waits between
 ticks, failed streaming polls and saving do not count. The solver timestep
 and player controls stay the same.
 
-| Pressure | Free chip cap | Workshop / aqueduct shard cutoff | Temple shard cutoff at 16+ bodies | Temple splinter cutoff at 16+ bodies | Retire landed stones |
-| --- | ---: | ---: | ---: | ---: | --- |
-| 0 | 64 | 32 | 1,024 | 96 | above 80 bodies, under 1,024 voxels |
-| 1 | 48 | 64 | 1,536 | 192 | above 64 bodies, under 1,280 voxels |
-| 2 | 32 | 128 | 2,048 | 384 | above 48 bodies, under 1,536 voxels |
-| 3 | 16 | 256 | 3,072 | 768 | above 36 bodies, under 2,048 voxels |
+| Pressure | Free chip cap | Workshop / aqueduct cutoff | Temple cutoff at 16–80 / 81+ bodies | Temple splinter cutoff at 16+ bodies | Retire landed stones | Pause repeated splits at |
+| --- | ---: | ---: | ---: | ---: | --- | ---: |
+| 0 | 64 | 32 | 256 / 384 | 96 | above 80 bodies, under 96 voxels | 96 bodies |
+| 1 | 48 | 64 | 320 / 384 | 128 | above 64 bodies, under 128 voxels | 80 bodies |
+| 2 | 32 | 128 | 384 / 448 | 192 | above 48 bodies, under 160 voxels | 64 bodies |
+| 3 | 16 | 256 | 512 / 512 | 256 | above 36 bodies, under 192 voxels | 48 bodies |
 
-Cutoffs are in voxels. Above 80 bodies the temple shard cutoff is always
-at least 2,048 unless overridden. The free chip cap counts all resident
-fragments but only limits new ordinary chips. The temple can also retire
-one small, free stone per tick, starting with the smallest in slow contact
-with the paving. Stones in flight, on a gallery or awaiting a split stay
+Cutoffs are in voxels. The free chip cap counts all resident fragments
+and only limits new ordinary chips. The temple can retire one small, free
+stone per tick, starting with the smallest in slow contact with the paving
+or lower rock bed. Stones in flight, on a gallery or awaiting a split stay
 in the simulation until they land or fracture.
 
-Use `--fixed-debris` to keep level 0 and the original count-based rules.
-Scripted tours always use those rules. `--min-shard-cells=N` fixes the
-shard cutoff and disables conversion on landing. A chip of exactly N
-voxels stays solid. `--max-debris=N` independently fixes the free chip cap.
+At the last threshold the temple pauses repeated impact and pressure
+fractures of loose masonry. Already queued cuts, direct shots, impacts on
+the terrain and structural failure continue. The solver still handles all
+collisions. This limits the number of new contact pairs in a crowded pile.
+
+Use `--fixed-debris` to hold pressure at level 0. Scripted tours always use
+those count-based rules. `--min-shard-cells=N` enables repeated splits at
+all loads, fixes the shard cutoff and disables conversion on landing.
+A chip of exactly N voxels stays solid. `--max-debris=N` independently fixes the free chip cap.
 Pressure starts at zero when opening a scene or loading a save. Changing
 detail affects future debris decisions and can change secondary impacts.
 It never recreates spent particles.
@@ -644,6 +670,49 @@ samples up to four voxel centres in that pose. The grains inherit the
 fragment's velocity and colours, bounce off terrain and fade over 1.1–1.7 s.
 They share a pool of 384 particles with impact dust. Overflow is discarded.
 Particles cannot be grabbed, carry weight or enter the debris archive.
+
+### Streaming structures across chunk boundaries
+
+Run the [headless district example](examples/district.rs).
+
+```sh
+cargo run --release -p roxlap-physics --example district
+```
+
+The example cuts a pier across a chunk boundary and immediately moves
+the player to a different building. The first collapse finishes in two
+batches. The example checks that all 159 loose voxels became rigid bodies.
+
+- Create one `Destruction` per scene. Call `register_structure` with a
+  grid ID, inclusive local bounds and a `StructureConfig`. Include the
+  fixed layer at `foundation_z` (+Z down). Put parts sharing supports
+  in **the same registration**. Independent structures can use disjoint
+  bounds on the same grid. Use `materials` to override strength and mass
+  by material ID and `crack` to select cells on a failed contact.
+- After each successful physics tick, pass the active anchors and
+  `Impacts::terrain_loads()` to `Destruction::step`. Use `apply_force`
+  for a one-step directional load. Use `wake` for an explicit off-screen
+  solve or after changing material IDs without changing terrain.
+- Workers follow solid edges onto neighbouring pages until they have
+  the supports for the selected area. A continuous fixed floor alone
+  does not pull in the whole map. An intervening edit invalidates the
+  old result. A collapse continues if its last anchor moves away.
+  Stable areas outside the retention distance release their models.
+- Consume each release once. Keep the body handles, editable volumes
+  and collision shapes for rendering and later edits. The host owns the
+  bodies and can pass them to its debris system. Dust is a list of
+  crushed terrain voxels. `model(id)` can be empty during a rebuild.
+  Check `pending` before declaring a collapse finished.
+
+`DestructionBudget` defaults to 2 million structural cells including
+pending reservations, 4,096 edited cells per cut, two publications per
+tick and 16 world units of retention. The 3 ms host budget stops admission
+between operations. A running operation can exceed it. The cell limit
+covers structural input and excludes solver scratch buffers, terrain,
+rendering and rigid bodies. A connected working set must fit as a whole.
+Inspect `blocked`, `deferred`, `resident_cells` and `elapsed`. Raise the
+cell limit with `set_capacity` to retry a blocked solve. The temple keeps
+its own zones, staged demolition sequence and debris presentation.
 
 ### Deriving load paths from voxels
 
@@ -702,9 +771,29 @@ with volume when changing voxel size.
   two spatially separated cracks. The HUD uses the known pier locations
   only to place and group gauges.
 
-This quasi-static model of rigid horizontal courses approximates bending
-at contacts. Elastic sag, shear and hanging members are outside the model.
-Once detached, pieces use ordinary rigid-body dynamics.
+### Shear, torsion and arch thrust
+
+`Masonry::set_forces` replaces the external loads with pairs of local
+cell coordinates and force vectors in newtons. Positive Z pushes down.
+A horizontal force bends each lower section through its lever arm.
+Opposing forces at different points can leave zero resultant shear and
+a nonzero torque. Inspect `Bearing::shear_n`, `torque_n_voxels` and
+`shear_at(cell)` for the local reaction. The solver distributes torque
+over the actual polar second moment of the contact, including the area
+of each unit face. It combines normal and shear utilization in quadrature.
+The estimated shear strength is the geometric mean of compression and
+tension ratings.
+
+Use `Masonry::solve_with_arch` or `StructureConfig::arch` for a vault.
+Place the crown in the last continuous course above two distinct banks.
+The uniform-load estimate is `H = W × span / (8 × rise)` per bank, with
+W limited to the share of the wall above the opening. The thrusts point
+outward and cancel. They disappear when the crown or a bank is lost.
+The gate in Foundry uses a 40-voxel span and a 20-voxel rise.
+
+These are quasi-static approximations on rigid horizontal courses.
+Elastic sag, hanging members, uplift and full three-dimensional stress
+waves are outside the model. Detached pieces use rigid-body dynamics.
 
 ## Secondary impacts in the Court of the Sun
 
@@ -720,19 +809,27 @@ cargo run --release -p roxlap-scene-demo --example foundry -- --collapse
 Climb the stairs outside either colonnade to reach the three crossings.
 All four views open the same court. `--colonnade` starts facing the right
 wing and shows its ground-floor gauges. `--gate` starts on the paving facing
-the far arch and shows the load on each side of the opening. `--collapse`
-starts on the entrance steps with both wings in view and the court intact.
+the far arch and shows the load on each side of the opening. Use
+`--collapse --fresh` to start on the entrance steps with both wings in view
+and the court intact. Without `--fresh`, an existing save takes precedence.
 The HUD counts three crossings and 20 ground-floor columns, then shows
-the live load in newtons and the
-number of secondary hits. A gauge shows the most stressed joint as a
+the live load in newtons and the number of secondary hits. A gauge shows the most stressed joint as a
 percentage of its strength. Above 100% the bar fills until the stone fails.
 Reset with **R** between experiments.
 
-- **X** starts a large collapse from any temple view. A single cut damages
-  one column in each wing, both upper stair flights, the four top brackets
-  and one side of the far gate. The remaining stone carries the load until
-  it fails under stress or is struck by falling debris. Reset with **R**,
-  weaken the foundations by hand and try **X** again.
+- **X** starts a full collapse from any temple view. The first charge cuts
+  one column in each wing, both upper stair flights, four top brackets
+  and one side of the far gate. After 72 physics ticks a fracture runs
+  from the sanctuary towards the entrance. It crushes the eight layers of
+  paving in narrow strips, leaving scattered flagstones to fall onto the
+  lower rock bed. Losing support releases the masonry through the same
+  solver used for manual cuts. A lateral impulse at the foot of tall pieces
+  tips them as they come free. **B**, **C**, **G** and brush cuts on their
+  own have no travelling charge or added impulse.
+  The HUD tracks committed paving cuts. At 100% the remaining masonry
+  can still be falling. **F5** and **F9** preserve the front and its delay.
+  Version 1 saves keep their existing damage and gain the lower rock bed.
+  Pressing **X** again leaves the wave running. Use **R** for a fresh court.
 - **C** cuts through one ground-floor column in the right wing. Watch the
   adjacent capitals take the weight of the spans above the gap. If a
   neighbour fails, its load moves again. The opposite wing has its own
@@ -792,11 +889,12 @@ rechecks remote supports and chunk versions after each commit and advances
 a region's release queue only on success. A stale batch can retry on fresh
 geometry. By default up to two asynchronous edits can commit per tick.
 
-The colonnades release whole members in batches, starting at the bottom.
-The stairs and gate have no prescribed
-floor or column seams. Once stone loses support, the worker splits large
-releases along inclined, uneven planes until each batch holds at most
-4,800 stone voxels. Face connectivity within each batch determines the
+The colonnades release unsupported stone one bay at a time, starting
+at the bottom of each bay. This keeps the roof close behind its columns.
+The stairs and gate have no prescribed floor or column seams. Once stone
+loses support, the worker splits large releases along inclined, uneven
+planes until each batch holds at most
+8,192 stone voxels. Face connectivity within each batch determines the
 individual bodies.
 
 The [temple host](../roxlap-scene-demo/examples/foundry/props/cascade/temple.rs)
@@ -811,28 +909,42 @@ Replace `--temple` with `--colonnade` for the column cut or `--gate` for
 the gate undercut. Both accept `--bench` to measure ten seconds of
 rendered frames.
 
-Use `--collapse --bench` for a 20-second run of **X** or
-`--collapse --bench-demolition` for 1,200 physics ticks without rendering.
-The latter reports the surviving columns, galleries and gate piers, the
-secondary hit count, the peak and final number of resident fragments and
-the number of stones merged into the terrain.
-Record the same scenario with `--collapse --tour collapse-frames`. The
-camera stays on the steps for 600 frames, with one second before the cut.
+Use `--collapse --fresh --bench` for 20 seconds of **X** in a hidden
+window. Each sample counts remaining construction cells in the rendered
+grid. `--collapse --fresh --bench-demolition` runs 1,200 physics ticks
+without rendering. It reports supports, secondary impacts, live fragments,
+tracked resting stones and deposits. It fails if any of the original
+construction or paving remains. The scan excludes the lower rock bed,
+loose bodies and the separate rubble grid.
+
+To exercise the collapse, a checkpoint round trip and player movement on
+the resulting rubble, run
+
+```sh
+cargo test --release -p roxlap-scene-demo --example foundry court_collapses_to_walkable_persistent_debris -- --ignored --nocapture
+```
+
+Record the same scenario with `--collapse --fresh --tour collapse-frames`. The
+camera follows the player as the steps give way over 600 frames, including
+one second before the cut.
 
 To measure **B** from the colonnade viewpoint, use the 20-second bracket
 collapse benchmark. This gives delayed failures time to reach the lower floor.
 
 ```sh
-cargo run --release -p roxlap-scene-demo --example foundry -- --colonnade --bench --bench-blast --masonry-seed=1
+cargo run --release -p roxlap-scene-demo --example foundry -- --colonnade --bench --bench-blast --fresh
 ```
+
+Replace `--bench-blast` with `--bench-x` to trigger **X** for 20 seconds
+from the same colonnade camera. Without either flag this view tests **C**.
 
 The window benchmarks use the interactive simulation thread. The tick
 counter excludes the player's extra steps. Compare ticks/s with FPS and
 frame p95 to distinguish a slow simulation from a slow renderer. Headless
 runs, fragment publication measurements and recorded tours advance
 synchronously by step count.
-Add `--masonry-seed=1` to repeat the same stone weaknesses. Worker timing
-can still change the order of later impacts and the number of fragments.
+Worker timing can change the order of later impacts and the number of
+fragments. The masonry seed applies only to the aqueduct.
 For two runs with identical lighting and no collapse, compare
 `--colonnade --bench --intact --fixed-resolution` with `--colonnade --bench --intact`.
 
@@ -854,10 +966,13 @@ a lower stone wakes those that rested on it over subsequent ticks.
 
 The temple tries one prop per completed physics tick. Only sleeping,
 unattached sandstone and granite fragments up to 8,192 cells resting on
-the paving or earlier deposits qualify. A stone on a suspended gallery
+the paving, lower rock bed or earlier deposits qualify. A stone on a suspended gallery
 stays dynamic so its weight still reaches the gallery. The pile has a
 separate editable grid aligned to the paving. It cannot repair a broken
 column or become a new support in the temple's masonry graph.
+The demo reserves a 4 × 4 × 1 GPU chunk pool for this layer, including
+when empty, to avoid repacking the scene as deposits spread. This allocation
+is local to the courtyard. Other games can choose their own residency hints.
 
 To give the pile 40 seconds of simulated time, run
 
@@ -868,6 +983,31 @@ cargo run --release -p roxlap-scene-demo --example foundry -- --collapse --bench
 Append `--no-rubble` to disable deposits. Compare the number of merged
 stones, resident fragments and surviving supports. Worker timing can
 change the sequence of impacts between runs.
+
+#### Contact detail and sleep
+
+At 24 fragments or under time pressure, the temple uses four constraint
+iterations per fixed tick. The default is eight. At most six stones per
+tick change contact detail. Beyond 52 world units, free stones can use
+[`simplify_debris`](src/geometry/proxy.rs). It combines voxel pages and
+keeps interior boxes covering at least 75% of the solid volume, with
+the exact original mass, inertia and render model. Small protrusions may
+pass through each other. Approaching within 32 units, grabbing, pushing
+or editing a stone restores exact contacts with `set_voxel_shape`.
+
+In a crowded pile, slow stones on the ground or on other resting stones
+can leave the active solver while keeping their poses and colliders.
+[`rest_debris`](src/debris/rest.rs) checks real upward contact forces
+after a successful step. Its predicate selects terrain by grid and page
+origin. Only use it on stable ground where the game does not need live
+reactions. Support changes propagate through the stack before the next
+step. A fast approaching body wakes stones along its swept bounds. A slow
+nudge can leave a resting stone fixed. Direct impulses and grabs wake it.
+These transient states are rebuilt from the saved volumes and poses.
+
+Use `--exact-debris` to keep full contacts, eight iterations and ordinary
+solver sleep. `--no-rubble` independently disables deposits. For a comparison
+with all loose shards retained, also pass `--min-shard-cells=0`.
 
 #### Integrating a pile
 
@@ -987,7 +1127,7 @@ Only those courses are solved again. A shared pier still receives reactions
 from unchanged beams in the original summation order. Independent joints
 retain their pressure fields and contact rankings. Forces add at the centres
 of their grid cells and contribute to bending moments.
-`live_load_n()` sums the accepted external forces, excluding self-weight,
+`live_load_n()` sums the vertical component of external forces, excluding self-weight,
 foundations, loose pieces and cells outside the snapshot. For a new
 snapshot apply the current loads before calling `resume`.
 
@@ -1002,7 +1142,10 @@ per cell before fragmenting the falling body. It applies them over one
 fixed step once the masonry analysis is ready. If the surface chipped
 away, the reaction may move down within one deck thickness. A missing
 deck cannot transmit an impact across the gap to the floor below.
-A stalled physics tick advances neither overload time nor damage.
+Side impacts from heavy debris and projectiles transfer horizontal
+impulse and can twist a span. The crack in an upper beam follows the
+local shear at the failing edge. A stalled physics tick advances neither
+overload time nor damage.
 
 ### Crushing loose stone under sustained compression
 
@@ -1210,6 +1353,12 @@ if let Some((cut, shapes)) = pending.poll(&mut world, &mut scene, &chips.materia
 }
 ```
 
+For direct cuts with `loose = 0`, a mask of at least 512 cells in up to
+eight resident, non-archived chunks can also be classified and partitioned
+on the worker. The job snapshots only the touched chunks and their material
+regions. Rubble layers, archive reads and support searches keep the staged
+planning path. Both paths validate chunk versions before publication.
+
 The callback runs once for the batch. It sees the planned pieces before
 the edit, so `rebuilt_pages` is still zero there. It must return owned,
 thread-safe data and should have no external effects. A world starts its
@@ -1239,10 +1388,10 @@ impacts, streaming and any retries. Until fragments appear or the first
 support fails, it paces ticks at 60 Hz so the worker gets real time to run. The trigger-to-collapse delay includes pacing. Step times
 exclude pacing. It prints the first tick with fragments or lost supports,
 mean and peak resident fragment counts, ticks at each debris pressure level
-and step time percentiles. Compare `--collapse --masonry-seed=1 --bench-demolition`
+and step time percentiles. Compare `--collapse --fresh --bench-demolition`
 with the same command plus `--fixed-debris` to isolate the timing policy.
-The seed fixes the stone layout. Worker scheduling and the resulting
-cascade can still vary. Try `--max-debris=0` or `--physics-radius=115` to
+The masonry seed applies to the aqueduct. Worker scheduling and the
+resulting cascade can vary between runs. Try `--max-debris=0` or `--physics-radius=115` to
 compare other policies. These measurements exclude
 particle emission, visual model preparation and GPU uploads.
 See [the transaction tests](tests/demolition.rs) for cancellation, seams,

@@ -5,8 +5,9 @@ mod dispatch;
 mod masonry;
 mod sandstone;
 mod temple;
-pub(super) use temple::PAVING;
+mod wave;
 pub(crate) use temple::{BRAZIERS, Cut};
+pub(super) use temple::{on_ground, rubble_region};
 
 use super::{
     Works,
@@ -133,6 +134,7 @@ struct Patch {
     model: Masonry,
     analysis: Option<AsyncMasonry>,
     shocks: BTreeMap<[i32; 3], f64>,
+    sides: temple::SideHits,
     remaining: VecDeque<CutMask>,
 }
 
@@ -143,6 +145,7 @@ impl Patch {
             model,
             analysis: None,
             shocks: BTreeMap::new(),
+            sides: temple::SideHits::new(),
             remaining: VecDeque::new(),
         }
     }
@@ -173,9 +176,13 @@ impl Patch {
             None
         };
         let shocks = std::mem::take(&mut self.shocks);
-        let forces = loads.chain(temple::reactions(g, &shocks));
+        let sides = std::mem::take(&mut self.sides);
+        let forces = loads
+            .chain(temple::reactions(g, &shocks))
+            .map(|(p, f)| (p, DVec3::Z * f))
+            .chain(temple::side_reactions(g, &sides));
         if let Some(mut model) = replacement {
-            model.set_loads(forces)?;
+            model.set_forces(forces)?;
             model.resume(&self.model);
             if let Site::Temple(snap) = &mut self.site {
                 self.remaining = snap.release(model.loose());
@@ -183,7 +190,7 @@ impl Patch {
             self.model = model;
             self.analysis = None;
         } else if matches!(self.site, Site::Temple(_)) {
-            self.model.set_loads(forces)?;
+            self.model.set_forces(forces)?;
         }
         Ok(true)
     }
@@ -193,6 +200,7 @@ pub(crate) struct Arcade {
     patches: Vec<Patch>,
     ornaments: temple::Ornaments,
     requests: Vec<temple::Cut>,
+    wave: Option<wave::Wave>,
     next_patch: usize,
     grid: GridId,
     pub crushing: Crushing,
@@ -233,6 +241,7 @@ impl Arcade {
             patches,
             ornaments: temple::Ornaments::default(),
             requests: Vec::new(),
+            wave: None,
             next_patch: 0,
             grid,
             crushing: Crushing::default(),
@@ -269,6 +278,7 @@ impl Arcade {
 
     pub fn save_damage(&self, out: &mut roxlap_physics::checkpoint::Writer) -> io::Result<()> {
         out.write(&self.requests)?;
+        out.write(&self.wave)?;
         for patch in &self.patches {
             patch.model.save_damage(out)?;
         }
@@ -278,8 +288,12 @@ impl Arcade {
     pub fn load_damage(
         &mut self,
         input: &mut roxlap_physics::checkpoint::Reader,
+        version: u32,
     ) -> io::Result<()> {
         self.requests = input.read()?;
+        if version >= 2 {
+            self.read_wave(input)?;
+        }
         for patch in &mut self.patches {
             patch.model.load_damage(input)?;
         }
@@ -331,6 +345,7 @@ impl Arcade {
     pub fn pending(&self) -> bool {
         !self.jobs.is_empty()
             || !self.requests.is_empty()
+            || self.collapse_progress().is_some_and(|p| p < 100)
             || self
                 .patches
                 .iter()
@@ -348,14 +363,23 @@ impl Arcade {
         // Slow contacts already supply TerrainLoad. Capture the solved
         // impulse before fracture can remove the incoming rigid body.
         for h in hits {
-            if h.grid == self.grid
-                && h.cell.z < temple::PAVING[0].z
-                && h.normal == IVec3::NEG_Z
-                && works.structural_hit(h)
-            {
-                for patch in &mut self.patches {
-                    *patch.shocks.entry(h.cell.to_array()).or_default() += h.impulse;
-                }
+            if h.grid != self.grid || h.cell.z >= temple::PAVING[0].z {
+                continue;
+            }
+            self.record_impact(works, h);
+        }
+    }
+
+    fn record_impact(&mut self, works: &Works, h: &roxlap_physics::TerrainImpact) {
+        let heavy = works.structural_hit(h);
+        if h.normal == IVec3::NEG_Z && heavy {
+            for patch in &mut self.patches {
+                *patch.shocks.entry(h.cell.to_array()).or_default() += h.impulse;
+            }
+        } else if h.normal.z == 0 && (heavy || works.shot == Some(h.body)) {
+            let key = (h.cell.to_array(), h.normal.to_array());
+            for patch in &mut self.patches {
+                *patch.sides.entry(key).or_default() += h.impulse;
             }
         }
     }
@@ -420,13 +444,18 @@ impl Arcade {
         if self.is_temple() {
             let grounded = loads
                 .iter()
-                .filter(|l| {
-                    l.grid == self.grid
-                        && l.cell.cmpge(temple::PAVING[0]).all()
-                        && l.cell.cmple(temple::PAVING[1]).all()
-                })
+                .filter(|l| l.grid == self.grid && temple::on_ground(l.cell))
                 .map(|l| l.body);
             works.settle_stone(world, grounded);
+            if works.limit_secondary_splits() && !works.exact_debris {
+                for p in &works.props {
+                    if world.simplified_debris(p.id) {
+                        world.rest_debris(p.id, |grid, at| {
+                            grid == self.grid && at.z >= temple::PAVING[0].z
+                        });
+                    }
+                }
+            }
         }
     }
 

@@ -11,6 +11,7 @@ use crate::bindings::{
     bgl_uniform_entry, bind_group_layout, buffer, for_fragment, screen_pass, screen_pipeline,
     shader, uniform_buffer,
 };
+use crate::shader_src::{image_shader_source, line_shader_source};
 
 /// A world-space line segment for [`GpuRenderer::draw_lines_deferred`].
 /// `color` is straight RGBA in `0..=1` (the alpha drives the over-blend);
@@ -87,32 +88,32 @@ pub(crate) const LINE_NEAR_Z: f32 = 0.0625;
 /// surface it traces doesn't z-fight the marched geometry.
 const LINE_DEPTH_BIAS: f32 = 0.5;
 
-/// `pos` is NDC and `depth` the world distance to the camera, which is
-/// what the marcher stores per pixel. `depth_test` is `1.0` or `0.0`.
+/// `cam` is the camera-space point on the line. The shader divides by its
+/// forward part, so the point is interpolated perspective-correctly, and
+/// takes its length per pixel: distance itself isn't linear in either
+/// space. `depth_test` is `1.0` or `0.0`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct LineVertex {
-    pos: [f32; 2],
-    depth: f32,
+    ndc: [f32; 2],
+    cam: [f32; 3],
     depth_test: f32,
     color: [f32; 4],
 }
 
-/// `w` is the distance along `forward`. The shader feeds it back into the
-/// clip position, so `uv` is interpolated perspective-correctly.
+/// As [`LineVertex`]. `uv` is interpolated the same way as `cam`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ImageVertex {
     ndc: [f32; 2],
-    w: f32,
-    depth: f32,
+    cam: [f32; 3],
     depth_test: f32,
     cutoff: f32,
     uv: [f32; 2],
     tint: [f32; 4],
 }
 
-/// `P` in `line.wgsl` and `image.wgsl`.
+/// `Params` in `overlay.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct OverlayParams {
@@ -188,8 +189,8 @@ fn build_line_vertices(proj: &Projection, lines: &[GpuLine]) -> Vec<LineVertex> 
         let along = p1 - p0;
         let offset = along.perp() / along.length().max(1e-6) * half;
         let vertex = |px: Vec2, end: Vec3| LineVertex {
-            pos: proj.flip(px / proj.size * Vec2::new(2.0, -2.0) + Vec2::new(-1.0, 1.0)),
-            depth: end.length(),
+            ndc: proj.flip(px / proj.size * Vec2::new(2.0, -2.0) + Vec2::new(-1.0, 1.0)),
+            cam: end.to_array(),
             depth_test: f32::from(line.depth_test),
             color: line.color,
         };
@@ -240,8 +241,7 @@ fn clip_near(poly: &[ClipVertex]) -> Vec<ClipVertex> {
 fn build_image_vertices(proj: &Projection, quad: &GpuImageQuad) -> Vec<ImageVertex> {
     let project = |v: ClipVertex| ImageVertex {
         ndc: proj.flip(proj.ndc(v.cam)),
-        w: v.cam[2],
-        depth: Vec3::from(v.cam).length(),
+        cam: v.cam,
         depth_test: f32::from(quad.depth_test),
         cutoff: quad.alpha_cutoff,
         uv: v.uv,
@@ -308,14 +308,20 @@ impl OverlayPass {
             array_stride: size_of::<LineVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &wgpu::vertex_attr_array![
-                0 => Float32x2, // pos
-                1 => Float32,   // depth
+                0 => Float32x2, // ndc
+                1 => Float32x3, // cam
                 2 => Float32,   // depth_test
                 3 => Float32x4, // color
             ],
         };
-        let source = include_str!("../shaders/line.wgsl");
-        Self::new(device, format, "roxlap-gpu lines", source, &[], vertex)
+        Self::new(
+            device,
+            format,
+            "roxlap-gpu lines",
+            &line_shader_source(),
+            &[],
+            vertex,
+        )
     }
 
     fn images(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
@@ -324,12 +330,11 @@ impl OverlayPass {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &wgpu::vertex_attr_array![
                 0 => Float32x2, // ndc
-                1 => Float32,   // w
-                2 => Float32,   // depth
-                3 => Float32,   // depth_test
-                4 => Float32,   // cutoff
-                5 => Float32x2, // uv
-                6 => Float32x4, // tint
+                1 => Float32x3, // cam
+                2 => Float32,   // depth_test
+                3 => Float32,   // cutoff
+                4 => Float32x2, // uv
+                5 => Float32x4, // tint
             ],
         };
         let extra = [
@@ -340,8 +345,14 @@ impl OverlayPass {
             ),
             bgl_sampler_entry(3),
         ];
-        let source = include_str!("../shaders/image.wgsl");
-        Self::new(device, format, "roxlap-gpu images", source, &extra, vertex)
+        Self::new(
+            device,
+            format,
+            "roxlap-gpu images",
+            &image_shader_source(),
+            &extra,
+            vertex,
+        )
     }
 
     /// Draw vertex ranges onto `view`, each with its own bind group.
@@ -613,41 +624,6 @@ impl GpuRenderer {
 
 #[cfg(test)]
 mod tests {
-    /// A 2×2 world quad centred straight ahead projects to vertices whose
-    /// homogeneous `w` equals the camera-forward distance (so the shader's
-    /// `clip = ndc·w` recovers perspective-correct UVs) and whose `depth`
-    /// is the euclidean range. Verifies geometry without a GPU device.
-    #[test]
-    fn image_vertices_carry_forward_w_and_euclidean_depth() {
-        let cam = crate::GpuLineCamera {
-            pos: [0.0, 0.0, 0.0],
-            right: [1.0, 0.0, 0.0],
-            down: [0.0, 1.0, 0.0],
-            forward: [0.0, 0.0, 1.0],
-        };
-        // Quad 10 units ahead (forward = +Z), spanning x∈[-1,1], y∈[-1,1].
-        let quad = crate::GpuImageQuad {
-            corners: [
-                [-1.0, -1.0, 10.0], // TL
-                [1.0, -1.0, 10.0],  // TR
-                [-1.0, 1.0, 10.0],  // BL
-                [1.0, 1.0, 10.0],   // BR
-            ],
-            image: 0,
-            tint: [1.0, 1.0, 1.0, 1.0],
-            depth_test: true,
-            alpha_cutoff: 0.0,
-        };
-        let projection = super::Projection::new(&cam, (800, 600), 60_f32.to_radians(), false);
-        let verts = super::build_image_vertices(&projection, &quad);
-        assert_eq!(verts.len(), 6, "two triangles, no near-clip");
-        for v in &verts {
-            assert!((v.w - 10.0).abs() < 1e-4, "w == forward distance");
-            assert!(v.depth >= 10.0, "euclidean depth >= forward distance");
-            assert_eq!(v.depth_test, 1.0);
-        }
-    }
-
     #[test]
     fn a_line_through_the_near_plane_is_cut_there() {
         let cam = crate::GpuLineCamera {
@@ -666,11 +642,149 @@ mod tests {
                 depth_test: true,
             };
             let vertices = super::build_line_vertices(&projection, &[line]);
-            vertices.iter().map(|v| v.depth).collect()
+            vertices.iter().map(|v| v.cam[2]).collect()
         };
         let near = super::LINE_NEAR_Z;
         assert_eq!(depths(-2.0, 2.0), [near, near, 2.0, 2.0, near, 2.0]);
         assert_eq!(depths(2.0, -2.0), [2.0, 2.0, near, near, 2.0, near]);
         assert!(depths(-1.0, 0.0).is_empty());
+    }
+
+    /// Overlays from near to far, over a scene at a constant distance. Each
+    /// pixel must be cut where its own world distance passes the scene's.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn overlays_are_cut_at_their_world_distance() {
+        use super::*;
+        use wgpu::util::DeviceExt;
+
+        const SIZE: u32 = 64;
+        const SCENE: f32 = 6.0;
+        let Ok(gpu) = crate::HeadlessGpu::new_blocking(crate::GpuRendererSettings::default())
+        else {
+            eprintln!("[skip] no GPU adapter reachable");
+            return;
+        };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let cam = GpuLineCamera {
+            pos: [0.0; 3],
+            right: [1.0, 0.0, 0.0],
+            down: [0.0, 1.0, 0.0],
+            forward: [0.0, 0.0, 1.0],
+        };
+        let fov = std::f32::consts::FRAC_PI_2;
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let params = OverlayParams {
+            screen: [SIZE; 2],
+            depth_bias: 0.0,
+            no_depth: 0,
+            flip_x: 0,
+            depth: [SIZE; 2],
+            _pad: 0,
+        };
+        let depth = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&[SCENE; (SIZE * SIZE) as usize]),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let white = crate::sky::upload_rgba(device, queue, &[255; 4], 1, 1);
+        let target = || {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: SIZE,
+                    height: SIZE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        };
+        let paint = |pass: &OverlayPass, count: u32, extra: Bindings| {
+            queue.write_buffer(&pass.params, 0, bytemuck::bytes_of(&params));
+            let mut bindings = pass.bindings(Some(&depth));
+            bindings.extend(extra);
+            let group = crate::bindings::bind_group(device, "test", &pass.bgl, &bindings);
+            let texture = target();
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            pass.paint(device, queue, &view, [(0..count, group)]);
+            let pixels = buffer(
+                device,
+                "test",
+                u64::from(SIZE * SIZE * 4),
+                wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            );
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            encoder.copy_texture_to_buffer(
+                texture.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &pixels,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(SIZE * 4),
+                        rows_per_image: None,
+                    },
+                },
+                texture.size(),
+            );
+            queue.submit([encoder.finish()]);
+            crate::bindings::read_words(device, queue, &pixels, 0, u64::from(SIZE * SIZE)).unwrap()
+        };
+        // At 90 degrees, a pixel's slope is its NDC.
+        let slope = |i: u32| (i as f32 + 0.5) / SIZE as f32 * 2.0 - 1.0;
+
+        // A floor-level axis one unit below the eye, from 1.1 to 100 ahead.
+        let mut lines = OverlayPass::lines(device, format);
+        let projection = Projection::new(&cam, (SIZE, SIZE), fov, false);
+        let line = GpuLine {
+            a: [0.02, 1.0, 1.1],
+            b: [0.02, 1.0, 100.0],
+            color: [1.0; 4],
+            width_px: 4.0,
+            depth_test: true,
+        };
+        let vertices = build_line_vertices(&projection, &[line]);
+        lines.vertices.write(device, queue, &vertices);
+        let image = paint(&lines, vertices.len() as u32, vec![]);
+        for y in SIZE / 2 + 1..SIZE - 4 {
+            let forward = 1.0 / slope(y);
+            let distance = forward.hypot(1.0);
+            if (distance - SCENE).abs() > 0.5 {
+                let drawn = image[(y * SIZE + SIZE / 2) as usize] != 0;
+                assert_eq!(drawn, distance < SCENE, "line at distance {distance}");
+            }
+        }
+
+        // A wall 5 ahead that fills the view. Its corners are 8.7 away.
+        let mut images = OverlayPass::images(device, format);
+        let quad = GpuImageQuad {
+            corners: [[-5., -5., 5.], [5., -5., 5.], [-5., 5., 5.], [5., 5., 5.]],
+            image: 0,
+            tint: [1.0; 4],
+            depth_test: true,
+            alpha_cutoff: 0.0,
+        };
+        let vertices = build_image_vertices(&projection, &quad);
+        images.vertices.write(device, queue, &vertices);
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+        let image = paint(
+            &images,
+            vertices.len() as u32,
+            vec![(2, (&white).into()), (3, (&sampler).into())],
+        );
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let distance = 5.0 * (1.0 + slope(x).powi(2) + slope(y).powi(2)).sqrt();
+                if (distance - SCENE).abs() > 0.01 {
+                    let drawn = image[(y * SIZE + x) as usize] != 0;
+                    assert_eq!(drawn, distance < SCENE, "image at distance {distance}");
+                }
+            }
+        }
     }
 }

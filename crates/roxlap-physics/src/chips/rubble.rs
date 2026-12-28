@@ -154,7 +154,7 @@ impl PhysicsWorld {
     fn can_merge(&self, id: crate::BodyId, pose: crate::BodyState) -> bool {
         pose.sleeping
             && !pose.suspended
-            && self.sim.bodies[id.0].is_dynamic()
+            && (self.sim.bodies[id.0].is_dynamic() || self.resting_debris(id))
             && !self.attached(id)
             && self
                 .fractures

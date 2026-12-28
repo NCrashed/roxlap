@@ -262,6 +262,7 @@ impl ChipBatch {
     fn falling_grit(&self, piece: &TerrainPiece) -> bool {
         let n = piece.cells.len();
         n < self.falling_min
+            && super::shards::small_chip(piece.cells.iter().map(|v| v.at))
             && (n < STRUCTURAL_CELLS as usize
                 || piece
                     .cells
@@ -476,6 +477,15 @@ mod tests {
         }
     }
 
+    fn chunk(x: i32, n: i32, material: u8) -> TerrainPiece {
+        let mut piece = column(x, n, material);
+        for v in &mut piece.cells {
+            let i = v.at.z;
+            v.at = IVec3::new(x * 12 + i % 6, (i / 6) % 6, i / 36);
+        }
+        piece
+    }
+
     #[test]
     fn only_a_free_chip_needs_room_in_the_debris_budget_and_a_kick() {
         assert_eq!(launch_speed(31, false, false, 1, 2.), None);
@@ -492,8 +502,8 @@ mod tests {
             ..Default::default()
         };
         let mut batch = works.chip_batch(None);
-        batch.pins.push(IVec3::X);
-        let pieces = [(0, 95), (1, 1), (2, 96)].map(|(x, n)| column(x, n, SANDSTONE));
+        batch.pins.push(IVec3::X * 12);
+        let pieces = [(0, 95), (1, 1), (2, 96)].map(|(x, n)| chunk(x, n, SANDSTONE));
         let t = GridTransform::identity();
         let ready = batch.falling(&pieces, t).unwrap();
         assert!(ready[0].is_none());
@@ -526,11 +536,11 @@ mod tests {
         ]
         .into_iter()
         .enumerate()
-        .map(|(x, (n, kind))| column(x as i32, n, kind))
+        .map(|(x, (n, kind))| chunk(x as i32, n, kind))
         .collect::<Vec<_>>();
         let prepare = |w: &Works| {
             let mut batch = w.chip_batch(None);
-            batch.pins.push(IVec3::new(1, 0, 9));
+            batch.pins.push(IVec3::X * 12);
             batch
                 .falling(&pieces, t)
                 .unwrap()

@@ -4,7 +4,7 @@ use super::{Arcade, Experiment, Location, Playground, walker};
 use glam::DVec3;
 use roxlap_physics::{
     Anchor,
-    checkpoint::{Reader, Writer},
+    checkpoint::{Reader, SaveStats},
 };
 use roxlap_scene::{GridId, Scene};
 use serde::{Deserialize, Serialize};
@@ -31,10 +31,18 @@ impl Playground {
             .0
     }
 
-    pub fn save(&mut self, path: &Path) -> io::Result<()> {
-        let mut out = Writer::create(path)?;
-        out.write(&Header {
-            version: 1,
+    #[cfg(test)]
+    pub fn save(&mut self, path: &Path) -> io::Result<SaveStats> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.save_async(path, move |r| {
+            let _ = tx.send(r);
+        })?;
+        rx.recv().map_err(io::Error::other)?
+    }
+
+    fn save_header(&self) -> Header {
+        Header {
+            version: 3,
             location: self.location,
             experiment: self.experiment,
             seed: self.arcade.as_ref().and_then(Arcade::seed),
@@ -42,22 +50,40 @@ impl Playground {
             yaw: self.yaw,
             pitch: self.pitch,
             court_active: self.anchors.len() > 1,
-        })?;
-        out.write(&self.scene.save_snapshot())?;
+        }
+    }
+
+    pub fn save_async(
+        &mut self,
+        path: &Path,
+        done: impl FnOnce(io::Result<SaveStats>) + Send + 'static,
+    ) -> io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut out = self.journal.begin(path)?;
+        out.write(&self.save_header())?;
+        // Settled rubble has its own streamed records below.
+        let ground = self.ground();
+        out.write_scene(&self.scene, |id| id == ground)?;
+        self.save_objects(&mut out)?;
+        self.journal.submit(out, done)
+    }
+
+    fn save_objects(&mut self, out: &mut roxlap_physics::checkpoint::Writer) -> io::Result<()> {
         if let Some(arcade) = &self.arcade {
-            arcade.save_damage(&mut out)?;
+            arcade.save_damage(out)?;
         }
         self.works
-            .save_pile(&mut self.world, &mut self.scene, &mut self.chips, &mut out)?;
-        self.works.save_props(&self.world, &self.debris, &mut out)?;
-        out.commit()
+            .save_pile(&mut self.world, &mut self.scene, &mut self.chips, out)?;
+        self.works.save_props(&self.world, &self.debris, out)
     }
 
     pub fn load(location: Location, path: &Path) -> io::Result<Self> {
         let mut input = Reader::open(path)?;
         let header = Header::read(&mut input, location)?;
         let mut p = Self::open(location)?;
-        p.restore_ground(&mut input, header.seed)?;
+        p.restore_ground(&mut input, &header)?;
         p.works.load_pile(&mut p.scene, &mut p.chips, &mut input)?;
         p.works
             .load_props(&mut p.world, &mut p.debris, &mut input)?;
@@ -66,9 +92,8 @@ impl Playground {
         Ok(p)
     }
 
-    fn restore_ground(&mut self, input: &mut Reader, seed: Option<u32>) -> io::Result<()> {
-        let mut saved =
-            Scene::load_snapshot_compact(&input.read::<Vec<u8>>()?).map_err(io::Error::other)?;
+    fn restore_ground(&mut self, input: &mut Reader, header: &Header) -> io::Result<()> {
+        let mut saved = header.scene(input)?;
         let ground = self.ground();
         let base = saved
             .remove_grid(ground)
@@ -78,8 +103,11 @@ impl Playground {
         }
         *self.scene.grid_mut(ground).unwrap() = base;
         if let Some(arcade) = &mut self.arcade {
-            arcade.rebind(&mut self.scene, seed)?;
-            arcade.load_damage(input)?;
+            if header.version == 1 {
+                arcade.repair_legacy_ground(&mut self.scene);
+            }
+            arcade.rebind(&mut self.scene, header.seed)?;
+            arcade.load_damage(input, header.version)?;
         }
         Ok(())
     }
@@ -105,9 +133,17 @@ impl Playground {
 }
 
 impl Header {
+    fn scene(&self, input: &mut Reader) -> io::Result<Scene> {
+        if self.version >= 3 {
+            input.read_scene()
+        } else {
+            Scene::load_snapshot_compact(&input.read::<Vec<u8>>()?).map_err(io::Error::other)
+        }
+    }
+
     fn read(input: &mut Reader, location: Location) -> io::Result<Self> {
         let header = input.read::<Header>()?;
-        if header.version != 1
+        if !matches!(header.version, 1..=3)
             || header.location != location
             || !header.player.is_finite()
             || !header.yaw.is_finite()
@@ -122,13 +158,49 @@ impl Header {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use roxlap_physics::checkpoint::Writer;
+    #[test]
+    fn old_workshop_upgrades_on_f5_and_a_repeat_reuses_all_terrain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slot");
+        let mut p = Playground::open(Location::Foundry).unwrap();
+        let mut out = Writer::create(&path).unwrap();
+        out.write(&Header {
+            version: 2,
+            location: p.location,
+            experiment: p.experiment,
+            seed: None,
+            player: p.centre(),
+            yaw: 0.75,
+            pitch: 0.,
+            court_active: false,
+        })
+        .unwrap();
+        out.write(&p.scene.save_snapshot()).unwrap();
+        p.works
+            .save_pile(&mut p.world, &mut p.scene, &mut p.chips, &mut out)
+            .unwrap();
+        p.works.save_props(&p.world, &p.debris, &mut out).unwrap();
+        out.commit().unwrap();
+        drop(p);
+        let mut loaded = Playground::load(Location::Foundry, &path).unwrap();
+        assert_eq!(loaded.yaw, 0.75);
+        let initial = loaded.save(&path).unwrap();
+        assert!(initial.captured_chunks > 0);
+        loaded.yaw = -1.;
+        let next = loaded.save(&path).unwrap();
+        assert_eq!(next.captured_chunks, 0);
+        assert_eq!(next.written, 1);
+        assert_eq!(Playground::load(Location::Foundry, &path).unwrap().yaw, -1.);
+    }
+
     #[test]
     fn checkpoint_rejects_an_unsupported_version_before_loading_the_scene() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("slot");
         let mut out = Writer::create(&path).unwrap();
         out.write(&Header {
-            version: 2,
+            version: 4,
             location: Location::Temple,
             experiment: Experiment::Default,
             seed: None,

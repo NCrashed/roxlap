@@ -1,12 +1,12 @@
 //! One reversible terrain layer for the court. Probe one prop per completed
 //! tick. Unsupported deposits take priority over adding new ones.
-use super::{Works, cascade::PAVING, shards::is_grit};
+use super::{Works, cascade::on_ground, shards::is_grit};
 use glam::DVec3;
 use roxlap_physics::{Anchor, BodyId, PhysicsWorld, RubbleLayer, TerrainChipping, TerrainPiece};
 use roxlap_scene::{GridId, GridTransform, RayHit, Scene};
 use std::io;
 
-const MAX_STONE_CELLS: u32 = 8192;
+pub(super) const MAX_STONE_CELLS: u32 = 8192;
 
 pub(super) struct Pile {
     pub(super) layer: RubbleLayer,
@@ -17,6 +17,8 @@ impl Works {
     pub(super) fn enable_rubble(&mut self, scene: &mut Scene, grid: GridId) -> io::Result<()> {
         let mut layer = RubbleLayer::new(scene, grid)?;
         layer.enable_streaming(crate::play::DEBRIS_STREAM)?;
+        scene.grid_mut(layer.grid()).unwrap().gpu_residency_hint =
+            Some(super::cascade::rubble_region());
         self.rubble = Some(Pile { layer, cursor: 0 });
         Ok(())
     }
@@ -128,11 +130,13 @@ impl Works {
         if prop.fragment
             && world.body(prop.id).is_some_and(|b| b.sleeping)
             && is_grit(prop.kind, &prop.volume, MAX_STONE_CELLS + 1)
-            && pile
-                .layer
-                .try_settle(world, scene, &mut chips.materials, &prop.debris(), |p| {
-                    p.cmpge(PAVING[0]).all() && p.cmple(PAVING[1]).all()
-                })?
+            && pile.layer.try_settle(
+                world,
+                scene,
+                &mut chips.materials,
+                &prop.debris(),
+                on_ground,
+            )?
         {
             self.props.swap_remove(index);
         }

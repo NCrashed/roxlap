@@ -145,6 +145,7 @@ fn mirror(scene: &mut Scene) -> Scene {
         assert_eq!(copy.add_grid(g.transform), id);
         let dst = copy.grid_mut(id).unwrap();
         dst.render_sky = g.render_sky;
+        dst.gpu_residency_hint = g.gpu_residency_hint;
         for at in g.chunks.keys().copied().collect::<Vec<_>>() {
             dst.chunks.insert(at, g.chunks[&at].packed_base());
             dst.bump_chunk_version(at);
@@ -478,6 +479,22 @@ mod tests {
         let (reset, _) = track.sample(late);
         assert_eq!(reset.pos, DVec3::Y.to_array());
         assert_eq!(reset.forward, DVec3::X.to_array());
+    }
+
+    #[test]
+    fn render_mirror_reserves_the_footprint_of_the_empty_court_rubble_layer() {
+        let mut play = Playground::open(crate::play::Location::Temple).unwrap();
+        let mirror = mirror(&mut play.scene);
+        let (id, grid) = mirror
+            .grids()
+            .find(|(id, _)| play.works.is_rubble(*id))
+            .unwrap();
+        assert_eq!(grid.chunk_count(), 0);
+        assert_eq!(grid.gpu_residency_hint, Some(([-2, -2, 0], [4, 4, 1])));
+        assert_eq!(
+            grid.gpu_residency_hint,
+            play.scene.grid(id).unwrap().gpu_residency_hint
+        );
     }
 
     #[test]

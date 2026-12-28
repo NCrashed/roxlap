@@ -37,7 +37,7 @@ struct Probe<'a> {
 
 /// Match collision baking, including the implicit floor and passable surfaces.
 /// Callers are responsible for making archived cells resident first.
-pub(super) fn blocks(grid: &Grid, p: IVec3, solidity: Solidity) -> bool {
+pub(crate) fn blocks(grid: &Grid, p: IVec3, solidity: Solidity) -> bool {
     if !solidity.bedrock_blocks && voxel_split(p).1.z == CHUNK_SIZE_Z - 1 {
         return false;
     }

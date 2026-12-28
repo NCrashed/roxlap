@@ -21,6 +21,21 @@ use std::io;
 
 pub(in super::super) const PAVING: [IVec3; 2] =
     [IVec3::new(-203, -119, 160), IVec3::new(54, 119, 167)];
+const SUBSOIL: [IVec3; 2] = [IVec3::new(-255, -199, 176), IVec3::new(135, 199, 191)];
+
+// Reserve the finite court only. Without a hint each new deposit can
+// change the empty layer's addressing and force a full GPU scene repack.
+pub(in super::super) fn rubble_region() -> ([i32; 3], [u32; 3]) {
+    let [lo, hi] = SUBSOIL.map(|at| roxlap_scene::voxel_split(at).0);
+    (lo.to_array(), (hi - lo + IVec3::ONE).as_uvec3().to_array())
+}
+
+pub(in super::super) fn on_ground(p: IVec3) -> bool {
+    [PAVING, SUBSOIL]
+        .iter()
+        .any(|&[a, b]| p.cmpge(a).all() && p.cmple(b).all())
+}
+
 pub(crate) const BRAZIERS: [IVec3; 4] = [
     IVec3::new(-101, -42, 143),
     IVec3::new(-101, 42, 143),
@@ -69,6 +84,18 @@ pub(super) fn reactions(
             .map(|d| at + IVec3::Z * d)
             .find(|&p| grid.voxel_solid(p))?;
         Some((contact, impulse / roxlap_physics::DT))
+    })
+}
+
+pub(super) type SideHits = std::collections::BTreeMap<([i32; 3], [i32; 3]), f64>;
+
+pub(super) fn side_reactions(grid: &Grid, hits: &SideHits) -> impl Iterator<Item = (IVec3, DVec3)> {
+    hits.iter().filter_map(move |(&(point, normal), &impulse)| {
+        let inward = -IVec3::from_array(normal);
+        let contact = (0..DEPTH)
+            .map(|d| IVec3::from_array(point) + inward * d)
+            .find(|&p| grid.voxel_solid(p))?;
+        Some((contact, inward.as_dvec3() * (impulse / roxlap_physics::DT)))
     })
 }
 
@@ -217,11 +244,21 @@ pub(super) fn gauge(model: &Masonry, i: usize) -> Option<(DVec3, &Bearing)> {
     ))
 }
 
+// A pure couple tilts cracks in opposite directions at opposite edges.
+fn fracture_slope(b: &Bearing, snap: &Snapshot) -> DVec3 {
+    if snap.zone == frame::Zone::Arcade && label(b.peak) == Member::Beam {
+        b.shear_at(b.peak).normalize_or_zero().extend(0.)
+    } else {
+        DVec3::ZERO
+    }
+}
+
 pub(super) fn failure(b: &Bearing, g: &Grid, snap: &Snapshot) -> Vec<(IVec3, FractureAction)> {
     let mut mask = Vec::new();
     if let Some((x, z)) = bracket(b.peak) {
         return shear(g, x, z, b.peak.y.signum());
     }
+    let slope = fracture_slope(b, snap);
     for p in b.crack() {
         let depth = if deck(p) {
             1
@@ -229,7 +266,8 @@ pub(super) fn failure(b: &Bearing, g: &Grid, snap: &Snapshot) -> Vec<(IVec3, Fra
             2 + (p.x * 13 + p.y * 7 + p.z).rem_euclid(3)
         };
         for d in 0..depth {
-            let q = p - IVec3::Z * d;
+            let shift = (slope * (f64::from(d) * 0.75)).round().as_ivec3();
+            let q = p - IVec3::Z * d + shift;
             if !g.voxel_solid(q) || (snap.zone == frame::Zone::Arcade && label(q) != label(p)) {
                 break;
             }
@@ -299,7 +337,7 @@ pub(super) fn temple_patches(g: &Grid) -> io::Result<Vec<super::Patch>> {
     let mut patches = Vec::new();
     for zone in frame::Zone::ALL {
         let mut snapshot = Snapshot::capture(g, zone);
-        let model = Masonry::solve(snapshot.expand(), foundation)?;
+        let model = snapshot.solve()?;
         let remaining = snapshot.release(model.loose());
         let mut patch = super::Patch::new(super::Site::Temple(snapshot), model);
         patch.remaining = remaining;
@@ -342,7 +380,16 @@ impl Arcade {
         (PAVING[0].with_z(0) + PAVING[1]).as_dvec3() * 0.5
     }
 
+    pub fn repair_legacy_ground(&self, scene: &mut Scene) {
+        if self.is_temple() {
+            courtyard::subsoil(scene.grid_mut(self.grid).unwrap());
+        }
+    }
+
     pub fn request_cut(&mut self, cut: Cut) {
+        if cut == Cut::Collapse && self.wave.is_some() {
+            return;
+        }
         if self.is_temple() && !self.requests.contains(&cut) {
             self.requests.push(cut);
         }
@@ -358,6 +405,7 @@ impl Arcade {
         chips.materials.set_interior(GRANITE, paint(0x84_b1_ad));
         chips.materials.set_interior(SANDSTONE, paint(0xd2_81_47));
         chips.materials.paint(grid, PAVING[0], PAVING[1], SANDSTONE);
+        chips.materials.paint(grid, SUBSOIL[0], SUBSOIL[1], GRANITE);
         frame::parts(|lo, hi, id, _| chips.materials.paint(grid, lo, hi, id));
         let patches = temple_patches(g)?;
         let mut arcade = Self::new(grid, g, patches);

@@ -58,7 +58,7 @@ fn report_commit(
     changed
 }
 
-fn report_collapse(play: &Playground) {
+fn report_collapse(play: &Playground) -> io::Result<()> {
     if play.experiment == Experiment::Collapse {
         let a = play.arcade.as_ref().unwrap();
         println!(
@@ -71,7 +71,19 @@ fn report_collapse(play: &Playground) {
             play.works.rubble_count(),
             play.works.cached_stones()
         );
+        let (grid, progress) = a
+            .foundation()
+            .ok_or_else(|| io::Error::other("foundation collapse never started"))?;
+        let remaining = super::Arcade::remaining_masonry(play.scene.grid(grid).unwrap());
+        println!(
+            "Foundation {progress}%, {remaining} original masonry cells left, {} on tracked supports",
+            play.works.resting_stones(&play.world)
+        );
+        if progress != 100 || remaining != 0 || supported(play, a).0 != 0 {
+            return Err(io::Error::other("temple demolition incomplete"));
+        }
     }
+    Ok(())
 }
 
 fn benchmark_ticks(experiment: Experiment) -> usize {
@@ -167,7 +179,7 @@ pub fn bench_demolition() -> io::Result<()> {
     let (tick, cost, bodies, delay) =
         commit.ok_or_else(|| io::Error::other("no demolition committed"))?;
     times.sort_unstable();
-    report_collapse(&play);
+    let complete = report_collapse(&play);
     peaks.report(&play);
     println!(
         "Foundry demolition, {ticks} ticks at radius {} (headless)",
@@ -187,5 +199,72 @@ pub fn bench_demolition() -> io::Result<()> {
         times[ticks * 99 / 100 - 1],
         times[ticks - 1]
     );
-    Ok(())
+    complete
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::play::{Kind, Location, walker};
+
+    #[test]
+    #[ignore = "full release-mode collapse and checkpoint"]
+    fn court_collapses_to_walkable_persistent_debris() {
+        let mut p = Playground::open(Location::Temple).unwrap();
+        p.experiment = Experiment::Collapse;
+        let (start, yaw, pitch) = p.experiment.spawn(p.location);
+        p.world.remove(p.walker);
+        p.walker = walker(&mut p.world, start).unwrap();
+        p.yaw = yaw;
+        p.pitch = pitch;
+        let mut c = Controls::default();
+        let mut stalls = 0;
+        for _ in 0..90 {
+            step(&mut p, &mut c, &mut stalls).unwrap();
+        }
+        let player = p.walker;
+        p.trigger_demo(&mut c);
+        for _ in 0..1200 {
+            step(&mut p, &mut c, &mut stalls).unwrap();
+            let a = p.arcade.as_ref().unwrap();
+            if !a.pending() && a.collapse_progress() == Some(100) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        report_collapse(&p).unwrap();
+        assert_eq!(p.walker, player, "player fell out of the court");
+        let bodies = p.works.bodies(Kind::DEBRIS);
+        assert!(
+            bodies
+                .iter()
+                .filter(|&&id| p.works.count(id) > 1024)
+                .count()
+                > 32
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let slot = dir.path().join("ruins");
+        let first = p.save(&slot).unwrap();
+        let bytes = slot.metadata().unwrap().len();
+        let repeat = p.save(&slot).unwrap();
+        let appended = slot.metadata().unwrap().len() - bytes;
+        eprintln!("Ruins checkpoint {bytes} bytes, repeat +{appended} bytes, {repeat:?}");
+        assert!(first.captured_chunks > 0);
+        assert_eq!(repeat.captured_chunks, 0);
+        assert!(repeat.reused >= first.captured_chunks);
+        assert!(appended < bytes);
+        let mut loaded = Playground::load(Location::Temple, &slot).unwrap();
+        assert_eq!(p.works.fragments(), loaded.works.fragments());
+        assert_eq!(p.works.rubble_count(), loaded.works.rubble_count());
+        assert_eq!(p.centre(), loaded.centre());
+        report_collapse(&loaded).unwrap();
+        let player = loaded.walker;
+        let start = loaded.centre();
+        c.right = 1.;
+        for _ in 0..60 {
+            step(&mut loaded, &mut c, &mut stalls).unwrap();
+        }
+        assert_eq!(loaded.walker, player);
+        assert!(loaded.centre().truncate().distance(start.truncate()) > 2.);
+    }
 }

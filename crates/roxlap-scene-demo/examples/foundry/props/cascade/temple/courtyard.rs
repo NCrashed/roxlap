@@ -23,6 +23,21 @@ fn sun_tile(dx: i32, dy: i32) -> Option<u32> {
     })
 }
 
+// The court spans a shallow void. Expose a weathered, walkable rock bed
+// when the vault fails, including a margin to catch stone at the edges.
+pub(super) fn subsoil(g: &mut Grid) {
+    let [a, b] = super::SUBSOIL;
+    g.set_rect_with_colfunc(a, b, SpanOp::Insert, |x, y, z| {
+        let vein = (x + (y / 3) + ((y / 7) ^ (x / 11))).rem_euclid(21);
+        let shade = ((x * 29) ^ (y * 17) ^ (z * 37)).rem_euclid(13) as u32;
+        paint(if vein == 0 {
+            0x75_4e_42
+        } else {
+            0x96_66_50 + shade * 0x02_02_01
+        })
+    });
+}
+
 fn paving(g: &mut Grid) {
     g.set_rect_with_colfunc(PAVING[0], PAVING[1], SpanOp::Insert, |x, y, _| {
         let dx = (x + 93).abs();
@@ -443,6 +458,7 @@ pub(super) fn build() -> (Scene, Ornaments) {
     let mut scene = Scene::new();
     let grid = scene.add_grid(GridTransform::identity());
     let g = scene.grid_mut(grid).unwrap();
+    subsoil(g);
     paving(g);
     approach(g);
     sanctuary(g);

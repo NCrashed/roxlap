@@ -7,7 +7,7 @@ use super::{
 use crate::{PhysicsWorld, chips::Loading, invalid};
 pub use preparation::AsyncDemolition;
 use roxlap_scene::{GridTransform, Scene, SceneInstance, VoxColor, voxel_split};
-use std::{collections::BTreeMap, io};
+use std::io;
 
 /// A single grid-local demolition. Submit all cuts through a structure
 /// together so that support is checked against the union of their masks.
@@ -42,21 +42,29 @@ impl TerrainDemolition {
         let grid = scene
             .grid(id)
             .ok_or_else(|| invalid("missing demolition grid"))?;
-        let mut cells = BTreeMap::new();
+        let mut cells = Vec::new();
         for (i, (at, action)) in mask.into_iter().enumerate() {
             if i == limits.cells {
                 return Err(invalid("demolition mask exceeds cell budget"));
             }
-            cells.insert(at.to_array(), action);
+            cells.push((at, action));
         }
+        // Stable ordering retains the last action at each coordinate,
+        // including a final Keep cancelling an earlier cut.
+        cells.sort_by_key(|(at, _)| at.to_array());
+        cells.dedup_by(|later, first| {
+            if later.0 != first.0 {
+                return false;
+            }
+            first.1 = later.1;
+            true
+        });
         let mut reads = Reads::default();
         let mask = cells
             .into_iter()
             .filter(|(_, action)| *action != FractureAction::Keep)
-            .map(|(coord, action)| {
-                let p = IVec3::from_array(coord);
-                reads.observe(grid, voxel_split(p).0);
-                (p, action)
+            .inspect(|(p, _)| {
+                reads.observe(grid, voxel_split(*p).0);
             })
             .collect();
         Ok(Self {

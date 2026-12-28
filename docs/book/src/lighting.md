@@ -219,6 +219,13 @@ than through one unified blend. Neither has mattered in practice; if
 one bites you, `supports()` ([chapter 4](rendering.md)) is still the
 place a future split would surface.
 
+On the GPU, terrain glass from several grids blends grid by grid, nearest
+grid first. If panes of two grids alternate along a ray (A, B, A), both
+panes of A blend before the one of B, so the colour differs from the same
+panes in one grid. Beyond four translucent grids on one ray, the farthest
+ones merge, and their order can be off too. Keep alternating panes in one
+grid where the exact colour matters.
+
 ## Emissive voxels & baked glow
 
 A material can also **emit**: `Material { emissive, .. }` (or the
@@ -246,7 +253,7 @@ backends:
 ```
 
 ```rust,noplayground
-{{#include ../../../crates/roxlap-cave-demo/src/main.rs:crystal_bake}}
+{{#include ../../../crates/roxlap-cave-common/src/world.rs:crystal_bake}}
 ```
 
 `Grid::bake_bbox` — the incremental relight primitive for runtime

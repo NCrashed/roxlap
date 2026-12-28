@@ -1,6 +1,7 @@
 //! Reversible residency for opt-in, editable voxel fragments. The host owns
 //! live bodies and render handles. A stream owns only the pieces it unloaded.
 pub(crate) mod cache;
+pub(crate) mod rest;
 mod save;
 pub(crate) mod storage;
 use crate::{Anchor, BodyId, PhysicsWorld, VoxelShape, VoxelVolume, invalid, positive, rp};
@@ -72,7 +73,7 @@ pub struct RestoredDebris<T> {
 pub enum DebrisState {
     /// Remains a dynamic body under normal anchor activation rules.
     Resident,
-    /// Sleeping outside all active regions. Same handle and fixed colliders.
+    /// Sleeping outside all active regions or resting on tracked supports. Same handle and fixed colliders.
     Static,
     /// A joint (including a spring grip) prevents unloading or freezing.
     Pinned,
@@ -207,14 +208,7 @@ impl<T> DebrisStream<T> {
         let rect = bounds(world, body);
         let distance = self.cache.distance(&rect);
         if pinned || distance <= 0. {
-            if body.is_fixed() {
-                world.movable(id);
-            }
-            return Ok(if pinned {
-                DebrisState::Pinned
-            } else {
-                DebrisState::Resident
-            });
+            return Ok(world.resident_debris(fragment.body, pinned));
         }
         if self.cache.can_unload(distance) {
             self.unload(world, fragment, rect)?;
@@ -292,6 +286,20 @@ impl PhysicsWorld {
         Some(state)
     }
 
+    fn resident_debris(&mut self, id: BodyId, pinned: bool) -> DebrisState {
+        if !pinned && self.resting_debris(id) {
+            return DebrisState::Static;
+        }
+        if self.sim.bodies[id.0].is_fixed() {
+            self.movable(id.0);
+        }
+        if pinned {
+            DebrisState::Pinned
+        } else {
+            DebrisState::Resident
+        }
+    }
+
     fn park_idle(&mut self, id: rp::RigidBodyHandle) -> DebrisState {
         let body = &self.sim.bodies[id];
         if body.is_fixed() {
@@ -308,6 +316,7 @@ impl PhysicsWorld {
 
     // All fixed bodies except the shared pin are parked, reversible voxel solids.
     pub(super) fn movable(&mut self, id: rp::RigidBodyHandle) -> Option<&mut rp::RigidBody> {
+        self.resting.remove(&id);
         let body = self.sim.bodies.get_mut(id)?;
         if id != self.fixed && body.is_fixed() {
             body.set_body_type(rp::RigidBodyType::Dynamic, true);

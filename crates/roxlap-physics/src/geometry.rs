@@ -1,6 +1,7 @@
 //! Build one compound per populated chunk. Keep exact run interiors and cavities.
 mod fracture;
 mod pages;
+mod proxy;
 use std::sync::Arc;
 mod volume;
 pub use fracture::VoxelPiece;
