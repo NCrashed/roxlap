@@ -382,6 +382,10 @@ impl Playground {
         }
     }
 
+    pub fn eruption(&self) -> Option<crate::props::city::eruption::Eruption> {
+        self.city.as_ref()?.eruption(&self.works, &self.world)
+    }
+
     pub fn drawing(&mut self) -> crate::props::Drawing {
         self.works.drawing(&self.world)
     }
@@ -662,6 +666,12 @@ impl Playground {
             if let Some(hit) = impact {
                 city.wake_hit(hit.grid, hit.cell);
             }
+            city.bombard(
+                &mut self.world,
+                &mut self.works,
+                &mut self.scene,
+                self.impacts.terrain(),
+            )?;
             city.commands(&mut self.scene, blast);
             city.step(
                 &mut self.world,
@@ -707,6 +717,7 @@ impl Playground {
         self.anchors[0].center = self.centre();
         if let Some(city) = &self.city {
             city.anchors(&mut self.anchors);
+            city.track_bombs(&self.works, &self.world, &mut self.anchors);
         }
         if !self
             .works
@@ -845,19 +856,30 @@ mod tests {
         let path = dir.path().join("city.rxsave");
         p.cut(Cut::Collapse);
         let mut c = Controls::default();
-        run(&mut p, &mut c, 8);
+        let intact = p.city.as_ref().unwrap().remaining(&p.scene);
+        run(&mut p, &mut c, 95);
+        assert_eq!(
+            intact,
+            p.city.as_ref().unwrap().remaining(&p.scene),
+            "the vent is still firing"
+        );
         p.save(&path).unwrap();
         let mut loaded = Playground::load(Location::City, &path).unwrap();
         let title = |p: &Playground| p.city.as_ref().unwrap().title();
-        assert!(title(&loaded).contains("Wave 1/15"));
-        let start = std::time::Instant::now();
-        run(&mut loaded, &mut c, 51);
-        assert!(title(&loaded).contains("Wave 2/15"));
-        while loaded.works.fragments() == 0 {
-            run(&mut loaded, &mut c, 1);
-            assert!(start.elapsed().as_secs() < 10);
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        assert!(title(&loaded).contains("Eruption"));
+        assert_eq!(loaded.eruption().unwrap().tick, 95);
+        assert_eq!(loaded.eruption().unwrap().bombs.len(), 2);
+        loaded.cut(Cut::Collapse);
+        assert_eq!(loaded.eruption().unwrap().tick, 95);
+        run(&mut loaded, &mut c, 245);
+        let left = loaded.city.as_ref().unwrap().remaining(&loaded.scene);
+        assert!(title(&loaded).contains("0/15 swept"));
+        assert!(
+            intact > left + 100,
+            "the first impacts should break roofs before the surge"
+        );
+        run(&mut loaded, &mut c, 165);
+        assert!(title(&loaded).contains(" 2/15 swept"));
         let parts = loaded.works.bodies(Kind::DEBRIS);
         assert!(
             parts

@@ -1,4 +1,6 @@
 //! Sunset panorama, furnace lights and a minimal interaction reticle.
+mod ash;
+use crate::props::city::eruption::{END, Eruption, VENT};
 use crate::{
     architecture::{EMBER, JADE, paint},
     play::Playground,
@@ -42,7 +44,52 @@ fn skyline(u: f64, v: f64) -> [u8; 3] {
     }
     sky.map(|c| c as u8)
 }
-pub fn setup(renderer: &mut SceneRenderer, location: crate::play::Location) -> Sky {
+pub struct Atmosphere {
+    map: Sky,
+    skies: Vec<([u8; 3], [u8; 3])>,
+    rgba: Vec<u8>,
+    shade: u8,
+    ash: Option<ash::Clouds>,
+}
+
+fn shade(tick: usize) -> u8 {
+    tick.min(END.saturating_sub(tick)).min(96).div_ceil(4) as u8
+}
+
+impl Atmosphere {
+    fn update(&mut self, r: &mut SceneRenderer, event: Option<&Eruption>) -> f32 {
+        if let Some(e) = event {
+            self.ash
+                .get_or_insert_with(|| ash::Clouds::new(r))
+                .draw(r, e);
+        } else if let Some(mut ash) = self.ash.take() {
+            ash.clear(r);
+        }
+        let level = event.map_or(0, |e| shade(e.tick));
+        if self.shade != level {
+            self.shade = level;
+            for ((pixel, rgba), &(day, red)) in self
+                .map
+                .pixels
+                .iter_mut()
+                .zip(self.rgba.as_chunks_mut::<4>().0)
+                .zip(&self.skies)
+            {
+                let t = u16::from(level);
+                let [r, g, b] = std::array::from_fn(|i| {
+                    ((u16::from(day[i]) * (24 - t) + u16::from(red[i]) * t) / 24) as u8
+                });
+                *pixel = i32::from_be_bytes([0, r, g, b]);
+                rgba[..3].copy_from_slice(&[r, g, b]);
+            }
+            r.set_sky_panorama(&self.rgba, (self.map.xsiz + 1) as u32, self.map.ysiz as u32);
+        }
+        f32::from(level) / 24.
+    }
+}
+
+pub fn setup(renderer: &mut SceneRenderer, location: crate::play::Location) -> Atmosphere {
+    let mut skies = Vec::new();
     let panorama = if location == crate::play::Location::City {
         crate::props::city::panorama
     } else {
@@ -56,6 +103,9 @@ pub fn setup(renderer: &mut SceneRenderer, location: crate::play::Location) -> S
         for x in 0..w {
             let v = PI * (0.5 - f64::from(x) / f64::from(w));
             let [r, g, b] = panorama(u, v);
+            if location == crate::play::Location::City {
+                skies.push(([r, g, b], crate::props::city::ash_sky(u, v, [r, g, b])));
+            }
             pixels.push(i32::from_be_bytes([0, r, g, b]));
             rgba.extend([r, g, b, 255]);
         }
@@ -64,7 +114,13 @@ pub fn setup(renderer: &mut SceneRenderer, location: crate::play::Location) -> S
     renderer.define_material(1, Material::glow(175));
     renderer.define_material(2, Material::alpha_blend(155));
     renderer.set_terrain_materials(&[(paint(EMBER).rgb_part(), 1), (paint(JADE).rgb_part(), 1)]);
-    Sky::from_pixels(pixels, w, h)
+    Atmosphere {
+        map: Sky::from_pixels(pixels, w, h),
+        skies,
+        rgba,
+        shade: 0,
+        ash: None,
+    }
 }
 
 fn lamp(position: [f32; 3], color: [f32; 3], radius: f32, intensity: f32) -> PointLight {
@@ -122,16 +178,18 @@ pub(crate) fn point_lights<'a>(
 
 pub fn render(
     renderer: &mut SceneRenderer,
-    sky: &Sky,
+    sky: &mut Atmosphere,
     scene: &mut roxlap_scene::Scene,
     location: crate::play::Location,
     camera: &Camera,
     shadows: bool,
+    event: Option<&Eruption>,
 ) {
     let (w, h) = renderer.logical_dims();
     let settings = OpticastSettings::for_oracle_framebuffer(w, h).with_fov_y(64_f32.to_radians());
     let mut frame = FrameParams::new(&settings);
-    frame.sky = Some(sky);
+    let heat = sky.update(renderer, event);
+    frame.sky = Some(&sky.map);
     frame.sky_color = Rgb(0xfc_ba_8a);
     frame.treat_z_max_as_air = !location.solidity().bedrock_blocks;
     let temple = location == crate::play::Location::Temple;
@@ -140,11 +198,22 @@ pub fn render(
         LightRig {
             sun: Some(DirectionalLight {
                 direction: [0.6, 0.5, 0.9],
-                color: [1., 0.9, 0.73],
+                color: [1., 0.9 - 0.46 * heat, 0.73 - 0.53 * heat],
                 intensity: 0.78,
                 casts_shadow: shadows,
             }),
-            ambient: [0.52, 0.59, 0.69],
+            ambient: [0.52 - 0.05 * heat, 0.59 - 0.305 * heat, 0.69 - 0.38 * heat],
+            points: if let Some(e) = event {
+                lights[0] = lamp(
+                    VENT.as_vec3().to_array(),
+                    [1., 0.19, 0.02],
+                    205.,
+                    (4.5 + (e.tick as f32 * 0.24).sin()) * heat,
+                );
+                &lights[..1]
+            } else {
+                &[]
+            },
             shadow_strength: 0.85,
             ..Default::default()
         }
@@ -172,6 +241,7 @@ pub fn render(
 /// World-space UI data from the same step as the rendered poses.
 pub struct Hud {
     pub camera: Camera,
+    pub eruption: Option<Eruption>,
     location: crate::play::Location,
     editing: bool,
     brush: i32,
@@ -213,6 +283,7 @@ impl Hud {
             .or_else(|| p.city.as_ref().map(crate::props::city::City::title));
         Self {
             camera: p.camera(),
+            eruption: p.eruption(),
             location: p.location,
             editing: p.editing,
             brush: p.brush,
@@ -464,7 +535,7 @@ fn hint(
     }
     if p.location == crate::play::Location::City {
         return (
-            "B  Undermine     X  City wave     V  Edit     R  Reset     F4  Foundry".into(),
+            "B  Undermine     X  Erupt volcano     V  Edit     R  Reset     F4  Foundry".into(),
             false,
         );
     }
@@ -499,7 +570,11 @@ mod tests {
         use crate::play::{Location, Playground};
         let mut p = Playground::open(Location::City).unwrap();
         let hud = super::Hud::read(&p);
-        assert!(super::hint(&hud, None, false, 640.).0.contains("City wave"));
+        assert!(
+            super::hint(&hud, None, false, 640.)
+                .0
+                .contains("Erupt volcano")
+        );
         assert!(hud.title.unwrap().contains("/15"));
         p.editing = true;
         p.scroll(-1.);

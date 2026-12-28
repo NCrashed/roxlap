@@ -1,9 +1,11 @@
 //! An island town. Buildings share one editable grid, never a global support graph.
 mod buildings;
 mod coast;
+pub(crate) mod eruption;
+use eruption::{END, VENT, arrival};
 mod plan;
 mod sky;
-pub(crate) use sky::panorama;
+pub(crate) use sky::{ash_sky, panorama};
 
 use super::{
     Kind, Works,
@@ -37,6 +39,7 @@ pub(crate) fn build() -> io::Result<(Scene, TerrainChipping, Works)> {
     let mut scene = Scene::new();
     let grid = scene.add_grid(GridTransform::identity());
     let mut cols = coast::landscape();
+    eruption::island(&mut cols);
     let mut chips = TerrainChipping::default();
     chips.limits.loose = 0;
     chips.materials.set_interior(SANDSTONE, paint(0xdf_b5_7e));
@@ -76,10 +79,6 @@ pub(crate) fn build() -> io::Result<(Scene, TerrainChipping, Works)> {
     Ok((scene, chips, works))
 }
 
-// Uphill houses first, then the square, then the waterfront.
-const WAVE: [usize; PLOTS.len()] = [4, 5, 6, 7, 8, 9, 14, 1, 3, 10, 11, 2, 13, 12, 0];
-const INTERVAL: usize = 54;
-
 // Two slanted families of joints. The small offsets change alignment at
 // different heights. Disconnected walls with one label still fall separately.
 fn seam(p: IVec3) -> u16 {
@@ -90,10 +89,14 @@ fn seam(p: IVec3) -> u16 {
 
 // Only scripted charges give the masonry an impulse. Ordinary brush cuts
 // and lost bearings are gravity-driven. Use the actual release pivot as a lever.
-fn blast(world: &mut PhysicsWorld, plot: plan::Plot, body: &Fallen) -> io::Result<()> {
+fn blast(world: &mut PhysicsWorld, plot: plan::Plot, body: &Fallen, surge: bool) -> io::Result<()> {
     let at = world.body(body.body).unwrap().position;
     let offset = at - plot.centre.as_dvec3();
-    let horizontal = offset.truncate().normalize_or_zero();
+    let horizontal = if surge {
+        (at - VENT).truncate().normalize() * 1.4 + offset.truncate().normalize_or_zero() * 0.32
+    } else {
+        offset.truncate().normalize_or_zero()
+    };
     let impulse = horizontal.extend(-0.2) * crate::play::SCALE * 2.2;
     let mass = body.kg_per_cell * f64::from(body.shape.count());
     world.apply_impulse_at(body.body, impulse * mass, at)?;
@@ -160,7 +163,11 @@ impl City {
             self.pending
         );
         if let Some(t) = self.wave {
-            let _ = write!(s, "    Wave {}/{}", t / INTERVAL + 1, WAVE.len());
+            let passed = PLOTS.into_iter().filter(|&p| arrival(p) < t).count();
+            let _ = write!(s, "    Eruption    {passed}/{} swept", PLOTS.len());
+            if t < 180 {
+                s.push_str("    Look uphill!");
+            }
         }
         s
     }
@@ -214,10 +221,12 @@ impl City {
             self.undermine(scene, index);
         }
         if let Some(t) = self.wave {
-            if t % INTERVAL == 0 {
-                self.undermine(scene, WAVE[t / INTERVAL]);
+            for (i, plot) in PLOTS.into_iter().enumerate() {
+                if arrival(plot) == t {
+                    self.undermine(scene, i);
+                }
             }
-            self.wave = (t + 1 < INTERVAL * WAVE.len()).then_some(t + 1);
+            self.wave = (t + 1 < END).then_some(t + 1);
         }
     }
 
@@ -264,7 +273,12 @@ impl City {
             self.settling[i] = 180;
             if self.shock[i] > 0 {
                 for body in &release.bodies {
-                    blast(world, PLOTS[i], body)?;
+                    blast(
+                        world,
+                        PLOTS[i],
+                        body,
+                        self.wave.is_some_and(|t| t > arrival(PLOTS[i])),
+                    )?;
                 }
             }
             if let (Some(dust), Some(v)) = (&mut works.dust, release.dust.first()) {
@@ -296,13 +310,19 @@ impl City {
         self.district.save_damage(out)
     }
 
-    pub fn load(scene: &Scene, input: &mut Reader) -> io::Result<Self> {
+    pub fn load(scene: &mut Scene, input: &mut Reader, version: u32) -> io::Result<Self> {
+        if version < 4 {
+            let mut cols = Vec::new();
+            eruption::island(&mut cols);
+            let id = scene.grids().next().unwrap().0;
+            scene.grid_mut(id).unwrap().set_columns(&cols);
+        }
         let mut city = Self::register(scene)?;
         city.wave = input.read()?;
         city.settling = input.read()?;
         city.shock = input.read()?;
-        if city.wave.is_some_and(|t| t >= INTERVAL * WAVE.len()) {
-            return Err(io::Error::other("invalid city wave"));
+        if let Some(tick) = city.wave {
+            city.wave = Some(eruption::resume(tick, version)?);
         }
         city.district.load_damage(input)?;
         Ok(city)
@@ -315,6 +335,48 @@ mod tests {
     use glam::DVec3;
     use roxlap_physics::Config;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn city_surge_cuts_each_plot_once_then_returns_to_daylight() {
+        let mut scene = Scene::new();
+        scene.add_grid(GridTransform::identity());
+        let mut city = City::register(&scene).unwrap();
+        city.collapse();
+        for tick in 0..END {
+            assert_eq!(city.wave, Some(tick));
+            city.commands(&mut scene, None);
+            for (plot, shock) in PLOTS.into_iter().zip(city.shock) {
+                assert_eq!(shock > 0, arrival(plot) == tick);
+            }
+            city.shock.fill(0);
+        }
+        assert!(city.wave.is_none());
+    }
+
+    #[test]
+    fn city_v3_restore_adds_the_cone_without_rebuilding_the_town() {
+        let mut scene = Scene::new();
+        let grid = scene.add_grid(GridTransform::identity());
+        let mark = IVec3::new(0, 0, 133);
+        scene
+            .grid_mut(grid)
+            .unwrap()
+            .set_voxel(mark, Some(paint(0xa6_5a_10)));
+        let mut city = City::register(&scene).unwrap();
+        city.wave = Some(108);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v3");
+        let mut saved = Writer::create(&path).unwrap();
+        city.save(&mut saved).unwrap();
+        saved.commit().unwrap();
+        let mut reader = Reader::open(path).unwrap();
+        let restored = City::load(&mut scene, &mut reader, 3).unwrap();
+        reader.finish().unwrap();
+        let ground = scene.grid(grid).unwrap();
+        assert!(ground.voxel_solid(mark));
+        assert!(ground.voxel_solid(VENT.as_ivec3().with_z(0)));
+        assert_eq!(restored.wave, Some(arrival(PLOTS[6])));
+    }
 
     #[test]
     fn city_wakes_only_the_hit_plot_and_releases_idle_anchors() {
@@ -344,9 +406,9 @@ mod tests {
 
     #[test]
     fn plots_fit_and_the_wave_visits_every_foundation_once() {
-        let mut order = WAVE;
-        order.sort_unstable();
-        assert_eq!(order, std::array::from_fn(|i| i));
+        assert!(arrival(PLOTS[4]) < arrival(PLOTS[3]));
+        assert!(arrival(PLOTS[3]) < arrival(PLOTS[0]));
+        assert!(PLOTS.into_iter().all(|plot| arrival(plot) < END));
         for plot in PLOTS {
             let [lo, hi] = plot.bounds();
             let mut cols = Vec::new();

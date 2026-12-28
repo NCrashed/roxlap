@@ -25,6 +25,7 @@ impl Kind {
             Self::CHAIN,
             Self::WEIGHT,
             Self::DEBRIS,
+            Self::BOMB,
         ]
         .into_iter()
         .find(|k| k.name == name)

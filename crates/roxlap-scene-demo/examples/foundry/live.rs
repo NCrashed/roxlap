@@ -289,7 +289,7 @@ impl CameraTrack {
     }
 }
 
-// Each Live owns one scene with a fixed sky and lighting rig. Terrain
+// A moving ash front or changing sky also invalidates the frame. Terrain
 // edits also cover changes to the temple's lamps. The renderer checks sizes.
 #[derive(Default)]
 struct CachedView {
@@ -406,14 +406,15 @@ impl Live {
         for chunk in frame.terrain {
             chunk.install(&mut self.scene);
         }
-        self.cached.stable = models.accept(frame.drawing, renderer) && clean;
+        self.cached.stable =
+            models.accept(frame.drawing, renderer) && clean && self.hud.eruption.is_none();
         frame.strike
     }
 
     pub fn render(
         &mut self,
         renderer: &mut SceneRenderer,
-        sky: &roxlap_core::sky::Sky,
+        sky: &mut crate::view::Atmosphere,
         shadows: bool,
     ) -> bool {
         if self.cached.reusable(self.hud.camera, shadows) && renderer.redraw_last_scene(&self.scene)
@@ -427,6 +428,7 @@ impl Live {
             self.location,
             &self.hud.camera,
             shadows,
+            self.hud.eruption.as_ref(),
         );
         false
     }

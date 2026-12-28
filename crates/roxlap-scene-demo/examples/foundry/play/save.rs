@@ -42,7 +42,7 @@ impl Playground {
 
     fn save_header(&self) -> Header {
         Header {
-            version: 3,
+            version: Header::latest(self.location),
             location: self.location,
             experiment: self.experiment,
             seed: self.arcade.as_ref().and_then(Arcade::seed),
@@ -110,7 +110,7 @@ impl Playground {
 
     fn restore_structures(&mut self, input: &mut Reader, header: &Header) -> io::Result<()> {
         if self.location == Location::City {
-            self.city = Some(super::City::load(&self.scene, input)?);
+            self.city = Some(super::City::load(&mut self.scene, input, header.version)?);
         }
         if let Some(arcade) = &mut self.arcade {
             if header.version == 1 {
@@ -143,6 +143,10 @@ impl Playground {
 }
 
 impl Header {
+    fn latest(location: Location) -> u32 {
+        if location == Location::City { 4 } else { 3 }
+    }
+
     fn scene(&self, input: &mut Reader) -> io::Result<Scene> {
         if self.version >= 3 {
             input.read_scene()
@@ -153,7 +157,7 @@ impl Header {
 
     fn read(input: &mut Reader, location: Location) -> io::Result<Self> {
         let header = input.read::<Header>()?;
-        if !matches!(header.version, 1..=3)
+        if !(1..=Self::latest(location)).contains(&header.version)
             || header.location != location
             || !header.player.is_finite()
             || !header.yaw.is_finite()

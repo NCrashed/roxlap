@@ -53,6 +53,7 @@ impl Kind {
     pub const CHAIN: Self = Self::new("Chain", [3, 3, 4]);
     pub const WEIGHT: Self = Self::new("Counterweight", [10, 10, 10]);
     // Extracted solids use tiles immediately and have no original model.
+    pub const BOMB: Self = Self::new("Volcanic bomb", [12; 3]);
     pub const DEBRIS: Self = Self::new("Debris", [0; 3]);
 }
 struct Prop {

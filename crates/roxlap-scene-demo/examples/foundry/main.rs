@@ -152,7 +152,7 @@ struct Screen {
     notice: slots::Notice,
     models: props::Models,
     renderer: SceneRenderer,
-    sky: roxlap_core::sky::Sky,
+    sky: view::Atmosphere,
     window: Arc<Window>,
     gui: egui::Context,
     controls: Controls,
@@ -278,13 +278,15 @@ impl Viewer {
 
     fn render(&mut self) {
         let camera = self.play.camera();
+        let event = self.play.eruption();
         view::render(
             &mut self.screen.renderer,
-            &self.screen.sky,
+            &mut self.screen.sky,
             &mut self.play.scene,
             self.play.location,
             &camera,
             self.screen.shadows,
+            event.as_ref(),
         );
     }
 
@@ -422,8 +424,8 @@ impl Viewer {
         }
     }
 
-    // Descend to the square, look along the stalls, then watch the wave
-    // reach the shrine and the main temple from just above the fountain.
+    // Turn back to the crater, then follow the first salvo over the pass.
+    // Only the recorded tour steers the camera.
     fn city_tour(&mut self, dir: &std::path::Path) {
         use props::cascade::Cut;
         for i in 0..900 {
@@ -432,15 +434,23 @@ impl Viewer {
                 let t = ((time - start) / duration).clamp(0., 1.);
                 t * t * (3. - 2. * t)
             };
-            let x = self.play.camera().pos[0];
-            self.screen.controls.forward = if time >= 1. && x < -56. { 0.72 } else { 0. };
-            self.play.pitch = 0.285 - 0.42 * ease(3., 2.8);
-            self.play.yaw = -1.02 * (ease(5.4, 1.8) - ease(13., 3.8))
-                + 1.02 * (ease(13., 3.8) - ease(19., 2.8))
-                - 0.11 * ease(19., 2.8);
-            if i == 240 {
+            let look_back = ease(0.65, 2.4) - ease(5.35, 2.2);
+            self.play.yaw = -std::f64::consts::PI * look_back
+                - 0.46 * (ease(6., 1.4) - ease(7.6, 1.8))
+                + 0.26 * (ease(8., 1.8) - ease(10., 1.5))
+                - 0.09 * ease(13., 3.);
+            self.play.pitch = 0.285 - 0.63 * ease(0.8, 2.) - 0.24 * ease(3., 1.7)
+                + 0.82 * ease(6., 2.2)
+                + 0.095 * ease(10., 2.)
+                - 0.36 * ease(21., 5.);
+            if i == 90 {
                 self.play.cut(Cut::Collapse);
             }
+            self.screen.controls.forward = if time > 19. && self.play.camera().pos[0] < -47. {
+                0.58
+            } else {
+                0.
+            };
             self.advance(2);
             self.capture(&dir.join(format!("{i:04}.png")));
         }
@@ -580,7 +590,7 @@ impl Viewer<Live> {
         self.screen.painting = None;
         self.screen.notice = slots::Notice::new("");
         self.screen.renderer.clear_sprites();
-        if next.location != self.play.location {
+        if next.location != self.play.location || next.location == play::Location::City {
             self.screen.sky = view::setup(&mut self.screen.renderer, next.location);
         }
         self.screen.models = next.works.register(&mut self.screen.renderer);
@@ -698,7 +708,7 @@ impl Viewer<Live> {
         self.screen.renderer.set_render_resolution(resolution);
         self.screen.meter.last_reused = self.play.render(
             &mut self.screen.renderer,
-            &self.screen.sky,
+            &mut self.screen.sky,
             self.screen.shadows,
         );
         self.screen.meter.update(
