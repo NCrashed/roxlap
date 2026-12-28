@@ -1044,3 +1044,12 @@ fn vxl_empty_columns_are_sentinel_empty() {
         assert!(vxl.column_is_empty(idx), "column {idx}");
     }
 }
+
+#[test]
+fn a_4096_map_can_be_created_and_edited() {
+    let mut vxl = Vxl::empty(4096);
+    let colour = VoxColor(0x8012_3456);
+    crate::edit::set_cube(&mut vxl, 4095, 4095, 255, Some(colour));
+    assert_eq!(vxl.voxel_color(4095, 4095, 255), Some(colour));
+    assert!(vxl.column_is_empty(0));
+}

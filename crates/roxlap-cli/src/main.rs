@@ -329,8 +329,12 @@ fn vox_to_clip(bytes: &[u8], frame_ms: u32) -> Result<VoxelClip, String> {
 
 fn kv62vox(input: &Path, output: &Path) -> Result<(), String> {
     let kv6 = kv6::parse(&read(input)?).map_err(|e| e.to_string())?;
-    let file = vox::VoxFile::from_kv6(&kv6);
-    write(output, &vox::serialize(&file))
+    write(output, &kv6_to_vox(&kv6)?)
+}
+
+fn kv6_to_vox(kv6: &kv6::Kv6) -> Result<Vec<u8>, String> {
+    let file = vox::VoxFile::try_from_kv6(kv6).map_err(|e| e.to_string())?;
+    Ok(vox::serialize(&file))
 }
 
 fn gif2rvc(input: &Path, output: &Path, thickness: u32) -> Result<(), String> {
@@ -455,9 +459,7 @@ fn extract_chunk_bytes(
     {
         Some("vxl") => Ok(vxl::serialize(chunk)),
         Some("kv6") => Ok(kv6::serialize(&chunk_to_kv6(chunk))),
-        Some("vox") => Ok(vox::serialize(&vox::VoxFile::from_kv6(&chunk_to_kv6(
-            chunk,
-        )))),
+        Some("vox") => kv6_to_vox(&chunk_to_kv6(chunk)),
         other => Err(format!(
             "unsupported output extension {other:?} (use .vxl, .kv6 or .vox)"
         )),
@@ -528,6 +530,25 @@ mod tests {
         // And the summary agrees.
         let s = summarize(Kind::Rvc, &clip.serialize()).expect("valid rvc");
         assert!(s.contains("3 frame(s), 360 ms total"), "got: {s}");
+    }
+
+    #[test]
+    fn a_kv6_that_does_not_fit_a_vox_is_an_error() {
+        let cube = || kv6::Kv6::solid_cube(1, roxlap_formats::VoxColor(0x80ff_0000));
+        let mut long = cube();
+        long.xsiz = 257;
+        long.xlen.resize(257, 0);
+        long.ylen.resize(257, vec![0]);
+        let mut outside = cube();
+        outside.voxels[0].z = 1;
+        let d = scratch("kv62vox-bad");
+        for (name, kv6) in [("long", long), ("outside", outside)] {
+            let input = d.join(format!("{name}.kv6"));
+            std::fs::write(&input, kv6::serialize(&kv6)).expect("write fixture");
+            let output = d.join(format!("{name}.vox"));
+            kv62vox(&input, &output).expect_err(name);
+            assert!(!output.exists(), "{name}");
+        }
     }
 
     #[test]

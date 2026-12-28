@@ -147,7 +147,8 @@ impl Vxl {
         let n_cols = vsid as usize * vsid as usize;
         let columns = std::iter::repeat_n(&EMPTY_COLUMN_SLAB[..], n_cols);
         let mut vxl = Self::from_columns(vsid, columns);
-        vxl.reserve_edit_capacity(n_cols * DEFAULT_EDIT_HEADROOM_PER_COLUMN);
+        let headroom = n_cols * DEFAULT_EDIT_HEADROOM_PER_COLUMN;
+        vxl.reserve_edit_capacity(headroom.min(MAX_DEFAULT_HEADROOM));
         vxl
     }
 
@@ -634,6 +635,8 @@ const MAXZDIM: i32 = 256;
 /// plus runtime edits. Callers expecting heavier edits can
 /// [`Vxl::reserve_edit_capacity`] more.
 const DEFAULT_EDIT_HEADROOM_PER_COLUMN: usize = 256;
+/// Larger maps start with less per column, and their pool grows on demand.
+const MAX_DEFAULT_HEADROOM: usize = 256 << 20;
 
 /// PF.12 — one old mip level snapshotted for [`Vxl::remip_bbox`]'s
 /// clean-column reuse: the level's (absolute, tight, sentinel-terminated)

@@ -246,9 +246,7 @@ pub fn set_sphere_with_colfunc<F>(
     let cx = center[0];
     let cy = center[1];
     let cz = center[2];
-    // Squares of large radii and distant centres need 64 bits. The cap
-    // keeps them in range and still reaches across any world.
-    let r = i64::from(radius).min(i64::from(i32::MAX));
+    let r = i64::from(radius);
     let clip = |c: i32, size: i32| {
         let (c, last) = (i64::from(c), i64::from(size) - 1);
         (
@@ -262,23 +260,25 @@ pub fn set_sphere_with_colfunc<F>(
     if xs > xe || ys > ye || zs > ze {
         return;
     }
-    let r_sq = r * r;
+    // The square of any `u32` radius fits, but not that of any distance.
+    let r_sq = u64::from(radius).pow(2);
     let mut ctx = ScumCtx::new(world);
     ctx.set_colfunc(colfunc);
     for y in ys..=ye {
-        let dy = i64::from(y) - i64::from(cy);
-        let dy_sq = dy * dy;
-        if dy_sq > r_sq {
+        let left = |sq: u64, a: i32, b: i32| {
+            let d = u64::from(a.abs_diff(b));
+            sq.checked_sub(d * d)
+        };
+        let Some(row_sq) = left(r_sq, y, cy) else {
             continue;
-        }
+        };
         for x in xs..=xe {
-            let dx = i64::from(x) - i64::from(cx);
-            let Some(dz_max_sq) = (r_sq - dy_sq).checked_sub(dx * dx).filter(|&d| d >= 0) else {
+            let Some(dz_max_sq) = left(row_sq, x, cx) else {
                 continue;
             };
             // dz_max satisfies dx² + dy² + dz² <= r²; voxel range is
             // z = cz - dz_max ..= cz + dz_max.
-            let dz_max = dz_max_sq.isqrt();
+            let dz_max = dz_max_sq.isqrt() as i64;
             let z_lo = (i64::from(cz) - dz_max).max(i64::from(zs)) as i32;
             let z_hi = (i64::from(cz) + dz_max).min(i64::from(ze)) as i32;
             if z_lo > z_hi {

@@ -1285,6 +1285,15 @@ fn set_sphere_handles_extreme_radii_and_centres() {
             "{centre:?} {radius}"
         );
     }
+    // Covers the whole map from as far away as possible.
+    let mut vxl = Vxl::empty(4);
+    set_sphere(&mut vxl, [i32::MIN, 0, 0], u32::MAX, Some(colour));
+    assert!((0..4).all(|i| vxl.voxel_color(i, i, 0) == Some(colour)));
+    // The surface passes between x = 1 and x = 2.
+    let mut vxl = Vxl::empty(4);
+    set_sphere(&mut vxl, [i32::MIN, 0, 0], (1 << 31) + 1, Some(colour));
+    assert_eq!(vxl.voxel_color(1, 0, 0), Some(colour));
+    assert!(!vxl.column_is_empty(0) && vxl.column_is_empty(2));
     // Far outside the world.
     let mut vxl = Vxl::empty(4);
     set_sphere(&mut vxl, [i32::MIN, i32::MAX, 0], 9, Some(colour));

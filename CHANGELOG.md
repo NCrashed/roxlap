@@ -86,7 +86,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   their coordinates and wrote a file that couldn't be read.
 - `VoxelFrame::from_kv6` keeps the last of several voxels at one height
   instead of building an invalid frame.
+- `Vxl::empty` no longer panics for maps of 4096 columns per side and more.
+  Those over 1024 start with less room for edits, which grows on demand.
 - Sphere edits with a radius over 46340 no longer overflow.
+- `roxlap-cli kv62vox` reports models that don't fit a `.vox`.
 - `StreamingClip` shows the right frames after a failed seek in a damaged clip.
 - `Scene::raycast` and `raycast_clipped` report the exact chunk face
   when crossing empty space. Hits at the distance limit and grazing
