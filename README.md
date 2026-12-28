@@ -64,12 +64,19 @@ Turn around at the overlook and press **X** to wake the volcano. Follow
 the falling rocks back towards the forum and watch a pyroclastic surge
 sweep down the avenue. Aim at one building and press **B** to undermine it.
 
-Follow the cypresses past the forum to the Colosseum, or start at its
-approach with `--colosseum --fresh`. Cross the sand and climb the stands
-for a view of the volcano. The road on the far side of town leads to
-farmhouses, vineyards and fields above the sea.
+Walk down the avenue to hear the stallholders at the market. Follow the
+cypresses to the Colosseum or start at its gate with `--colosseum --fresh`.
+On the sand, two gladiators trade blows while spectators cheer from the
+terraces. Cut away a seat or watch the wave catch up with the crowd.
 
-![Helios and the Colosseum from the farms across the valley](docs/gallery/city-country.png)
+![Two gladiators and the crowd in the Colosseum](docs/gallery/city-duel.png)
+
+Climb the stands to see the sails beyond the cliffs. The road on the
+other side of the forum leads to farmhouses, vineyards and fields.
+[Record a tour with sound](crates/roxlap-physics/README.md#record-the-festival)
+to follow the eruption from the market to the arena.
+
+![Surf around the town and the volcanic island](docs/gallery/city-sea.png)
 
 ## What is Voxlap?
 

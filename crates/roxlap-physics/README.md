@@ -135,8 +135,9 @@ colliders on load. Shots, mouse springs, dust, transient contact forces
 and unfinished fracture jobs are discarded. The next impacts may differ
 from a continuous run. Leave rubble enabled for saves with a pile layer.
 
-Foundry reads existing version 1 and 2 saves. The next **F5** upgrades
-that slot to version 3. Keep a backup if you plan to use an older binary.
+Foundry reads earlier saves. The next **F5** writes version 6 for Helios
+and version 3 for the other scenes. Keep a backup if you plan to use an
+older binary.
 Terrain is stored in independent chunks. A second save in the same scene
 skips capturing unchanged chunks. After a reload, the first save compares
 the captured bytes against records in the slot. Identical records for
@@ -713,7 +714,21 @@ arcade to see the volcano. Aim at a pier and press **B** to bring down one
 quarter of the ring. Both starting points use the same `city.rxsave`. Omit
 `--fresh` to resume at the saved position.
 
-![View across the sand towards the far gate and the steps through the stands](../../docs/gallery/city-stands.png)
+![Two gladiators on the sand with the audience in the stands](../../docs/gallery/city-duel.png)
+
+Helios has 32 [residents](../roxlap-scene-demo/examples/foundry/props/city/people.rs).
+Four traders face four customers, four pedestrians follow street routes
+and eighteen spectators watch two gladiators take turns lunging and
+blocking. Listen for the crowd to respond just after each clash. The
+animation clock drives the poses and sounds at 60 ticks per second.
+The renderer interpolates the joints and reuses the same set of sculpted
+KV6 parts for each outfit.
+
+Market chatter, steel, applause, cries, the vent, rushing ash and stone
+impacts come from [procedural synthesis](../roxlap-scene-demo/examples/foundry/sound/city/synth.rs).
+Voices use pitched pulses and vowel resonances without spoken dialogue.
+The interactive mix follows the player and accounts for walls. Pass
+`--mute` to turn off playback.
 
 Across town, the road past the market leads to four farmhouses between
 the wheat fields and the vineyard. Walk between the rows of vines or
@@ -739,6 +754,14 @@ pressure or heat damage to the player. **X** during an eruption leaves
 it running. **F5** and **F9** preserve the eruption clock, airborne rocks,
 player, holes, debris, pending work and temporary simulation regions.
 
+Each person flinches when the alarm spreads. When the surge reaches them,
+their current pose and momentum carry into a 15-point [ragdoll](../roxlap-scene-demo/examples/foundry/props/city/people/ragdoll.rs).
+Removing the ground beneath them can trigger a fall earlier. Limbs
+collide with the editable voxel grid even outside the active Rapier
+regions. People pass through the player, other people and moving rubble.
+Version 6 saves include the crowd clock and both sets of joint positions
+needed to resume a fall. Earlier saves start with a fresh crowd.
+
 ![The surge rolls through the streets towards the forum](../../docs/gallery/city-surge.png)
 
 ![The pediment breaks over the forum as the wave reaches the last temple](../../docs/gallery/city-collapse.png)
@@ -755,8 +778,15 @@ A local physics anchor keeps falling pieces active for three seconds
 after the latest release. The city prefetches debris and rubble 208
 voxels beyond active physics and retains them for 256. Ruins remain
 visible from the overlook after their physics anchor expires. The wave
-leaves foundations, streets and trees in place. The sea, distant islands
-and sails belong to the panorama.
+leaves foundations, streets and trees in place.
+
+![The coast and the volcano seen from offshore](../../docs/gallery/city-sea.png)
+
+The [sea](../roxlap-scene-demo/examples/foundry/props/city/sea.rs) crosses
+the cliffs and the volcanic cone at world Z 206. Fine tiles along the
+shore blend into larger swells offshore, then fade into the panorama.
+Six sailing boats sit at the waterline. The painted waves, foam and boats
+are scenery and add no colliders or save data.
 
 To time rendering during the wave, append
 `--bench --bench-x --bench-pan --fixed-resolution` to the launch command. Use
@@ -767,6 +797,21 @@ any remain. It excludes the separate layer of settled rubble. Use
 eruption and its aftermath. Use `--colosseum --tour arena-frames` for
 a second route from the farms through the arena, ending above the bay
 as the surge reaches the stands.
+
+### Record the festival
+
+This route starts among the walkers and cuts to the stalls, duel and
+islands before the eruption. Pick a new directory for the recording.
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --festival --fresh --tour festival-frames
+ffmpeg -framerate 30 -i festival-frames/%04d.png -f f32le -ar 48000 -ac 2 -i festival-frames/city.f32le \
+  -c:v libx264 -crf 17 -pix_fmt yuv420p -c:a aac -b:a 192k -movflags +faststart festival.mp4
+```
+
+All three Helios tours write 900 frames and a stereo mix at 48 kHz.
+The offline mix uses the camera position at each frame and works
+without an audio device, including in builds without playback.
 
 ### Scaling beyond this district
 
@@ -1652,9 +1697,11 @@ both stone banks.
 A terrain hit has no body and occludes objects behind it. Use
 `apply_impulse_at` with the hit point for torque. The rotation-locked
 `UprightCapsule` starts at identity orientation. Its total height is twice
-the sum of `half_segment` and `radius`. The example uses a downward ray for
-jumping. This is a simple dynamic walker without stair climbing or ledge
-assistance.
+the sum of `half_segment` and `radius`. The walker checks the downward ray
+and load-bearing contacts under the round foot. This lets it start up
+voxel steps even when the centre ray misses the next tread. It grips the
+slope when idle and releases that grip on movement or a jump. Vertical
+walls still block it.
 
 ## Headless examples
 
