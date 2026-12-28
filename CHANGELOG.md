@@ -97,6 +97,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on a voxel edge.
 - `Scene::raycast` no longer picks a neighbouring voxel when the ray passes very
   close to an edge, starts far away or crosses a grid with an odd voxel size.
+- Distant rays stop at the grid bounds and keep the hit point and nearest
+  grid even when several voxel faces round to the same distance.
 - Particles bounce off the surface they hit and keep their sideways speed. Most
   flew straight back.
 - Strong particle drag no longer reverses particles in a long frame.

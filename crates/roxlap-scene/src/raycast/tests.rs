@@ -3,6 +3,16 @@ use glam::{DQuat, DVec3, IVec3};
 use super::voxel_dda;
 use crate::{GridId, GridTransform, Scene, VoxColor};
 
+fn local_walk(
+    origin: DVec3,
+    dir: DVec3,
+    size: f64,
+    bounds: (DVec3, DVec3),
+    limit: f64,
+) -> Option<super::Walk> {
+    super::Walk::new((origin, DVec3::ZERO), dir, size, bounds, limit)
+}
+
 fn scene_with(voxels: &[IVec3]) -> Scene {
     let mut scene = Scene::new();
     let id = scene.add_grid(GridTransform::identity());
@@ -24,9 +34,11 @@ fn a_distant_ray_enters_the_grid_without_revisiting_empty_chunks() {
         let bounds = grid.voxel_bounds().unwrap();
         // At y = 0, x is 1/15 of a voxel. The projection puts it at -0.5.
         // Check the first cell before running a walk that could loop forever.
-        let walk = super::Walk::new(origin, dir, size, bounds, 1e16 / dir.length()).unwrap();
+        let walk = local_walk(origin, dir, size, bounds, 1e16 / dir.length()).unwrap();
         assert_eq!(walk.cell, IVec3::ZERO);
-        assert_eq!(scene.raycast(origin, dir, 1e16).unwrap().voxel, IVec3::ZERO);
+        let hit = scene.raycast(origin, dir, 1e16).unwrap();
+        assert_eq!(hit.voxel, IVec3::ZERO);
+        assert_eq!(hit.world, DVec3::new(size / 15.0, 0.0, 0.5 * size));
     }
 }
 
@@ -140,7 +152,86 @@ fn distant_chunk_exits_keep_x_before_y_in_both_directions() {
         let origin = (-dir * 2.0_f64.powi(61)).with_z(0.5);
         let hit = scene.raycast(origin, dir, f64::INFINITY).unwrap();
         assert_eq!(hit.voxel, target);
+        assert_eq!(hit.world, (dir * 128.0).with_z(0.5));
     }
+}
+
+#[test]
+fn distant_rays_stop_at_the_last_chunk_even_when_exit_times_round_together() {
+    // Limit the walk to the first chunk. The next one would give a hit
+    // at exactly the same rounded time as the start of the first one.
+    let bounds = (DVec3::ZERO, crate::addr::CHUNK_SIZE.as_dvec3());
+    for sign in [1.0, -1.0] {
+        let dir = DVec3::new(sign, sign, 0.0);
+        let origin = (-dir * 2.0_f64.powi(74)).with_z(0.5);
+        let next = if sign > 0.0 { 128 } else { -1 };
+        let scene = scene_with(&[IVec3::new(next, next, 0)]);
+        let grid = scene.grids().next().unwrap().1;
+        let walk = local_walk(origin, dir, 1.0, bounds, f64::INFINITY).unwrap();
+        assert!(super::walk_grid(grid, walk, i32::MIN).is_none());
+    }
+}
+
+#[test]
+fn distant_grids_are_ordered_by_their_entry_faces() {
+    let dir = DVec3::new(1.0, 1.0, 0.0);
+    let origin = (-dir * 2.0_f64.powi(61)).with_z(0.5);
+    let near = IVec3::ZERO;
+    let far = IVec3::new(128, 128, 0);
+    for order in [[far, near], [near, far]] {
+        let mut scene = Scene::new();
+        for cell in order {
+            let id = scene.add_grid(GridTransform::identity());
+            scene
+                .grid_mut(id)
+                .unwrap()
+                .set_voxel(cell, Some(VoxColor(0x80_ab_cd_ef)));
+        }
+        let hit = scene.raycast(origin, dir, 4e18).unwrap();
+        assert_eq!(hit.voxel, near);
+        assert_eq!(hit.world, DVec3::new(0.0, 0.0, 0.5));
+        assert_eq!(scene.raycast_clipped(origin, dir, hit.t), Some(hit));
+    }
+}
+
+#[test]
+fn distant_rays_preserve_the_grid_translation() {
+    let dir = DVec3::new(1.0, 1.0, 0.0);
+    let origin = (-dir * 2.0_f64.powi(61)).with_z(0.5);
+    let mut scene = Scene::new();
+    let mut add = |offset, voxel| {
+        let id = scene.add_grid(GridTransform::at(offset));
+        scene
+            .grid_mut(id)
+            .unwrap()
+            .set_voxel(voxel, Some(VoxColor(0x80_ab_cd_ef)));
+        id
+    };
+    add(DVec3::new(2.0, 0.0, 0.0), IVec3::ZERO); // Off the ray.
+    add(dir * 128.0, IVec3::ZERO);
+    let near = add(dir * 3.0, IVec3::new(3, 3, 0));
+    let hit = scene.raycast(origin, dir, 4e18).unwrap();
+    assert_eq!(hit.grid, near);
+    assert_eq!(hit.world, DVec3::new(6.0, 6.0, 0.5));
+}
+
+#[test]
+fn distant_rays_enter_a_rotated_scaled_grid_through_the_upper_face() {
+    let dir = DVec3::new(1.0, 1.0, 0.0);
+    let origin = (-dir * 2.0_f64.powi(61)).with_z(0.5);
+    let mut scene = Scene::new();
+    let id = scene.add_grid(GridTransform {
+        rotation: DQuat::from_xyzw(0.0, 0.0, 1.0, 0.0),
+        ..GridTransform::at_scale(dir * 9.0, 2.0)
+    });
+    let target = IVec3::new(1, 1, 0);
+    scene
+        .grid_mut(id)
+        .unwrap()
+        .set_voxel(target, Some(VoxColor(0x80_ab_cd_ef)));
+    let hit = scene.raycast(origin, dir, 4e18).unwrap();
+    assert_eq!(hit.voxel, target);
+    assert_eq!(hit.world, DVec3::new(5.0, 5.0, 0.5));
 }
 
 #[test]
@@ -170,7 +261,7 @@ fn chunk_jumps_match_individual_steps_on_edges_and_corners() {
                     continue;
                 }
                 let origin = bounds.0 + DVec3::new(64.0, 64.0, 128.0);
-                let start = || super::Walk::new(origin, dir, 1.0, bounds, f64::INFINITY).unwrap();
+                let start = || local_walk(origin, dir, 1.0, bounds, f64::INFINITY).unwrap();
                 let mut reference = start();
                 while (reference.cell - base)
                     .as_uvec3()
@@ -193,7 +284,7 @@ fn chunk_jumps_match_individual_steps_on_edges_and_corners() {
 fn parallel_rays_include_only_the_lower_face() {
     let bounds = (DVec3::ZERO, DVec3::splat(4.0));
     let segment = |x| {
-        super::Walk::new(DVec3::new(x, -1.0, 2.0), DVec3::Y, 1.0, bounds, 8.0)
+        local_walk(DVec3::new(x, -1.0, 2.0), DVec3::Y, 1.0, bounds, 8.0)
             .map(|w| (w.cell, w.t, w.end))
     };
     assert_eq!(
@@ -207,7 +298,7 @@ fn parallel_rays_include_only_the_lower_face() {
 #[test]
 fn invalid_local_rays_cannot_start_a_walk() {
     let bounds = (DVec3::ZERO, DVec3::ONE);
-    let start = |o, d, limit| super::Walk::new(o, d, 1.0, bounds, limit);
+    let start = |o, d, limit| local_walk(o, d, 1.0, bounds, limit);
     assert!(start(DVec3::ZERO, DVec3::ZERO, 1.0).is_none());
     assert!(start(DVec3::NAN, DVec3::X, 1.0).is_none());
     assert!(start(DVec3::ZERO, DVec3::NAN, 1.0).is_none());
@@ -498,7 +589,7 @@ fn a_walk_does_not_need_the_bounds_of_the_grid() {
         let dir = (aim.as_dvec3() - origin).normalize();
         let limit = f64::from(random(2000));
         let hit = |bounds| {
-            let walk = super::Walk::new(origin, dir, 1.0, bounds, limit)?;
+            let walk = local_walk(origin, dir, 1.0, bounds, limit)?;
             super::walk_grid(grid, walk, i32::MIN).map(|w| (w.cell, w.t))
         };
         let expected = hit(grid.voxel_bounds().unwrap());
@@ -554,7 +645,7 @@ fn bounds_do_not_change_the_order_of_crossings() {
             let origin = through.as_dvec3() - step.as_dvec3() * f64::from(random(9)) * 0.5;
             let dir = step.as_dvec3().normalize();
             let hit = |bounds| {
-                let walk = super::Walk::new(origin, dir, 1.0, bounds, 200.0)?;
+                let walk = local_walk(origin, dir, 1.0, bounds, 200.0)?;
                 super::walk_grid(grid, walk, i32::MIN).map(|w| (w.cell, w.t))
             };
             let expected = hit(super::cell_range());
@@ -586,7 +677,7 @@ fn crossings_match_exact_arithmetic() {
         // In quarters of a voxel.
         let start: [i64; 3] = std::array::from_fn(|_| random(1200) - 600);
         let to_f64 = |v: [i64; 3]| DVec3::from_array(v.map(|v| v as f64));
-        let mut walk = super::Walk::new(
+        let mut walk = local_walk(
             to_f64(start) / 4.0,
             to_f64(dir),
             1.0,
@@ -751,6 +842,17 @@ fn scaled_scene(voxel: IVec3, size: f64) -> Scene {
 }
 
 #[test]
+fn short_fractional_directions_reach_their_world_limit() {
+    let dir = DVec3::new(0.1, 0.3, 0.0);
+    let origin = DVec3::new(-1.0, 0.5, 0.5);
+    let scene = scene_with(&[IVec3::new(0, 3, 0)]);
+    let hit = scene.raycast(origin, dir, 4.0).unwrap();
+    assert_eq!(hit.world.x, 0.0);
+    assert_eq!(scene.raycast(origin, dir, hit.t), Some(hit));
+    assert!(scene.raycast(origin, dir, hit.t.next_down()).is_none());
+}
+
+#[test]
 fn the_length_of_the_direction_does_not_move_the_limit() {
     let scene = scaled_scene(IVec3::Z, 0.6);
     let origin = DVec3::splat(0.3);
@@ -856,6 +958,19 @@ fn check_whole_distance(scene: &Scene, dir: [i64; 3], len: i64, axis: usize, gap
     let hit = Some((IVec3::ZERO, distance));
     assert_eq!(at(distance), hit, "{origin} {dir}");
     assert_eq!(at(distance.next_down()), None, "{origin} {dir}");
+}
+
+#[test]
+fn a_fractional_distance_matches_the_length_of_the_travelled_ray() {
+    let dir = DVec3::new(3.0, 4.0, 0.0);
+    let origin = DVec3::new(-7.0, 0.0, 0.5);
+    let scene = scene_with(&[IVec3::new(0, 9, 0)]);
+    // The true distance 35/3 cannot be represented. Use the same limit
+    // as a caller measuring the displacement to the face.
+    let limit = (dir * (7.0 / 3.0)).length();
+    let hit = scene.raycast(origin, dir, limit).unwrap();
+    assert_eq!(hit.t, limit);
+    assert_eq!(hit.world, DVec3::new(0.0, 28.0 / 3.0, 0.5));
 }
 
 #[test]
@@ -1128,7 +1243,17 @@ fn rays_next_to_edges_match_exact_whole_numbers() {
 
 #[test]
 fn the_sign_of_a_sum_survives_cancellation() {
-    let sign = |terms: [f64; 8]| super::sign_of_sum(terms).partial_cmp(&0.0).unwrap();
+    let x = 1.0 + f64::EPSILON;
+    assert_eq!(super::sum_products([(x, x), (-x, x)]), 0.0);
+    assert_eq!(
+        super::sum_products([(x, x), (-1.0, 1.0 + 2.0 * f64::EPSILON)]),
+        f64::EPSILON.powi(2)
+    );
+    let sign = |terms: [f64; 8]| {
+        super::sum_products(terms.map(|x| (x, 1.0)))
+            .partial_cmp(&0.0)
+            .unwrap()
+    };
     use std::cmp::Ordering::{Equal, Greater, Less};
     let (big, tiny) = (1e100, 1e-100);
     assert_eq!(sign([big, 1.0, -tiny, 0.0, -big, 0.0, -1.0, 0.0]), Less);

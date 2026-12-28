@@ -3,7 +3,9 @@
 //! Below them is the ray traversal of one grid. It measures time: at `t` the
 //! ray is at `origin + dir * t`, in the grid's axes and in world units.
 
-use glam::{DVec3, IVec3};
+use std::cmp::Ordering;
+
+use glam::{DQuat, DVec3, IVec3};
 
 use crate::addr::{CHUNK_SIZE, voxel_split};
 use crate::{Grid, GridId, Scene, VoxColor};
@@ -18,7 +20,8 @@ pub struct RayHit {
     pub grid: GridId,
     /// Grid-local integer voxel coordinate of the hit cell.
     pub voxel: IVec3,
-    /// World-space hit point (`origin + t · normalize(dir)`).
+    /// World-space hit point. Computed from the entry face before rounding
+    /// the world distance to `t`.
     pub world: DVec3,
     /// World distance from the ray origin to the hit.
     pub t: f64,
@@ -37,9 +40,10 @@ impl Scene {
     /// `dir` need not be normalised. Each grid's ray is transformed
     /// into the grid's local frame (so rotated / translated grids are
     /// handled exactly) and marched with a voxel DDA against
-    /// [`Grid::voxel_solid`]; the closest hit by world distance `t`
-    /// wins. The distance limit is inclusive. The walk skips absent
-    /// chunks and stops at the grid bounds even for an infinite range.
+    /// [`Grid::voxel_solid`]. The first crossing wins even when two hit
+    /// distances round to the same `t`. The distance limit is inclusive.
+    /// The walk skips absent chunks and stops at the grid bounds even
+    /// for an infinite range.
     #[must_use]
     pub fn raycast(&self, origin: DVec3, dir: DVec3, max_dist: f64) -> Option<RayHit> {
         self.raycast_impl(origin, dir, max_dist, false)
@@ -69,28 +73,41 @@ impl Scene {
             return None;
         }
         let dir = shortest(dir);
-        let len = dir.length();
-        let mut best: Option<RayHit> = None;
-        for (id, grid) in self.query_grids() {
-            // CA.4 — the clipped variant applies each grid's OWN clip.
-            let z_clip = if apply_clip {
-                grid.z_clip.unwrap_or(i32::MIN)
-            } else {
-                i32::MIN
-            };
-            if let Some((voxel, t)) = cast(grid, origin, dir, max_dist, z_clip)
-                && best.is_none_or(|b| t < b.t)
-            {
-                best = Some(RayHit {
+        let hit = self.nearest(origin, dir, |grid| {
+            let clip = if apply_clip { grid.z_clip } else { None };
+            Some((max_dist, clip.unwrap_or(i32::MIN)))
+        })?;
+        Some(RayHit {
+            grid: hit.grid,
+            voxel: hit.voxel,
+            world: hit.entry.point(origin, dir),
+            t: hit.distance,
+            color: self.grid(hit.grid)?.voxel_color(hit.voxel),
+        })
+    }
+
+    /// Keep the entry face until all grids have been compared. Two different
+    /// faces can have the same rounded distance from the ray origin.
+    fn nearest(
+        &self,
+        origin: DVec3,
+        dir: DVec3,
+        limits: impl Fn(&Grid) -> Option<(f64, i32)>,
+    ) -> Option<GridHit> {
+        self.query_grids()
+            .filter_map(|(id, grid)| {
+                let (range, clip) = limits(grid)?;
+                let walk = voxel_dda(grid, origin, dir, range, clip)?;
+                let entry = walk.entry_time();
+                let distance = walk.distance(entry);
+                (distance <= range).then_some(GridHit {
                     grid: id,
-                    voxel,
-                    world: origin + dir * (t / len),
-                    t,
-                    color: grid.voxel_color(voxel),
-                });
-            }
-        }
-        best
+                    voxel: walk.cell,
+                    distance,
+                    entry,
+                })
+            })
+            .min_by(|a, b| a.entry.compare(b.entry))
     }
 
     /// Resolve a world-space surface hit to the owning grid + its
@@ -113,25 +130,26 @@ impl Scene {
         }
         let ray_dir = shortest(ray_dir);
         let nearest = |cut_away: bool| {
-            let mut best: Option<(f64, GridId, IVec3)> = None;
-            for (id, grid) in self.query_grids() {
+            self.nearest(world, ray_dir, |grid| {
                 let z_min = match (cut_away, grid.z_clip) {
                     (false, z_clip) => z_clip.unwrap_or(i32::MIN),
                     (true, Some(_)) => i32::MIN,
-                    (true, None) => continue,
+                    (true, None) => return None,
                 };
                 let reach = 0.5 * grid.transform.voxel_world_size.min(1.0);
-                if let Some((voxel, t)) = cast(grid, world, ray_dir, reach, z_min)
-                    && best.is_none_or(|(nearest, ..)| t < nearest)
-                {
-                    best = Some((t, id, voxel));
-                }
-            }
-            best
+                Some((reach, z_min))
+            })
         };
-        let (_, id, voxel) = nearest(false).or_else(|| nearest(true))?;
-        Some((id, voxel))
+        let hit = nearest(false).or_else(|| nearest(true))?;
+        Some((hit.grid, hit.voxel))
     }
+}
+
+struct GridHit {
+    grid: GridId,
+    voxel: IVec3,
+    distance: f64,
+    entry: Crossing,
 }
 
 /// Directions in whole numbers stay below this. Then `f64` holds them exactly
@@ -173,39 +191,81 @@ fn odd_gcd(mut a: u64, mut b: u64) -> u64 {
     a
 }
 
-/// The first solid voxel of `grid` on a world ray, and its world distance if
-/// that is at most `range`.
-fn cast(grid: &Grid, origin: DVec3, dir: DVec3, range: f64, z_clip: i32) -> Option<(IVec3, f64)> {
-    let origin = grid
-        .transform
-        .world_dir_to_local(origin - grid.transform.origin);
-    // Not normalized: rounding would part faces that the ray reaches together.
-    let dir = grid.transform.world_dir_to_local(dir);
-    let walk = voxel_dda(grid, origin, dir, range / dir.length(), z_clip)?;
-    let distance = walk.distance();
-    (distance <= range).then_some((walk.cell, distance))
-}
-
 /// Both parts of a sum: rounded, and what rounding took from it.
-fn two_sum(a: f64, b: f64) -> (f64, f64) {
+fn two_sum<T>(a: T, b: T) -> (T, T)
+where
+    T: Copy + std::ops::Add<Output = T> + std::ops::Sub<Output = T>,
+{
     let sum = a + b;
     let b_part = sum - a;
     (sum, (a - (sum - b_part)) + (b - b_part))
 }
 
-/// The sign of a sum without rounding, as a number below, at or above zero.
-/// This is Shewchuk's expansion sum: the parts never overlap, so the last one
-/// that is not zero is larger than all before it together.
-fn sign_of_sum(terms: [f64; 8]) -> f64 {
-    let mut parts = [0.0; 8];
-    for (count, mut sum) in terms.into_iter().enumerate() {
-        for part in &mut parts[..count] {
-            (sum, *part) = two_sum(sum, *part);
+/// Keep the roundoff of each product and addition in a non-overlapping
+/// expansion (Shewchuk). Only round the result after large terms cancel.
+fn sum_products<const N: usize>(terms: [(f64, f64); N]) -> f64 {
+    let mut storage = [[0.0; 2]; N];
+    let parts = storage.as_flattened_mut();
+    let mut count = 0;
+    for (x, y) in terms {
+        let product = x * y;
+        for mut sum in [product, x.mul_add(y, -product)] {
+            if sum == 0.0 {
+                continue;
+            }
+            for part in &mut parts[..count] {
+                (sum, *part) = two_sum(sum, *part);
+            }
+            parts[count] = sum;
+            count += 1;
         }
-        parts[count] = sum;
     }
-    let last = parts.into_iter().rev().find(|&part| part != 0.0);
-    last.unwrap_or(0.0)
+    parts[..count].iter().sum()
+}
+
+/// Time along a ray as a signed gap divided by a positive speed. The gap
+/// includes the roundoff of both subtractions, world to grid and grid to face.
+#[derive(Clone, Copy, PartialEq)]
+struct Crossing {
+    gap: [f64; 3],
+    speed: f64,
+}
+
+impl Crossing {
+    fn scaled(self, factor: f64) -> [(f64, f64); 3] {
+        self.gap.map(|part| (part, factor))
+    }
+
+    fn compare(self, other: Self) -> Ordering {
+        if self == other {
+            return Ordering::Equal;
+        }
+        // Cross-multiply before rounding either quotient.
+        let [a, b, c] = self.scaled(other.speed);
+        let [d, e, f] = other.scaled(-self.speed);
+        let diff = sum_products([a, b, c, d, e, f]);
+        diff.partial_cmp(&0.0).unwrap_or(Ordering::Equal)
+    }
+
+    fn exact_gap(self) -> Option<f64> {
+        let [gap, rest, offset] = self.gap;
+        (rest + offset == 0.0).then_some(gap)
+    }
+
+    fn point(self, origin: DVec3, dir: DVec3) -> DVec3 {
+        if let Some(gap) = self.exact_gap() {
+            let time = gap / self.speed;
+            if (-time).mul_add(self.speed, gap) == 0.0 {
+                return dir.mul_add(DVec3::splat(time), origin);
+            }
+        }
+        // (origin * speed + dir * gap) / speed keeps the entry point even
+        // when a single ulp of the travel distance spans an entire chunk.
+        DVec3::from_array(std::array::from_fn(|axis| {
+            let [a, b, c] = self.scaled(dir[axis]);
+            sum_products([a, b, c, (origin[axis], self.speed)]) / self.speed
+        }))
+    }
 }
 
 /// Bound on the relative error of crossing times and distances.
@@ -220,8 +280,10 @@ const SLACK: f64 = 1.0 + RELATIVE_ERROR;
 #[derive(Clone, Debug)]
 struct Walk {
     origin: DVec3,
+    origin_error: DVec3,
     dir: DVec3,
     size: f64,
+    bounds: (IVec3, IVec3),
     step: IVec3,
     cell: IVec3,
     t: f64,
@@ -236,7 +298,7 @@ struct Walk {
 
 impl Walk {
     fn new(
-        origin: DVec3,
+        (origin, origin_error): (DVec3, DVec3),
         dir: DVec3,
         size: f64,
         bounds: (DVec3, DVec3),
@@ -263,6 +325,8 @@ impl Walk {
 
         let mut walk = Self {
             origin,
+            origin_error,
+            bounds: (bounds.0.as_ivec3(), (bounds.1 - DVec3::ONE).as_ivec3()),
             dir,
             size,
             step: IVec3::select(
@@ -277,19 +341,24 @@ impl Walk {
             next: DVec3::INFINITY,
             after: DVec3::INFINITY,
         };
+        walk.enter(lo, hi)?;
+        Some(walk)
+    }
+
+    fn enter(&mut self, lo: DVec3, hi: DVec3) -> Option<()> {
+        let backward = self.step.cmplt(IVec3::ZERO);
         let near = DVec3::select(backward, hi, lo);
         // The ray is in the bounds once it has crossed the last of these.
-        let outside = (origin.cmplt(lo) & !backward) | (origin.cmpgt(hi) & backward);
+        let outside = (self.origin.cmplt(lo) & !backward) | (self.origin.cmpgt(hi) & backward);
         let entry = (0..3)
             .filter(|&axis| outside.test(axis))
             .map(|axis| (axis, near[axis]))
-            .reduce(|a, b| if walk.before(a, b) { b } else { a });
+            .reduce(|a, b| if self.before(a, b) { b } else { a });
         if let Some((axis, face)) = entry {
-            walk.cell[axis] = DVec3::select(backward, bounds.1 - 1.0, bounds.0)[axis] as i32;
-            walk.reach(axis, walk.time((axis, face)))?;
+            self.cell[axis] = IVec3::select(backward, self.bounds.1, self.bounds.0)[axis];
+            self.reach(axis, self.time((axis, face)))?;
         }
-        walk.settle(entry)?;
-        Some(walk)
+        self.settle(entry)
     }
 
     /// When the ray crosses a face, given as its axis and position.
@@ -303,23 +372,31 @@ impl Walk {
         if time_a * SLACK < time_b || time_b * SLACK < time_a {
             return time_a < time_b;
         }
-        // Too close for rounded numbers. Compare the times multiplied by both
-        // speeds, in parts that `f64` holds exactly.
-        let scaled = |(axis, face): (usize, f64), speed: f64| {
-            let (gap, rest) = two_sum(face, -self.origin[axis]);
-            let speed = speed.abs() * self.dir[axis].signum();
-            let (large, small) = (gap * speed, rest * speed);
-            [
-                large,
-                gap.mul_add(speed, -large),
-                small,
-                rest.mul_add(speed, -small),
-            ]
-        };
-        let [a0, a1, a2, a3] = scaled(a, self.dir[b.0]);
-        let [b0, b1, b2, b3] = scaled(b, self.dir[a.0]);
-        let order = sign_of_sum([a0, a1, a2, a3, -b0, -b1, -b2, -b3]);
-        order < 0.0 || (order == 0.0 && a.0 < b.0)
+        self.crossing(a)
+            .compare(self.crossing(b))
+            .then(a.0.cmp(&b.0))
+            .is_lt()
+    }
+
+    fn crossing(&self, (axis, face): (usize, f64)) -> Crossing {
+        let (gap, rest) = two_sum(face, -self.origin[axis]);
+        let sign = self.dir[axis].signum();
+        Crossing {
+            gap: [gap * sign, rest * sign, -self.origin_error[axis] * sign],
+            speed: self.dir[axis].abs(),
+        }
+    }
+
+    fn entry_time(&self) -> Crossing {
+        if self.t == 0.0 {
+            return Crossing {
+                gap: [0.0; 3],
+                speed: 1.0,
+            };
+        }
+        let axis = self.entry;
+        let near = f64::from(self.cell[axis]) + f64::from(self.step[axis] < 0);
+        self.crossing((axis, near * self.size))
     }
 
     /// The faces in front of the ray in `cell`.
@@ -434,16 +511,16 @@ impl Walk {
     }
 
     /// How far the ray went from its start to the face it crossed last.
-    fn distance(&self) -> f64 {
+    fn distance(&self, entry: Crossing) -> f64 {
         // The caller may have the limit as a plain number or as the length of
         // the way. Both have to match.
         let way = || (self.dir * self.t).length();
-        self.whole_distance().unwrap_or_else(way)
+        self.whole_distance(entry).unwrap_or_else(way)
     }
 
     /// The distance if `f64` holds it without rounding. For that `dir` needs a
     /// whole length.
-    fn whole_distance(&self) -> Option<f64> {
+    fn whole_distance(&self, entry: Crossing) -> Option<f64> {
         let dir = self.dir.abs();
         if self.t == 0.0 || dir != dir.trunc() || dir.max_element() >= WHOLE {
             return None;
@@ -455,17 +532,15 @@ impl Walk {
         if squares.into_iter().fold(0, i64::wrapping_add) != square(len) {
             return None;
         }
-        let axis = self.entry;
-        let near = f64::from(self.cell[axis]) + f64::from(self.step[axis] < 0);
-        let (gap, rest) = two_sum(near * self.size, -self.origin[axis]);
+        let gap = entry.exact_gap()?;
+        let speed = entry.speed;
         // `gap * len / speed`, with what each step rounds off.
-        let (gap, speed) = (gap.abs(), dir[axis]);
         let product = gap * len;
         let lost = gap.mul_add(len, -product);
         let left = |distance: f64| (-distance).mul_add(speed, product) + lost;
         let rounded = product / speed;
         let distance = rounded + left(rounded) / speed;
-        (rest == 0.0 && left(distance) == 0.0).then_some(distance)
+        (left(distance) == 0.0).then_some(distance)
     }
 }
 
@@ -489,10 +564,27 @@ fn walk_bounds(grid: &Grid, dir: DVec3, limit: f64) -> Option<(DVec3, DVec3)> {
     }
 }
 
-fn voxel_dda(grid: &Grid, origin: DVec3, dir: DVec3, limit: f64, z_clip: i32) -> Option<Walk> {
+fn voxel_dda(grid: &Grid, origin: DVec3, dir: DVec3, range: f64, z_clip: i32) -> Option<Walk> {
+    // Normalizing here could part faces that the ray reaches together.
+    let local = |v| {
+        if grid.transform.rotation == DQuat::IDENTITY {
+            v
+        } else {
+            grid.transform.world_dir_to_local(v)
+        }
+    };
+    let dir = local(dir);
+    let limit = range / dir.length();
     let bounds = walk_bounds(grid, dir, limit)?;
     let size = grid.transform.voxel_world_size;
-    walk_grid(grid, Walk::new(origin, dir, size, bounds, limit)?, z_clip)
+    let (origin, error) = if grid.transform.origin == DVec3::ZERO {
+        (local(origin), DVec3::ZERO)
+    } else {
+        let (point, error) = two_sum(origin, -grid.transform.origin);
+        (local(point), local(error))
+    };
+    let walk = Walk::new((origin, error), dir, size, bounds, limit)?;
+    walk_grid(grid, walk, z_clip)
 }
 
 /// Walk until the first solid voxel. Looks up each chunk once, then walks its
@@ -500,7 +592,8 @@ fn voxel_dda(grid: &Grid, origin: DVec3, dir: DVec3, limit: f64, z_clip: i32) ->
 // Long rays are about a third slower when this is inlined into its caller.
 #[inline(never)]
 fn walk_grid(grid: &Grid, mut walk: Walk, z_clip: i32) -> Option<Walk> {
-    loop {
+    // The slack on the exit time can span many chunks for distant rays.
+    while walk.cell.cmpge(walk.bounds.0).all() && walk.cell.cmple(walk.bounds.1).all() {
         let (index, offset) = voxel_split(walk.cell);
         let base = walk.cell - offset.as_ivec3();
         let Some(chunk) = grid.chunk(index) else {
@@ -517,4 +610,5 @@ fn walk_grid(grid: &Grid, mut walk: Walk, z_clip: i32) -> Option<Walk> {
             local = (walk.cell - base).as_uvec3();
         }
     }
+    None
 }
