@@ -29,7 +29,7 @@ never touch either.
 The same engine runs on wasm32 — both demos are live proof:
 
 ```sh
-cd crates/roxlap-web        # engine demo (~360 KB wasm + 18 KB JS)
+cd crates/roxlap-web        # engine demo
 trunk serve                 # → http://localhost:8080
 
 cd crates/roxlap-cave-web   # caves + crystals + carving + crumble

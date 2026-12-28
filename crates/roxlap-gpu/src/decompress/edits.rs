@@ -18,13 +18,18 @@ impl EditCache {
     }
 
     pub(crate) fn remember(&mut self, slot: Slot, chunk: EditedChunk) {
-        // Bound memory independently of the size of the map. Skip unusually
-        // dense scenes and large nonstandard chunks.
-        if chunk.source.vsid > 128 || chunk.source.data.len() > 1024 * 1024 {
+        // A demolition can touch both sides of several chunk seams per tick.
+        // Bound the whole CPU cache, including decoded mips. A per-source
+        // cutoff would discard the densest (and most expensive) cuts first.
+        const MAX_SLOTS: usize = 12;
+        const MAX_BYTES: usize = 32 * 1024 * 1024;
+        let bytes = chunk.heap_bytes();
+        if chunk.source.vsid > 128 || bytes > MAX_BYTES {
             return;
         }
-        if self.0.len() == 4 {
-            self.0.remove(0);
+        let mut total = bytes + self.0.iter().map(|(_, c)| c.heap_bytes()).sum::<usize>();
+        while self.0.len() >= MAX_SLOTS || total > MAX_BYTES {
+            total -= self.0.remove(0).1.heap_bytes();
         }
         self.0.push((slot, chunk));
     }
@@ -36,6 +41,28 @@ pub(crate) struct EditedChunk {
 }
 
 impl EditedChunk {
+    fn heap_bytes(&self) -> usize {
+        use std::mem::{size_of, size_of_val};
+        let source = &self.source;
+        let words = self
+            .upload
+            .mips
+            .iter()
+            .map(|m| {
+                m.occupancy.capacity()
+                    + m.solid_occupancy.capacity()
+                    + m.color_offsets.capacity()
+                    + m.colors.capacity()
+            })
+            .sum::<usize>();
+        size_of_val(&*source.data)
+            + size_of_val(&*source.column_offset)
+            + size_of_val(&*source.mip_base_offsets)
+            + size_of_val(&*source.vbit)
+            + self.upload.mips.capacity() * size_of::<MipUpload>()
+            + words * size_of::<u32>()
+    }
+
     pub(crate) fn new(v: &Vxl) -> Self {
         let mut source = v.packed_base();
         source.generate_mips(GPU_MAX_MIPS);
@@ -106,27 +133,73 @@ mod tests {
     }
 
     #[test]
-    fn cache_drops_the_oldest_slot_and_skips_oversized_sources() {
+    fn keeps_a_dense_cut_across_edits_to_neighbouring_slots() {
+        let v = Vxl::empty(128);
+        let mut dense = EditedChunk::new(&v);
+        dense.source.data = vec![0; 1_200_000].into_boxed_slice();
         let mut cache = EditCache::default();
-        let v = Vxl::empty(8);
-        for slot in 1..=5 {
+        cache.remember((2, 0), dense);
+        for slot in 1..=7 {
             cache.remember((2, slot), EditedChunk::new(&v));
         }
-        assert!(cache.take((2, 1)).is_none());
-        for slot in 2..=5 {
-            assert!(cache.take((1, slot)).is_none());
-            assert!(cache.take((2, slot)).is_some());
+        assert!(cache.take((1, 0)).is_none());
+        assert!(cache.take((2, 0)).is_some());
+        assert!(cache.take((2, 0)).is_none());
+    }
+
+    #[test]
+    fn evicts_the_least_recently_patched_slot() {
+        let v = Vxl::empty(8);
+        let mut cache = EditCache::default();
+        for slot in 0..12 {
+            cache.remember((0, slot), EditedChunk::new(&v));
         }
-        for (side, bytes, accepted) in [
-            (128, 1024 * 1024, true),
-            (129, 64, false),
-            (8, 1024 * 1024 + 1, false),
-        ] {
-            let mut chunk = EditedChunk::new(&v);
-            chunk.source.vsid = side;
-            chunk.source.data = vec![0; bytes].into_boxed_slice();
-            cache.remember((0, 0), chunk);
-            assert_eq!(cache.take((0, 0)).is_some(), accepted);
+        let first = cache.take((0, 0)).unwrap();
+        cache.remember((0, 0), first);
+        cache.remember((0, 12), EditedChunk::new(&v));
+        assert!(cache.take((0, 1)).is_none());
+        for slot in [0, 2, 12] {
+            assert!(cache.take((0, slot)).is_some());
+        }
+    }
+
+    #[test]
+    fn limits_total_storage_including_spare_colour_capacity() {
+        let v = Vxl::empty(8);
+        let mut cache = EditCache::default();
+        let chunk = |words| {
+            let mut edit = EditedChunk::new(&v);
+            edit.upload.mips[0].colors = Vec::with_capacity(words);
+            edit
+        };
+        // Each entry includes the packed source and masks as well as colours.
+        for slot in 0..2 {
+            cache.remember((0, slot), chunk(4 * 1024 * 1024));
+        }
+        assert!(cache.take((0, 0)).is_none());
+        cache.remember((0, 2), chunk(8 * 1024 * 1024));
+        assert!(cache.take((0, 2)).is_none());
+        assert!(cache.take((0, 1)).is_some());
+        let mut oversized = EditedChunk::new(&v);
+        oversized.source.vsid = 129;
+        cache.remember((0, 3), oversized);
+        assert!(cache.take((0, 3)).is_none());
+    }
+
+    #[test]
+    fn exact_memory_budget_fits_for_one_or_multiple_entries() {
+        let v = Vxl::empty(8);
+        let mut cache = EditCache::default();
+        for count in [1, 2] {
+            for slot in 0..count {
+                let mut edit = EditedChunk::new(&v);
+                let other = edit.heap_bytes() - edit.source.data.len();
+                edit.source.data = vec![0; 32 * 1024 * 1024 / count - other].into_boxed_slice();
+                cache.remember((1, slot), edit);
+            }
+            for slot in 0..count {
+                assert!(cache.take((1, slot)).is_some());
+            }
         }
     }
 

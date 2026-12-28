@@ -139,6 +139,18 @@ impl ArchivedChunk {
         self.value.get().is_some_and(Result::is_ok)
     }
 
+    /// Stream one exact page for export without pinning it in the gameplay cache.
+    ///
+    /// # Errors
+    /// Reports unreadable blocks, malformed VXL and size mismatches.
+    pub fn read_uncached(&self) -> io::Result<Vxl> {
+        let v = vxl::parse(&self.fine.read(&self.file)?).map_err(invalid)?;
+        if v.vsid != CHUNK_SIZE_XY || v.data.len() != self.words as usize * 4 {
+            return Err(invalid("terrain chunk size mismatch"));
+        }
+        Ok(v)
+    }
+
     /// Read the exact VXL once, sharing it with collision queries.
     ///
     /// # Errors
@@ -147,11 +159,7 @@ impl ArchivedChunk {
         self.value
             .get_or_init(|| {
                 self.live.lock().expect("terrain cache").insert(self.at);
-                let v = vxl::parse(&self.fine.read(&self.file)?).map_err(invalid)?;
-                if v.vsid != CHUNK_SIZE_XY || v.data.len() != self.words as usize * 4 {
-                    return Err(invalid("terrain chunk size mismatch"));
-                }
-                Ok(v)
+                self.read_uncached()
             })
             .as_ref()
             .map_err(|e| io::Error::new(e.kind(), e.to_string()))

@@ -6,14 +6,14 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use roxlap_formats::Rgb;
 use roxlap_formats::material::MaterialTable;
 
+use crate::ShaderLoader;
 use crate::bindings::{BindGroupCache, dispatch_pixels, screen_pass};
 use crate::frame::{DistanceFog, SceneFrame, grid_cameras, pack_side_shades};
 use crate::lights::{LightCounts, pack_scene_lights, pack_sprite_lights};
-use crate::march::MarchPipelines;
 use crate::materials::{Palette, TerrainMaterials};
 use crate::overlay::{LINE_NEAR_Z, Overlays};
 use crate::pending_pick::AsyncPickState;
-use crate::post::{FrameTargets, Grade, PostPipelines};
+use crate::post::{FrameTargets, Grade};
 use crate::projected_sun::SunAtlas;
 use crate::scene_pass::{SceneInputs, SpriteCasters};
 use crate::sky::SkyPanorama;
@@ -63,8 +63,7 @@ pub struct GpuRenderer {
 
     // Passes. The pipelines compile on first use and survive a resize.
     pub(crate) targets: Option<FrameTargets>,
-    post: Option<PostPipelines>,
-    scene_march: Option<MarchPipelines>,
+    shaders: ShaderLoader,
     scene_inputs: SceneInputs,
     scene_bind_group: BindGroupCache,
     pub(crate) sky: SkyPanorama,
@@ -118,10 +117,31 @@ impl GpuRenderer {
     where
         W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
     {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        Self::init(window, size, settings, wgpu::Backends::default(), |_| {}).await
+    }
+
+    async fn init<W>(
+        window: Arc<W>,
+        size: (u32, u32),
+        settings: GpuRendererSettings,
+        backends: wgpu::Backends,
+        mut report: impl FnMut(crate::GpuInitStage),
+    ) -> Result<Self, GpuInitError>
+    where
+        W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
+    {
+        use crate::GpuInitStage;
+        report(GpuInitStage::Instance);
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = backends;
+        let instance = wgpu::Instance::new(descriptor);
+        report(GpuInitStage::Surface);
         let surface = instance.create_surface(window)?;
+        report(GpuInitStage::Adapter);
         let adapter = device::request_adapter(&instance, Some(&surface), settings).await?;
+        report(GpuInitStage::Device(device::describe(&adapter.get_info())));
         let (device, queue) = device::request_device(&adapter).await?;
+        report(GpuInitStage::Presentation);
         Ok(Self::finish_init(
             &adapter, device, queue, surface, size, settings,
         ))
@@ -195,6 +215,7 @@ impl GpuRenderer {
         let mut scene_inputs = SceneInputs::new(&device, sprite_shadows_capable);
         scene_inputs.write_materials(&device, &queue, &terrain);
 
+        let shaders = ShaderLoader::new(&device, surface_config.format, sprite_shadows_capable);
         Self {
             surface,
             surface_config,
@@ -223,8 +244,7 @@ impl GpuRenderer {
             terrain,
             sprite_palette: Palette::default(),
             targets: None,
-            post: None,
-            scene_march: None,
+            shaders,
             scene_inputs,
             scene_bind_group: BindGroupCache::default(),
             // Mid-grey until the host sets a panorama.
@@ -261,6 +281,25 @@ impl GpuRenderer {
         W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
     {
         pollster::block_on(Self::new(window, size, settings))
+    }
+
+    /// Like [`Self::new_blocking`], with an explicit graphics API mask
+    /// and progress reports even before a GPU device exists.
+    ///
+    /// # Errors
+    /// See [`Self::new`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new_blocking_with_progress<W>(
+        window: Arc<W>,
+        size: (u32, u32),
+        settings: GpuRendererSettings,
+        backends: wgpu::Backends,
+        report: impl FnMut(crate::GpuInitStage),
+    ) -> Result<Self, GpuInitError>
+    where
+        W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
+    {
+        pollster::block_on(Self::init(window, size, settings, backends, report))
     }
 
     /// Human-readable adapter description — name + backend +
@@ -506,9 +545,7 @@ impl GpuRenderer {
         );
 
         let targets = self.targets.as_mut().expect("prepared above");
-        let march = self
-            .scene_march
-            .get_or_insert_with(|| MarchPipelines::scene(device, self.sprite_shadows_capable));
+        let march = self.shaders.terrain();
         let casters = self.sprite_registry.as_ref().map(|registry| SpriteCasters {
             registry,
             nodes: nodes.as_ref(),
@@ -540,7 +577,7 @@ impl GpuRenderer {
         if let (Some(visible), Some(registry)) = (sprites, &self.sprite_registry) {
             let pass = self.sprite_pass.get_or_insert_with(|| {
                 let mut pass =
-                    SpritePass::new(device, &self.sprite_palette, self.sprite_shadows_capable);
+                    SpritePass::new(device, &self.sprite_palette, self.shaders.sprites().clone());
                 pass.write_materials(device, queue, &self.sprite_palette);
                 pass
             });
@@ -574,7 +611,7 @@ impl GpuRenderer {
         targets.finish(
             queue,
             &mut encoder,
-            self.post.as_ref().expect("prepared above"),
+            self.shaders.post(),
             &frame.1,
             self.grade,
             self.flip_x,
@@ -584,12 +621,16 @@ impl GpuRenderer {
         self.pending_frame = Some(frame);
     }
 
+    /// Share the renderer’s pipeline cache with a loading worker.
+    #[must_use]
+    pub fn shader_loader(&self) -> ShaderLoader {
+        self.shaders.clone()
+    }
+
     fn prepare_targets(&mut self) {
         let (march, logical, surface) =
             (self.render_dims(), self.logical_dims(), self.surface_dims());
-        let post = self
-            .post
-            .get_or_insert_with(|| PostPipelines::new(&self.device, self.surface_config.format));
+        let post = self.shaders.post();
         if !self
             .targets
             .as_ref()

@@ -1,7 +1,7 @@
 //! Gravity loading of a sparse, user-selected patch of bonded masonry.
 mod courses;
 use crate::{DT, PhysicsWorld, invalid, positive, worker::Task};
-use glam::IVec3;
+use glam::{DVec2, DVec3, IVec3};
 use std::{collections::HashMap, io};
 
 /// Properties of one solid voxel. Strengths apply to one voxel face.
@@ -17,8 +17,27 @@ pub struct MasonryMaterial {
 }
 
 impl MasonryMaterial {
-    fn valid(self) -> bool {
+    pub(crate) fn valid(self) -> bool {
         positive(self.mass_kg) && positive(self.compression_n) && positive(self.tension_n)
+    }
+}
+
+/// Approximation of a uniformly loaded arch with two springings.
+/// Supply the upper cell of the joint where the crown divides into two
+/// banks. A missing crown or loss of one bank disables arch action.
+#[derive(Clone, Copy, Debug)]
+pub struct Arch {
+    /// Any cell of the continuous course immediately above the opening.
+    pub crown: IVec3,
+    /// Clear span of the opening in voxels.
+    pub span: f64,
+    /// Height from springing line to crown in voxels.
+    pub rise: f64,
+}
+
+impl Arch {
+    pub(crate) fn valid(self) -> bool {
+        positive(self.span) && positive(self.rise) && positive(self.span / self.rise)
     }
 }
 
@@ -29,6 +48,10 @@ pub struct Bearing {
     pub peak: IVec3,
     /// Signed total vertical reaction in newtons, positive in compression.
     pub force_n: f64,
+    /// Net in-plane load transmitted to the lower courses, in newtons.
+    pub shear_n: DVec2,
+    /// Moment around +Z through the contact centroid in newton-voxels.
+    pub torque_n_voxels: f64,
     /// Worst local face load divided by its tensile or compressive rating.
     pub utilization: f64,
     /// True if the peak is pulling away from the support.
@@ -43,6 +66,13 @@ impl Bearing {
     #[must_use]
     pub fn damage(&self) -> f64 {
         self.damage
+    }
+
+    /// In-plane reaction at the centre of one contact, or zero outside
+    /// this joint. Includes local torsion even under zero resultant shear.
+    #[must_use]
+    pub fn shear_at(&self, at: IVec3) -> DVec2 {
+        self.contacts.shear_at(at)
     }
 
     /// A subset of the most stressed contacts, limited to a patch
@@ -75,7 +105,7 @@ impl Bearing {
 ///
 /// Each four-connected horizontal course acts as a rigid section. Loads and
 /// bending moments pass down through overlapping faces. A course needs a
-/// downward path to a fixed voxel. Hanging pieces, shear and elastic deflection
+/// downward path to a fixed voxel. Hanging pieces and elastic deflection
 /// are outside this model. Use [`crate::LoadGraph`] for authored load paths.
 ///
 /// Recompute only when the solids, materials or foundations change. Include
@@ -97,7 +127,23 @@ impl Masonry {
         cells: impl IntoIterator<Item = (IVec3, MasonryMaterial)>,
         fixed: impl Fn(IVec3) -> bool,
     ) -> io::Result<Self> {
-        courses::solve(cells, fixed)
+        courses::solve(cells, fixed, None)
+    }
+
+    /// Solve with balanced horizontal thrust at an authored arch. The
+    /// direction and areas of both abutments come from the contact geometry.
+    ///
+    /// # Errors
+    /// Like [Self::solve]. Span and rise must also be positive and finite.
+    pub fn solve_with_arch(
+        cells: impl IntoIterator<Item = (IVec3, MasonryMaterial)>,
+        fixed: impl Fn(IVec3) -> bool,
+        arch: Arch,
+    ) -> io::Result<Self> {
+        if !arch.valid() {
+            return Err(invalid("invalid arch span or rise"));
+        }
+        courses::solve(cells, fixed, Some(arch))
     }
 
     /// Queue the same calculation on the world's bounded demolition worker.
@@ -132,6 +178,19 @@ impl Masonry {
     /// Rejects negative or nonfinite forces and nonfinite reactions without
     /// replacing the previous readings.
     pub fn set_loads(&mut self, loads: impl IntoIterator<Item = (IVec3, f64)>) -> io::Result<()> {
+        self.set_forces(loads.into_iter().map(|(p, f)| (p, DVec3::Z * f)))
+    }
+
+    /// Replace all loads with forces at voxel centres, in local axes and
+    /// newtons. An opposing pair at separate cells imposes a pure torque.
+    /// Horizontal reactions also bend each lower section through its lever arm.
+    ///
+    /// # Errors
+    /// Rejects uplift, nonfinite forces and overflow without committing them.
+    pub fn set_forces(
+        &mut self,
+        loads: impl IntoIterator<Item = (IVec3, DVec3)>,
+    ) -> io::Result<()> {
         self.stack.loads(loads, &mut self.bearings)
     }
 
@@ -163,13 +222,15 @@ impl Masonry {
     /// # Errors
     /// Reports checkpoint write failures.
     pub fn save_damage(&self, out: &mut crate::checkpoint::Writer) -> io::Result<()> {
-        let peaks: Vec<_> = self
-            .bearings
+        out.write(&self.damage_record())
+    }
+
+    pub(crate) fn damage_record(&self) -> Vec<(IVec3, f64)> {
+        self.bearings
             .iter()
             .filter(|b| b.damage > 0.)
             .map(|b| (b.peak, b.damage))
-            .collect();
-        out.write(&peaks)
+            .collect()
     }
 
     /// Restore damage after solving the saved geometry. A live force can
@@ -182,15 +243,19 @@ impl Masonry {
         if peaks.iter().any(|(_, v)| !(0.0..=1.0).contains(v)) {
             return Err(crate::checkpoint::damaged());
         }
-        let peaks: HashMap<_, _> = peaks.into_iter().collect();
+        self.restore_damage(&peaks);
+        Ok(())
+    }
+
+    pub(crate) fn restore_damage(&mut self, peaks: &[(IVec3, f64)]) {
+        let peaks: HashMap<_, _> = peaks.iter().copied().collect();
         for b in &mut self.bearings {
             b.damage = b
-                .contacts()
-                .iter()
+                .contacts
+                .points()
                 .filter_map(|p| peaks.get(p).copied())
                 .fold(0., f64::max);
         }
-        Ok(())
     }
 
     /// Advance once per completed physics tick. Twice the local strength

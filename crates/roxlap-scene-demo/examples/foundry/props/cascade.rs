@@ -134,6 +134,7 @@ struct Patch {
     model: Masonry,
     analysis: Option<AsyncMasonry>,
     shocks: BTreeMap<[i32; 3], f64>,
+    sides: temple::SideHits,
     remaining: VecDeque<CutMask>,
 }
 
@@ -144,6 +145,7 @@ impl Patch {
             model,
             analysis: None,
             shocks: BTreeMap::new(),
+            sides: temple::SideHits::new(),
             remaining: VecDeque::new(),
         }
     }
@@ -174,9 +176,13 @@ impl Patch {
             None
         };
         let shocks = std::mem::take(&mut self.shocks);
-        let forces = loads.chain(temple::reactions(g, &shocks));
+        let sides = std::mem::take(&mut self.sides);
+        let forces = loads
+            .chain(temple::reactions(g, &shocks))
+            .map(|(p, f)| (p, DVec3::Z * f))
+            .chain(temple::side_reactions(g, &sides));
         if let Some(mut model) = replacement {
-            model.set_loads(forces)?;
+            model.set_forces(forces)?;
             model.resume(&self.model);
             if let Site::Temple(snap) = &mut self.site {
                 self.remaining = snap.release(model.loose());
@@ -184,7 +190,7 @@ impl Patch {
             self.model = model;
             self.analysis = None;
         } else if matches!(self.site, Site::Temple(_)) {
-            self.model.set_loads(forces)?;
+            self.model.set_forces(forces)?;
         }
         Ok(true)
     }
@@ -357,14 +363,23 @@ impl Arcade {
         // Slow contacts already supply TerrainLoad. Capture the solved
         // impulse before fracture can remove the incoming rigid body.
         for h in hits {
-            if h.grid == self.grid
-                && h.cell.z < temple::PAVING[0].z
-                && h.normal == IVec3::NEG_Z
-                && works.structural_hit(h)
-            {
-                for patch in &mut self.patches {
-                    *patch.shocks.entry(h.cell.to_array()).or_default() += h.impulse;
-                }
+            if h.grid != self.grid || h.cell.z >= temple::PAVING[0].z {
+                continue;
+            }
+            self.record_impact(works, h);
+        }
+    }
+
+    fn record_impact(&mut self, works: &Works, h: &roxlap_physics::TerrainImpact) {
+        let heavy = works.structural_hit(h);
+        if h.normal == IVec3::NEG_Z && heavy {
+            for patch in &mut self.patches {
+                *patch.shocks.entry(h.cell.to_array()).or_default() += h.impulse;
+            }
+        } else if h.normal.z == 0 && (heavy || works.shot == Some(h.body)) {
+            let key = (h.cell.to_array(), h.normal.to_array());
+            for patch in &mut self.patches {
+                *patch.sides.entry(key).or_default() += h.impulse;
             }
         }
     }

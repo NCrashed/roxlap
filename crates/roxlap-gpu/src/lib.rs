@@ -59,6 +59,7 @@ mod readback;
 mod renderer;
 mod scene_pass;
 mod settings;
+mod shader_loader;
 mod shader_src;
 mod sky;
 mod sprite_pass;
@@ -82,8 +83,10 @@ pub use scene::{
     GpuSceneResident, GridStaticMeta, RefreshOutcome, SceneUpload, SceneUploadProgress,
 };
 pub use settings::{
-    GpuInitError, GpuRendererSettings, PosterizeGpu, PowerPreference, RenderResolution,
+    GpuInitError, GpuInitStage, GpuRendererSettings, PosterizeGpu, PowerPreference,
+    RenderResolution,
 };
+pub use shader_loader::{ShaderLoader, ShaderStage};
 pub use sprite_model::{
     SpriteFog, SpriteInstance, SpriteInstanceTransform, SpriteModel, SpriteModelRegistry,
     SpriteRegistryResident, build_sprite_model, build_sprite_model_with_materials,
@@ -91,8 +94,8 @@ pub use sprite_model::{
     sprite_model_from_voxel_frame, sprite_model_from_voxel_frame_with_materials,
 };
 pub use volume::VolumetricLight;
-/// Device type used for resident uploads, independent of the window surface.
-pub use wgpu::{Device as GpuDevice, Queue as GpuQueue};
+/// Device and queue for resident uploads, and the graphics API mask for native startup.
+pub use wgpu::{Backends as GpuBackends, Device as GpuDevice, Queue as GpuQueue};
 
 /// `p` in camera space: its `(right, down, forward)` coordinates
 /// relative to `pos`.

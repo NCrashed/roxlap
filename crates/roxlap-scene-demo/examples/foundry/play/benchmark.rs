@@ -244,7 +244,15 @@ mod tests {
         );
         let dir = tempfile::tempdir().unwrap();
         let slot = dir.path().join("ruins");
-        p.save(&slot).unwrap();
+        let first = p.save(&slot).unwrap();
+        let bytes = slot.metadata().unwrap().len();
+        let repeat = p.save(&slot).unwrap();
+        let appended = slot.metadata().unwrap().len() - bytes;
+        eprintln!("Ruins checkpoint {bytes} bytes, repeat +{appended} bytes, {repeat:?}");
+        assert!(first.captured_chunks > 0);
+        assert_eq!(repeat.captured_chunks, 0);
+        assert!(repeat.reused >= first.captured_chunks);
+        assert!(appended < bytes);
         let mut loaded = Playground::load(Location::Temple, &slot).unwrap();
         assert_eq!(p.works.fragments(), loaded.works.fragments());
         assert_eq!(p.works.rubble_count(), loaded.works.rubble_count());

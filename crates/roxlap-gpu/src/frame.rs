@@ -101,8 +101,7 @@ pub(crate) struct SceneDdaPerGridCamera {
     /// march/world units; w spare), converted host-side in f64 by the
     /// shared `roxlap-scene` helper the CPU path also uses — the
     /// kernel does no world→grid conversion of its own. Zero while
-    /// the cutout is off. Keep the WGSL mirrors' stride in lockstep
-    /// (`scene_dda.wgsl` + `sprite_terrain_shadow.wgsl`, 160 B).
+    /// the cutout is off. Mirrored in `grid_march.wgsl`.
     cutout_focus_local: [f32; 4],
 }
 

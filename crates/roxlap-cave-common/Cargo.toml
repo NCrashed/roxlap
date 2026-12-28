@@ -1,0 +1,30 @@
+[package]
+name = "roxlap-cave-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+description = "The game behind roxlap's desktop and browser cave demos."
+publish = false
+
+[dependencies]
+roxlap-cavegen = { path = "../roxlap-cavegen", version = "0.33" }
+roxlap-core = { path = "../roxlap-core", version = "0.33" }
+roxlap-formats = { path = "../roxlap-formats", version = "0.33" }
+roxlap-render = { path = "../roxlap-render", version = "0.33" }
+roxlap-scene = { path = "../roxlap-scene", version = "0.33" }
+glam = { workspace = true }
+roxlap-audio = { path = "../roxlap-audio", version = "0.33", features = [
+    "kira",
+], optional = true }
+
+[features]
+# Voxel-aware sound. Off by default: it needs an audio device, and ALSA
+# on Linux.
+audio = ["dep:roxlap-audio"]
+
+[lints]
+workspace = true

@@ -257,3 +257,54 @@ fn repeated_raw_carves_and_full_replacement_match_fresh_uploads() {
         assert_eq!(snapshot(&gpu, &edited), snapshot(&gpu, &full), "edit {i}");
     }
 }
+
+#[test]
+fn a_cached_cut_that_outgrows_its_payload_copies_the_untouched_rows_too() {
+    use roxlap_gpu::RefreshOutcome::Ok as Installed;
+    let Ok(gpu) = HeadlessGpu::new_blocking(GpuRendererSettings::default()) else {
+        eprintln!("[skip] no GPU adapter reachable");
+        return;
+    };
+    let floor = |extra| {
+        Vxl::from_dense(64, |_, y, z| {
+            let added = extra && y < 8 && z < 64 && z % 2 == 0;
+            (z == 100 || added).then_some(VoxColor(0x8012_3456))
+        })
+    };
+    let base = floor(false);
+    let info = SceneUpload {
+        grids: vec![GridUpload {
+            vsid: 64,
+            origin_chunk: [0; 3],
+            chunks_dims: [2, 1, 1],
+            pool_dims: [2, 1, 1],
+            chunks: vec![([0; 3], decompress_chunk(&base))],
+        }],
+    };
+    let upload = || {
+        GpuSceneResident::upload_with_allocation(
+            &gpu.device,
+            &info,
+            |_| roxlap_gpu::scene::GridAllocation::Compact { spare: 1 },
+            |_| {},
+        )
+    };
+    let mut edited = upload();
+    let mut full = upload();
+    let grown = floor(true);
+    for vxl in [&base, &grown] {
+        assert_eq!(
+            edited.refresh_chunk_edit(&gpu.queue, 0, [0; 3], vxl, [0, 0, 63, 8]),
+            Installed
+        );
+        assert_eq!(
+            full.refresh_chunk(&gpu.queue, 0, [0; 3], &decompress_chunk(vxl)),
+            Installed
+        );
+    }
+    let stride = full.static_meta[0].occ_words_per_slot as usize;
+    let expected = snapshot(&gpu, &full);
+    // The unedited last floor row now lives in the spare payload.
+    assert_ne!(expected[0][stride + 63 * 64 * 8 + 100 / 32], 0);
+    assert_eq!(snapshot(&gpu, &edited), expected);
+}

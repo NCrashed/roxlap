@@ -8,7 +8,9 @@
 //! For large volumes, [`PhysicsWorld::fracture_async`] prepares the pieces off-thread.
 //! Use [`Impacts::terrain`] with [`TerrainChipping::apply`] to extract
 //! chips from marked regions of fixed terrain.
-//! Use [`Masonry`] to derive compression and bending from a local voxel snapshot.
+//! Use [`Masonry`] for local bearing loads, shear, torque and arch thrust.
+//! [`Destruction`] streams registered structures and publishes bounded releases.
+//! [`checkpoint::Journal`] saves changed terrain and host records in the background.
 //! Read [`PhysicsWorld::voxel_pressures`] for contact loads on loose bodies.
 //! Use [`LoadGraph`] for sustained overload and redistribution between supports.
 //! Use [`TerrainDemolition`] for scripted cuts through several supports at once.
@@ -32,8 +34,12 @@ pub use chips::{
     AsyncDemolition, ChipLimits, ChipMaterial, FractureAction, RubbleLayer, TerrainChipping,
     TerrainCut, TerrainDemolition, TerrainFragments, TerrainMaterials, TerrainPiece, TerrainVoxel,
 };
+mod district;
+pub use district::{
+    Destruction, DestructionBudget, DestructionStep, Fallen, Release, StructureConfig, StructureId,
+};
 mod masonry;
-pub use masonry::{AsyncMasonry, Bearing, Masonry, MasonryMaterial};
+pub use masonry::{Arch, AsyncMasonry, Bearing, Masonry, MasonryMaterial};
 mod structure;
 pub use structure::{LoadGraph, MemberLoad, MemberState};
 mod pressure;

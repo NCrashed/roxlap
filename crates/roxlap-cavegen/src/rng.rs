@@ -26,7 +26,6 @@ impl SplitMix64 {
 
     /// Uniform `f32` in `[0.0, 1.0)`. 24 random bits → exact f32
     /// mantissa.
-    #[allow(clippy::cast_precision_loss)]
     pub(crate) fn next_f32_unit(&mut self) -> f32 {
         let bits = self.next_u64() >> (64 - 24);
         (bits as f32) / ((1u32 << 24) as f32)

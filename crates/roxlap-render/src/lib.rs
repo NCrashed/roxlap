@@ -108,8 +108,8 @@ pub use roxlap_formats::voxel_clip::{
     DecodeError, DecodedClip, LoopMode, StreamingClip, VoxelClip, VoxelFrame,
 };
 pub use roxlap_gpu::{
-    AerialFog, GpuInitError, GpuRendererSettings, PowerPreference, SceneUploadProgress,
-    VolumetricLight,
+    AerialFog, GpuBackends, GpuInitError, GpuInitStage, GpuRendererSettings, PowerPreference,
+    SceneUploadProgress, ShaderLoader, ShaderStage, VolumetricLight,
 };
 // Re-exported so hosts can name the [`SceneRenderer::new`] bounds
 // without adding a direct `raw-window-handle` dependency of their own.
@@ -2142,6 +2142,16 @@ impl SceneRenderer {
         }
     }
 
+    /// Prepare opaque terrain, sprites and post-processing on a worker
+    /// while drawing an empty scene with the HUD. CPU has no GPU shaders.
+    #[must_use]
+    pub fn shader_loader(&self) -> Option<ShaderLoader> {
+        match &self.inner {
+            BackendImpl::Gpu(g) => Some(g.shader_loader()),
+            BackendImpl::Cpu(_) => None,
+        }
+    }
+
     /// Obtain a window-independent handle for preparing a GPU scene.
     /// CPU rendering reads the scene directly and returns `None`.
     #[must_use]
@@ -2217,11 +2227,30 @@ impl SceneRenderer {
     where
         W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
     {
+        Self::try_new_with_progress(window, size, opts, GpuBackends::default(), |_| {})
+    }
+
+    /// Like [`Self::try_new`], with a graphics API mask and a callback
+    /// before each GPU initialization step. CPU skips these steps.
+    ///
+    /// # Errors
+    /// See [`Self::try_new`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn try_new_with_progress<W>(
+        window: Arc<W>,
+        size: (u32, u32),
+        opts: &RenderOptions,
+        backends: GpuBackends,
+        report: impl FnMut(GpuInitStage),
+    ) -> Result<Self, RenderError>
+    where
+        W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
+    {
         // QE-C6 — resolve `ROXLAP_*` env overrides once, here, and
         // thread plain options into the backends (no env reads below).
         let opts = &env_config::EnvOverrides::from_env().applied(opts);
         if opts.backend != BackendPreference::Cpu {
-            match GpuBackend::new(window.clone(), size, opts) {
+            match GpuBackend::new(window.clone(), size, opts, backends, report) {
                 Ok(g) => return Ok(Self::from_backend(BackendImpl::Gpu(Box::new(g)))),
                 Err(e) if opts.backend == BackendPreference::RequireGpu => {
                     return Err(RenderError::GpuInit(e));

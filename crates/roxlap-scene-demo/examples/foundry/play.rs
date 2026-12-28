@@ -134,6 +134,7 @@ impl Experiment {
 }
 
 pub struct Playground {
+    journal: roxlap_physics::checkpoint::Journal,
     pub location: Location,
     pub experiment: Experiment,
     strike: Option<Strike>,
@@ -290,6 +291,7 @@ impl Playground {
         let (start, yaw, pitch) = experiment.spawn(location);
         let walker = walker(&mut world, start)?;
         let p = Self {
+            journal: roxlap_physics::checkpoint::Journal::default(),
             drag: None,
             editing: false,
             location,

@@ -101,6 +101,20 @@ pub(in super::super) struct Snapshot {
 }
 
 impl Snapshot {
+    pub(super) fn solve(&self) -> std::io::Result<Masonry> {
+        if self.zone == Zone::Gate {
+            // The vault profile in courtyard::vault splits below the keystone.
+            let arch = roxlap_physics::Arch {
+                crown: IVec3::new(36, 0, 94),
+                span: 40.,
+                rise: 20.,
+            };
+            Masonry::solve_with_arch(self.expand(), foundation, arch)
+        } else {
+            Masonry::solve(self.expand(), foundation)
+        }
+    }
+
     pub(super) fn capture(g: &Grid, zone: Zone) -> Self {
         let mut keys = std::collections::BTreeSet::new();
         zone.parts(|lo, hi, _, _| {
@@ -164,7 +178,7 @@ impl Snapshot {
         self.pieces = Arc::default();
         let copy = self.clone();
         Some(Masonry::prepare_with(move || {
-            let model = Masonry::solve(copy.expand(), foundation)?;
+            let model = copy.solve()?;
             copy.pieces.get_or_init(|| copy.partition(model.loose()));
             Ok(model)
         }))
@@ -208,6 +222,58 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loaded_vault_pushes_outward_and_off_axis_blows_twist_the_top_deck() {
+        let (scene, _) = super::super::courtyard::build();
+        let g = scene.grids().next().unwrap().1;
+        let gate = Snapshot::capture(g, Zone::Gate).solve().unwrap();
+        let feet: Vec<_> = gate.bearings().iter().filter(|b| b.peak.z == 95).collect();
+        assert_eq!(feet.len(), 2);
+        assert!(feet[0].shear_n.y.abs() > 1.);
+        assert!((feet[0].shear_n + feet[1].shear_n).length() < 1e-6);
+        assert!(gate.bearings().iter().all(|b| b.utilization <= 1.));
+        let mut model = Snapshot::capture(g, Zone::Arcade).solve().unwrap();
+        let mut hits = super::super::SideHits::new();
+        for (x, sign) in [(-50, 1), (-31, -1)] {
+            hits.insert(
+                ([x, sign * 22, 48], [0, sign, 0]),
+                roxlap_physics::DT * 1000.,
+            );
+        }
+        model
+            .set_forces(super::super::side_reactions(g, &hits))
+            .unwrap();
+        assert!(
+            model
+                .bearings()
+                .iter()
+                .any(|b| b.peak.z == 48 && b.torque_n_voxels.abs() > 18_999.)
+        );
+    }
+
+    #[test]
+    fn reversing_a_side_blow_reverses_the_crack_inside_the_upper_beam() {
+        use super::super::{STONE, failure};
+        use glam::DVec3;
+        let (scene, _) = super::super::courtyard::build();
+        let g = scene.grids().next().unwrap().1;
+        let snap = Snapshot::capture(g, Zone::Arcade);
+        let edge = IVec3::new(-140, 73, 51);
+        // Keep only one contact to isolate the orientation of its fracture.
+        let mut joint =
+            Masonry::solve([(edge, STONE), (edge + IVec3::Z, STONE)], |p| p.z == 52).unwrap();
+        for dir in [IVec3::X, IVec3::NEG_X] {
+            joint
+                .set_forces([(edge, dir.as_dvec3() * 500. + DVec3::Z)])
+                .unwrap();
+            let b = &joint.bearings()[0];
+            assert!(b.utilization > 1.);
+            let cells = failure(b, g, &snap);
+            assert!(cells.iter().any(|(p, _)| *p == edge - IVec3::Z + dir));
+            assert!(!cells.iter().any(|(p, _)| *p == edge - IVec3::Z - dir));
+        }
+    }
 
     #[test]
     fn a_gate_cut_leaves_the_other_models_in_the_same_chunk_current() {

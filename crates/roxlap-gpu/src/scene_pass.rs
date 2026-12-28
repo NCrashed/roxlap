@@ -165,7 +165,7 @@ impl SceneInputs {
     }
 
     /// What a sprite needs to march shadow rays through the terrain, for
-    /// bindings 16 to 23 of the sprite pass.
+    /// bindings 16 to 24 of the sprite pass.
     pub(crate) fn terrain_for_sprites(&self, scene: &GpuSceneResident) -> Bindings {
         (16..20)
             .zip(occupancy_pages(scene))
@@ -174,6 +174,7 @@ impl SceneInputs {
                 (21, (&scene.all_slot_chunk_idx).into()),
                 (22, (&scene.grid_static_meta).into()),
                 (23, self.grid_cameras.get().into()),
+                (24, self.fog_mask.get().into()),
             ])
             .collect()
     }

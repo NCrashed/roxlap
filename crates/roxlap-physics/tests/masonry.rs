@@ -376,3 +376,86 @@ fn checkpoint_keeps_partial_overload_when_the_live_load_is_gone() {
     assert_eq!(after.bearings()[0].damage(), joint.damage());
     assert_eq!(after.live_load_n(), 0.);
 }
+
+#[test]
+fn horizontal_blow_bends_the_post_and_a_force_couple_twists_it() {
+    use glam::DVec3;
+    let mut m = solve(
+        (-2..=1)
+            .flat_map(|z| (-1..=1).map(move |x| at(x, z)))
+            .collect(),
+    );
+    let original = m.bearings()[2].utilization;
+    m.set_forces([(at(0, -2), DVec3::X * 15.)]).unwrap();
+    let top = &m.bearings()[0];
+    let bottom = &m.bearings()[2];
+    assert_eq!(bottom.shear_n, glam::DVec2::X * 15.);
+    assert!(bottom.utilization > top.utilization);
+    assert!(bottom.utilization > original);
+    m.set_forces([(at(1, -2), DVec3::Y * 25.), (at(-1, -2), -DVec3::Y * 25.)])
+        .unwrap();
+    for b in m.bearings() {
+        assert_eq!(b.shear_n, glam::DVec2::ZERO);
+        assert!((b.torque_n_voxels - 50.).abs() < 1e-8);
+        assert!(b.utilization > 1.);
+        assert_eq!(b.peak.x.abs(), 1);
+        assert!(b.shear_at(b.peak).y * f64::from(b.peak.x) > 0.);
+    }
+    assert!(m.set_forces([(at(1, -2), DVec3::NAN)]).is_err());
+    assert_eq!(m.bearings()[2].torque_n_voxels, 50.);
+    m.set_loads([]).unwrap();
+    assert_eq!(m.bearings()[2].utilization, original);
+}
+
+#[test]
+fn arch_thrust_balances_at_both_springings_and_responds_to_the_live_load() {
+    use roxlap_physics::Arch;
+    let cells = (-3..=3)
+        .map(|x| at(x, -1))
+        .chain([-3, 3].into_iter().flat_map(|x| [at(x, 0), at(x, 1)]));
+    let arch = Arch {
+        crown: at(0, -1),
+        span: 6.,
+        rise: 3.,
+    };
+    let mut m =
+        Masonry::solve_with_arch(cells.clone().map(|p| (p, STONE)), |p| p.z == 1, arch).unwrap();
+    let verify = |m: &Masonry, w: f64| {
+        let feet: Vec<_> = m.bearings().iter().filter(|b| b.peak.z == 0).collect();
+        assert_eq!(feet.len(), 2);
+        for b in feet {
+            let thrust = w * 6. / (8. * 3.);
+            assert!((b.shear_n.x - thrust * f64::from(b.peak.x.signum())).abs() < 1e-8);
+            assert!(b.shear_n.y.abs() < 1e-8);
+        }
+    };
+    verify(&m, 7. * 9.81);
+    m.set_loads([(at(0, -1), 20.)]).unwrap();
+    verify(&m, 7. * 9.81 + 20.);
+    let broken = Masonry::solve_with_arch(
+        cells.filter(|p| p.z < 0 || p.x < 0).map(|p| (p, STONE)),
+        |p| p.z == 1,
+        arch,
+    )
+    .unwrap();
+    assert!(
+        broken
+            .bearings()
+            .iter()
+            .all(|b| b.shear_n == glam::DVec2::ZERO)
+    );
+}
+
+#[test]
+fn arch_load_excludes_the_wall_outside_the_opening() {
+    let wall = (-10_i32..=10)
+        .flat_map(|x| (-1..=if x.abs() < 3 { -1 } else { 1 }).map(move |z| (at(x, z), STONE)));
+    let arch = roxlap_physics::Arch {
+        crown: at(0, -1),
+        span: 6.,
+        rise: 3.,
+    };
+    let m = Masonry::solve_with_arch(wall, |p| p.z == 1, arch).unwrap();
+    let foot = m.bearings().iter().find(|b| b.peak.z == 0).unwrap();
+    assert!((foot.shear_n.x.abs() - 21. * 9.81 * 0.3 * 0.25).abs() < 1e-8);
+}
