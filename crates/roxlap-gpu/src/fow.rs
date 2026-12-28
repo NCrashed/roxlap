@@ -1,7 +1,7 @@
 //! The fog-of-war mask as the shaders read it. [`pack_fog_mask`] is the
 //! only writer of the header layout, for the renderer and for tests.
 //!
-//! Buffer layout (mirrors `scene_dda.wgsl`'s `FOG_*` consts):
+//! Buffer layout (mirrors `grid_march.wgsl`'s `FOG_*` consts):
 //! word 0 `FOG_FLAGS` (0 = off; bit 0 on, bit 1
 //! [`FOG_FLAG_UNSEEN_OCCLUDES`], bits 8-12 [`FOG_SPAN_SHIFT`]) · 1
 //! `FOG_GRID` (per-grid slot) · 2

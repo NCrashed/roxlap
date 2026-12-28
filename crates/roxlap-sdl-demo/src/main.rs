@@ -20,19 +20,17 @@
 //! `ROXLAP_GPU=1` asks for the wgpu backend; it falls back to the CPU
 //! softbuffer path automatically if GPU init fails.
 
-use roxlap_render::Rgb;
-use roxlap_render::VoxColor;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use glam::{DVec3, Vec2};
+use glam::{DVec3, IVec3, Vec2};
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
     RawWindowHandle, WindowHandle,
 };
 use roxlap_core::Camera;
 use roxlap_core::opticast::OpticastSettings;
-use roxlap_render::{BackendPreference, FrameParams, RenderOptions, SceneRenderer};
+use roxlap_render::{BackendPreference, FrameParams, RenderOptions, Rgb, SceneRenderer, VoxColor};
 use roxlap_scene::{GridTransform, Scene};
 
 use sdl3::event::{Event, WindowEvent};
@@ -58,6 +56,9 @@ const SKY: Rgb = Rgb(0x00_8f_bc_d4);
 const LOOK_SENS: f64 = 0.0025;
 /// Fly speed in voxels per second.
 const MOVE_SPEED: f64 = 90.0;
+/// Longest time one frame may cover, in seconds. Without it a stall, such
+/// as dragging the window, would throw the camera far away.
+const MAX_FRAME_TIME: f64 = 0.1;
 
 /// `Send + Sync` raw-handle adapter around an SDL3 window.
 ///
@@ -101,15 +102,6 @@ impl HasDisplayHandle for SdlWindowHandle {
     }
 }
 
-/// Build a `Camera` (voxlap basis) from a yaw/pitch fly-camera pose:
-/// +z is down, yaw rotates in the xy plane, positive pitch looks
-/// downward. Delegates to the canonical [`Camera::from_yaw_pitch`]
-/// (never hand-roll the basis — a left-handed one silently culls
-/// every sprite).
-fn camera_for_yaw_pitch(pos: [f64; 3], yaw: f64, pitch: f64) -> Camera {
-    Camera::from_yaw_pitch(pos, yaw, pitch)
-}
-
 /// Fly-camera pose advanced from input each frame.
 struct FlyCam {
     pos: DVec3,
@@ -119,7 +111,7 @@ struct FlyCam {
 
 impl FlyCam {
     fn camera(&self) -> Camera {
-        camera_for_yaw_pitch(self.pos.to_array(), self.yaw, self.pitch)
+        Camera::from_yaw_pitch(self.pos.to_array(), self.yaw, self.pitch)
     }
 
     /// Apply mouse-look deltas (relative-mouse motion, in pixels).
@@ -140,25 +132,11 @@ impl FlyCam {
         let level = |v| DVec3::from_array(v).with_z(0.0).normalize_or_zero();
         let fwd = level(cam.forward);
         let right = level(cam.right);
-        let mut step = DVec3::ZERO;
-        if ks.is_scancode_pressed(Scancode::W) {
-            step += fwd;
-        }
-        if ks.is_scancode_pressed(Scancode::S) {
-            step -= fwd;
-        }
-        if ks.is_scancode_pressed(Scancode::D) {
-            step += right;
-        }
-        if ks.is_scancode_pressed(Scancode::A) {
-            step -= right;
-        }
-        if ks.is_scancode_pressed(Scancode::Space) {
-            step -= DVec3::Z;
-        }
-        if ks.is_scancode_pressed(Scancode::LShift) {
-            step += DVec3::Z;
-        }
+        let held = |key| f64::from(ks.is_scancode_pressed(key));
+        let down = held(Scancode::LShift).max(held(Scancode::RShift)) - held(Scancode::Space);
+        let step = fwd * (held(Scancode::W) - held(Scancode::S))
+            + right * (held(Scancode::D) - held(Scancode::A))
+            + DVec3::Z * down;
         self.pos += step.normalize_or_zero() * MOVE_SPEED * dt;
     }
 }
@@ -188,8 +166,6 @@ fn render_frame(
 /// monument, and a blue dome — enough to see the opticast renderer
 /// working without pulling in the full scene-demo's terrain/streaming.
 fn build_scene() -> Scene {
-    use glam::IVec3;
-
     let mut scene = Scene::new();
     let ground = scene.add_grid(GridTransform::at(DVec3::ZERO));
     let g = scene.grid_mut(ground).expect("ground grid present");
@@ -300,12 +276,14 @@ fn main() -> Result<(), String> {
         }
 
         let now = Instant::now();
-        let dt = (now - last).as_secs_f64();
+        let dt = (now - last).as_secs_f64().min(MAX_FRAME_TIME);
         last = now;
         cam.fly(&event_pump.keyboard_state(), dt);
 
         let (w, h) = window.size_in_pixels();
         if w == 0 || h == 0 {
+            // Nothing to draw on, for example while minimised.
+            std::thread::sleep(Duration::from_millis(20));
             continue;
         }
         let settings = OpticastSettings::for_oracle_framebuffer(w, h);

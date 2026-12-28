@@ -10,6 +10,12 @@ use crate::bindings::{
 };
 use crate::shader_src::scene_shader_source;
 
+/// A pass with and without its shadow rays.
+struct Lighting {
+    shadowed: wgpu::ComputePipeline,
+    simple: wgpu::ComputePipeline,
+}
+
 pub(super) struct MarchPipelines {
     pub(super) bgl: wgpu::BindGroupLayout,
     pub(super) volume: OnceLock<wgpu::ComputePipeline>,
@@ -19,7 +25,7 @@ pub(super) struct MarchPipelines {
     specialize: bool,
     shadowed: OnceLock<wgpu::ComputePipeline>,
     simple: OnceLock<wgpu::ComputePipeline>,
-    layered: OnceLock<wgpu::ComputePipeline>,
+    layered: OnceLock<Lighting>,
 }
 
 impl MarchPipelines {
@@ -94,10 +100,26 @@ impl MarchPipelines {
         shadows: bool,
         layered: bool,
     ) -> &wgpu::ComputePipeline {
-        if layered {
-            return self.layered.get_or_init(|| self.build(device, false, true));
+        if !layered {
+            return self.unlayered(device, shadows);
         }
-        self.unlayered(device, shadows)
+        // The loader prepares opaque variants separately. Layered terrain
+        // compiles both shadow settings on its first frame.
+        let lighting = self.layered.get_or_init(|| {
+            let shadowed = self.build(device, false, layered);
+            // Lower-limit devices already use a stub for sprite shadows.
+            let simple = if self.specialize {
+                self.build(device, true, layered)
+            } else {
+                shadowed.clone()
+            };
+            Lighting { shadowed, simple }
+        });
+        if shadows {
+            &lighting.shadowed
+        } else {
+            &lighting.simple
+        }
     }
 
     /// The sprite shader only specializes shadow reception. It never uses
@@ -194,13 +216,13 @@ mod tests {
         assert_eq!(run(&terrain, false, false), 2);
         assert_eq!(run(&terrain, true, false), 1);
         assert!(terrain.layered.get().is_none());
-        assert_eq!(run(&terrain, false, true), 3);
+        assert_eq!(run(&terrain, false, true), 4);
         assert_eq!(run(&terrain, true, true), 3);
         assert!(terrain.layered.get().is_some());
         assert_eq!(run(&terrain, false, false), 2);
 
         let glass = build(true);
-        assert_eq!(run(&glass, false, true), 3);
+        assert_eq!(run(&glass, false, true), 4);
         assert!(glass.shadowed.get().is_none() && glass.simple.get().is_none());
 
         // No shadow bindings means both choices share the same stub.

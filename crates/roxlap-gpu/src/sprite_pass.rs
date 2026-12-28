@@ -75,10 +75,8 @@ pub(crate) struct SpriteModelUniform {
     shadow_tint: [f32; 4],
     /// Cel band count; 0 = smooth.
     style_bands: u32,
-    // ── XS.4.2 — GPU sprite-shadow (receive) params. Mirror the scene pass's
-    // paging + shadow uniform fields so the sprite pass's duplicated terrain
-    // occupancy march reads the exact same ABI. All zero ⇒ no sprite shadows
-    // (the capability fallback / pre-XS.4 path). ──
+    // For shadows from terrain. `grid_march.wgsl` reads these fields by name
+    // from the scene's uniform too.
     occ_num_pages: u32,
     occ_page_words: u32,
     grid_count: u32,
@@ -88,7 +86,8 @@ pub(crate) struct SpriteModelUniform {
     shadow_max_dist: f32,
     /// Fraction of a caster's light removed in shadow (`in_shadow = 1 - this`).
     shadow_strength: f32,
-    _pad_xs: [u32; 3],
+    mip_scan_dist: f32,
+    _pad_xs: [u32; 2],
     caustics: [[f32; 4]; 2],
     aerial: [[f32; 4]; 6],
 }
@@ -103,7 +102,7 @@ impl SpritePass {
         entries.extend(bgl_storage_entries(8..=13)); // tiles, shading, materials
         entries.push(bgl_storage_entry(15, true)); // lights
         if shadows {
-            entries.extend(bgl_storage_entries(16..=23));
+            entries.extend(bgl_storage_entries(16..=24));
         }
         let bgl = bind_group_layout(device, "roxlap-gpu sprites", &entries);
         let module = shader(
@@ -215,6 +214,7 @@ pub(crate) fn sprite_uniform(
         shadow_bias: lights.shadow_bias,
         shadow_max_dist: lights.shadow_max_dist,
         shadow_strength: lights.shadow_strength,
+        mip_scan_dist: frame.mip_scan_dist,
         caustics: lights.caustics,
         aerial: frame.aerial,
         ..SpriteModelUniform::zeroed()
