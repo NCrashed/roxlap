@@ -64,6 +64,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The procedural `Kv6` builders call `fill` once per coordinate in file order.
   Shaded models and voxel clips reuse the direction for each distinct
   neighbourhood gradient.
+- `roxlap-cavegen` generates the same caves more than 10x faster.
 
 ### Fixed
 

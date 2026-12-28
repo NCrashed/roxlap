@@ -5,12 +5,14 @@
 //! variation (via a dedicated Perlin sampler) on top of the shared
 //! [`crate::worley_classify_grid`] cave-shape pipeline. Param
 //! defaults differ per preset (see [`BlueCaveGenerator::default_params`]
-//! and CD.7's [`MagCaveGenerator`] equivalent) so the same `seed`
+//! and the [`MagCaveGenerator`] one) so the same `seed`
 //! produces visually distinct caves between presets.
 
-use crate::pack::pack_dense_grid_to_vxl;
+use roxlap_formats::VoxColor;
+
+use crate::pack::pack_with;
 use crate::perlin::PerlinNoise3D;
-use crate::worley::{Seed, anisotropic_dist_sq, place_seeds, worley_classify_grid};
+use crate::worley::{ColumnDistances, classify_grid, place_seeds, worley_classify_grid};
 use crate::{CaveParams, Generator, MAXZDIM, Vxl};
 
 /// Frequency of the colour-Perlin sampler in voxel units. Lower
@@ -51,36 +53,19 @@ impl Generator for BlueCaveGenerator {
 
     fn generate(&self, params: &Self::Params, vsid: u32) -> Vxl {
         let grid = worley_classify_grid(params, vsid);
-        let color = build_blue_color_grid(params, vsid, &grid);
-        pack_dense_grid_to_vxl(&grid, &color, vsid)
+        let noise = color_noise(params);
+        pack_with(&grid, vsid, |[x, y, z]| {
+            VoxColor(blue_cave_color(x, y, z as i32, &noise))
+        })
     }
 }
 
-/// Build the per-voxel colour grid for the blue preset. Only solid
-/// voxels (`grid[i] != 0`) get a meaningful colour; air voxels are
-/// left as 0.
-#[allow(clippy::cast_precision_loss, clippy::cast_sign_loss)]
-fn build_blue_color_grid(params: &CaveParams, vsid: u32, grid: &[u8]) -> Vec<u32> {
-    let perlin = PerlinNoise3D::new(params.seed.wrapping_add(COLOR_SEED_OFFSET));
-    let vsid_u = vsid as usize;
-    let maxzdim_u = MAXZDIM as usize;
-    let mut color = vec![0u32; grid.len()];
-    for y in 0..vsid {
-        for x in 0..vsid {
-            for z in 0..MAXZDIM {
-                let idx = (y as usize * vsid_u + x as usize) * maxzdim_u + z as usize;
-                if grid[idx] != 0 {
-                    color[idx] = blue_cave_color(x, y, z, &perlin);
-                }
-            }
-        }
-    }
-    color
+fn color_noise(params: &CaveParams) -> PerlinNoise3D {
+    PerlinNoise3D::new(params.seed.wrapping_add(COLOR_SEED_OFFSET))
 }
 
 /// Stone grey at mid depth, mossy green at the top, dim orange at
 /// the floor. Per-voxel intensity perturbed ±20% via colour Perlin.
-#[allow(clippy::cast_precision_loss)]
 fn blue_cave_color(x: u32, y: u32, z: i32, perlin: &PerlinNoise3D) -> u32 {
     /// Voxlap 32-bit colour encoding: `(brightness << 24) | (R << 16) | (G << 8) | B`.
     /// Brightness `0x80` is voxlap's "neutral" — matches the engine's
@@ -98,49 +83,45 @@ fn blue_cave_color(x: u32, y: u32, z: i32, perlin: &PerlinNoise3D) -> u32 {
         // Bottom half: blend from base to lower (z=MAXZDIM-1).
         lerp_rgb(BASE, LOWER, (z_norm - 0.5) * 2.0)
     };
-    let perlin_val = perlin.sample(
-        (x as f32) * COLOR_PERLIN_FREQUENCY,
-        (y as f32) * COLOR_PERLIN_FREQUENCY,
-        (z as f32) * COLOR_PERLIN_FREQUENCY,
-    );
-    let intensity = 1.0 + INTENSITY_AMPLITUDE * perlin_val;
-    apply_intensity(base, intensity)
+    vary_intensity(
+        base,
+        [x as f32, y as f32, z as f32],
+        perlin,
+        INTENSITY_AMPLITUDE,
+    )
+}
+
+/// Scale the brightness by up to ± `amplitude`, in smooth patches.
+fn vary_intensity(color: u32, p: [f32; 3], perlin: &PerlinNoise3D, amplitude: f32) -> u32 {
+    let [x, y, z] = p.map(|v| v * COLOR_PERLIN_FREQUENCY);
+    apply_intensity(color, 1.0 + amplitude * perlin.sample(x, y, z))
 }
 
 /// Linearly interpolate per-channel between two voxlap-format
 /// colours. Brightness byte is taken from `a` (the "from" colour).
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
-    clippy::many_single_char_names
-)]
 fn lerp_rgb(a: u32, b: u32, t: f32) -> u32 {
-    let (ar, ag, ab) = unpack_rgb(a);
-    let (br, bg, bb) = unpack_rgb(b);
-    let brightness = (a >> 24) & 0xff;
-    let r = (f32::from(ar) + (f32::from(br) - f32::from(ar)) * t).round() as u32;
-    let g = (f32::from(ag) + (f32::from(bg) - f32::from(ag)) * t).round() as u32;
-    let blu = (f32::from(ab) + (f32::from(bb) - f32::from(ab)) * t).round() as u32;
-    (brightness << 24) | (r << 16) | (g << 8) | blu
+    let [blue, green, red, brightness] = a.to_le_bytes();
+    let [to_blue, to_green, to_red, _] = b.to_le_bytes();
+    let mix = |a, b| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+    u32::from_le_bytes([
+        mix(blue, to_blue),
+        mix(green, to_green),
+        mix(red, to_red),
+        brightness,
+    ])
 }
 
 /// Multiply the RGB channels of a voxlap-format colour by `factor`,
 /// clamping to `0..=255`. Brightness byte is preserved.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)]
 fn apply_intensity(color: u32, factor: f32) -> u32 {
-    let (r, g, b) = unpack_rgb(color);
-    let brightness = (color >> 24) & 0xff;
-    let scaled = |c: u8| (f32::from(c) * factor).clamp(0.0, 255.0).round() as u32;
-    (brightness << 24) | (scaled(r) << 16) | (scaled(g) << 8) | scaled(b)
+    let [blue, green, red, brightness] = color.to_le_bytes();
+    // The cast clamps.
+    let scale = |c| (f32::from(c) * factor).round() as u8;
+    u32::from_le_bytes([scale(blue), scale(green), scale(red), brightness])
 }
 
 // ====================================================================
-// MagCaveGenerator (CD.7) — magenta base + yellow-green edge highlight.
+// MagCaveGenerator — magenta base + yellow-green edge highlight.
 // ====================================================================
 
 /// Magenta-cave preset matching Ken's `cavemag3m.jpg`.
@@ -175,49 +156,28 @@ impl Generator for MagCaveGenerator {
     type Params = CaveParams;
 
     fn generate(&self, params: &Self::Params, vsid: u32) -> Vxl {
-        // Mag's colour function needs the Worley seeds (the edge
-        // highlight is keyed on `|d_a - d_s|`), so we place seeds
-        // here and reuse them for both classify + colour.
-        let shape_seeds = place_seeds(params, vsid);
-        let grid = worley_classify_grid(params, vsid);
-        let color = build_mag_color_grid(params, vsid, &grid, &shape_seeds);
-        pack_dense_grid_to_vxl(&grid, &color, vsid)
+        // The edge highlight needs the distances to the seeds too.
+        let seeds = place_seeds(params, vsid);
+        let grid = classify_grid(params, vsid, &seeds);
+        let noise = color_noise(params);
+        let mut distances = ColumnDistances::new(&seeds, params.anisotropy);
+        pack_with(&grid, vsid, |[x, y, z]| {
+            let nearest = distances.column(x as f32, y as f32);
+            let nearest = nearest.map(|column| column[z as usize].sqrt());
+            VoxColor(mag_cave_color(x, y, z as i32, &noise, nearest))
+        })
     }
-}
-
-/// Build the per-voxel colour grid for the mag preset. Reuses the
-/// shape-pass seeds for the edge-highlight distance check, plus a
-/// dedicated Perlin sampler for intensity wobble.
-#[allow(clippy::cast_precision_loss, clippy::cast_sign_loss)]
-fn build_mag_color_grid(params: &CaveParams, vsid: u32, grid: &[u8], seeds: &[Seed]) -> Vec<u32> {
-    let perlin = PerlinNoise3D::new(params.seed.wrapping_add(COLOR_SEED_OFFSET));
-    let vsid_u = vsid as usize;
-    let maxzdim_u = MAXZDIM as usize;
-    let mut color = vec![0u32; grid.len()];
-    for y in 0..vsid {
-        for x in 0..vsid {
-            for z in 0..MAXZDIM {
-                let idx = (y as usize * vsid_u + x as usize) * maxzdim_u + z as usize;
-                if grid[idx] != 0 {
-                    color[idx] = mag_cave_color(x, y, z, &perlin, seeds, params.anisotropy);
-                }
-            }
-        }
-    }
-    color
 }
 
 /// Magenta base; voxels close to the Worley boundary
 /// (`|d_a − d_s|` small) blend toward yellow-green. Per-voxel
 /// intensity perturbed ±25% via colour Perlin.
-#[allow(clippy::cast_precision_loss)]
 fn mag_cave_color(
     x: u32,
     y: u32,
     z: i32,
     perlin: &PerlinNoise3D,
-    seeds: &[Seed],
-    anisotropy: f32,
+    [d_air, d_solid]: [f32; 2],
 ) -> u32 {
     const MAGENTA: u32 = 0x80_a0_40_a0;
     const YELLOW_GREEN: u32 = 0x80_b0_b0_20;
@@ -228,49 +188,26 @@ fn mag_cave_color(
     const EDGE_THRESHOLD: f32 = 4.0;
     const INTENSITY_AMPLITUDE: f32 = 0.25;
 
-    let p = [x as f32, y as f32, z as f32];
-    let mut d_air_sq = f32::INFINITY;
-    let mut d_solid_sq = f32::INFINITY;
-    for seed in seeds {
-        let d_sq = anisotropic_dist_sq(p, seed.pos, anisotropy);
-        if seed.is_air {
-            if d_sq < d_air_sq {
-                d_air_sq = d_sq;
-            }
-        } else if d_sq < d_solid_sq {
-            d_solid_sq = d_sq;
-        }
-    }
-    let d_air = d_air_sq.sqrt();
-    let d_solid = d_solid_sq.sqrt();
     // `max` also turns the NaN of a cave without any seeds into 0.
     let edge_factor = (1.0 - (d_air - d_solid).abs() / EDGE_THRESHOLD).max(0.0);
     let base = lerp_rgb(MAGENTA, YELLOW_GREEN, edge_factor);
 
-    let perlin_val = perlin.sample(
-        (x as f32) * COLOR_PERLIN_FREQUENCY,
-        (y as f32) * COLOR_PERLIN_FREQUENCY,
-        (z as f32) * COLOR_PERLIN_FREQUENCY,
-    );
-    let intensity = 1.0 + INTENSITY_AMPLITUDE * perlin_val;
-    apply_intensity(base, intensity)
-}
-
-#[inline]
-fn unpack_rgb(color: u32) -> (u8, u8, u8) {
-    #[allow(clippy::cast_possible_truncation)]
-    let r = ((color >> 16) & 0xff) as u8;
-    #[allow(clippy::cast_possible_truncation)]
-    let g = ((color >> 8) & 0xff) as u8;
-    #[allow(clippy::cast_possible_truncation)]
-    let b = (color & 0xff) as u8;
-    (r, g, b)
+    vary_intensity(
+        base,
+        [x as f32, y as f32, z as f32],
+        perlin,
+        INTENSITY_AMPLITUDE,
+    )
 }
 
 #[cfg(test)]
-#[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
 mod tests {
     use super::*;
+
+    fn unpack_rgb(color: u32) -> (u8, u8, u8) {
+        let [b, g, r, _] = color.to_le_bytes();
+        (r, g, b)
+    }
 
     #[test]
     fn blue_default_params_match_plan() {
@@ -434,7 +371,7 @@ mod tests {
         );
     }
 
-    // ---- MagCaveGenerator (CD.7) -------------------------------------
+    // ---- MagCaveGenerator -------------------------------------
 
     #[test]
     fn mag_default_params_match_plan() {
@@ -486,21 +423,10 @@ mod tests {
         // Voxel deep inside a solid region (close to a solid seed,
         // far from any air seed) → |d_a - d_s| large → no edge
         // highlight → magenta base.
-        // Use synthetic seeds: solid at origin, air far away.
-        let seeds = vec![
-            Seed {
-                pos: [0.0, 0.0, 0.0],
-                is_air: false,
-            },
-            Seed {
-                pos: [100.0, 100.0, 100.0],
-                is_air: true,
-            },
-        ];
         let perlin = PerlinNoise3D::new(0);
         // Voxel at integer coords (Perlin == 0 there) close to the
         // solid seed → magenta survives.
-        let c = mag_cave_color(1, 0, 0, &perlin, &seeds, 1.0);
+        let c = mag_cave_color(1, 0, 0, &perlin, [172.0, 1.0]);
         let (r, g, b) = unpack_rgb(c);
         // MAGENTA = 0x80_a0_40_a0 → R=0xa0, G=0x40, B=0xa0.
         // Allow ±2 per channel for f32 round.
@@ -522,20 +448,10 @@ mod tests {
     fn mag_at_boundary_skews_yellow_green() {
         // Voxel equidistant from one air + one solid seed → full
         // edge-highlight → yellow-green.
-        let seeds = vec![
-            Seed {
-                pos: [0.0, 0.0, 0.0],
-                is_air: false,
-            },
-            Seed {
-                pos: [2.0, 0.0, 0.0],
-                is_air: true,
-            },
-        ];
         let perlin = PerlinNoise3D::new(0);
         // Voxel at (1, 0, 0): equidistant from both seeds (d=1.0 each
         // → |d_a - d_s| = 0 → full highlight).
-        let c = mag_cave_color(1, 0, 0, &perlin, &seeds, 1.0);
+        let c = mag_cave_color(1, 0, 0, &perlin, [1.0, 1.0]);
         let (r, g, b) = unpack_rgb(c);
         // YELLOW_GREEN = 0x80_b0_b0_20 → R=0xb0, G=0xb0, B=0x20.
         assert!(
@@ -555,7 +471,10 @@ mod tests {
     #[test]
     fn mag_without_seeds_is_plain_magenta() {
         let perlin = PerlinNoise3D::new(0);
-        assert_eq!(mag_cave_color(0, 0, 0, &perlin, &[], 1.0), 0x80_a0_40_a0);
+        assert_eq!(
+            mag_cave_color(0, 0, 0, &perlin, [f32::INFINITY; 2]),
+            0x80_a0_40_a0
+        );
     }
 
     #[test]

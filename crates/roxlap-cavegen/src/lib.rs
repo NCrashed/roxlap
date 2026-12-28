@@ -99,6 +99,3 @@ pub trait Generator {
     /// don't have room for the central air carve).
     fn generate(&self, params: &Self::Params, vsid: u32) -> Vxl;
 }
-
-// `BlueCaveGenerator` (CD.6) and `MagCaveGenerator` (CD.7) live in
-// `presets.rs`; re-exported above.

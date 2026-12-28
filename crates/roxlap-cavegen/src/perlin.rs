@@ -37,14 +37,8 @@ impl PerlinNoise3D {
     #[must_use]
     pub fn new(seed: u64) -> Self {
         let mut rng = SplitMix64::new(seed);
-        // Initialise table to the identity, then Fisher-Yates shuffle.
-        let mut p = [0u8; PERM_SIZE];
-        for (i, slot) in p.iter_mut().enumerate() {
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                *slot = i as u8;
-            }
-        }
+        // Fisher-Yates shuffle of the identity table.
+        let mut p: [u8; PERM_SIZE] = std::array::from_fn(|i| i as u8);
         for i in (1..PERM_SIZE).rev() {
             // Reduce in u64: `usize` is 32 bits on wasm and would shuffle
             // the table differently there.
@@ -60,29 +54,11 @@ impl PerlinNoise3D {
     /// Single-octave 3D Perlin noise. Output roughly in `[-1, 1]`
     /// (theoretical bound `≈ ±0.866`).
     #[must_use]
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::many_single_char_names
-    )]
     pub fn sample(&self, x: f32, y: f32, z: f32) -> f32 {
-        let xfl = x.floor();
-        let yfl = y.floor();
-        let zfl = z.floor();
-        let xi = (xfl as i32) & 255;
-        let yi = (yfl as i32) & 255;
-        let zi = (zfl as i32) & 255;
-        let xf = x - xfl;
-        let yf = y - yfl;
-        let zf = z - zfl;
-
-        let u = fade(xf);
-        let v = fade(yf);
-        let w = fade(zf);
-
-        let xi = xi as usize;
-        let yi = yi as usize;
-        let zi = zi as usize;
+        let floor = [x, y, z].map(f32::floor);
+        let [xi, yi, zi] = floor.map(|v| (v as i32 & 255) as usize);
+        let [xf, yf, zf] = [x - floor[0], y - floor[1], z - floor[2]];
+        let [u, v, w] = [xf, yf, zf].map(fade);
 
         let a = self.perm[xi] as usize;
         let aa = self.perm[a + yi] as usize;
@@ -163,7 +139,6 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 }
 
 #[inline]
-#[allow(clippy::many_single_char_names)]
 fn grad(hash: u8, x: f32, y: f32, z: f32) -> f32 {
     // Voxlap-equivalent of Ken's gradient table: pick one of 16
     // canonical gradients via the low 4 hash bits.
@@ -180,7 +155,6 @@ fn grad(hash: u8, x: f32, y: f32, z: f32) -> f32 {
 }
 
 #[cfg(test)]
-#[allow(clippy::cast_precision_loss, clippy::float_cmp)]
 mod tests {
     use super::*;
 

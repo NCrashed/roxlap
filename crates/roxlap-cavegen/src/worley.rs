@@ -8,18 +8,17 @@
 //! 2. For each voxel `p`:
 //!    - `d_a` = distance to the nearest **air** seed
 //!    - `d_s` = distance to the nearest **solid** seed
-//!    - The voxel is air iff `d_a < d_s`, else solid.
-//! 3. (CD.5.3) Add a Perlin overlay to `d_a` to break up the clean
-//!    Worley facets. Currently disabled (overlay = 0).
+//!    - The voxel is air iff `d_a + overlay < d_s`, else solid.
+//!
+//! The Perlin overlay breaks up the clean Worley facets.
 //!
 //! `anisotropy` scales the z component of the distance: `> 1.0`
 //! produces caves that are wider than tall (mineshaft-style); `< 1.0`
 //! gives tall narrow caves; `1.0` is isotropic.
 //!
-//! Determinism: same `seed` + same params + same code → byte-stable
-//! grid (within toolchain — cross-CPU FP might diverge slightly,
-//! same caveat as the rendering tests).
+//! The same params give the same grid on every platform.
 
+use crate::pack::{Column, HEIGHT};
 use crate::perlin::PerlinNoise3D;
 use crate::rng::SplitMix64;
 use crate::{CaveParams, MAXZDIM};
@@ -37,6 +36,10 @@ const PERLIN_LOWEST_FREQUENCY: f32 = 1.0 / 16.0;
 /// the air/solid boundary by up to ±1.2 voxels.
 const PERLIN_VOXEL_SCALE: f32 = 8.0;
 
+/// Safe bound for the noise, which peaks at about ±1.036. A voxel whose
+/// two distances are further apart than the largest overlay needs none.
+const NOISE_LIMIT: f32 = 1.05;
+
 /// One Worley seed point.
 #[derive(Debug, Clone, Copy)]
 pub struct Seed {
@@ -50,56 +53,27 @@ pub struct Seed {
 /// `vsid × vsid × MAXZDIM` volume. The first `params.air_ratio ×
 /// params.seed_count` (rounded) are tagged air; the rest solid.
 #[must_use]
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss
-)]
 pub fn place_seeds(params: &CaveParams, vsid: u32) -> Vec<Seed> {
     let mut rng = SplitMix64::new(params.seed);
-    let total = params.seed_count;
-    // air_ratio is clamped to [0.0, 1.0] by the caller; we trust it here.
-    let n_air = ((total as f32) * params.air_ratio).round() as usize;
-    let n_air = n_air.min(total);
-    let xy_max = vsid as f32;
-    let z_max = MAXZDIM as f32;
-    let mut seeds = Vec::with_capacity(total);
-    for i in 0..total {
-        let pos_x = rng.next_f32_unit() * xy_max;
-        let pos_y = rng.next_f32_unit() * xy_max;
-        let pos_z = rng.next_f32_unit() * z_max;
-        seeds.push(Seed {
-            pos: [pos_x, pos_y, pos_z],
+    // The cast stops at 0, and a ratio above 1 just tags every seed.
+    let n_air = (params.seed_count as f32 * params.air_ratio).round() as usize;
+    let size = [vsid as f32, vsid as f32, MAXZDIM as f32];
+    (0..params.seed_count)
+        .map(|i| Seed {
+            pos: size.map(|side| rng.next_f32_unit() * side),
             is_air: i < n_air,
-        });
-    }
-    seeds
+        })
+        .collect()
 }
 
 /// Classify a single voxel as solid (`true`) or air (`false`)
 /// against the seed set. The voxel position `(x, y, z)` is in
 /// integer voxel coordinates.
-///
-/// CD.5.3 will fold a Perlin overlay into `d_a` here.
 #[must_use]
-#[allow(clippy::cast_precision_loss)]
 pub fn classify_voxel(seeds: &[Seed], x: u32, y: u32, z: i32, anisotropy: f32) -> bool {
-    let p = [x as f32, y as f32, z as f32];
-    let mut d_air_sq = f32::INFINITY;
-    let mut d_solid_sq = f32::INFINITY;
-    for seed in seeds {
-        let d_sq = anisotropic_dist_sq(p, seed.pos, anisotropy);
-        if seed.is_air {
-            if d_sq < d_air_sq {
-                d_air_sq = d_sq;
-            }
-        } else if d_sq < d_solid_sq {
-            d_solid_sq = d_sq;
-        }
-    }
-    // d_a < d_s means closer to air seed → voxel is air.
-    // Comparing squared distances is fine since both are ≥ 0.
-    d_air_sq >= d_solid_sq
+    let [air, solid] = nearest_sq(seeds, [x as f32, y as f32, z as f32], anisotropy);
+    // Squared distances compare like the distances themselves.
+    air >= solid
 }
 
 /// Like [`classify_voxel`] but adds a Perlin-noise overlay to the
@@ -109,13 +83,7 @@ pub fn classify_voxel(seeds: &[Seed], x: u32, y: u32, z: i32, anisotropy: f32) -
 ///
 /// `perlin_octaves = 0` or `perlin_amplitude = 0.0` is equivalent to
 /// [`classify_voxel`] (overlay short-circuits to 0).
-///
-/// Costs 2 extra `sqrt`s per voxel + 1 `fbm` call vs the plain
-/// Worley path. At `vsid = 256, seed_count = 128`, the overlay's
-/// per-voxel work is dwarfed by the seed-distance loop (128 squared
-/// dists), so this is essentially free.
 #[must_use]
-#[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
 pub fn classify_voxel_with_perlin(
     seeds: &[Seed],
     perlin: &PerlinNoise3D,
@@ -126,96 +94,179 @@ pub fn classify_voxel_with_perlin(
     perlin_octaves: u32,
     perlin_amplitude: f32,
 ) -> bool {
-    let p = [x as f32, y as f32, z as f32];
-    let mut d_air_sq = f32::INFINITY;
-    let mut d_solid_sq = f32::INFINITY;
-    for seed in seeds {
-        let d_sq = anisotropic_dist_sq(p, seed.pos, anisotropy);
-        if seed.is_air {
-            if d_sq < d_air_sq {
-                d_air_sq = d_sq;
-            }
-        } else if d_sq < d_solid_sq {
-            d_solid_sq = d_sq;
-        }
-    }
     if perlin_octaves == 0 || perlin_amplitude == 0.0 {
-        return d_air_sq >= d_solid_sq;
+        return classify_voxel(seeds, x, y, z, anisotropy);
     }
-    let d_air = d_air_sq.sqrt();
-    let d_solid = d_solid_sq.sqrt();
-    let overlay = perlin.fbm(p[0], p[1], p[2], perlin_octaves, PERLIN_LOWEST_FREQUENCY)
-        * perlin_amplitude
-        * PERLIN_VOXEL_SCALE;
-    (d_air + overlay) >= d_solid
+    let p = [x as f32, y as f32, z as f32];
+    let [air, solid] = nearest_sq(seeds, p, anisotropy).map(f32::sqrt);
+    air + overlay(perlin, p, perlin_octaves, perlin_amplitude) >= solid
 }
 
 /// Build the dense `(VSID × VSID × MAXZDIM)` solidness grid by
 /// classifying every voxel against the seed set. Output: 1 byte
 /// per voxel; non-zero = solid.
-///
-/// O(`vsid² × MAXZDIM × seed_count`). At `vsid = 256`,
-/// `seed_count = 128` this is ~2 G ops — minutes on a single core.
-/// CD.5.3+ will add spatial bucketing if perf bites.
 #[must_use]
-#[allow(clippy::cast_sign_loss)]
 pub fn worley_classify_grid(params: &CaveParams, vsid: u32) -> Vec<u8> {
-    let seeds = place_seeds(params, vsid);
+    classify_grid(params, vsid, &place_seeds(params, vsid))
+}
+
+/// [`worley_classify_grid`] for seeds that are already placed.
+pub(crate) fn classify_grid(params: &CaveParams, vsid: u32, seeds: &[Seed]) -> Vec<u8> {
+    let &CaveParams {
+        perlin_octaves: octaves,
+        perlin_amplitude: amplitude,
+        ..
+    } = params;
     // Different sub-seed for Perlin so its permutation table is
     // decorrelated from the seed-placement RNG stream.
-    let perlin_active = params.perlin_octaves > 0 && params.perlin_amplitude > 0.0;
-    let perlin = if perlin_active {
-        Some(PerlinNoise3D::new(
-            params.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15),
-        ))
-    } else {
-        None
-    };
-    let vsid_u = vsid as usize;
-    let maxzdim_u = MAXZDIM as usize;
-    let n_voxels = vsid_u * vsid_u * maxzdim_u;
-    let mut grid = vec![0u8; n_voxels];
-    for y in 0..vsid {
-        for x in 0..vsid {
-            for z in 0..MAXZDIM {
-                let idx = (y as usize * vsid_u + x as usize) * maxzdim_u + z as usize;
-                let solid = if let Some(ref p) = perlin {
-                    classify_voxel_with_perlin(
-                        &seeds,
-                        p,
-                        x,
-                        y,
-                        z,
-                        params.anisotropy,
-                        params.perlin_octaves,
-                        params.perlin_amplitude,
-                    )
-                } else {
-                    classify_voxel(&seeds, x, y, z, params.anisotropy)
-                };
-                if solid {
-                    grid[idx] = 1;
-                }
+    let perlin = (octaves > 0 && amplitude > 0.0)
+        .then(|| PerlinNoise3D::new(params.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+    let reach = NOISE_LIMIT * amplitude * PERLIN_VOXEL_SCALE;
+
+    let side = vsid as usize;
+    let mut grid = vec![0; side * side * HEIGHT];
+    let mut nearest = ColumnDistances::new(seeds, params.anisotropy);
+    for (i, column) in grid.as_chunks_mut::<HEIGHT>().0.iter_mut().enumerate() {
+        let (x, y) = ((i % side) as f32, (i / side) as f32);
+        let [air, solid] = nearest.column(x, y);
+        let Some(perlin) = &perlin else {
+            for (z, voxel) in column.iter_mut().enumerate() {
+                *voxel = u8::from(air[z] >= solid[z]);
             }
+            continue;
+        };
+        for (z, voxel) in column.iter_mut().enumerate() {
+            let (air, solid) = (air[z].sqrt(), solid[z].sqrt());
+            // The second term covers rounding in the sum below.
+            let settled = (air - solid).abs() > reach + solid * (4.0 * f32::EPSILON);
+            *voxel = u8::from(if settled {
+                air >= solid
+            } else {
+                air + overlay(perlin, [x, y, z as f32], octaves, amplitude) >= solid
+            });
         }
     }
     grid
 }
 
-#[inline]
-pub(crate) fn anisotropic_dist_sq(a: [f32; 3], b: [f32; 3], anisotropy: f32) -> f32 {
-    let dx = a[0] - b[0];
-    let dy = a[1] - b[1];
-    let dz = (a[2] - b[2]) * anisotropy;
-    dx * dx + dy * dy + dz * dz
+fn overlay(perlin: &PerlinNoise3D, [x, y, z]: [f32; 3], octaves: u32, amplitude: f32) -> f32 {
+    perlin.fbm(x, y, z, octaves, PERLIN_LOWEST_FREQUENCY) * amplitude * PERLIN_VOXEL_SCALE
+}
+
+/// Squared distances to the nearest `[air, solid]` seed.
+fn nearest_sq(seeds: &[Seed], p: [f32; 3], anisotropy: f32) -> [f32; 2] {
+    let mut nearest = [f32::INFINITY; 2];
+    for seed in seeds {
+        let slot = &mut nearest[usize::from(!seed.is_air)];
+        *slot = slot.min(horizontal_sq(seed, p[0], p[1]) + vertical_sq(seed, p[2], anisotropy));
+    }
+    nearest
+}
+
+fn horizontal_sq(seed: &Seed, x: f32, y: f32) -> f32 {
+    let (dx, dy) = (x - seed.pos[0], y - seed.pos[1]);
+    dx * dx + dy * dy
+}
+
+fn vertical_sq(seed: &Seed, z: f32, anisotropy: f32) -> f32 {
+    let dz = (z - seed.pos[2]) * anisotropy;
+    dz * dz
+}
+
+/// Voxels of a column that share one choice of candidate seeds.
+const BLOCK: usize = 32;
+
+/// Finds the nearest seeds for whole columns, which is far cheaper than
+/// asking for each voxel on its own.
+pub(crate) struct ColumnDistances {
+    /// Air seeds, then solid ones.
+    seeds: [Vec<BoundedSeed>; 2],
+    anisotropy: f32,
+    /// The current column and its squared distances.
+    at: Option<[f32; 2]>,
+    nearest: [Column<f32>; 2],
+}
+
+struct BoundedSeed {
+    seed: Seed,
+    /// Horizontal part of the distance to the current column.
+    horizontal: f32,
+    /// Smallest and largest vertical part within each block.
+    vertical: [(f32, f32); HEIGHT / BLOCK],
+}
+
+impl ColumnDistances {
+    pub(crate) fn new(seeds: &[Seed], anisotropy: f32) -> Self {
+        let tagged = |is_air| {
+            let seeds = seeds.iter().filter(|seed| seed.is_air == is_air);
+            seeds.map(|&seed| bound_seed(seed, anisotropy)).collect()
+        };
+        Self {
+            seeds: [tagged(true), tagged(false)],
+            anisotropy,
+            at: None,
+            nearest: [[f32::INFINITY; HEIGHT]; 2],
+        }
+    }
+
+    /// Squared distances to the nearest `[air, solid]` seed at each z.
+    pub(crate) fn column(&mut self, x: f32, y: f32) -> &[Column<f32>; 2] {
+        if self.at != Some([x, y]) {
+            self.at = Some([x, y]);
+            for (seeds, nearest) in self.seeds.iter_mut().zip(&mut self.nearest) {
+                fill_column(seeds, nearest, [x, y], self.anisotropy);
+            }
+        }
+        &self.nearest
+    }
+}
+
+fn bound_seed(seed: Seed, anisotropy: f32) -> BoundedSeed {
+    let vertical = std::array::from_fn(|block| {
+        let (top, bottom) = ((block * BLOCK) as f32, ((block + 1) * BLOCK - 1) as f32);
+        let ends = [top, bottom].map(|z| vertical_sq(&seed, z, anisotropy));
+        let inside = (top..=bottom).contains(&seed.pos[2]);
+        let near = if inside { 0.0 } else { ends[0].min(ends[1]) };
+        (near, ends[0].max(ends[1]))
+    });
+    BoundedSeed {
+        seed,
+        horizontal: 0.0,
+        vertical,
+    }
+}
+
+fn fill_column(
+    seeds: &mut [BoundedSeed],
+    nearest: &mut Column<f32>,
+    [x, y]: [f32; 2],
+    anisotropy: f32,
+) {
+    for s in &mut *seeds {
+        s.horizontal = horizontal_sq(&s.seed, x, y);
+    }
+    *nearest = [f32::INFINITY; HEIGHT];
+    for (block, distances) in nearest.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
+        // Some seed is at least this near everywhere in the block, so
+        // seeds that never get nearer can be skipped.
+        let enough = seeds.iter().fold(f32::INFINITY, |least, s| {
+            least.min(s.horizontal + s.vertical[block].1)
+        });
+        for s in &*seeds {
+            if s.horizontal + s.vertical[block].0 > enough {
+                continue;
+            }
+            for (z, d) in distances.iter_mut().enumerate() {
+                let z = (block * BLOCK + z) as f32;
+                let candidate = s.horizontal + vertical_sq(&s.seed, z, anisotropy);
+                // Unlike `f32::min`, this is a single instruction.
+                *d = if candidate < *d { candidate } else { *d };
+            }
+        }
+    }
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss
-)]
 mod tests {
     use super::*;
 
@@ -310,32 +361,61 @@ mod tests {
     }
 
     #[test]
-    fn classify_anisotropy_squishes_caves_vertically() {
-        // One air seed at (10, 20, 30); one solid seed at (10, 20, 50).
-        // Voxel at (10, 20, 40) — equidistant in isotropic, so the
-        // tiebreak goes to solid (d_air >= d_solid → solid).
-        // With aniso=2, z distance is amplified, but still
-        // equidistant — same outcome.
-        let seeds = vec![
-            Seed {
-                pos: [10.0, 20.0, 30.0],
-                is_air: true,
-            },
-            Seed {
-                pos: [10.0, 20.0, 50.0],
-                is_air: false,
-            },
-        ];
-        // Move voxel slightly toward air seed.
-        assert!(
-            !classify_voxel(&seeds, 10, 20, 39, 1.0),
-            "isotropic — closer to air seed"
-        );
-        // Same with aniso=2 — z distance amplified equally for both.
-        assert!(
-            !classify_voxel(&seeds, 10, 20, 39, 2.0),
-            "aniso=2 — closer to air seed"
-        );
+    fn anisotropy_scales_vertical_distances() {
+        // The air seed is 10 above the voxel, the solid one 12 to the side.
+        let seeds = [([10.0, 20.0, 30.0], true), ([22.0, 20.0, 40.0], false)]
+            .map(|(pos, is_air)| Seed { pos, is_air });
+        assert!(!classify_voxel(&seeds, 10, 20, 40, 1.0), "air is nearer");
+        assert!(classify_voxel(&seeds, 10, 20, 40, 1.5), "air is 15 away");
+    }
+
+    #[test]
+    fn ties_are_solid() {
+        let seeds = [([4.0, 0.0, 0.0], true), ([0.0, 0.0, 4.0], false)]
+            .map(|(pos, is_air)| Seed { pos, is_air });
+        assert!(classify_voxel(&seeds, 0, 0, 0, 1.0));
+        let no_seeds = worley_classify_grid(&test_params(1, 0, 0.5), 2);
+        assert!(no_seeds.iter().all(|&voxel| voxel == 1));
+    }
+
+    #[test]
+    fn whole_grids_match_single_voxels() {
+        let vsid = 6;
+        for (seed_count, air_ratio, anisotropy, perlin_octaves, perlin_amplitude) in [
+            (0, 0.5, 1.0, 3, 0.15),
+            (1, 0.5, 1.0, 3, 0.15),
+            (3, 0.0, 1.0, 0, 0.0),
+            (40, 0.5, 1.5, 4, 0.25),
+            (40, 0.4, 0.0, 3, 1.0),
+            (200, 0.5, -3.0, 2, 5.0),
+            (200, 0.6, 0.3, 0, 0.0),
+        ] {
+            let params = CaveParams {
+                seed: 9,
+                seed_count,
+                air_ratio,
+                anisotropy,
+                perlin_octaves,
+                perlin_amplitude,
+            };
+            let seeds = place_seeds(&params, vsid);
+            let perlin = PerlinNoise3D::new(params.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let grid = worley_classify_grid(&params, vsid);
+            for (i, &voxel) in grid.iter().enumerate() {
+                let column = (i / HEIGHT) as u32;
+                let expected = classify_voxel_with_perlin(
+                    &seeds,
+                    &perlin,
+                    column % vsid,
+                    column / vsid,
+                    (i % HEIGHT) as i32,
+                    anisotropy,
+                    perlin_octaves,
+                    perlin_amplitude,
+                );
+                assert_eq!(voxel, u8::from(expected), "voxel {i} of {params:?}");
+            }
+        }
     }
 
     #[test]
