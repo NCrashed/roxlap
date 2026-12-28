@@ -740,8 +740,7 @@ impl Playground {
         }
     }
 
-    fn resolve_damage(&mut self, demolish: bool) -> io::Result<()> {
-        self.resolve_impacts()?;
+    fn resolve_terrain_impact(&mut self) -> io::Result<()> {
         let impact = self.works.strike_terrain(
             &mut self.world,
             &mut self.scene,
@@ -749,11 +748,17 @@ impl Playground {
             self.impacts.terrain(),
             self.walker,
         )?;
+        if let (Some(city), Some(hit)) = (&mut self.city, impact) {
+            city.terrain_hit(&mut self.world, &mut self.scene, &mut self.works, hit)?;
+        }
+        Ok(())
+    }
+
+    fn resolve_damage(&mut self, demolish: bool) -> io::Result<()> {
+        self.resolve_impacts()?;
+        self.resolve_terrain_impact()?;
         let blast = demolish.then(|| self.camera());
         if let Some(city) = &mut self.city {
-            if let Some(hit) = impact {
-                city.terrain_hit(hit);
-            }
             city.bombard(
                 &mut self.world,
                 &mut self.works,
@@ -899,6 +904,40 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
+    }
+
+    #[test]
+    fn city_heavy_shot_severs_the_trunk_and_releases_the_crown() {
+        let mut p = Playground::open(Location::City).unwrap();
+        let mut c = Controls::default();
+        let at = glam::IVec3::new(65, 448, crate::props::city::height(65, 448));
+        let crown = at - glam::IVec3::Z * 21;
+        let id = p.scene.grids().next().unwrap().0;
+        let muzzle = at.as_dvec3() + DVec3::new(-12., 0.5, -3.2);
+        p.world.remove(p.walker);
+        p.walker = walker(&mut p.world, muzzle + DVec3::new(-12., 0., -12.)).unwrap();
+        run(&mut p, &mut c, 10);
+        assert!(p.scene.grid(id).unwrap().voxel_solid(crown));
+        p.works.fire(&mut p.world, muzzle, DVec3::X, true).unwrap();
+        run(&mut p, &mut c, 24);
+        let g = p.scene.grid(id).unwrap();
+        assert!(
+            (1..=6).any(|i| !g.voxel_solid(at - glam::IVec3::Z * i)),
+            "trunk intact"
+        );
+        assert!(!g.voxel_solid(crown), "crown stayed in terrain");
+        assert!(p.eruption().is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("felled.rxsave");
+        p.save(&path).unwrap();
+        let loaded = Playground::load(Location::City, &path).unwrap();
+        assert!(!loaded.scene.grids().next().unwrap().1.voxel_solid(crown));
+        assert!(loaded.works.bodies(Kind::DEBRIS).iter().any(|&id| {
+            loaded
+                .world
+                .body(id)
+                .is_some_and(|b| b.position.distance(crown.as_dvec3()) < 50.)
+        }));
     }
 
     #[test]

@@ -50,7 +50,7 @@ const FACES: [IVec3; 6] = [
     IVec3::NEG_Z,
 ];
 
-fn island(g: &Grid, seed: IVec3, fixed: &HashSet<IVec3>) -> (Vec<IVec3>, bool) {
+fn island(g: &Grid, seed: IVec3, fixed: impl Fn(IVec3) -> bool) -> (Vec<IVec3>, bool) {
     let mut cells = vec![seed];
     let mut seen = HashSet::from([seed]);
     let mut cursor = 0;
@@ -61,7 +61,7 @@ fn island(g: &Grid, seed: IVec3, fixed: &HashSet<IVec3>) -> (Vec<IVec3>, bool) {
             if !seen.insert(q) || !g.voxel_solid(q) {
                 continue;
             }
-            if fixed.contains(&q) || cells.len() == MAX_LOOSE {
+            if fixed(q) || cells.len() == MAX_LOOSE {
                 return (cells, false);
             }
             cells.push(q);
@@ -81,6 +81,19 @@ fn extract(g: &mut Grid, cells: &[IVec3]) -> (IVec3, VoxelVolume) {
     (origin, v)
 }
 
+/// Recheck one surviving component after an external terrain edit.
+pub fn release(
+    g: &mut Grid,
+    seed: IVec3,
+    anchor: impl Fn(IVec3) -> bool,
+) -> Option<(IVec3, VoxelVolume)> {
+    if !g.voxel_solid(seed) || anchor(seed) {
+        return None;
+    }
+    let (cells, loose) = island(g, seed, anchor);
+    loose.then(|| extract(g, &cells))
+}
+
 pub fn cut(g: &mut Grid, hit: VoxelHit, radius: i32) -> Vec<IVec3> {
     let removed: Vec<_> = brush(hit, false, radius)
         .filter(|&p| g.voxel_solid(p))
@@ -98,7 +111,7 @@ pub fn carve(g: &mut Grid, hit: VoxelHit, radius: i32) -> Vec<(IVec3, VoxelVolum
     let mut debris = Vec::new();
     for seed in removed.into_iter().flat_map(|p| FACES.map(|d| p + d)) {
         if !fixed.contains(&seed) && g.voxel_solid(seed) {
-            let (cells, loose) = island(g, seed, &fixed);
+            let (cells, loose) = island(g, seed, |p| fixed.contains(&p));
             if loose {
                 debris.push(extract(g, &cells));
             } else {
@@ -142,15 +155,27 @@ mod tests {
     }
 
     #[test]
+    fn only_a_surviving_unanchored_seed_can_fall() {
+        let mut g = Grid::new(GridTransform::identity());
+        let seed = IVec3::new(1, 0, 10);
+        assert!(release(&mut g, seed, |_| false).is_none());
+        g.set_voxel(seed, Some(paint(JADE)));
+        assert!(release(&mut g, seed, |p| p == seed).is_none());
+        assert!(g.voxel_solid(seed));
+        assert!(release(&mut g, seed, |_| false).is_some());
+        assert!(!g.voxel_solid(seed));
+    }
+
+    #[test]
     fn search_limit_includes_the_last_voxel_and_leaves_larger_islands_in_place() {
         let mut grid = Grid::new(GridTransform::identity());
         let last = IVec3::new(31, 31, 11);
         grid.set_rect(IVec3::ZERO, last, Some(paint(JADE)));
-        let (cells, loose) = island(&grid, IVec3::ZERO, &HashSet::new());
+        let (cells, loose) = island(&grid, IVec3::ZERO, |_| false);
         assert!(loose);
         assert_eq!(cells.len(), MAX_LOOSE);
         grid.set_voxel(last + IVec3::Z, Some(paint(JADE)));
-        let (cells, loose) = island(&grid, IVec3::ZERO, &HashSet::new());
+        let (cells, loose) = island(&grid, IVec3::ZERO, |_| false);
         assert!(!loose);
         assert_eq!(cells.len(), MAX_LOOSE);
     }

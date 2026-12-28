@@ -212,8 +212,19 @@ impl City {
             .position(|p| hit.grid == self.grid && p.contains(hit.voxel))
     }
 
-    pub fn terrain_hit(&mut self, hit: roxlap_physics::TerrainImpact) {
+    pub fn terrain_hit(
+        &mut self,
+        world: &mut PhysicsWorld,
+        scene: &mut Scene,
+        works: &mut Works,
+        hit: roxlap_physics::TerrainImpact,
+    ) -> io::Result<()> {
         self.wake_hit(hit.grid, hit.cell);
+        if hit.grid == self.grid {
+            self.trees
+                .hit(world, scene.grid_mut(self.grid).unwrap(), works, hit)?;
+        }
+        Ok(())
     }
 
     // One audible attack for the strongest projectile contact in a step.

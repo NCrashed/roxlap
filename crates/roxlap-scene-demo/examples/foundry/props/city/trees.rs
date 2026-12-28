@@ -1,10 +1,18 @@
-//! The grid owns standing trees. The wave turns only the surviving wood
-//! and foliage into a short-lived sprite, even outside physics anchors.
+//! Shots release unsupported trees as rigid debris. The wave turns only
+//! surviving wood and foliage into sprites, even outside physics anchors.
 use super::{coast, eruption::arrival_at, height, paint};
-use glam::IVec3;
+use crate::{
+    edit::Volume,
+    props::{
+        Works,
+        stonework::{CHIP_RADIUS, TIMBER},
+    },
+};
+use glam::{DVec3, IVec3};
+use roxlap_physics::{PhysicsWorld, TerrainImpact, VoxelVolume};
 use roxlap_render::Kv6;
 use roxlap_scene::Grid;
-use std::sync::Arc;
+use std::{io, sync::Arc};
 
 struct Tree {
     at: IVec3,
@@ -43,6 +51,36 @@ impl Grove {
         }
     }
 
+    // A projectile cuts only a small mask. Check the surviving crown of
+    // nearby trees without enabling global island searches on city masonry.
+    pub fn hit(
+        &self,
+        world: &mut PhysicsWorld,
+        grid: &mut Grid,
+        works: &mut Works,
+        hit: TerrainImpact,
+    ) -> io::Result<()> {
+        for tree in &self.sites {
+            let delta = (tree.at - hit.cell).truncate().abs();
+            // The pine trunk extends one voxel either side of the centre.
+            if delta.max_element() > i32::from(CHIP_RADIUS) + 1 {
+                continue;
+            }
+            if let Some((origin, mut cells)) = tree.release(grid) {
+                cells.fill_material(TIMBER);
+                let volume = Volume::debris(cells, grid.transform.voxel_world_size)?;
+                let mass = volume.kg_per_cell * f64::from(volume.shape.count());
+                let id = works.detach(world, grid.transform, origin, volume, DVec3::ZERO)?;
+                // Transfer a fraction of the blow at the cut, not at the
+                // centre of mass. Cap the speed even for a small broken tip.
+                let impulse = (hit.impulse * 0.4).min(mass * 1.5) * crate::play::SCALE;
+                let direction = grid.transform.rotation * -hit.normal.as_dvec3();
+                world.apply_impulse_at(id, direction * impulse, hit.point)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn sweep(&mut self, grid: &mut Grid, tick: usize) {
         self.falling.retain_mut(|tree| {
             tree.age += 1;
@@ -61,13 +99,32 @@ impl Grove {
 }
 
 impl Tree {
-    fn detach(&self, grid: &mut Grid) -> Option<Kv6> {
+    fn spans(&self) -> Vec<roxlap_scene::ColumnSpan> {
         let mut spans = Vec::new();
         (self.grow)(&mut spans, self.at.x, self.at.y);
+        spans
+    }
+
+    fn release(&self, grid: &mut Grid) -> Option<(IVec3, VoxelVolume)> {
+        let top = self
+            .spans()
+            .iter()
+            .filter(|s| (s.x, s.y) == (self.at.x, self.at.y))
+            .map(|s| s.z0.min(s.z1))
+            .min()?;
+        let seed = (top..self.at.z)
+            .map(|z| self.at.with_z(z))
+            .find(|&p| grid.voxel_solid(p))?;
+        // The pine roots reach two cells below grade. A chip can undercut
+        // those too, so require a connection to soil beyond the root ball.
+        crate::quarry::release(grid, seed, |p| p.z > self.at.z + 2)
+    }
+
+    fn detach(&self, grid: &mut Grid) -> Option<Kv6> {
         let mut cells = vec![];
         // Clip each column to its own slope. The tree generator also puts
         // roots below grade, and some crowns overhang a higher terrace.
-        for c in spans {
+        for c in self.spans() {
             let end = c.z0.max(c.z1).min(height(c.x, c.y) - 1);
             for z in c.z0.min(c.z1)..=end {
                 let p = IVec3::new(c.x, c.y, z);
@@ -142,4 +199,36 @@ fn city_sweeps_both_species_and_never_resurrects_them() {
         grove.sweep(grid, tick);
         assert!(grove.falling.is_empty(), "second fall at {tick}");
     }
+}
+
+#[test]
+fn city_pine_keeps_one_connected_strip_but_releases_after_the_last_cut() {
+    let (mut scene, _, _) = super::build().unwrap();
+    let grid = scene.grids_mut().next().unwrap().1;
+    let grove = Grove::new();
+    let tree = grove
+        .sites
+        .iter()
+        .find(|tree| {
+            let p = tree.at - IVec3::Z * 8;
+            grid.voxel_solid(p + IVec3::X)
+                && grid.voxel_solid(p - IVec3::X)
+                && !grid.voxel_solid(p + IVec3::X * 2)
+                && !grid.voxel_solid(p - IVec3::X * 2)
+        })
+        .unwrap();
+    let at = tree.at - IVec3::Z * 8;
+    let crown = tree.at - IVec3::Z * 21;
+    let stump = at + IVec3::Z;
+    assert!(grid.voxel_solid(crown) && grid.voxel_solid(stump));
+    grid.set_rect(at - IVec3::new(1, 1, 0), at + IVec3::Y, None);
+    assert!(tree.release(grid).is_none());
+    assert!(grid.voxel_solid(crown));
+    grid.set_rect(at + IVec3::new(1, -1, 0), at + IVec3::new(1, 1, 0), None);
+    let (origin, cells) = tree.release(grid).unwrap();
+    assert!(cells.voxel_solid(crate::edit::PIVOT + crown - origin));
+    assert!(!grid.voxel_solid(crown) && grid.voxel_solid(stump));
+    assert!(tree.release(grid).is_none());
+    assert!(tree.detach(grid).is_some(), "wave can still take the stump");
+    assert!(tree.detach(grid).is_none());
 }

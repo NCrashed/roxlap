@@ -20,6 +20,7 @@ pub(super) const SANDSTONE: u8 = 2;
 pub(super) const GRANITE: u8 = 3;
 pub(super) const TIMBER: u8 = 4;
 pub(super) const SOIL: u8 = 5;
+pub(super) const CHIP_RADIUS: u16 = 7;
 
 pub(crate) fn is_masonry(material: u8) -> bool {
     !matches!(material, 0 | SOIL)
@@ -146,7 +147,7 @@ fn rule(id: u8) -> Option<ChipMaterial<'static>> {
     Some(ChipMaterial {
         threshold,
         joules_per_cell: cost,
-        radius: 7,
+        radius: CHIP_RADIUS,
         pattern,
     })
 }

@@ -599,7 +599,7 @@ impl Works {
         origin: IVec3,
         volume: Volume,
         velocity: DVec3,
-    ) -> io::Result<()> {
+    ) -> io::Result<BodyId> {
         let scale = transform.voxel_world_size;
         let pos = transform.origin + transform.rotation * (origin.as_dvec3() * scale);
         let id = world.spawn_voxels(
@@ -611,7 +611,7 @@ impl Works {
         )?;
         self.transfer_mounts(world, id, origin, &volume)?;
         self.add_fragment(Kind::DEBRIS, id, volume);
-        Ok(())
+        Ok(id)
     }
 
     fn release_mounts(&mut self, world: &mut PhysicsWorld, grid: &Grid) {
