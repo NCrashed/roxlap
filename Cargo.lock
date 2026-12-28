@@ -2898,8 +2898,8 @@ name = "roxlap-host"
 version = "0.33.0"
 dependencies = [
  "flate2",
+ "glam 0.34.4",
  "png",
- "roxlap-cavegen",
  "roxlap-core",
  "roxlap-formats",
  "softbuffer",
