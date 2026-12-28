@@ -70,30 +70,22 @@ impl Scene {
         }
         let mut best: Option<RayHit> = None;
         for (id, grid) in self.query_grids() {
-            // World ray → grid-local voxel space. The walk measures in
-            // lengths of `dir`, `scale` world units each. Normalizing
-            // `dir` would round it, and faces that the ray reaches
-            // together would no longer tie.
-            let scale = len * grid.transform.voxel_world_size;
-            let lo = grid.transform.world_to_local(origin);
-            let ld = grid.transform.world_dir_to_local(dir);
             // CA.4 — the clipped variant applies each grid's OWN clip.
             let z_clip = if apply_clip {
                 grid.z_clip.unwrap_or(i32::MIN)
             } else {
                 i32::MIN
             };
-            if let Some((voxel, t_local)) = voxel_dda(grid, lo, ld, max_dist / scale, z_clip) {
-                let t = t_local * scale;
-                if best.as_ref().is_none_or(|b| t < b.t) {
-                    best = Some(RayHit {
-                        grid: id,
-                        voxel,
-                        world: origin + dir * (t / len),
-                        t,
-                        color: grid.voxel_color(voxel),
-                    });
-                }
+            if let Some((voxel, t)) = cast(grid, origin, dir, max_dist, z_clip)
+                && best.is_none_or(|b| t < b.t)
+            {
+                best = Some(RayHit {
+                    grid: id,
+                    voxel,
+                    world: origin + dir * (t / len),
+                    t,
+                    color: grid.voxel_color(voxel),
+                });
             }
         }
         best
@@ -125,17 +117,11 @@ impl Scene {
                     (true, Some(_)) => i32::MIN,
                     (true, None) => continue,
                 };
-                let vws = grid.transform.voxel_world_size;
-                let (reach, scale) = (0.5 * vws.min(1.0), len * vws);
-                let origin = grid.transform.world_to_local(world);
-                let local_dir = grid.transform.world_dir_to_local(ray_dir);
-                // No bounds: such a short walk ends sooner than they are found.
-                let hit = Walk::new(origin, local_dir, cell_range(), reach / scale)
-                    .and_then(|walk| walk_grid(grid, walk, z_min));
-                if let Some((voxel, t)) = hit
-                    && best.is_none_or(|(nearest, ..)| t * scale < nearest)
+                let reach = 0.5 * grid.transform.voxel_world_size.min(1.0);
+                if let Some((voxel, t)) = cast(grid, world, ray_dir, reach, z_min)
+                    && best.is_none_or(|(nearest, ..)| t < nearest)
                 {
-                    best = Some((t * scale, id, voxel));
+                    best = Some((t, id, voxel));
                 }
             }
             best
@@ -143,6 +129,41 @@ impl Scene {
         let (_, id, voxel) = nearest(false).or_else(|| nearest(true))?;
         Some((id, voxel))
     }
+}
+
+/// The first solid voxel of `grid` on a world ray, and its world distance if
+/// that is at most `range`.
+fn cast(grid: &Grid, origin: DVec3, dir: DVec3, range: f64, z_clip: i32) -> Option<(IVec3, f64)> {
+    /// Rounding can put the limit just before a hit that is in range, so the
+    /// walk goes a little further. The distance of the hit decides.
+    const SLACK: f64 = 1.0 + 16.0 * f64::EPSILON;
+    let size = grid.transform.voxel_world_size;
+    let origin = grid.transform.world_to_local(origin);
+    // Not normalized: rounding would part faces that the ray reaches together.
+    let dir = grid.transform.world_dir_to_local(dir);
+    let limit = range / size / dir.length() * SLACK;
+    let (voxel, t) = voxel_dda(grid, origin, dir, limit, z_clip)?;
+    let distance = entry_distance(origin, dir, voxel, t) * size;
+    (distance <= range).then_some((voxel, distance))
+}
+
+/// How far a ray went, in voxels, when it entered `cell` at time `t`.
+/// `t * dir.length()` would round twice and change with the length of `dir`.
+fn entry_distance(origin: DVec3, dir: DVec3, cell: IVec3, t: f64) -> f64 {
+    if t == 0.0 {
+        return 0.0;
+    }
+    let near = cell.as_dvec3() + DVec3::select(dir.cmplt(DVec3::ZERO), DVec3::ONE, DVec3::ZERO);
+    let gaps = near - origin;
+    let Some(axis) = (0..3).find(|&axis| gaps[axis] / dir[axis] == t) else {
+        return t * dir.length();
+    };
+    // `gap * len / speed`, corrected by the remainders of both steps.
+    let (gap, speed, len) = (gaps[axis].abs(), dir[axis].abs(), dir.length());
+    let product = gap * len;
+    let quotient = product / speed;
+    let rest = (-quotient).mul_add(speed, product) + gap.mul_add(len, -product);
+    quotient + rest / speed
 }
 
 /// The cell a ray is in at `at`. On a border that is the cell it goes into.
@@ -321,6 +342,8 @@ fn voxel_dda(
 }
 
 /// Look up each chunk once, then walk its slabs in place or jump across air.
+// Long rays are about a third slower when this is inlined into its caller.
+#[inline(never)]
 fn walk_grid(grid: &Grid, mut walk: Walk, z_clip: i32) -> Option<(IVec3, f64)> {
     loop {
         let (index, offset) = voxel_split(walk.cell);

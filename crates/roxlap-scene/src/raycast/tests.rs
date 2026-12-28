@@ -708,3 +708,78 @@ fn rays_in_any_direction_match_exact_fractions() {
         "{hits} hits, {misses} misses"
     );
 }
+
+/// A scene with voxels of `size` world units.
+fn scaled_scene(voxel: IVec3, size: f64) -> Scene {
+    let mut scene = Scene::new();
+    let id = scene.add_grid(GridTransform {
+        voxel_world_size: size,
+        ..GridTransform::identity()
+    });
+    let grid = scene.grid_mut(id).unwrap();
+    grid.set_voxel(voxel, Some(VoxColor(0x8011_2233)));
+    scene
+}
+
+#[test]
+fn the_length_of_the_direction_does_not_move_the_limit() {
+    let scene = scaled_scene(IVec3::Z, 0.6);
+    let origin = DVec3::splat(0.3);
+    for dir in [DVec3::Z, DVec3::Z * 5.0] {
+        assert!(scene.raycast(origin, dir, 0.3).is_some(), "{dir}");
+        assert!(scene.resolve_voxel(origin, dir).is_some(), "{dir}");
+    }
+    let scene = scene_with(&[IVec3::Z]);
+    let (origin, dir) = (DVec3::new(0.5, 0.5, 0.0), DVec3::Z * 3.0);
+    assert!(scene.raycast(origin, dir, 1.0_f64.next_down()).is_none());
+
+    for size in [1.0, 0.6, 0.1, 0.125, 3.0] {
+        for axis in [DVec3::X, DVec3::Y, DVec3::Z] {
+            for back in [false, true] {
+                let scene = scaled_scene(IVec3::splat(20), size);
+                for step in 0..40 {
+                    let gap = 0.37 * f64::from(step) + 0.01;
+                    let side = if back { 21.0 + gap } else { 20.0 - gap };
+                    let origin =
+                        DVec3::select(axis.cmpeq(DVec3::ONE), axis * side, DVec3::splat(20.5))
+                            * size;
+                    let dir = if back { -axis } else { axis };
+                    let t = scene.raycast(origin, dir, f64::INFINITY).unwrap().t;
+                    assert!((t - gap * size).abs() < 1e-9, "{size} {dir} {gap}");
+                    for length in [0.37, 3.0, 5.0, 7.1, 49.0, 1e-9, 1e9] {
+                        let at = |limit| scene.raycast(origin, dir * length, limit).map(|h| h.t);
+                        assert_eq!(at(t), Some(t), "{size} {dir} {gap} {length}");
+                        assert_eq!(at(t.next_down()), None, "{size} {dir} {gap} {length}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn whole_distances_are_exact_at_the_limit() {
+    let voxel = IVec3::new(0, 0, 10);
+    let scene = scene_with(&[voxel]);
+    for (a, b, c) in [
+        (3, 4, 5),
+        (12, 5, 13),
+        (40, 9, 41),
+        (15, 8, 17),
+        (21, 20, 29),
+    ] {
+        for multiple in 1..60 {
+            for quarters in 1..12 {
+                let along = DVec3::new(f64::from(a), f64::from(b), 0.0);
+                let part = f64::from(quarters) / 4.0;
+                // It enters through the X face, in the middle of it.
+                let origin = DVec3::new(0.0, 0.5, 10.5) - along * part;
+                let distance = f64::from(c) * part;
+                let dir = along * f64::from(multiple);
+                let at = |limit| scene.raycast(origin, dir, limit).map(|h| h.t);
+                assert_eq!(at(distance), Some(distance), "{origin} {dir}");
+                assert_eq!(at(distance.next_down()), None, "{origin} {dir}");
+            }
+        }
+    }
+}
