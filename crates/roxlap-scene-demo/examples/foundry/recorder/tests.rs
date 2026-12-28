@@ -45,7 +45,7 @@ fn stop_publishes_exactly_one_complete_clip_per_session() {
         let session = rec.live.as_mut().unwrap();
         session
             .tx
-            .send((0, CapturedFrame::Cpu(vec![0xff0000], 1, 1)))
+            .send((0, CapturedFrame::Cpu(vec![0x00ff_0000], 1, 1)))
             .unwrap();
         session
             .tx
@@ -133,7 +133,7 @@ fn a_live_mix_survives_encoding_and_decoding() {
     let session = rec.live.as_mut().unwrap();
     session
         .tx
-        .send((0, CapturedFrame::Cpu(vec![0xffffff], 1, 1)))
+        .send((0, CapturedFrame::Cpu(vec![0x00ff_ffff], 1, 1)))
         .unwrap();
     audio.play(bell, glam::DVec3::X, None).unwrap();
     thread::sleep(Duration::from_millis(500));

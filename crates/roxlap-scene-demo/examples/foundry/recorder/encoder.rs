@@ -271,7 +271,7 @@ mod tests {
     fn frames_keep_their_time_and_colour_when_the_game_misses_a_deadline() {
         let mut pics = Pictures::new((3, 3));
         let mut bytes = vec![];
-        pics.push(&mut bytes, (0, CapturedFrame::Cpu(vec![0xff0000], 1, 1)))
+        pics.push(&mut bytes, (0, CapturedFrame::Cpu(vec![0x00ff_0000], 1, 1)))
             .unwrap();
         pics.push(&mut bytes, (3, CapturedFrame::Cpu(vec![0xff], 1, 1)))
             .unwrap();
