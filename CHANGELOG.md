@@ -118,6 +118,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `roxlap-host oracle` shows the large cave, which needed a rebuild before.
 - `roxlap-web`: keys no longer stay stuck after switching windows, and lifting
   one of two joystick fingers no longer leaves the camera flying.
+- `roxlap-sdl-demo`: a stalled frame no longer throws the camera far away, and
+  the right Shift key works.
 - `Scene` iterates its grids in ascending `GridId` order. Equal-depth pixels
   and equal-distance raycast hits between grids now go to the lowest id
   instead of varying from run to run.
