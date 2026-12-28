@@ -59,6 +59,12 @@ Pass `-- --mute` for a quiet run or `--no-default-features` to build without pla
 cargo run --release -p roxlap-scene-demo --example foundry
 ```
 
+Press **F4** for [Helios](crates/roxlap-physics/README.md#helios-on-the-coast).
+Walk down the avenue to the forum. Aim at a building and press **B** to
+undermine it, or press **X** to send a demolition wave down to the sea.
+
+![The forum, tiled houses and seafront temple from the top of the avenue](docs/gallery/city.png)
+
 ## What is Voxlap?
 
 Voxlap is the voxel rendering engine [Ken Silverman](http://advsys.net/ken/)
