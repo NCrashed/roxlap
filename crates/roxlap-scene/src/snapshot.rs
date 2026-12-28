@@ -303,6 +303,21 @@ impl Scene {
     /// produce byte-identical output.
     #[must_use]
     pub fn to_snapshot(&self) -> SceneSnapshot {
+        let mut snapshot = self.snapshot_metadata();
+        for (id, meta) in &mut snapshot.grids {
+            let grid = self.grid(*id).expect("snapshot grid");
+            meta.chunks = sorted_by_chunk(grid.chunk_indices().map(|&idx| {
+                let vxl = grid.chunk(idx).expect("indexed chunk");
+                (idx, vxl::serialize(&vxl.packed_base()))
+            }));
+        }
+        snapshot
+    }
+
+    /// Authoritative grid settings, identities and edit versions without
+    /// reading voxel pages. Incremental stores supply the chunk bytes separately.
+    #[must_use]
+    pub fn snapshot_metadata(&self) -> SceneSnapshot {
         // FW.1 — a presentation-only twin is DERIVED visual state
         // (rebuilt from the real grid + a `FogOfWar`), not authoritative
         // scene content: exclude it (`query_grids` shares the predicate
@@ -314,10 +329,6 @@ impl Scene {
         // signals a lost twin so a host can detect the re-arm).
         let mut grids = Vec::new();
         for (id, grid) in self.query_grids() {
-            let chunks = sorted_by_chunk(grid.chunk_indices().map(|&idx| {
-                let vxl = grid.chunk(idx).expect("indexed chunk");
-                (idx, vxl::serialize(&vxl.packed_base()))
-            }));
             // Zero is what a missing entry reads as.
             let versions = grid.chunk_versions.iter().filter(|(_, v)| **v != 0);
             let chunk_versions = sorted_by_chunk(versions.map(|(&idx, &v)| (idx, v)));
@@ -325,7 +336,7 @@ impl Scene {
                 id,
                 GridSnapshot {
                     transform: grid.transform,
-                    chunks,
+                    chunks: Vec::new(),
                     chunk_versions,
                     name: grid.name.clone(),
                     render_sky: grid.render_sky,
@@ -369,6 +380,14 @@ impl Scene {
     /// restored scene.
     pub fn from_snapshot(snap: &SceneSnapshot) -> Result<Self, FromSnapshotError> {
         Self::restore(snap, true)
+    }
+
+    /// Restore packed chunks, deferring edit capacity until the first write.
+    ///
+    /// # Errors
+    /// Same validation and errors as [Self::from_snapshot].
+    pub fn from_snapshot_compact(snap: &SceneSnapshot) -> Result<Self, FromSnapshotError> {
+        Self::restore(snap, false)
     }
 
     fn restore(snap: &SceneSnapshot, reserve: bool) -> Result<Self, FromSnapshotError> {
@@ -657,6 +676,28 @@ mod tests {
         pub(crate) fn from_raw_for_test(raw: u32) -> Self {
             Self(raw)
         }
+    }
+
+    #[test]
+    fn metadata_plus_independent_pages_restores_compact_editable_chunks() {
+        let mut scene = Scene::new();
+        let id = scene.add_grid(GridTransform::at_scale(DVec3::X, 2.));
+        let p = IVec3::new(-1, 42, 123);
+        scene
+            .grid_mut(id)
+            .unwrap()
+            .set_voxel(p, Some(VoxColor::rgb(10, 20, 30)));
+        let mut meta = scene.snapshot_metadata();
+        let mut full = scene.to_snapshot();
+        let grid = &mut meta.grids[0].1;
+        assert!(grid.chunks.is_empty());
+        assert_eq!(grid.chunk_versions, full.grids[0].1.chunk_versions);
+        grid.chunks = std::mem::take(&mut full.grids[0].1.chunks);
+        let mut restored = Scene::from_snapshot_compact(&meta).unwrap();
+        assert_eq!(scene.save_snapshot(), restored.save_snapshot());
+        let target = restored.grid_mut(id).unwrap();
+        target.set_voxel(p, None);
+        assert!(!target.voxel_solid(p));
     }
 
     #[test]
