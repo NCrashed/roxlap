@@ -79,13 +79,22 @@ impl Mason<'_> {
 
 type Span<'a> = dyn FnMut(i32, i32, u32) + 'a;
 
-fn seats(b: &Bay, span: &mut Span<'_>) {
+pub(super) fn seat_level(x: i32, y: i32) -> f64 {
+    122. - f64::from(bench_height(&Bay::at(x, y)))
+}
+
+fn bench_height(b: &Bay) -> i32 {
     let run = (54 - b.depth).min(45);
-    let h = if b.aisle {
+    if b.aisle {
         (run * 3 + 3) / 4
     } else {
         (run + 3) / 4 * 3
-    };
+    }
+}
+
+fn seats(b: &Bay, span: &mut Span<'_>) {
+    let run = (54 - b.depth).min(45);
+    let h = bench_height(b);
     // Leave the vaults under the benches hollow except for radial ribs.
     if b.offset >= 12 || b.depth % 16 <= 1 {
         span(1, h, SHADE);
@@ -201,4 +210,72 @@ pub(crate) fn tour_camera(t: f64) -> roxlap_core::Camera {
         )
     };
     roxlap_core::Camera::from_yaw_pitch(eye.to_array(), yaw, pitch)
+}
+
+fn street_and_arena(t: f64) -> [f64; 5] {
+    match t {
+        ..2.2 => [-186. + 28. * t, 0., 58. + 12. * t, 0., 0.34],
+        ..5.8 => [-22. + (t - 2.2) * 15., -31., 125., -1.42, 0.16],
+        ..9.6 => {
+            let a = (t - 6.) * 0.19 - 0.64;
+            [
+                89. + 43. * a.sin(),
+                326. - 43. * a.cos(),
+                98. - 0.6 * (t - 6.),
+                std::f64::consts::FRAC_PI_2 + a,
+                0.15,
+            ]
+        }
+        _ => {
+            let t = t - 9.6;
+            [
+                563. - 39. * t,
+                598. + 24. * t,
+                -263. - t * 9.,
+                -2.44 + t * 0.055,
+                0.52,
+            ]
+        }
+    }
+}
+
+/// Cut from the main street to the stalls and the duel, then watch the
+/// front pass the walkers, forum and arena before pulling out to sea.
+pub(crate) fn festival_camera(t: f64) -> roxlap_core::Camera {
+    let [x, y, z, yaw, pitch] = match t {
+        ..11.9 => street_and_arena(t),
+        ..15. => [
+            -180.,
+            -6.,
+            29.,
+            std::f64::consts::PI,
+            -0.46 + (t - 12.) * 0.07,
+        ],
+        ..19. => [
+            -72. + (t - 15.) * 10.,
+            -4.,
+            81. - (t - 15.) * 5.,
+            std::f64::consts::PI,
+            0.02 + (t - 15.) * 0.065,
+        ],
+        ..21.9 => [49., -29., 100. - (t - 19.) * 9., -2.83, 0.35],
+        ..24.9 => [136., 367., 78. - (t - 22.) * 5., -2.465, 0.39],
+        _ => return tour_camera(t),
+    };
+    roxlap_core::Camera::from_yaw_pitch([x, y, z], yaw, pitch)
+}
+
+#[test]
+fn the_festival_tour_stays_above_the_water_and_returns_to_the_harbour() {
+    for frame in 0..900 {
+        let t = f64::from(frame) / 30.;
+        let cam = festival_camera(t);
+        assert!(cam.pos[2] < 206. && cam.pos.iter().all(|v| v.is_finite()));
+        if t >= 24.9 {
+            assert_eq!(cam.pos, tour_camera(t).pos);
+        }
+    }
+    assert!(festival_camera(3.).pos[1] < 0.);
+    assert!(festival_camera(7.).pos[1] > 260.);
+    assert!(festival_camera(10.).pos[2] < -240.);
 }

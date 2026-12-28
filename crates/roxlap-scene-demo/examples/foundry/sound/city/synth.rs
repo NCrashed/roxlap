@@ -1,0 +1,201 @@
+//! Offline synthesis, reused for device playback and the tour soundtrack.
+//! The voice source is an irregular pulse train through two vowel formants.
+use super::{Effect, RATE, SoundBuffer};
+use std::f32::consts::{PI, TAU};
+const HZ: f32 = RATE as f32;
+
+struct Noise(u32);
+impl Noise {
+    fn unit(&mut self) -> f32 {
+        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (self.0 >> 8) as f32 / 16_777_216.
+    }
+    fn white(&mut self) -> f32 {
+        2. * self.unit() - 1.
+    }
+}
+
+struct Formant {
+    a: f32,
+    b: f32,
+    x: f32,
+    y: f32,
+}
+impl Formant {
+    fn new(freq: f32, bw: f32) -> Self {
+        let r = (-PI * bw / HZ).exp();
+        Self {
+            a: 2. * r * (TAU * freq / HZ).cos(),
+            b: r * r,
+            x: 0.,
+            y: 0.,
+        }
+    }
+    fn feed(&mut self, input: f32) -> f32 {
+        let v = input + self.a * self.x - self.b * self.y;
+        self.y = self.x;
+        self.x = v;
+        v
+    }
+}
+
+fn syllable(
+    samples: &mut [f32],
+    noise: &mut Noise,
+    pitch: f32,
+    duration: f32,
+    vowel: [f32; 2],
+    gain: f32,
+) {
+    let mut low = Formant::new(vowel[0], 110.);
+    let mut high = Formant::new(vowel[1], 160.);
+    let mut phase = noise.unit();
+    let glide = noise.white() * 0.16;
+    for (i, s) in samples
+        .iter_mut()
+        .take((HZ * duration) as usize)
+        .enumerate()
+    {
+        let t = i as f32 / HZ;
+        let x = t / duration;
+        let envelope = (x * 9.).min(1.) * ((1. - x) * 4.).min(1.);
+        let bend = 0.16 * (x * PI).sin() + glide * x + 0.026 * (t * 38.).sin();
+        phase += pitch * (1. + bend) / HZ;
+        let pulse = phase.floor();
+        phase -= pulse;
+        let breath = noise.white() * (0.012 + 0.18 * (-t * 95.).exp());
+        *s += gain * envelope * (low.feed(pulse + breath) + 1.4 * high.feed(pulse + breath));
+    }
+}
+
+fn crowd(buf: &mut [f32], noise: &mut Noise, cheering: bool) {
+    let (count, words, spread, register) = if cheering {
+        (32, 1, 0.47, 1.8)
+    } else {
+        (17, 5, 1.35, 1.)
+    };
+    for _ in 0..count {
+        let pitch = 105. + noise.unit() * 123.;
+        let mut start = noise.unit() * spread;
+        for _ in 0..words {
+            let length = if cheering {
+                0.44 + noise.unit() * 0.83
+            } else {
+                0.08 + noise.unit() * 0.16
+            };
+            let vowel = [420. + noise.unit() * 460., 1080. + noise.unit() * 1210.];
+            let f = pitch * (register + noise.white() * 0.17);
+            let gain = 0.4 + noise.unit() * 0.6;
+            if let Some(tail) = buf.get_mut((start * HZ) as usize..) {
+                syllable(tail, noise, f, length, vowel, gain);
+            }
+            start += length + noise.unit() * 0.08;
+        }
+    }
+    if cheering {
+        clap(buf, noise);
+    }
+}
+
+fn clap(buf: &mut [f32], noise: &mut Noise) {
+    for _ in 0..110 {
+        let offset = (noise.unit() * HZ * 1.52) as usize;
+        let mut bump = Formant::new(870. + noise.unit() * 630., 600.);
+        for (i, v) in buf[offset..].iter_mut().take(2250).enumerate() {
+            let w = noise.white();
+            *v += (bump.feed(w) * 0.95 + 20. * w) * (-0.002 * i as f32).exp();
+        }
+    }
+}
+
+fn steel(t: f32, noise: &mut Noise, scale: f32) -> f32 {
+    let mut v = noise.white() * (-t * 55.).exp() * 2.2;
+    for (freq, decay) in [
+        (842., 12.),
+        (1531., 5.),
+        (2471., 4.),
+        (3930., 14.),
+        (5087., 18.),
+    ] {
+        v += (t * TAU * freq * scale).sin() * (-t * decay).exp();
+    }
+    v
+}
+
+fn rock(buf: &mut [f32], noise: &mut Noise, effect: Effect) {
+    let mut bass = Formant::new(58. + noise.unit() * 29., 44.);
+    let mut mid = Formant::new(286., 241.);
+    let mut crack = Formant::new(1100., 700.);
+    let mut tumble = 0.;
+    let mut roll = 0.;
+    for (i, s) in buf.iter_mut().enumerate() {
+        let t = i as f32 / HZ;
+        let w = noise.white();
+        if noise.unit() < 0.00055 {
+            tumble = noise.unit();
+        }
+        tumble *= 0.999;
+        roll += 0.009 * (w - roll);
+        let deep = bass.feed(w) * 0.001;
+        let grit = mid.feed(w) * 0.018 + crack.feed(w) * 0.052;
+        *s = match effect {
+            Effect::Boom => {
+                (deep + grit * 0.52 + 18. * roll) * (-1.35 * t).exp() + w * 3. * (-t * 18.).exp()
+            }
+            Effect::Stone => {
+                (deep * 0.48 + (grit + 0.6 * w) * (0.4 + tumble * 2.7)) * (-1.9 * t).exp()
+            }
+            _ => {
+                (deep * 0.25 + grit * 0.6 + roll * 19.)
+                    * (t * 1.38).sin()
+                    * (1. + 0.26 * (t * 13.).sin())
+            }
+        };
+    }
+}
+
+fn duration(effect: Effect) -> f32 {
+    match effect {
+        Effect::Market => 2.65,
+        Effect::Steel => 0.75,
+        Effect::Cry => 1.35,
+        _ => 2.25,
+    }
+}
+
+pub(super) fn clip(effect: Effect, variant: usize) -> SoundBuffer {
+    let mut noise = Noise(1987 + variant as u32 * 777);
+    let secs = duration(effect);
+    let mut samples = vec![0.; (HZ * secs) as usize];
+    match effect {
+        Effect::Market | Effect::Cheer => crowd(&mut samples, &mut noise, effect == Effect::Cheer),
+        Effect::Cry => {
+            let pitch = 330. + variant as f32 * 63.;
+            syllable(&mut samples, &mut noise, pitch, 1.14, [886., 1430.], 1.);
+            syllable(
+                &mut samples[14000..],
+                &mut noise,
+                pitch * 0.72,
+                0.9,
+                [720., 1960.],
+                0.5,
+            );
+        }
+        Effect::Steel => {
+            for (i, v) in samples.iter_mut().enumerate() {
+                *v = steel(i as f32 / HZ, &mut noise, 0.92 + variant as f32 * 0.135);
+            }
+        }
+        _ => rock(&mut samples, &mut noise, effect),
+    }
+    let peak = samples.iter().copied().map(f32::abs).fold(0.01, f32::max);
+    let len = samples.len();
+    for (i, v) in samples.iter_mut().enumerate() {
+        let fade = (i as f32 / 64.).min(1.) * ((len - i - 1) as f32 / 1800.).min(1.);
+        *v = (*v * 1.65 / peak).tanh() * fade;
+    }
+    SoundBuffer {
+        samples,
+        sample_rate: RATE,
+    }
+}

@@ -194,6 +194,7 @@ struct Frame {
     fragments: usize,
     particles: usize,
     strike: Option<Strike>,
+    sounds: Vec<crate::sound::city::Cue>,
     drawing: Drawing,
     terrain: Vec<Chunk>,
 }
@@ -222,6 +223,7 @@ impl Simulation for World {
             fragments: p.works.fragments(),
             particles: p.works.particles(),
             strike: p.take_strike(),
+            sounds: p.take_sounds(),
             drawing: p.drawing(),
             terrain: terrain(&mut p.scene),
         }
@@ -317,6 +319,7 @@ pub struct Live {
     pub summary: String,
     pub fragments: usize,
     pub particles: usize,
+    pub sounds: Vec<crate::sound::city::Cue>,
 }
 
 impl Live {
@@ -347,6 +350,7 @@ impl Live {
             summary: frame.summary,
             fragments: frame.fragments,
             particles: frame.particles,
+            sounds: frame.sounds,
         })
     }
 
@@ -402,6 +406,7 @@ impl Live {
         self.summary = frame.summary;
         self.fragments = frame.fragments;
         self.particles = frame.particles;
+        self.sounds = frame.sounds;
         let clean = frame.terrain.is_empty();
         for chunk in frame.terrain {
             chunk.install(&mut self.scene);
@@ -446,6 +451,7 @@ impl Live {
             *aim = self.camera.aim;
             pending.merge(controls);
         });
+        self.sounds.clear();
         let result = self
             .thread
             .try_take()?

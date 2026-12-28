@@ -1,4 +1,5 @@
-//! One synthesized strike, reused by the spatial backend and offline tour.
+//! Spatial playback and offline recordings share the same procedural sources.
+pub(crate) mod city;
 #[cfg(feature = "foundry-audio")]
 mod output;
 use crate::play::Strike;
@@ -36,7 +37,15 @@ fn response(
 
 #[cfg(feature = "foundry-audio")]
 pub struct Playback {
-    output: output::Output<(KiraAudio, SoundKey)>,
+    output: output::Output<Device>,
+}
+
+#[cfg(feature = "foundry-audio")]
+struct Device {
+    audio: KiraAudio,
+    bell: SoundKey,
+    city: city::Bank<SoundKey>,
+    voices: std::collections::VecDeque<roxlap_audio::SourceId>,
 }
 
 #[cfg(feature = "foundry-audio")]
@@ -45,11 +54,25 @@ impl Playback {
         output::Output::start(|| {
             let mut audio = KiraAudio::new().map_err(|e| e.to_string())?;
             let bell = audio.register(&synth::bell(RATE));
-            Ok((audio, bell))
+            let city = city::Bank::new(|buffer| audio.register(&buffer));
+            Ok(Device {
+                audio,
+                bell,
+                city,
+                voices: std::collections::VecDeque::default(),
+            })
         })
         .map(|output| Self { output })
         .inspect_err(|e| eprintln!("Foundry could not start audio worker ({e})"))
         .ok()
+    }
+
+    pub fn reset(&mut self) {
+        if let Some(device) = self.output.get() {
+            for id in device.voices.drain(..) {
+                device.audio.stop(id);
+            }
+        }
     }
 
     pub fn update(
@@ -57,26 +80,57 @@ impl Playback {
         scene: &roxlap_scene::Scene,
         cam: &roxlap_core::Camera,
         strike: Option<Strike>,
+        events: &[city::Cue],
     ) {
-        let Some((audio, bell)) = self.output.get() else {
+        let Some(device) = self.output.get() else {
             return;
         };
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(reason) = audio.take_output_error() {
+        if let Some(reason) = device.audio.take_output_error() {
             self.output.failed(reason);
             return;
         }
         let listener = glam::DVec3::from_array(cam.pos);
         let orientation =
             listener_orientation(cam.right.into(), cam.down.into(), cam.forward.into());
-        audio.set_listener(metres(listener), orientation);
+        device.audio.set_listener(metres(listener), orientation);
+        device.play_city(scene, listener, events);
         if let Some(strike) = strike {
             let params = response(scene, listener, strike);
-            if audio
-                .play(*bell, metres(strike.at), Some(&params))
+            if device
+                .audio
+                .play(device.bell, metres(strike.at), Some(&params))
                 .is_none()
             {
                 eprintln!("Foundry could not start bell voice");
+            }
+        }
+    }
+}
+
+#[cfg(feature = "foundry-audio")]
+impl Device {
+    fn play_city(
+        &mut self,
+        scene: &roxlap_scene::Scene,
+        listener: glam::DVec3,
+        events: &[city::Cue],
+    ) {
+        for cue in events {
+            let gain = cue.level(listener);
+            if gain < 0.008 {
+                continue;
+            }
+            let params = response(scene, listener, Strike { at: cue.at, gain });
+            if let Some(id) =
+                self.audio
+                    .play(*self.city.next(cue.effect), metres(cue.at), Some(&params))
+            {
+                // Keep only the latest pool of short-lived sources for R/F9.
+                if self.voices.len() >= roxlap_audio::DEFAULT_POOL {
+                    self.voices.pop_front();
+                }
+                self.voices.push_back(id);
             }
         }
     }

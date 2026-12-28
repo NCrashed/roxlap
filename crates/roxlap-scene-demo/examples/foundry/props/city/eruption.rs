@@ -170,6 +170,8 @@ impl City {
         for prop in works.props.iter_mut().filter(|p| p.kind == Kind::BOMB) {
             if let Some(hit) = hits.iter().find(|h| h.body == prop.id) {
                 prop.kind = Kind::DEBRIS;
+                self.sounds
+                    .push(crate::sound::city::Cue::collapse(hit.cell.as_dvec3()));
                 self.crater(scene, hit);
             } else if t >= 720 {
                 prop.kind = Kind::DEBRIS;

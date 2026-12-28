@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 #[derive(Default)]
 pub struct Drawing {
+    pub(crate) people: Vec<city::people::Pose>,
     bodies: HashMap<BodyId, (BodyState, f64)>,
     pages: Vec<(BodyId, Changes)>,
     cables: HashMap<JointId, [DVec3; 2]>,
@@ -26,6 +27,7 @@ impl Drawing {
         self.pages.is_empty()
             && !self.effects_active()
             && !old.effects_active()
+            && self.people == old.people
             && self.cables == old.cables
             && self.bodies.len() == old.bodies.len()
             && self.bodies.iter().all(|(id, (now, scale))| {
@@ -37,6 +39,7 @@ impl Drawing {
 }
 
 pub struct Models {
+    costumes: city::people::costume::Costumes,
     bodies: HashMap<BodyId, Instances>,
     cables: HashMap<JointId, SpriteInstanceId>,
     shot: Option<SpriteInstanceId>,
@@ -83,6 +86,7 @@ impl Works {
             p.volume.tiles.shared = true;
         }
         Models {
+            costumes: city::people::costume::Costumes::default(),
             bodies,
             cables,
             emitter,
@@ -221,6 +225,8 @@ impl Models {
     }
 
     pub fn pose(&mut self, alpha: f64, r: &mut SceneRenderer) {
+        self.costumes
+            .draw(&self.previous.people, &self.current.people, alpha, r);
         for (id, &(body, scale)) in &self.current.bodies {
             let old = self.previous.bodies.get(id).map(|p| p.0);
             self.bodies[id].pose(blend(old, body, alpha), scale, r);

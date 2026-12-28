@@ -75,7 +75,7 @@ impl Location {
     pub fn selected() -> Option<Self> {
         std::env::args().find_map(|arg| match arg.as_str() {
             "--temple" | "--colonnade" | "--gate" | "--collapse" => Some(Self::Temple),
-            "--city" | "--colosseum" => Some(Self::City),
+            "--city" | "--colosseum" | "--festival" => Some(Self::City),
             "--cascade" => Some(Self::Aqueduct),
             "--foundry" => Some(Self::Foundry),
             _ => None,
@@ -395,8 +395,19 @@ impl Playground {
         self.city.as_ref()?.eruption(&self.works, &self.world)
     }
 
+    pub fn take_sounds(&mut self) -> Vec<crate::sound::city::Cue> {
+        self.city
+            .as_mut()
+            .map(|city| std::mem::take(&mut city.sounds))
+            .unwrap_or_default()
+    }
+
     pub fn drawing(&mut self) -> crate::props::Drawing {
-        self.works.drawing(&self.world)
+        let mut frame = self.works.drawing(&self.world);
+        if let Some(city) = &self.city {
+            frame.people = city.people.poses();
+        }
+        frame
     }
 
     fn centre(&self) -> DVec3 {
@@ -836,6 +847,8 @@ mod tests {
             }
             run(&mut p, &mut move_on, 1);
         }
+        // Measure the floor with the capsule at rest between strides.
+        run(&mut p, &mut Controls::default(), 20);
         let sand = p.centre();
         assert!(
             (324. ..330.).contains(&sand.y) && (107. ..109.).contains(&sand.z),
@@ -906,6 +919,14 @@ mod tests {
         assert!(title(&loaded).contains("Eruption"));
         assert_eq!(loaded.eruption().unwrap().tick, 95);
         assert_eq!(loaded.eruption().unwrap().bombs.len(), 2);
+        assert_eq!(
+            loaded.city.as_ref().unwrap().people.poses(),
+            p.city.as_ref().unwrap().people.poses()
+        );
+        assert!(
+            loaded.take_sounds().is_empty(),
+            "old one-shots must not replay"
+        );
         loaded.cut(Cut::Collapse);
         assert_eq!(loaded.eruption().unwrap().tick, 95);
         run(&mut loaded, &mut c, 245);

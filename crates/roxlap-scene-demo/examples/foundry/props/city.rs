@@ -1,11 +1,12 @@
 //! An island town. Buildings share one editable grid, never a global support graph.
 mod arena;
-pub(crate) use arena::tour_camera;
+pub(crate) use arena::{festival_camera, tour_camera};
 mod buildings;
 mod coast;
 mod country;
 pub(crate) mod eruption;
 use eruption::{END, VENT, arrival};
+pub(crate) mod people;
 mod plan;
 mod sky;
 pub(crate) use country::height;
@@ -112,6 +113,8 @@ pub(crate) struct City {
     buildings: Vec<StructureId>,
     pub crushing: Crushing,
     wave: Option<usize>,
+    pub people: people::People,
+    pub sounds: Vec<crate::sound::city::Cue>,
     settling: [u8; PLOTS.len()],
     shock: [u8; PLOTS.len()],
     resident: usize,
@@ -160,6 +163,8 @@ impl City {
             buildings: Vec::new(),
             crushing: Crushing::default(),
             wave: None,
+            people: people::People::default(),
+            sounds: Vec::new(),
             settling: [0; PLOTS.len()],
             shock: [0; PLOTS.len()],
             resident: 0,
@@ -232,6 +237,14 @@ impl City {
         if let Some(index) = blast.and_then(|cam| self.target(scene, cam)) {
             self.undermine(scene, index);
         }
+        // Cue lists are drained per published snapshot. Headless runs can
+        // advance indefinitely without a consumer.
+        if self.sounds.len() >= 32 {
+            self.sounds.clear();
+        }
+        self.people
+            .advance(scene.grid(self.grid).unwrap(), self.wave, &mut self.sounds);
+        crate::sound::city::volcano(self.wave, &mut self.sounds);
         if let Some(t) = self.wave {
             for (i, plot) in PLOTS.into_iter().enumerate() {
                 if arrival(plot) == t {
@@ -282,6 +295,11 @@ impl City {
                 .iter()
                 .position(|&id| id == release.structure)
                 .unwrap();
+            if self.settling[i] < 150 {
+                self.sounds.push(crate::sound::city::Cue::collapse(
+                    PLOTS[i].centre.as_dvec3(),
+                ));
+            }
             self.settling[i] = 180;
             if self.shock[i] > 0 {
                 for body in &release.bodies {
@@ -319,7 +337,8 @@ impl City {
         out.write(&self.wave)?;
         out.write(&self.settling)?;
         out.write(&self.shock)?;
-        self.district.save_damage(out)
+        self.district.save_damage(out)?;
+        out.write(&self.people)
     }
 
     fn extend_town(&self, scene: &mut Scene, version: u32) {
@@ -352,20 +371,33 @@ impl City {
         }
     }
 
+    fn restore_buildings(
+        &mut self,
+        scene: &mut Scene,
+        input: &mut Reader,
+        version: u32,
+    ) -> io::Result<()> {
+        let saved = self.read_timers(input, version)?;
+        if saved < PLOTS.len() {
+            self.extend_town(scene, version);
+        }
+        // Damage records must match the structure IDs in the original save.
+        self.include(scene, &PLOTS[..saved])?;
+        self.district.load_damage(input)?;
+        self.include(scene, &PLOTS[saved..])?;
+        Ok(())
+    }
+
     pub fn load(scene: &mut Scene, input: &mut Reader, version: u32) -> io::Result<Self> {
         let mut city = Self::empty(scene)?;
         city.wave = input
             .read::<Option<usize>>()?
             .map(|tick| eruption::resume(tick, version))
             .transpose()?;
-        let saved = city.read_timers(input, version)?;
-        if saved < PLOTS.len() {
-            city.extend_town(scene, version);
+        city.restore_buildings(scene, input, version)?;
+        if version >= 6 {
+            city.people = input.read::<people::People>()?.checked()?;
         }
-        // Damage records must match the structure IDs in the original save.
-        city.include(scene, &PLOTS[..saved])?;
-        city.district.load_damage(input)?;
-        city.include(scene, &PLOTS[saved..])?;
         Ok(city)
     }
 }

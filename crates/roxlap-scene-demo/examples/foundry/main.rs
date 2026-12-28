@@ -181,7 +181,7 @@ impl Viewer {
         #[cfg(not(feature = "foundry-audio"))]
         if audible {
             eprintln!(
-                "Foundry built without audio. Rebuild with --features foundry-audio to hear the bell."
+                "Foundry built without audio. Rebuild with --features foundry-audio to hear the scene."
             );
         }
         let window = Arc::new(
@@ -418,7 +418,9 @@ impl Viewer {
     fn tour(&mut self, dir: &std::path::Path) {
         std::fs::create_dir(dir).expect("choose a new directory for the tour");
         self.advance(180);
-        if self.play.city.is_some() && std::env::args().any(|a| a == "--colosseum") {
+        if self.play.city.is_some()
+            && std::env::args().any(|a| matches!(a.as_str(), "--colosseum" | "--festival"))
+        {
             self.arena_tour(dir);
         } else if self.play.city.is_some() {
             self.city_tour(dir);
@@ -429,23 +431,34 @@ impl Viewer {
         }
     }
 
-    // Three shots of the same running world. Keep the walker on the
+    // Each route films the same running world. Keep the walker on the
     // causeway so the camera never doubles as a moving physics anchor.
     fn arena_tour(&mut self, dir: &std::path::Path) {
+        let camera_at = if std::env::args().any(|a| a == "--festival") {
+            props::city::festival_camera
+        } else {
+            props::city::tour_camera
+        };
+        let mut mix = sound::city::Mix::new(900);
+        self.play.take_sounds();
         for i in 0..900 {
             if i == 310 {
                 self.play.cut(props::cascade::Cut::Collapse);
             }
             self.advance(2);
-            let camera = props::city::tour_camera(f64::from(i) / 30.);
+            let camera = camera_at(f64::from(i) / 30.);
+            mix.add(camera, self.play.take_sounds());
             self.capture_from(&dir.join(format!("{i:04}.png")), camera);
         }
+        mix.save(dir).expect("write arena sound");
     }
 
     // Turn back to the crater, then follow the first salvo over the pass.
     // Only the recorded tour steers the camera.
     fn city_tour(&mut self, dir: &std::path::Path) {
         use props::cascade::Cut;
+        let mut mix = sound::city::Mix::new(900);
+        self.play.take_sounds();
         for i in 0..900 {
             let time = f64::from(i) / 30.;
             let ease = |start: f64, duration: f64| {
@@ -470,8 +483,10 @@ impl Viewer {
                 0.
             };
             self.advance(2);
+            mix.add(self.play.camera(), self.play.take_sounds());
             self.capture(&dir.join(format!("{i:04}.png")));
         }
+        mix.save(dir).expect("write city sound");
     }
 
     fn tour_action(&mut self, index: i32) {
@@ -611,6 +626,10 @@ impl Viewer<Live> {
     fn replace_playground(&mut self, mut next: Playground) {
         self.screen.painting = None;
         self.screen.notice = slots::Notice::new("");
+        #[cfg(feature = "foundry-audio")]
+        if let Some(playback) = &mut self.screen.playback {
+            playback.reset();
+        }
         self.screen.renderer.clear_sprites();
         if next.location != self.play.location || next.location == play::Location::City {
             self.screen.sky = view::setup(&mut self.screen.renderer, next.location);
@@ -717,7 +736,12 @@ impl Viewer<Live> {
         ));
         #[cfg(feature = "foundry-audio")]
         if let Some(playback) = &mut self.screen.playback {
-            playback.update(&self.play.scene, &self.play.hud.camera, strike);
+            playback.update(
+                &self.play.scene,
+                &self.play.hud.camera,
+                strike,
+                &self.play.sounds,
+            );
         }
         #[cfg(not(feature = "foundry-audio"))]
         let _ = strike;

@@ -1,0 +1,126 @@
+//! A small Verlet skeleton with a braced rib cage and free elbows/knees.
+//! It collides directly with the editable grid, even outside Rapier's
+//! active regions. No extra physics anchors or debris slots per person.
+use super::{DVec3, Grid, Pose};
+use roxlap_physics::DT;
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Doll {
+    pub now: Pose,
+    prev: Pose,
+    age: u16,
+}
+
+const BONES: [(usize, usize, f64); 23] = [
+    (0, 1, 8.),
+    (1, 2, 4.),
+    (0, 2, 11.8),
+    (1, 3, 4.),
+    (1, 6, 4.),
+    (3, 6, 8.),
+    (0, 3, 8.95),
+    (0, 6, 8.95),
+    (0, 9, 2.),
+    (0, 12, 2.),
+    (9, 12, 4.),
+    (3, 9, 8.25),
+    (6, 12, 8.25),
+    (3, 12, 10.),
+    (6, 9, 10.),
+    (3, 4, 5.),
+    (4, 5, 5.),
+    (6, 7, 5.),
+    (7, 8, 5.),
+    (9, 10, 5.9),
+    (10, 11, 5.9),
+    (12, 13, 5.9),
+    (13, 14, 5.9),
+];
+
+impl Doll {
+    pub fn new(now: &Pose, mut prev: Pose, dir: DVec3, seed: usize) -> Self {
+        let side = DVec3::Z.cross(dir);
+        for (i, p) in prev.0.iter_mut().enumerate() {
+            let flutter = (seed as f64 * 1.72 + i as f64 * 0.83).sin();
+            let high = (now.0[0].z - now.0[i].z) / 12.;
+            let velocity = (now.0[i] - *p).clamp_length_max(0.65)
+                + dir * (0.91 + 0.41 * high)
+                + side * flutter * 0.34
+                - DVec3::Z * (0.57 + 0.19 * flutter) * dir.length();
+            *p = now.0[i] - velocity;
+        }
+        Self {
+            now: *now,
+            prev,
+            age: 0,
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        self.now
+            .0
+            .iter()
+            .chain(&self.prev.0)
+            .all(|p| p.is_finite() && p.abs().max_element() < 100_000.)
+    }
+
+    pub fn step(&mut self, grid: &Grid) {
+        if self.age >= 240 && self.resting(grid) {
+            return;
+        }
+        self.age = self.age.saturating_add(1);
+        let before = self.now;
+        for (i, p) in self.now.0.iter_mut().enumerate() {
+            let velocity = (*p - self.prev.0[i]).clamp_length_max(2.5);
+            *p += velocity * 0.985 + DVec3::Z * (9.81 * crate::play::SCALE * DT * DT);
+        }
+        self.prev = before;
+        for _ in 0..5 {
+            for (a, b, length) in BONES {
+                constrain(&mut self.now.0, a, b, length);
+            }
+            for (i, p) in self.now.0.iter_mut().enumerate() {
+                collide(grid, p, &mut self.prev.0[i], radius(i));
+            }
+        }
+    }
+
+    fn resting(&self, grid: &Grid) -> bool {
+        // Recheck the surface after later edits or a delayed stand collapse.
+        [0, 1, 2].into_iter().any(|i| {
+            let at = self.now.0[i] + DVec3::Z * (radius(i) + 0.4);
+            grid.voxel_solid(at.floor().as_ivec3())
+        })
+    }
+}
+
+fn radius(i: usize) -> f64 {
+    match i {
+        0 | 1 => 2.35,
+        2 => 3.,
+        _ => 1.15,
+    }
+}
+
+fn constrain(p: &mut [DVec3; 15], a: usize, b: usize, length: f64) {
+    let delta = p[b] - p[a];
+    let offset = (delta - delta.normalize_or_zero() * length) * 0.5;
+    p[b] -= offset;
+    p[a] += offset;
+}
+
+fn collide(grid: &Grid, p: &mut DVec3, old: &mut DVec3, r: f64) {
+    let solid = |v: DVec3| grid.voxel_solid(v.floor().as_ivec3());
+    // Resolve side contacts independently so the limbs slide along a wall.
+    if solid(*p) {
+        p.x = old.x;
+        p.y = old.y;
+    }
+    let bottom = *p + DVec3::Z * r;
+    if solid(bottom) {
+        p.z = bottom.z.floor() - r;
+        old.z = p.z;
+        *old = old.lerp(*p, 0.22);
+    }
+}
