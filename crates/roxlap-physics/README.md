@@ -691,8 +691,13 @@ Particles cannot be grabbed, carry weight or enter the debris archive.
 cargo run --release -p roxlap-scene-demo --example foundry -- --city --fresh
 ```
 
-Walk between the houses to the mosaic around the fountain. The market
-portico is on the left. Turn right for the smaller sanctuary or cross the
+Step into a house to see the stone mosaic, painted daybed and a table
+set with fruit and a jug. Both doorways stay clear. The furniture belongs
+to the same destructible grid as the house. Use **R** or `--fresh` to see
+new interiors if an older save still has grass indoors.
+
+Walk down to the mosaic around the fountain. The market portico is on
+the left. Turn right for the smaller sanctuary or cross the
 square to the seafront temple. Use the same editing tools, projectiles
 and grabs as in the workshop. **B** cuts one course out of the building
 under the reticle. **F4** returns to the workshop. **R** restores the
@@ -727,8 +732,19 @@ KV6 parts for each outfit.
 Market chatter, steel, applause, cries, the vent, rushing ash and stone
 impacts come from [procedural synthesis](../roxlap-scene-demo/examples/foundry/sound/city/synth.rs).
 Voices use pitched pulses and vowel resonances without spoken dialogue.
-The interactive mix follows the player and accounts for walls. Pass
-`--mute` to turn off playback.
+The interactive mix follows the player and accounts for walls. The rush of
+ash crosses from the volcano side to the far side of the listener as the
+front passes. A recorded tour uses its own camera for that timing. Pass
+`--mute` to turn off playback. On Linux, Foundry requests a 2048-frame
+device period to accommodate larger PipeWire blocks. It falls back to
+the default period if the device rejects that request.
+
+Outside edit mode, **right-click** to fire a ball, or hold **Shift** for a
+heavy shot. Both can chip the hillside, leaving a shallow pit and loose
+stone. A direct hit knocks a resident into a ragdoll and kicks the struck
+part in the direction of travel. The skeleton checks the path of the
+shot and respects intervening walls. The ball continues on its Rapier
+trajectory.
 
 Across town, the road past the market leads to four farmhouses between
 the wheat fields and the vineyard. Walk between the rows of vines or
@@ -749,8 +765,12 @@ The pyroclastic surge follows the rocks downhill. Filled translucent KV6
 sprites form a rolling wall of ash with a glowing lower edge. The demo
 uses distance from the vent to time the surge. As the front reaches a
 building it cuts one load-bearing course and pushes released masonry
-away from the volcano. The flow is scripted and does not simulate gas
-pressure or heat damage to the player. **X** during an eruption leaves
+away from the volcano. Cypresses and umbrella pines topple in the same
+direction as the wave reaches their trunks. The standing voxels are removed
+from the grid. A short-lived sprite carries the remaining foliage through
+the ash without adding a rigid body for every tree. The cleared ground
+persists in saves. The falling sprite is transient. The flow is scripted
+and does not simulate gas pressure or heat damage to the player. **X** during an eruption leaves
 it running. **F5** and **F9** preserve the eruption clock, airborne rocks,
 player, holes, debris, pending work and temporary simulation regions.
 

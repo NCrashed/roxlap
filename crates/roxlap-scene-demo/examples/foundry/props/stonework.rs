@@ -19,6 +19,12 @@ pub(super) const STRUCTURAL_CELLS: u32 = 96;
 pub(super) const SANDSTONE: u8 = 2;
 pub(super) const GRANITE: u8 = 3;
 pub(super) const TIMBER: u8 = 4;
+pub(super) const SOIL: u8 = 5;
+
+pub(crate) fn is_masonry(material: u8) -> bool {
+    !matches!(material, 0 | SOIL)
+}
+
 pub(super) const WEST: i32 = -143;
 pub(super) const EAST: i32 = -112;
 const RAM_PIN: DVec3 = DVec3::new(EAST as f64, -45., 109.);
@@ -131,6 +137,7 @@ fn splinter(h: &TerrainImpact, d: IVec3) -> FractureAction {
 fn rule(id: u8) -> Option<ChipMaterial<'static>> {
     type Stencil = &'static dyn Fn(&TerrainImpact, IVec3) -> FractureAction;
     let (threshold, cost, pattern): (f64, f64, Stencil) = match id {
+        SOIL => (3., 0.11, &patterns::spall),
         SANDSTONE => (6., 0.20, &patterns::spall),
         GRANITE => (17., 0.26, &granite),
         TIMBER => (8., 0.25, &splinter),
@@ -356,7 +363,12 @@ impl Works {
             })
     }
 
-    fn damaging_hit(&self, h: &TerrainImpact) -> bool {
+    fn damaging_hit(&self, h: &TerrainImpact, chips: &TerrainChipping) -> bool {
+        // Only the player's shot digs into the island. Collapsing buildings
+        // must not excavate their own foundations.
+        if self.shot != Some(h.body) && chips.materials.at(h.grid, h.cell) == SOIL {
+            return false;
+        }
         let Some(p) = self.props.iter().find(|p| p.id == h.body) else {
             return true;
         };
@@ -390,7 +402,7 @@ impl Works {
         let sources: Vec<_> = hits
             .iter()
             .copied()
-            .filter(|h| h.body != walker && self.damaging_hit(h))
+            .filter(|h| h.body != walker && self.damaging_hit(h, chips))
             .collect();
         if let Some(cut) = chips.apply(world, scene, &sources, rule)? {
             let impact = cut.hit;

@@ -7,6 +7,18 @@ const BLUE: u32 = 0x1b_67_90;
 const RED: u32 = 0xb4_3e_2d;
 const WOOD: u32 = 0x72_3e_2a;
 
+fn mosaic(u: i32, v: i32, trim: u32) -> u32 {
+    let edge = (18 - u.abs()).min(22 - v.abs());
+    let diamond = u.abs() + v.abs();
+    match (edge, diamond) {
+        (_, 0..=2) => GOLD,
+        (_, 3 | 8) | (2, _) => trim,
+        (_, 4..=7) if u == 0 || v == 0 || u.abs() == v.abs() => RED,
+        (3, _) => IVORY,
+        _ => super::coast::paving(u + 4, v + 3),
+    }
+}
+
 impl Mason<'_> {
     pub fn build(&mut self) {
         match self.plot.design {
@@ -75,6 +87,68 @@ impl Mason<'_> {
         let roof = [0xb4_48_2b, 0xcd_58_30, 0x9d_3b_25][usize::from(i) % 3];
         self.roof(23, 28, height + 2, roof);
         self.awning(trim);
+        self.interior(trim, i);
+    }
+
+    fn interior(&mut self, trim: u32, i: u8) {
+        // Lay the mosaic flush with the terrace, including both thresholds.
+        for u in -21i32..=21 {
+            for v in -22i32..=22 {
+                self.dot([u, v, 0], mosaic(u, v, trim));
+            }
+        }
+        self.furniture(trim, i);
+    }
+
+    fn furniture(&mut self, trim: u32, i: u8) {
+        // Keep the entire door-to-door passage clear. Each piece stands
+        // on its own legs and participates in the house's support model.
+        for (y, half, top) in [(15, 11, 11), (-15, 14, 6)] {
+            for x in [1 - half, half - 2] {
+                for v in [y - 4, y + 3] {
+                    self.block([x, v, 1], [x + 1, v + 1, top - 1], WOOD);
+                }
+            }
+            self.block([-half, y - 5, top - 1], [half, y + 5, top], 0x96_53_30);
+        }
+        self.block([-14, -20, 7], [14, -10, 8], IVORY);
+        self.block([-13, -20, 9], [-9, -10, 10], 0xff_dc_ab);
+        self.block([1, -21, 7], [13, -9, 9], trim);
+        for x in [3, 10] {
+            self.block([x, -21, 9], [x + 1, -9, 9], GOLD);
+        }
+        let x = if i.is_multiple_of(2) { -5 } else { 5 };
+        self.pitcher(x, 15, trim);
+        self.block([-x - 3, 13, 12], [-x + 3, 17, 12], IVORY);
+        for (u, v, color) in [(-1, 0, RED), (1, 1, GOLD), (1, -1, 0x87_98_38)] {
+            self.dot([u - x, 15 + v, 13], color);
+        }
+    }
+
+    fn pitcher(&mut self, x: i32, y: i32, trim: u32) {
+        for (h, r) in [
+            (12, 1),
+            (13, 2),
+            (14, 3),
+            (15, 3),
+            (16, 2),
+            (17, 1),
+            (18, 2),
+        ] {
+            for u in -r..=r {
+                for v in -r..=r {
+                    let d = u * u + v * v;
+                    if d <= r * r + 1 && (h != 18 || d > 1) {
+                        let c = if h == 15 || h == 18 {
+                            trim
+                        } else {
+                            0xd5_65_32_u32
+                        };
+                        self.dot([x + u, y + v, h], c);
+                    }
+                }
+            }
+        }
     }
 
     fn awning(&mut self, trim: u32) {

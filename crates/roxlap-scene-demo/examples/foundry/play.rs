@@ -395,6 +395,10 @@ impl Playground {
         self.city.as_ref()?.eruption(&self.works, &self.world)
     }
 
+    pub fn wave_tick(&self) -> Option<usize> {
+        self.city.as_ref().and_then(City::wave_tick)
+    }
+
     pub fn take_sounds(&mut self) -> Vec<crate::sound::city::Cue> {
         self.city
             .as_mut()
@@ -442,10 +446,19 @@ impl Playground {
             .ray(eye, dir, distance + 3., Some(self.walker))
             .is_none()
         {
-            self.works
-                .fire(&mut self.world, eye + dir * distance, dir, heavy)?;
+            let muzzle = eye + dir * distance;
+            self.works.fire(&mut self.world, muzzle, dir, heavy)?;
+            // Rapier starts the sphere outside the player capsule. Cover the
+            // gap to the muzzle as well when firing at arm's length.
+            self.sweep_ball(eye, muzzle);
         }
         Ok(())
+    }
+
+    fn sweep_ball(&mut self, from: DVec3, to: DVec3) {
+        if let Some(city) = &mut self.city {
+            city.people.strike(&self.scene, from, to, &mut city.sounds);
+        }
     }
 
     pub fn selection(&self) -> Option<Selection> {
@@ -479,7 +492,7 @@ impl Playground {
                 // The course solver detaches marked temple and city masonry.
                 // Other terrain keeps the ordinary island search.
                 if matches!(self.location, Location::Temple | Location::City)
-                    && self.chips.materials.at(id, hit.cell) != 0
+                    && crate::props::stonework::is_masonry(self.chips.materials.at(id, hit.cell))
                 {
                     Ok(self
                         .works
@@ -684,7 +697,7 @@ impl Playground {
         let blast = demolish.then(|| self.camera());
         if let Some(city) = &mut self.city {
             if let Some(hit) = impact {
-                city.wake_hit(hit.grid, hit.cell);
+                city.terrain_hit(hit, &self.works);
             }
             city.bombard(
                 &mut self.world,
@@ -771,12 +784,22 @@ impl Playground {
         if !self.prepare_step(input)? {
             return Ok(false);
         }
+        let from = self
+            .city
+            .as_ref()
+            .and_then(|_| self.works.ball_position(&self.world));
         if !self
             .world
             .step_with_impacts(&self.scene, &self.anchors, &mut self.impacts)?
             .advanced
         {
             return Ok(false);
+        }
+        if let Some(start) = from {
+            self.sweep_ball(
+                start,
+                self.works.ball_position(&self.world).unwrap_or(start),
+            );
         }
         if missed > 0 {
             self.world
@@ -811,6 +834,51 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
+    }
+
+    #[test]
+    fn city_shots_chip_the_unmarked_hillside() {
+        let mut p = Playground::open(Location::City).unwrap();
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 12);
+        let id = p.scene.grids().next().unwrap().0;
+        for (y, heavy) in [(12, false), (-12, true)] {
+            let at = glam::IVec3::new(-231, y, crate::props::city::height(-231, y));
+            assert!(p.scene.grid(id).unwrap().voxel_solid(at));
+            let muzzle = at.as_dvec3() + DVec3::new(0.5, 0.5, -24.);
+            p.works.fire(&mut p.world, muzzle, DVec3::Z, heavy).unwrap();
+            run(&mut p, &mut c, 24);
+            let g = p.scene.grid(id).unwrap();
+            assert!(!g.voxel_solid(at), "shot did not cut {at:?}");
+            assert!(g.voxel_solid(at + glam::IVec3::Z * 9));
+            assert!(
+                p.take_sounds()
+                    .iter()
+                    .any(|cue| cue.effect == crate::sound::city::Effect::Stone)
+            );
+        }
+        assert!(p.works.fragments() > 0);
+    }
+
+    #[test]
+    fn city_ball_hits_a_customer_above_intact_paving() {
+        let mut p = Playground::open(Location::City).unwrap();
+        p.world.remove(p.walker);
+        p.walker = walker(&mut p.world, DVec3::new(-10., -39., 140.)).unwrap();
+        p.yaw = -std::f64::consts::FRAC_PI_2;
+        p.pitch = 0.12;
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 10);
+        p.take_sounds();
+        p.fire(false).unwrap();
+        run(&mut p, &mut c, 9);
+        let ground = p.scene.grids().next().unwrap().1;
+        assert!(ground.voxel_solid(glam::IVec3::new(-10, -68, 154)));
+        assert!(
+            p.take_sounds()
+                .iter()
+                .any(|cue| cue.effect == crate::sound::city::Effect::Cry)
+        );
     }
 
     #[test]

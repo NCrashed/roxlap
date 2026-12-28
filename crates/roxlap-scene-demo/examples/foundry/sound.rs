@@ -45,6 +45,7 @@ struct Device {
     audio: KiraAudio,
     bell: SoundKey,
     city: city::Bank<SoundKey>,
+    passage: city::Passage,
     voices: std::collections::VecDeque<roxlap_audio::SourceId>,
 }
 
@@ -65,6 +66,7 @@ impl Playback {
                 audio,
                 bell,
                 city,
+                passage: city::Passage::default(),
                 voices: std::collections::VecDeque::default(),
             })
         })
@@ -75,6 +77,7 @@ impl Playback {
 
     pub fn reset(&mut self) {
         if let Some(device) = self.output.get() {
+            device.passage = city::Passage::default();
             for id in device.voices.drain(..) {
                 device.audio.stop(id);
             }
@@ -86,6 +89,7 @@ impl Playback {
         scene: &roxlap_scene::Scene,
         cam: &roxlap_core::Camera,
         strike: Option<Strike>,
+        wave: Option<usize>,
         events: &[city::Cue],
     ) {
         let Some(device) = self.output.get() else {
@@ -100,7 +104,12 @@ impl Playback {
         let orientation =
             listener_orientation(cam.right.into(), cam.down.into(), cam.forward.into());
         device.audio.set_listener(metres(listener), orientation);
-        device.play_city(scene, listener, events);
+        let rush = device.passage.hear(wave, listener);
+        device.play_city(
+            scene,
+            listener,
+            events.iter().copied().chain(rush.into_iter().flatten()),
+        );
         if let Some(strike) = strike {
             let params = response(scene, listener, strike);
             if device
@@ -120,7 +129,7 @@ impl Device {
         &mut self,
         scene: &roxlap_scene::Scene,
         listener: glam::DVec3,
-        events: &[city::Cue],
+        events: impl Iterator<Item = city::Cue>,
     ) {
         for cue in events {
             let gain = cue.level(listener);

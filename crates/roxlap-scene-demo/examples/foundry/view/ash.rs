@@ -223,7 +223,46 @@ fn trails(out: &mut Vec<Puff>, event: &Eruption) {
     }
 }
 
+#[derive(Default)]
+struct Windfall(std::collections::HashMap<glam::IVec3, (SpriteModelId, SpriteInstanceId)>);
+
+impl Windfall {
+    fn retain(&mut self, r: &mut SceneRenderer, keep: impl Fn(glam::IVec3) -> bool) {
+        self.0.retain(|&root, &mut (model, instance)| {
+            if keep(root) {
+                return true;
+            }
+            r.remove_sprite_instance(instance);
+            r.remove_sprite_model(model);
+            false
+        });
+    }
+
+    fn draw(&mut self, r: &mut SceneRenderer, event: &Eruption) {
+        self.retain(r, |root| event.trees.iter().any(|t| t.root == root));
+        for tree in &event.trees {
+            let root = tree.root.as_dvec3() + DVec3::new(0.5, 0.5, 0.);
+            let away = (root - VENT).with_z(0.).normalize_or_zero();
+            let t = tree.age as f64;
+            let turn = ramp(t / 42.);
+            let rot = DQuat::from_axis_angle(DVec3::NEG_Z.cross(away), 1.49 * turn.powf(1.6));
+            let slide = (t - 17.).max(0.);
+            let xf = pose(root + away * slide * 0.47, rot, 1.);
+            let (_, instance) = *self.0.entry(tree.root).or_insert_with(|| {
+                let model = r.add_sprite_model(&tree.model);
+                (model, r.add_sprite_instance_posed(model, xf).unwrap())
+            });
+            r.set_sprite_instance_transform(instance, xf);
+            r.set_sprite_instance_alpha(
+                instance,
+                (255. * ramp((crate::props::city::FALL_TICKS as f64 - t) / 23.)) as u8,
+            );
+        }
+    }
+}
+
 pub(super) struct Clouds {
+    trees: Windfall,
     model: SpriteModelId,
     lava: (SpriteModelId, SpriteInstanceId),
     slots: Vec<SpriteInstanceId>,
@@ -251,6 +290,7 @@ impl Clouds {
         );
         r.set_sprite_instance_material(id, FIRE);
         Self {
+            trees: Windfall::default(),
             lava: (rock, id),
             model: r.add_sprite_model(&billow()),
             slots: Vec::new(),
@@ -264,6 +304,7 @@ impl Clouds {
             return;
         }
         self.tick = Some(event.tick);
+        self.trees.draw(r, event);
         self.puffs.clear();
         let t = event.tick as f64;
         let heat = ramp(t / 80.) * ramp((990. - t) / 250.);
@@ -297,6 +338,7 @@ impl Clouds {
     }
 
     pub fn clear(&mut self, r: &mut SceneRenderer) {
+        self.trees.retain(r, |_| false);
         for id in self.slots.drain(..) {
             r.remove_sprite_instance(id);
         }

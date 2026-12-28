@@ -9,6 +9,7 @@ pub(crate) struct Mix {
     bank: Bank<SoundBuffer>,
     samples: Vec<[f32; 2]>,
     cursor: usize,
+    passage: super::Passage,
 }
 impl Mix {
     pub fn new(frames: usize) -> Self {
@@ -16,11 +17,13 @@ impl Mix {
             bank: Bank::new(|clip| clip),
             samples: vec![[0.; 2]; frames * (RATE / 30) as usize],
             cursor: 0,
+            passage: super::Passage::default(),
         }
     }
-    pub fn add(&mut self, camera: Camera, cues: Vec<Cue>) {
+    pub fn add(&mut self, camera: Camera, wave: Option<usize>, cues: Vec<Cue>) {
         let eye = DVec3::from_array(camera.pos);
-        for cue in cues {
+        let rush = self.passage.hear(wave, eye);
+        for cue in cues.into_iter().chain(rush.into_iter().flatten()) {
             let pan = (cue.at - eye).normalize_or_zero().dot(camera.right.into()) as f32;
             let gain = cue.level(eye);
             let weights = [
@@ -54,8 +57,12 @@ mod tests {
     fn tour_cues_start_at_the_right_frame_on_the_right_side() {
         let mut mix = Mix::new(6);
         let cam = Camera::from_yaw_pitch([0.; 3], 0., 0.);
-        mix.add(cam, vec![]);
-        mix.add(cam, vec![Cue::new(Effect::Steel, cam.right.into(), 0.55)]);
+        mix.add(cam, None, vec![]);
+        mix.add(
+            cam,
+            None,
+            vec![Cue::new(Effect::Steel, cam.right.into(), 0.55)],
+        );
         let sample = (RATE / 30) as usize;
         assert!(mix.samples[..sample].iter().all(|v| *v == [0.; 2]));
         let energy = |side: usize| {

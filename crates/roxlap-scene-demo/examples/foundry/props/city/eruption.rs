@@ -14,7 +14,11 @@ pub(crate) const END: usize = 1140;
 const TARGETS: [usize; 10] = [4, 5, 1, 14, 8, 2, 0, 9, 12, 0];
 
 pub(super) fn arrival(plot: Plot) -> usize {
-    SURGE + (plot.centre.as_dvec3() - VENT).truncate().length().round() as usize
+    arrival_at(plot.centre.as_dvec3())
+}
+
+pub(crate) fn arrival_at(at: DVec3) -> usize {
+    SURGE + (at - VENT).truncate().length().round() as usize
 }
 
 // v3 used one charge every 54 ticks. Resume at the earliest foundation
@@ -127,6 +131,7 @@ fn launch(world: &mut PhysicsWorld, works: &mut Works, index: usize) -> io::Resu
 pub(crate) struct Eruption {
     pub tick: usize,
     pub bombs: Vec<BodyState>,
+    pub trees: Vec<super::trees::Falling>,
 }
 
 fn airborne<'a>(works: &'a Works, world: &'a PhysicsWorld) -> impl Iterator<Item = BodyState> + 'a {
@@ -142,6 +147,7 @@ impl City {
         self.wave.map(|tick| Eruption {
             tick,
             bombs: airborne(works, world).collect(),
+            trees: self.trees.falling.clone(),
         })
     }
 

@@ -6,7 +6,7 @@ mod ragdoll;
 #[cfg(test)]
 mod tests;
 
-use super::eruption::{SURGE, VENT};
+use super::eruption::{VENT, arrival_at};
 use crate::sound::city::{Cue, Effect};
 use glam::DVec3;
 use ragdoll::Doll;
@@ -50,6 +50,34 @@ impl People {
         }
     }
 
+    // Sweep the actual Rapier displacement. A stopped shot or one waiting
+    // for a terrain page cannot trip a passer-by.
+    pub fn strike(
+        &mut self,
+        scene: &roxlap_scene::Scene,
+        from: DVec3,
+        to: DVec3,
+        out: &mut Vec<Cue>,
+    ) {
+        let travel = to - from;
+        if travel.length() < 2. * crate::play::SCALE * roxlap_physics::DT {
+            return;
+        }
+        for (i, body) in self.down.iter_mut().enumerate() {
+            if body.is_some() {
+                continue;
+            }
+            let now = motion::actor(i, self.clock, self.alarm).pose();
+            if let Some(at) = now.contact(scene, from, travel) {
+                let prev = motion::actor(i, self.clock.wrapping_sub(1), self.alarm).pose();
+                let mut doll = Doll::new(&now, prev, DVec3::ZERO, i);
+                doll.kick(at, travel);
+                *body = Some(Box::new(doll));
+                out.push(Cue::new(Effect::Cry, at, 0.46));
+            }
+        }
+    }
+
     pub fn advance(&mut self, ground: &Grid, wave: Option<usize>, sounds: &mut Vec<Cue>) {
         self.clock = self.clock.wrapping_add(1);
         self.alarm = wave.is_some_and(|t| t >= 150);
@@ -66,7 +94,7 @@ impl People {
     fn act(&mut self, i: usize, ground: &Grid, wave: Option<usize>, sounds: &mut Vec<Cue>) {
         let actor = motion::actor(i, self.clock, self.alarm);
         let away = (actor.at - VENT).with_z(0.);
-        let front = SURGE + away.length().round() as usize;
+        let front = arrival_at(actor.at);
         let swept = wave.is_some_and(|t| t >= front);
         if swept || !actor.supported(ground) {
             let gust = if swept {

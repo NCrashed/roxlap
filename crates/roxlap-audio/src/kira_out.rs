@@ -208,7 +208,7 @@ impl kira::effect::Effect for FilterGuard {
             Self::Seed => {
                 // Balanced pairs have no DC component, even in odd-sized blocks.
                 let bias = Frame::new(1e-19, 1e-19);
-                for pair in frames.chunks_exact_mut(2) {
+                for pair in frames.as_chunks_mut::<2>().0 {
                     pair[0] += bias;
                     pair[1] -= bias;
                 }

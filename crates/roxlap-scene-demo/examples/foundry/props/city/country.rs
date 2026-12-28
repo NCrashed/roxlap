@@ -174,18 +174,17 @@ fn pine(cols: &mut Vec<ColumnSpan>, x: i32, y: i32) {
     }
 }
 
-pub(super) fn groves(cols: &mut Vec<ColumnSpan>) {
+pub(super) fn groves(mut plant: impl FnMut(i32, i32, super::coast::Grow)) {
     for y in [187, 210, 448, 477] {
         for x in [65, 111] {
-            cypress(cols, x, y);
+            plant(x, y, cypress);
         }
     }
     for y in [-218, -303, -391] {
         for x in [-86, -54] {
-            cypress(cols, x, y);
+            plant(x, y, cypress);
         }
     }
-    vineyard(cols);
     // A jittered lattice makes the groves reproducible after an upgrade.
     for i in -10..=9 {
         for j in -11..=11 {
@@ -193,7 +192,7 @@ pub(super) fn groves(cols: &mut Vec<ColumnSpan>) {
             let x = i * 47 + (n % 29) as i32;
             let y = j * 47 + (grain(j, i) % 27) as i32;
             if tree_site(x, y) && n > 69 {
-                pine(cols, x, y);
+                plant(x, y, pine);
             }
         }
     }
@@ -201,7 +200,7 @@ pub(super) fn groves(cols: &mut Vec<ColumnSpan>) {
 
 // Trellises follow the slope. Gaps between vines and a break across all
 // the rows leave footpaths through the cultivated hillside.
-fn vineyard(cols: &mut Vec<ColumnSpan>) {
+pub(super) fn vineyard(cols: &mut Vec<ColumnSpan>) {
     for x in (-304..=-189).step_by(18) {
         for y in -411..=-254 {
             if (y + 300i32).abs() < 10 {

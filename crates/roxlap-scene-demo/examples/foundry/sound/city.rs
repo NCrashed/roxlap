@@ -1,5 +1,5 @@
 //! Short, overlapping spatial events. No long-lived sources to strand on load.
-use crate::props::city::eruption::VENT;
+use crate::props::city::eruption::{VENT, arrival_at};
 use glam::DVec3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
@@ -10,6 +10,7 @@ pub(crate) enum Effect {
     Boom,
     Stone,
     Ash,
+    Rush,
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cue {
@@ -40,12 +41,40 @@ pub(crate) fn volcano(tick: Option<usize>, out: &mut Vec<Cue>) {
     }
 }
 
+// Two overlapping passes on opposite sides of the listener. Track the
+// front relative to the actual camera, including free-moving tour cameras.
+#[derive(Default)]
+pub(super) struct Passage {
+    played: [bool; 2],
+}
+
+impl Passage {
+    pub fn hear(&mut self, tick: Option<usize>, eye: DVec3) -> [Option<Cue>; 2] {
+        let Some(t) = tick else {
+            self.played = [false; 2];
+            return [None; 2];
+        };
+        let front = arrival_at(eye);
+        let away = (eye - VENT).with_z(0.).normalize_or_zero();
+        // The rush peaks 0.72 s after onset. Offset the two peaks by
+        // half a second and allow a missed frame without replaying on F9.
+        std::array::from_fn(|i| {
+            let (lead, offset, gain) = [(58, -26., 0.99), (28, 29., 0.86)][i];
+            if self.played[i] || t + lead < front {
+                return None;
+            }
+            self.played[i] = true;
+            (t + lead < front + 32).then(|| Cue::new(Effect::Rush, eye + away * offset, gain))
+        })
+    }
+}
+
 mod recording;
 mod synth;
 use super::{RATE, SoundBuffer};
 pub(crate) use recording::Mix;
 
-const ALL: [Effect; 7] = [
+const ALL: [Effect; 8] = [
     Effect::Market,
     Effect::Steel,
     Effect::Cheer,
@@ -53,6 +82,7 @@ const ALL: [Effect; 7] = [
     Effect::Boom,
     Effect::Stone,
     Effect::Ash,
+    Effect::Rush,
 ];
 
 pub(super) struct Bank<T> {
@@ -105,6 +135,32 @@ mod tests {
             assert_eq!(sound.samples[0], 0.);
             assert_eq!(*sound.samples.last().unwrap(), 0.);
             assert!(sound.samples.iter().any(|v| v.abs() > 0.2));
+        }
+    }
+
+    #[test]
+    fn the_wave_passes_each_listener_once_in_radial_order() {
+        for eye in [DVec3::new(-232., 0., 45.), DVec3::new(89., 326., 93.)] {
+            let front = arrival_at(eye);
+            let mut pass = Passage::default();
+            let mut heard = vec![];
+            for tick in (0..1140).step_by(3) {
+                for cue in pass.hear(Some(tick), eye).into_iter().flatten() {
+                    heard.push((tick, (cue.at - eye).dot(eye - VENT)));
+                }
+            }
+            assert_eq!(heard.len(), 2);
+            assert!(heard[0].1 < 0. && heard[1].1 > 0.);
+            assert!((front - 58..=front - 56).contains(&heard[0].0));
+            assert!((front - 28..=front - 26).contains(&heard[1].0));
+            pass.hear(None, eye);
+            assert!(pass.hear(Some(front - 58), eye)[0].is_some());
+            assert!(
+                Passage::default()
+                    .hear(Some(front + 20), eye)
+                    .iter()
+                    .all(Option::is_none)
+            );
         }
     }
 

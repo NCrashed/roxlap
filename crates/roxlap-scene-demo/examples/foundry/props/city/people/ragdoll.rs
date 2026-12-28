@@ -38,7 +38,51 @@ const BONES: [(usize, usize, f64); 23] = [
     (13, 14, 5.9),
 ];
 
+impl Pose {
+    // Joint spheres plus the midpoints of the spine and long bones.
+    // The gap between neighbouring samples is smaller than the ball diameter.
+    pub(super) fn contact(
+        &self,
+        scene: &roxlap_scene::Scene,
+        from: DVec3,
+        travel: DVec3,
+    ) -> Option<DVec3> {
+        let joints = self.0.iter().enumerate().map(|(i, &p)| (p, radius(i)));
+        let bones = [
+            (0, 1),
+            (3, 4),
+            (4, 5),
+            (6, 7),
+            (7, 8),
+            (9, 10),
+            (10, 11),
+            (12, 13),
+            (13, 14),
+        ];
+        let midpoints = bones.map(|(a, b)| (self.0[a].midpoint(self.0[b]), radius(b)));
+        joints.chain(midpoints).find_map(|(p, r)| {
+            let t = ((p - from).dot(travel) / travel.length_squared()).clamp(0., 1.);
+            let center = from + travel * t;
+            let offset = p - center;
+            let d = offset.length();
+            if d > crate::props::targets::BALL_RADIUS + r {
+                return None;
+            }
+            // A thin wall can fit between the two spheres.
+            (d < 1e-6 || scene.raycast(center, offset / d, d).is_none()).then_some(p)
+        })
+    }
+}
+
 impl Doll {
+    pub(super) fn kick(&mut self, at: DVec3, travel: DVec3) {
+        let impulse = travel.clamp_length_max(3.);
+        for (p, prev) in self.now.0.iter().zip(&mut self.prev.0) {
+            let local = 1. / (1. + p.distance_squared(at) / 30.);
+            *prev -= impulse * (0.25 + 0.5 * local);
+        }
+    }
+
     pub fn new(now: &Pose, mut prev: Pose, dir: DVec3, seed: usize) -> Self {
         let side = DVec3::Z.cross(dir);
         for (i, p) in prev.0.iter_mut().enumerate() {

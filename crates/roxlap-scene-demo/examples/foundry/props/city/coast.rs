@@ -138,14 +138,18 @@ pub(super) fn landscape(upgrade: bool) -> Vec<ColumnSpan> {
             country::shore(&mut cols, x, y);
         }
     }
-    country::groves(&mut cols);
-    if !upgrade {
-        gardens(&mut cols);
-    }
+    country::vineyard(&mut cols);
+    trees(!upgrade, |x, y, grow| grow(&mut cols, x, y));
     cols
 }
 
-fn gardens(cols: &mut Vec<ColumnSpan>) {
+pub(super) type Grow = fn(&mut Vec<ColumnSpan>, i32, i32);
+
+pub(super) fn trees(gardens: bool, mut plant: impl FnMut(i32, i32, Grow)) {
+    country::groves(&mut plant);
+    if !gardens {
+        return;
+    }
     for side in [-1, 1] {
         for (x, y) in [
             (-209, 57),
@@ -162,7 +166,7 @@ fn gardens(cols: &mut Vec<ColumnSpan>) {
             (199, 43),
             (196, 169),
         ] {
-            cypress(cols, x, y * side);
+            plant(x, y * side, cypress);
         }
     }
 }

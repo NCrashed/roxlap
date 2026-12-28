@@ -7,6 +7,7 @@ use roxlap_physics::{FractureMaterial, Impact, patterns};
 use std::{collections::HashMap, task::Poll};
 
 const GLASS: u8 = 1;
+pub(super) const BALL_RADIUS: f64 = 3.;
 
 impl Kind {
     pub(super) fn fracture_material(self) -> Option<u8> {
@@ -241,6 +242,10 @@ impl Works {
         Ok(())
     }
 
+    pub fn ball_position(&self, world: &PhysicsWorld) -> Option<DVec3> {
+        world.body(self.shot?).map(|ball| ball.position)
+    }
+
     pub fn fire(
         &mut self,
         world: &mut PhysicsWorld,
@@ -250,7 +255,7 @@ impl Works {
     ) -> io::Result<()> {
         // At 60 Hz travel less than one radius per step even on a collider seam.
         let mass = if heavy { 3.5 } else { 1.25 };
-        let mut shot = Body::ball(at, 3., mass);
+        let mut shot = Body::ball(at, BALL_RADIUS, mass);
         shot.velocity = dir * (11. * crate::play::SCALE);
         if let Some(old) = self.shot.replace(world.spawn(shot)?) {
             world.remove(old);

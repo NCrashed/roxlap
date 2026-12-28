@@ -447,7 +447,7 @@ impl Viewer {
             }
             self.advance(2);
             let camera = camera_at(f64::from(i) / 30.);
-            mix.add(camera, self.play.take_sounds());
+            mix.add(camera, self.play.wave_tick(), self.play.take_sounds());
             self.capture_from(&dir.join(format!("{i:04}.png")), camera);
         }
         mix.save(dir).expect("write arena sound");
@@ -483,7 +483,11 @@ impl Viewer {
                 0.
             };
             self.advance(2);
-            mix.add(self.play.camera(), self.play.take_sounds());
+            mix.add(
+                self.play.camera(),
+                self.play.wave_tick(),
+                self.play.take_sounds(),
+            );
             self.capture(&dir.join(format!("{i:04}.png")));
         }
         mix.save(dir).expect("write city sound");
@@ -740,6 +744,7 @@ impl Viewer<Live> {
                 &self.play.scene,
                 &self.play.hud.camera,
                 strike,
+                self.play.hud.eruption.as_ref().map(|event| event.tick),
                 &self.play.sounds,
             );
         }

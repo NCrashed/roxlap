@@ -154,6 +154,30 @@ fn rock(buf: &mut [f32], noise: &mut Noise, effect: Effect) {
     }
 }
 
+// The bow of the surge is a short pressure pulse under a band of wind.
+// Sweep the band down as the front passes, leaving a granular ash tail.
+fn rush(buf: &mut [f32], noise: &mut Noise) {
+    let mut bass = Formant::new(69., 48.);
+    let mut wind = 0.;
+    let mut low = 0.;
+    let mut grit = 0.;
+    for (i, sample) in buf.iter_mut().enumerate() {
+        let dt = i as f32 / HZ - 0.72;
+        let edge = (-dt.abs() * if dt < 0. { 3.8 } else { 2.4 }).exp();
+        let pitch = 0.032 + 0.15 / (1. + (dt * 12.).exp());
+        let w = noise.white();
+        wind += pitch * (w - wind);
+        low += 0.016 * (wind - low);
+        if noise.unit() < 0.0007 {
+            grit = noise.unit();
+        }
+        grit *= 0.998;
+        let roar = 5. * (wind - low) + w * (0.11 + 0.54 * grit);
+        let pulse = bass.feed(w) * 0.0015 * (0.31 + (-dt.abs() * 14.).exp());
+        *sample = edge * (roar + pulse) * (1. + 0.11 * (dt * 33.).sin());
+    }
+}
+
 fn duration(effect: Effect) -> f32 {
     match effect {
         Effect::Market => 2.65,
@@ -186,6 +210,7 @@ pub(super) fn clip(effect: Effect, variant: usize) -> SoundBuffer {
                 *v = steel(i as f32 / HZ, &mut noise, 0.92 + variant as f32 * 0.135);
             }
         }
+        Effect::Rush => rush(&mut samples, &mut noise),
         _ => rock(&mut samples, &mut noise, effect),
     }
     let peak = samples.iter().copied().map(f32::abs).fold(0.01, f32::max);

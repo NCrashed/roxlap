@@ -99,3 +99,50 @@ fn a_missing_bench_only_drops_its_occupant() {
     assert!(group.down[16].is_some());
     assert_eq!(group.down.iter().flatten().count(), 1);
 }
+
+#[test]
+fn a_moving_ball_only_trips_the_exposed_actor_once() {
+    let (mut scene, _, _) = build().unwrap();
+    let mut group = People::default();
+    let mut audio = vec![];
+    let head = group.poses()[5].0[2];
+    let from = head + DVec3::Y * 7.;
+    let to = head + DVec3::Y * 4.;
+    group.strike(&scene, to, to, &mut audio);
+    group.strike(
+        &scene,
+        from - DVec3::Z * 10.,
+        to - DVec3::Z * 10.,
+        &mut audio,
+    );
+    let at = (head + DVec3::Y * 2.).floor().as_ivec3();
+    let id = scene.grids().next().unwrap().0;
+    let side = glam::IVec3::new(8, 0, 10);
+    scene.grid_mut(id).unwrap().set_rect(
+        at - side,
+        at + side,
+        Some(super::super::paint(0xdf_e7_ee)),
+    );
+    group.strike(&scene, from, to, &mut audio);
+    assert!(audio.is_empty() && group.down.iter().all(Option::is_none));
+    scene
+        .grid_mut(id)
+        .unwrap()
+        .set_rect(at - side, at + side, None);
+    group.strike(&scene, from, to, &mut audio);
+    group.strike(&scene, from, to, &mut audio);
+    assert_eq!(audio.len(), 1);
+    assert_eq!(group.down.iter().flatten().count(), 1);
+    assert!(group.down[5].is_some());
+    group.advance(scene.grid(id).unwrap(), None, &mut audio);
+    assert!(group.poses()[5].0[2].y < head.y - 0.5);
+}
+
+#[test]
+fn the_sweep_counts_a_tangent_head_hit_but_not_a_near_miss() {
+    let pose = Pose([DVec3::ZERO; 15]);
+    let scene = roxlap_scene::Scene::new();
+    let sweep = |y| pose.contact(&scene, DVec3::new(-1., y, 0.), DVec3::X * 2.);
+    assert_eq!(sweep(6.), Some(DVec3::ZERO));
+    assert_eq!(sweep(6.001), None);
+}

@@ -10,14 +10,16 @@ pub(crate) mod people;
 mod plan;
 mod sea;
 mod sky;
+mod trees;
 pub(crate) use country::height;
 pub(crate) use sea::Sea;
 pub(crate) use sky::{ash_sky, panorama};
+pub(crate) use trees::FALL_TICKS;
 
 use super::{
     Kind, Works,
     cascade::Crushing,
-    stonework::{GRANITE, SANDSTONE},
+    stonework::{GRANITE, SANDSTONE, SOIL},
 };
 use crate::{
     architecture::paint,
@@ -49,6 +51,8 @@ pub(crate) fn build() -> io::Result<(Scene, TerrainChipping, Works)> {
     eruption::island(&mut cols);
     let mut chips = TerrainChipping::default();
     chips.limits.loose = 0;
+    chips.materials.set_default(grid, SOIL);
+    chips.materials.set_interior(SOIL, paint(0xb4_8a_64_u32));
     chips.materials.set_interior(SANDSTONE, paint(0xdf_b5_7e));
     chips.materials.set_interior(GRANITE, paint(0xda_c6_a5));
     for plot in PLOTS {
@@ -115,6 +119,7 @@ pub(crate) struct City {
     buildings: Vec<StructureId>,
     pub crushing: Crushing,
     wave: Option<usize>,
+    trees: trees::Grove,
     pub people: people::People,
     pub sounds: Vec<crate::sound::city::Cue>,
     settling: [u8; PLOTS.len()],
@@ -165,6 +170,7 @@ impl City {
             buildings: Vec::new(),
             crushing: Crushing::default(),
             wave: None,
+            trees: trees::Grove::new(),
             people: people::People::default(),
             sounds: Vec::new(),
             settling: [0; PLOTS.len()],
@@ -191,6 +197,10 @@ impl City {
         s
     }
 
+    pub fn wave_tick(&self) -> Option<usize> {
+        self.wave
+    }
+
     pub fn collapse(&mut self) {
         self.wave.get_or_insert(0);
     }
@@ -202,7 +212,15 @@ impl City {
             .position(|p| hit.grid == self.grid && p.contains(hit.voxel))
     }
 
-    pub fn wake_hit(&mut self, grid: GridId, cell: IVec3) {
+    pub fn terrain_hit(&mut self, hit: roxlap_physics::TerrainImpact, works: &Works) {
+        self.wake_hit(hit.grid, hit.cell);
+        if works.shot == Some(hit.body) {
+            use crate::sound::city::{Cue, Effect};
+            self.sounds.push(Cue::new(Effect::Stone, hit.point, 0.39));
+        }
+    }
+
+    fn wake_hit(&mut self, grid: GridId, cell: IVec3) {
         if grid == self.grid
             && let Some(i) = PLOTS.iter().position(|p| p.contains(cell))
         {
@@ -248,6 +266,7 @@ impl City {
             .advance(scene.grid(self.grid).unwrap(), self.wave, &mut self.sounds);
         crate::sound::city::volcano(self.wave, &mut self.sounds);
         if let Some(t) = self.wave {
+            self.trees.sweep(scene.grid_mut(self.grid).unwrap(), t);
             for (i, plot) in PLOTS.into_iter().enumerate() {
                 if arrival(plot) == t {
                     self.undermine(scene, i);
@@ -410,6 +429,39 @@ mod tests {
     use glam::DVec3;
     use roxlap_physics::Config;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn city_houses_have_stone_mosaics_and_furniture_clear_of_doors() {
+        let (scene, _, _) = build().unwrap();
+        let grid = scene.grids().next().unwrap().1;
+        for p in PLOTS {
+            if let Design::House(_) = p.design {
+                assert_eq!(grid.voxel_color(p.centre), Some(paint(0xf6_b3_3d)));
+                assert!(grid.voxel_solid(p.at(0, 15, 11)));
+                assert!(grid.voxel_solid(p.at(0, -15, 7)));
+                for u in -21..=21 {
+                    assert!(!grid.voxel_solid(p.at(u, 0, 1)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn city_front_removes_the_tree_without_carving_its_terrace() {
+        let (mut scene, _, _) = build().unwrap();
+        let mut city = City::register(&scene).unwrap();
+        let foot = IVec3::new(-209, 57, height(-209, 57));
+        let crown = foot - IVec3::Z * 21;
+        let next = IVec3::new(-192, 94, height(-192, 94) - 21);
+        let tick = eruption::SURGE + (foot.as_dvec3() - VENT).truncate().length().round() as usize;
+        city.wave = Some(tick - 1);
+        city.commands(&mut scene, None);
+        assert!(scene.grid(city.grid).unwrap().voxel_solid(crown));
+        city.commands(&mut scene, None);
+        let g = scene.grid(city.grid).unwrap();
+        assert!(!g.voxel_solid(crown));
+        assert!(g.voxel_solid(foot) && g.voxel_solid(next));
+    }
 
     #[test]
     fn city_surge_cuts_each_plot_once_then_returns_to_daylight() {
