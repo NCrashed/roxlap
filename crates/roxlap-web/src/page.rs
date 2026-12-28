@@ -11,7 +11,7 @@ use wasm_bindgen::prelude::*;
 use web_sys::{Document, EventTarget, HtmlCanvasElement, KeyboardEvent, MouseEvent, TouchEvent};
 
 use crate::bench::Bench;
-use crate::fly::{FlyCamera, Key};
+use crate::fly::FlyCamera;
 use crate::world;
 
 const WIDTH: u32 = 640;
@@ -146,8 +146,8 @@ fn listen_to_keyboard(document: &Document, state: &Shared) -> Result<(), JsValue
     listen(document, "keydown", move |event: KeyboardEvent| {
         let mut state = shared.borrow_mut();
         let code = event.code();
-        if let Some(key) = Key::from_code(&code) {
-            state.camera.set_key(key, true);
+        if state.camera.set_key(&code, true) {
+            // Moves the camera.
         } else if code == "KeyB" {
             // A held key repeats, but should start only one.
             if !event.repeat() {
@@ -160,8 +160,7 @@ fn listen_to_keyboard(document: &Document, state: &Shared) -> Result<(), JsValue
     })?;
     let shared = state.clone();
     listen(document, "keyup", move |event: KeyboardEvent| {
-        if let Some(key) = Key::from_code(&event.code()) {
-            shared.borrow_mut().camera.set_key(key, false);
+        if shared.borrow_mut().camera.set_key(&event.code(), false) {
             event.prevent_default();
         }
     })?;

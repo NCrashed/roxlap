@@ -18,7 +18,7 @@ const STICK_RADIUS: f64 = 60.0;
 const MAX_FRAME_TIME: f64 = 0.1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Key {
+enum Key {
     Forward,
     Back,
     Left,
@@ -30,7 +30,7 @@ pub enum Key {
 impl Key {
     /// The key for a `KeyboardEvent.code`, which names a place on the
     /// keyboard and so is the same in every layout.
-    pub fn from_code(code: &str) -> Option<Self> {
+    fn from_code(code: &str) -> Option<Self> {
         Some(match code {
             "KeyW" | "ArrowUp" => Self::Forward,
             "KeyS" | "ArrowDown" => Self::Back,
@@ -56,7 +56,8 @@ pub struct FlyCamera {
     pub at: DVec3,
     pub yaw: f64,
     pub pitch: f64,
-    held: Vec<Key>,
+    /// The codes of the held keys. Two of them can do the same.
+    held: Vec<String>,
     fingers: Vec<Finger>,
 }
 
@@ -75,11 +76,17 @@ impl FlyCamera {
         Camera::from_yaw_pitch(self.at.to_array(), self.yaw, self.pitch)
     }
 
-    pub fn set_key(&mut self, key: Key, down: bool) {
-        self.held.retain(|&held| held != key);
-        if down {
-            self.held.push(key);
+    /// Press or release the key with this `KeyboardEvent.code`. Returns
+    /// whether it moves the camera.
+    pub fn set_key(&mut self, code: &str, down: bool) -> bool {
+        if Key::from_code(code).is_none() {
+            return false;
         }
+        self.held.retain(|held| held != code);
+        if down {
+            self.held.push(code.to_string());
+        }
+        true
     }
 
     /// Let go of every key and finger.
@@ -131,7 +138,10 @@ impl FlyCamera {
 
     /// Fly for `seconds`. Looking up or down doesn't change the height.
     pub fn update(&mut self, seconds: f64) {
-        let held = |key| f64::from(self.held.contains(&key));
+        let held = |key| {
+            let any = self.held.iter().any(|c| Key::from_code(c) == Some(key));
+            f64::from(any)
+        };
         let stick = self.stick();
         let forward = DVec2::from_angle(self.yaw);
         let level = forward * (held(Key::Forward) - held(Key::Back) - stick.y)
@@ -170,15 +180,15 @@ mod tests {
             ("ShiftRight", [0.0, 0.0, 6.0]),
         ] {
             let mut camera = camera();
-            camera.set_key(Key::from_code(code).unwrap(), true);
+            camera.set_key(code, true);
             camera.update(0.05);
             assert_at(&camera, x, y, z);
         }
-        assert_eq!(Key::from_code("KeyB"), None);
+        assert!(!camera().set_key("KeyB", true));
 
         let mut diagonal = camera();
-        diagonal.set_key(Key::Forward, true);
-        diagonal.set_key(Key::Right, true);
+        diagonal.set_key("KeyW", true);
+        diagonal.set_key("KeyD", true);
         diagonal.update(0.05);
         assert!((diagonal.at.length() - 6.0).abs() < 1e-9);
     }
@@ -186,17 +196,36 @@ mod tests {
     #[test]
     fn a_repeated_key_is_released_once() {
         let mut camera = camera();
-        camera.set_key(Key::Forward, true);
-        camera.set_key(Key::Forward, true);
-        camera.set_key(Key::Forward, false);
+        camera.set_key("KeyW", true);
+        camera.set_key("KeyW", true);
+        camera.set_key("KeyW", false);
         camera.update(0.05);
         assert_at(&camera, 0.0, 0.0, 0.0);
     }
 
     #[test]
+    fn releasing_one_of_two_keys_keeps_moving() {
+        for (keys, z) in [
+            (["KeyW", "ArrowUp"], 0.0),
+            (["ShiftLeft", "ShiftRight"], 6.0),
+        ] {
+            let mut camera = camera();
+            for key in keys {
+                camera.set_key(key, true);
+            }
+            camera.set_key(keys[1], false);
+            camera.update(0.05);
+            assert_at(&camera, 0.0, 6.0 - z, z);
+            camera.set_key(keys[0], false);
+            camera.update(0.05);
+            assert_at(&camera, 0.0, 6.0 - z, z);
+        }
+    }
+
+    #[test]
     fn a_page_from_the_background_does_not_jump() {
         let mut camera = camera();
-        camera.set_key(Key::Forward, true);
+        camera.set_key("KeyW", true);
         camera.update(60.0);
         assert_at(&camera, 0.0, 12.0, 0.0);
         camera.update(-1.0);
@@ -246,7 +275,7 @@ mod tests {
         camera.touch_move(2, DVec2::new(60.0, 0.0));
         camera.update(0.05);
         assert_at(&camera, -6.0, 0.0, 0.0);
-        camera.set_key(Key::Up, true);
+        camera.set_key("Space", true);
         camera.release_all();
         camera.update(0.05);
         assert_at(&camera, -6.0, 0.0, 0.0);
