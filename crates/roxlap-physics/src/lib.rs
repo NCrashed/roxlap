@@ -37,7 +37,7 @@ pub use district::{
     Destruction, DestructionBudget, DestructionStep, Fallen, Release, StructureConfig, StructureId,
 };
 mod masonry;
-pub use masonry::{AsyncMasonry, Bearing, Masonry, MasonryMaterial};
+pub use masonry::{Arch, AsyncMasonry, Bearing, Masonry, MasonryMaterial};
 mod structure;
 pub use structure::{LoadGraph, MemberLoad, MemberState};
 mod pressure;

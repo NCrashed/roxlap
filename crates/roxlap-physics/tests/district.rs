@@ -283,3 +283,33 @@ fn material_strength_custom_failure_and_step_budgets_are_observable() {
     }
     panic!("distant overloaded pier stayed intact");
 }
+
+#[test]
+fn queued_side_blow_wakes_a_cold_structure_and_is_consumed_once() {
+    let mut scene = Scene::new();
+    let grid = scene.add_grid(GridTransform::identity());
+    let bounds = site(&mut scene, grid, 125);
+    let mut world = PhysicsWorld::new(Config::default()).unwrap();
+    let mut city = Destruction::new(DestructionBudget::default()).unwrap();
+    let id = city
+        .register_structure(&scene, grid, bounds, StructureConfig::new(STONE, 4))
+        .unwrap();
+    let hit = IVec3::new(130, 0, 0);
+    assert!(city.apply_force(id, hit, DVec3::NEG_Z).is_err());
+    city.apply_force(id, hit, DVec3::Y * 12.).unwrap();
+    let paint = TerrainMaterials::default();
+    for _ in 0..500 {
+        city.step(&mut world, &mut scene, &paint, &[], &[]).unwrap();
+        if city.model(id).is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let b = &city.model(id).unwrap().bearings()[0];
+    assert_eq!(b.shear_n.y, 12.);
+    assert_eq!(b.torque_n_voxels, 60.);
+    city.step(&mut world, &mut scene, &paint, &[anchor(130)], &[])
+        .unwrap();
+    let model = city.model(id).unwrap();
+    assert!(model.bearings().iter().all(|b| b.shear_n.y == 0.));
+}

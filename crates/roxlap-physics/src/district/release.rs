@@ -93,12 +93,14 @@ impl Site {
 
     pub(super) fn plan(&mut self, cx: &Tick) -> io::Result<()> {
         let model = self.model.as_mut().unwrap();
-        model.set_loads(
+        model.set_forces(
             cx.loads
                 .iter()
                 .filter(|h| h.grid == self.grid)
-                .map(|h| (h.cell, h.force_n)),
+                .map(|h| (h.cell, DVec3::Z * h.force_n))
+                .chain(self.forces.iter().copied()),
         )?;
+        self.forces.clear();
         model.step(self.config.failure_seconds)?;
         self.ongoing = model.bearings().iter().any(|b| b.utilization > 1.);
         let mask = self.mask(cx.budget.max_cut_cells);

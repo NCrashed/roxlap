@@ -1,8 +1,9 @@
 use super::{Bearing, Masonry, MasonryMaterial, invalid, io};
 use crate::GRAVITY;
-use glam::{DVec2, IVec3, Vec2Swizzles};
+use glam::{DVec2, DVec3, IVec3, Vec2Swizzles};
 use std::sync::{Arc, OnceLock};
 mod index;
+mod lateral;
 use index::Index;
 
 type Solids = [(IVec3, MasonryMaterial)];
@@ -21,6 +22,7 @@ struct Course {
     moment: DVec2,
     faces: Arc<Vec<Face>>,
     footprint: Footprint,
+    lateral: lateral::Lateral,
 }
 
 impl Course {
@@ -54,6 +56,7 @@ struct Footprint {
     cross: f64,
     supports: Box<[usize]>,
     corners: Option<[usize; 4]>,
+    spread: Option<lateral::Spread>,
 }
 
 impl Footprint {
@@ -83,6 +86,7 @@ impl Footprint {
             cross,
             supports: supports.into_boxed_slice(),
             corners: corners(faces),
+            spread: None,
         }
     }
 }
@@ -119,6 +123,7 @@ struct Pressure {
     center: DVec2,
     mean: f64,
     slope: DVec2,
+    shear: Option<lateral::Field>,
 }
 
 impl Pressure {
@@ -137,6 +142,10 @@ impl Pressure {
             center,
             mean: course.weight / course.faces.len() as f64,
             slope,
+            shear: (course.lateral.force != DVec2::ZERO
+                || course.lateral.moment != 0.
+                || course.footprint.spread.is_some())
+            .then(|| lateral::Field::new(course)),
         }
     }
 
@@ -149,20 +158,30 @@ impl Pressure {
         let edge = self.slope.abs().element_sum() * 0.5;
         let push = (force + edge) / face.compression;
         let pull = (edge - force) / face.tension;
-        (push.max(pull), pull > push)
+        let normal = push.max(pull);
+        let ratio = self.shear.as_ref().map_or(normal, |field| {
+            normal.hypot(field.ratio(face, xy(face.at, self.origin) - self.center))
+        });
+        (ratio, pull > push)
     }
 
     fn distribute(&self, course: &Course, lower: &mut [Course], receives: impl Fn(usize) -> bool) {
         if let &[i] = course.footprint.supports.as_ref() {
             // With one receiver the entire resultant and moment pass through.
             if receives(i) {
-                lower[i].add(course.weight, course.moment);
+                lower[i].add(course.weight, course.moment + course.lateral.force);
+                lower[i]
+                    .lateral
+                    .apply_at(DVec2::ZERO, course.lateral.force, course.lateral.moment);
             }
         } else {
             for face in course.faces.iter().filter(|f| receives(f.below)) {
                 let p = xy(face.at, self.origin);
                 let force = self.force(p);
                 lower[face.below].add(force, force * p + self.slope / 12.);
+                if let Some(field) = &self.shear {
+                    field.transmit(face, p, self.center, &mut lower[face.below]);
+                }
             }
         }
     }
@@ -176,6 +195,17 @@ pub(super) struct Contacts {
     order: OnceLock<Vec<IVec3>>,
 }
 impl Contacts {
+    pub(super) fn shear_at(&self, at: IVec3) -> DVec2 {
+        let Some(ref shear) = self.field.shear else {
+            return DVec2::ZERO;
+        };
+        let offset = xy(at, self.field.origin) - self.field.center;
+        self.faces
+            .iter()
+            .find(|f| f.at == at)
+            .map_or(DVec2::ZERO, |f| shear.force(f, offset))
+    }
+
     pub(super) fn ranked(&self) -> &[IVec3] {
         self.order.get_or_init(|| {
             let mut ranked: Vec<_> = self
@@ -202,7 +232,9 @@ fn resolve(course: &Course, origin: DVec2, lower: &mut [Course]) -> io::Result<B
         }
         Ok(())
     };
-    if let Some(ids) = course.footprint.corners {
+    if let Some(ids) = course.footprint.corners
+        && course.footprint.spread.is_none()
+    {
         for i in ids {
             consider(&course.faces[i])?;
         }
@@ -217,6 +249,9 @@ fn resolve(course: &Course, origin: DVec2, lower: &mut [Course]) -> io::Result<B
         peak,
         damage: 0.,
         force_n: course.weight,
+        shear_n: course.lateral.force,
+        torque_n_voxels: course.lateral.moment
+            - course.footprint.center.perp_dot(course.lateral.force),
         utilization,
         tension,
         contacts: Contacts {
@@ -295,6 +330,7 @@ impl Assignments {
 pub(super) fn solve(
     input: impl IntoIterator<Item = (IVec3, MasonryMaterial)>,
     fixed: impl Fn(IVec3) -> bool,
+    arch: Option<crate::Arch>,
 ) -> io::Result<Masonry> {
     let cells: Vec<_> = input.into_iter().collect();
     let mut indices = Assignments::new(&cells)?;
@@ -324,6 +360,12 @@ pub(super) fn solve(
             courses.push(course);
         }
     }
+    if let Some(arch) = arch
+        && let Some(slot) = indices.index.get(arch.crown)
+        && let Some(course) = courses.get_mut(indices.groups[slot])
+    {
+        course.footprint.spread = lateral::Spread::new(course, arch, origin);
+    }
     let dead = courses.iter().map(|c| (c.weight, c.moment)).collect();
     result.stack = Stack {
         dirty: vec![false; courses.len()],
@@ -346,8 +388,8 @@ pub(super) struct Stack {
     indices: Assignments,
     origin: DVec2,
     dead: Vec<(f64, DVec2)>,
-    applied: Vec<(usize, IVec3, f64)>,
-    pending: Vec<(usize, IVec3, f64)>,
+    applied: Vec<(usize, IVec3, DVec3)>,
+    pending: Vec<(usize, IVec3, DVec3)>,
     dirty: Vec<bool>,
     updates: Vec<(usize, Bearing)>,
 }
@@ -359,18 +401,21 @@ impl Stack {
         (!self.courses.get(id)?.faces.is_empty()).then_some(id)
     }
 
-    fn collect_loads(&mut self, loads: impl IntoIterator<Item = (IVec3, f64)>) -> io::Result<f64> {
+    fn collect_loads(
+        &mut self,
+        loads: impl IntoIterator<Item = (IVec3, DVec3)>,
+    ) -> io::Result<f64> {
         self.pending.clear();
         let mut total = 0.;
         for (p, force) in loads {
-            if !force.is_finite() || force < 0. {
+            if !force.is_finite() || force.z < 0. {
                 return Err(invalid("invalid downward force"));
             }
-            if force > 0.
+            if force != DVec3::ZERO
                 && let Some(id) = self.bearing_course(p)
             {
                 self.pending.push((id, p, force));
-                total += force;
+                total += force.z;
             }
         }
         if !total.is_finite() {
@@ -381,7 +426,7 @@ impl Stack {
 
     pub(super) fn loads(
         &mut self,
-        loads: impl IntoIterator<Item = (IVec3, f64)>,
+        loads: impl IntoIterator<Item = (IVec3, DVec3)>,
         bearings: &mut [Bearing],
     ) -> io::Result<()> {
         let total = self.collect_loads(loads)?;
@@ -404,13 +449,17 @@ impl Stack {
         for (i, course) in self.courses.iter_mut().enumerate().rev() {
             if self.dirty[i] {
                 (course.weight, course.moment) = self.dead[i];
+                course.lateral = lateral::Lateral::default();
                 for &receiver in &course.footprint.supports {
                     self.dirty[receiver] = true;
                 }
             }
         }
         for &(id, p, f) in &self.pending {
-            self.courses[id].add(f, f * xy(p, self.origin));
+            let point = xy(p, self.origin);
+            let lateral = f.truncate();
+            self.courses[id].add(f.z, f.z * point + 0.5 * lateral);
+            self.courses[id].lateral.apply_at(point, lateral, 0.);
         }
     }
 
@@ -493,7 +542,7 @@ fn independent_columns_retain_their_ranked_contacts() {
         compression_n: 25.,
         tension_n: 4.,
     };
-    let mut m = solve(
+    let mut m = Masonry::solve(
         [0, 5]
             .into_iter()
             .flat_map(|x| (0..=2).map(move |z| (IVec3::new(x, 0, z), stone))),
@@ -528,8 +577,8 @@ fn shared_supports_match_a_full_solve_after_moves_unloads_and_failed_updates() {
             solid.then_some((IVec3::new(x, 0, z), stone))
         })
     });
-    let mut m = solve(cells.clone(), |p| p.z == 3).unwrap();
-    let mut full = solve(cells, |p| p.z == 3).unwrap();
+    let mut m = Masonry::solve(cells.clone(), |p| p.z == 3).unwrap();
+    let mut full = Masonry::solve(cells, |p| p.z == 3).unwrap();
     let left = IVec3::ZERO;
     let right = IVec3::new(6, 0, 0);
     for loads in [
@@ -567,7 +616,7 @@ fn returning_to_rated_capacity_clears_previous_damage() {
         compression_n: GRAVITY + 100.,
         tension_n: 25.,
     };
-    let mut m = solve([(IVec3::ZERO, stone), (IVec3::Z, stone)], |p| p.z == 1).unwrap();
+    let mut m = Masonry::solve([(IVec3::ZERO, stone), (IVec3::Z, stone)], |p| p.z == 1).unwrap();
     m.set_loads([(IVec3::ZERO, 200.)]).unwrap();
     m.step(0.5).unwrap();
     assert!(m.bearings()[0].damage() > 0.);

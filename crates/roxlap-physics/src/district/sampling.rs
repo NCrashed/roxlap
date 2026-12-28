@@ -223,7 +223,14 @@ impl Scan {
         let task = self.solve.get_or_insert_with(|| {
             let input = std::mem::take(&mut self.cells);
             let floor = config.foundation_z;
-            Task::new(move || Masonry::solve(input, |p| p.z >= floor))
+            let arch = config.arch;
+            Task::new(move || {
+                let fixed = |p: IVec3| p.z >= floor;
+                match arch {
+                    Some(a) => Masonry::solve_with_arch(input, fixed, a),
+                    None => Masonry::solve(input, fixed),
+                }
+            })
         });
         task.poll(&mut cx.world.demolition)
     }

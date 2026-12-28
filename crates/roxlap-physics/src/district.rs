@@ -30,6 +30,8 @@ pub struct StructureConfig {
     pub materials: BTreeMap<u8, MasonryMaterial>,
     /// Fixed courses start at and below this grid Z.
     pub foundation_z: i32,
+    /// Optional crown geometry for a two-bank arch in this registration.
+    pub arch: Option<crate::Arch>,
     /// Time to break at twice the rated stress.
     pub failure_seconds: f64,
     /// Choose failed contact cells. Results are clipped to the joint.
@@ -43,6 +45,7 @@ impl StructureConfig {
         Self {
             stone,
             foundation_z,
+            arch: None,
             materials: BTreeMap::new(),
             failure_seconds: 0.3,
             crack: |b| b.crack().collect(),
@@ -51,6 +54,7 @@ impl StructureConfig {
 
     fn valid(&self) -> bool {
         positive(self.failure_seconds)
+            && self.arch.is_none_or(crate::Arch::valid)
             && self.stone.valid()
             && self.materials.values().all(|m| m.valid())
     }
@@ -118,6 +122,7 @@ struct Site {
     model: Option<Masonry>,
     cut: Option<Cut>,
     damage: Vec<(IVec3, f64)>,
+    forces: Vec<(IVec3, DVec3)>,
     ongoing: bool,
     blocked: bool,
 }
@@ -201,7 +206,9 @@ impl Site {
                 self.blocked = self.scan.blocked();
                 return Ok(());
             };
-            model.restore_damage(&self.damage);
+            if !self.damage.is_empty() {
+                model.restore_damage(&self.damage);
+            }
             self.model = Some(model);
             self.blocked = false;
         }
@@ -298,6 +305,7 @@ impl Destruction {
             model: None,
             cut: None,
             damage: Vec::new(),
+            forces: Vec::new(),
             ongoing: false,
             blocked: false,
         });
@@ -325,6 +333,34 @@ impl Destruction {
             s.roots = s.catalog.iter().map(|&(at, _)| at).collect();
             s.ongoing = true;
         }
+    }
+
+    /// Queue a grid-local force (newtons) for the next successful solve,
+    /// including when its chunk is still cold. Use impulse / DT for impacts.
+    ///
+    /// # Errors
+    /// Invalid structure, location outside the domain, uplift or nonfinite load.
+    pub fn apply_force(&mut self, id: StructureId, at: IVec3, force: DVec3) -> io::Result<()> {
+        let s = self
+            .sites
+            .get_mut(id.0)
+            .ok_or_else(|| invalid("unknown structure"))?;
+        if !at.cmpge(s.bounds[0]).all()
+            || !at.cmple(s.bounds[1]).all()
+            || !force.is_finite()
+            || force.z < 0.
+        {
+            return Err(invalid("invalid structure force"));
+        }
+        let key = voxel_split(at).0;
+        if !s.scan.keys.contains(&key) && !s.roots.contains(&key) {
+            s.ongoing = true;
+            s.clear();
+            s.roots.push(key);
+        }
+        s.forces.push((at, force));
+        s.ongoing = true;
+        Ok(())
     }
 
     /// Set a new cell ceiling. Existing reservations are preserved.

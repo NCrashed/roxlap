@@ -87,6 +87,18 @@ pub(super) fn reactions(
     })
 }
 
+pub(super) type SideHits = std::collections::BTreeMap<([i32; 3], [i32; 3]), f64>;
+
+pub(super) fn side_reactions(grid: &Grid, hits: &SideHits) -> impl Iterator<Item = (IVec3, DVec3)> {
+    hits.iter().filter_map(move |(&(point, normal), &impulse)| {
+        let inward = -IVec3::from_array(normal);
+        let contact = (0..DEPTH)
+            .map(|d| IVec3::from_array(point) + inward * d)
+            .find(|&p| grid.voxel_solid(p))?;
+        Some((contact, inward.as_dvec3() * (impulse / roxlap_physics::DT)))
+    })
+}
+
 pub(super) fn foundation(p: IVec3) -> bool {
     p.z == PAVING[0].z
 }
@@ -237,6 +249,13 @@ pub(super) fn failure(b: &Bearing, g: &Grid, snap: &Snapshot) -> Vec<(IVec3, Fra
     if let Some((x, z)) = bracket(b.peak) {
         return shear(g, x, z, b.peak.y.signum());
     }
+    // Tilt the fracture through the beam according to the reaction at
+    // the failed edge. In pure torsion opposite edges shear opposite ways.
+    let slope = if snap.zone == frame::Zone::Arcade && label(b.peak) == Member::Beam {
+        b.shear_at(b.peak).normalize_or_zero().extend(0.)
+    } else {
+        DVec3::ZERO
+    };
     for p in b.crack() {
         let depth = if deck(p) {
             1
@@ -244,7 +263,8 @@ pub(super) fn failure(b: &Bearing, g: &Grid, snap: &Snapshot) -> Vec<(IVec3, Fra
             2 + (p.x * 13 + p.y * 7 + p.z).rem_euclid(3)
         };
         for d in 0..depth {
-            let q = p - IVec3::Z * d;
+            let shift = (slope * (f64::from(d) * 0.75)).round().as_ivec3();
+            let q = p - IVec3::Z * d + shift;
             if !g.voxel_solid(q) || (snap.zone == frame::Zone::Arcade && label(q) != label(p)) {
                 break;
             }
@@ -314,7 +334,7 @@ pub(super) fn temple_patches(g: &Grid) -> io::Result<Vec<super::Patch>> {
     let mut patches = Vec::new();
     for zone in frame::Zone::ALL {
         let mut snapshot = Snapshot::capture(g, zone);
-        let model = Masonry::solve(snapshot.expand(), foundation)?;
+        let model = snapshot.solve()?;
         let remaining = snapshot.release(model.loose());
         let mut patch = super::Patch::new(super::Site::Temple(snapshot), model);
         patch.remaining = remaining;
