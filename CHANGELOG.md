@@ -144,6 +144,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and fractionally placed grids. It could stop short of a surface there and
   never count as grounded. Bodies with a zero radius or a very small height
   also move and collide properly.
+- Cave demos: the browser version grows the same caves as the desktop one, and
+  no longer puts the camera too high when a walking player respawns.
+- Cave demos: bullets no longer fly through thin walls at low frame rates,
+  looking down no longer slows walking, and held `F`, `R` and `V` keys act once.
+  In the browser, releasing one of two keys for the same direction no longer
+  stops the player. A crater made right after a new cave no longer disappears again on the
+  desktop.
 - `Grid::set_columns` keeps the colour of each span when a column has several.
 - `Island::to_kv6` no longer takes time proportional to the bounding box,
   which could stall for seconds on a long thin island.

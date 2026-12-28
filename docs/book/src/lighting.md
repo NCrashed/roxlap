@@ -253,7 +253,7 @@ backends:
 ```
 
 ```rust,noplayground
-{{#include ../../../crates/roxlap-cave-demo/src/main.rs:crystal_bake}}
+{{#include ../../../crates/roxlap-cave-common/src/world.rs:crystal_bake}}
 ```
 
 `Grid::bake_bbox` — the incremental relight primitive for runtime
