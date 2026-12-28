@@ -18,14 +18,14 @@ use std::time::Duration;
 
 use glam::{DQuat, DVec3};
 use kira::{
-    AudioManager, AudioManagerSettings, Decibels, DefaultBackend, Easing, Frame, Mix, Tween,
+    AudioManager, AudioManagerSettings, Decibels, Easing, Frame, Mix, Tween,
     effect::{
         filter::{FilterBuilder, FilterHandle, FilterMode},
         reverb::{ReverbBuilder, ReverbHandle},
     },
     sound::static_sound::{StaticSoundData, StaticSoundHandle, StaticSoundSettings},
     track::{
-        SendTrackBuilder, SendTrackHandle, SpatialTrackBuilder, SpatialTrackDistances,
+        SendTrackBuilder, SendTrackHandle, SendTrackId, SpatialTrackBuilder, SpatialTrackDistances,
         SpatialTrackHandle,
     },
 };
@@ -33,6 +33,12 @@ use kira::{
 use crate::backend::{AudioOut, SourceId, SourcePool};
 use crate::synth::SoundBuffer;
 use crate::{AcousticsConfig, ListenerAcoustics, SoundKey, SourceAcoustics};
+
+#[cfg(not(test))]
+use kira::DefaultBackend as Backend;
+/// Unit tests render offline, without an audio device.
+#[cfg(test)]
+use tests::Offline as Backend;
 
 /// Fast tween for per-frame parameters — per-source occlusion (gain,
 /// cutoff, send) and the listener pose — short so a moving listener
@@ -45,6 +51,10 @@ const ENV_TWEEN_MS: u64 = 1000;
 /// Very short fade when a playing voice is stolen, so the cut doesn't
 /// click.
 const STEAL_TWEEN_MS: u64 = 15;
+/// How long a new sound waits. kira spreads even an instant parameter change
+/// over one block (128 frames), so without the wait a muffled sound would
+/// start at the level of the track's previous one.
+const START_DELAY: Duration = Duration::from_millis(5);
 /// Default spatial-track pool size ([`KiraAudio::new`]). Sources
 /// beyond this steal the oldest finished/one-shot slot. Public so a
 /// host opting into [`KiraAudio::with_options`] extras can keep the
@@ -75,6 +85,12 @@ fn mint_pos(p: DVec3) -> mint::Vector3<f32> {
     p.as_vec3().into()
 }
 
+/// Whether every value is usable. A single NaN or infinity that reaches a
+/// filter or the reverb would silence it for good.
+fn finite<const N: usize>(values: [f32; N]) -> bool {
+    values.iter().all(|v| v.is_finite())
+}
+
 /// Linear reverb-return amplitude (`0..=1`) → send-track volume. On an
 /// aux send the reverb runs fully wet, so the room's wetness is the
 /// send LEVEL, not a dry/wet blend: `0` ⇒ silent return (dry room),
@@ -96,18 +112,40 @@ struct PoolTrack {
     sound: Option<StaticSoundHandle>,
 }
 
+impl PoolTrack {
+    /// Set the occlusion parameters. Non-finite ones are ignored.
+    fn apply(&mut self, send: SendTrackId, acoustics: &SourceAcoustics, tween: Tween) {
+        let &SourceAcoustics {
+            gain_db,
+            lowpass_cutoff_hz,
+            reverb_send_db,
+            ..
+        } = acoustics;
+        if !finite([gain_db, lowpass_cutoff_hz, reverb_send_db]) {
+            return;
+        }
+        self.track.set_volume(Decibels(gain_db), tween);
+        self.filter.set_cutoff(f64::from(lowpass_cutoff_hz), tween);
+        // kira feeds the send after the track's volume, so take that gain
+        // back out.
+        let _ = self
+            .track
+            .set_send(send, Decibels(reverb_send_db - gain_db), tween);
+    }
+}
+
 /// A [`kira`] 0.12 playback backend. Construct with [`KiraAudio::new`]
 /// (opens the default output device) and drive it through [`AudioOut`].
 pub struct KiraAudio {
     // Ownership anchor: dropping the manager tears down the audio
     // thread. Native hosts can also poll it for output errors.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    manager: AudioManager<DefaultBackend>,
+    manager: AudioManager<Backend>,
     /// The reverb aux send — its VOLUME is the room wetness (the reverb
     /// itself runs fully wet on the bus). Driven by `apply_listener`.
     send: SendTrackHandle,
     listener: kira::listener::ListenerHandle,
-    send_id: kira::track::SendTrackId,
+    send_id: SendTrackId,
     reverb: ReverbHandle,
     /// WT.3 — the listener lowpass on the MAIN track: dulls the whole
     /// mix (every voice AND the reverb tail — both route through the
@@ -166,7 +204,7 @@ impl KiraAudio {
         pool: usize,
         listener_lowpass: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let mut settings = AudioManagerSettings::<DefaultBackend>::default();
+        let mut settings = AudioManagerSettings::<Backend>::default();
         let listener_filter = listener_lowpass.then(|| {
             settings.main_track_builder.add_effect(
                 FilterBuilder::new()
@@ -174,7 +212,7 @@ impl KiraAudio {
                     .cutoff(f64::from(crate::LISTENER_LOWPASS_OPEN_HZ)),
             )
         });
-        let mut manager = AudioManager::<DefaultBackend>::new(settings)?;
+        let mut manager = AudioManager::<Backend>::new(settings)?;
         let listener = manager.add_listener(
             mint_pos(DVec3::ZERO),
             mint::Quaternion::from([0.0, 0.0, 0.0, 1.0]),
@@ -275,14 +313,16 @@ impl KiraAudio {
         looping: bool,
         initial: Option<&SourceAcoustics>,
     ) -> Option<SourceId> {
-        let data = self.sounds.get(sound.0)?.clone();
+        if !at.as_vec3().is_finite() {
+            return None;
+        }
+        let data = self.sounds.get(sound.0)?.start_time(START_DELAY);
         let tracks = &self.tracks;
         let (idx, id) = self.pool.allocate(looping, |i| {
             // A one-shot slot is finished when its track has no sounds.
             tracks[i].track.num_sounds() == 0
         })?;
         let data = if looping { data.loop_region(..) } else { data };
-        let send_id = self.send_id;
         let slot = &mut self.tracks[idx];
         // If this slot was STOLEN from a still-playing voice, silence
         // the old sound first — dropping a `StaticSoundHandle` does NOT
@@ -295,15 +335,12 @@ impl KiraAudio {
         slot.track.set_position(mint_pos(at), tween(0));
         // Instant initial occlusion (or clear) — no ramp on a fresh voice.
         let clear = SourceAcoustics::clear(&AcousticsConfig::default());
-        let a = initial.unwrap_or(&clear);
-        slot.track.set_volume(Decibels(a.gain_db), tween(0));
-        slot.filter
-            .set_cutoff(f64::from(a.lowpass_cutoff_hz), tween(0));
-        let _ = slot
-            .track
-            .set_send(send_id, Decibels(a.reverb_send_db), tween(0));
+        slot.apply(self.send_id, initial.unwrap_or(&clear), tween(0));
         slot.sound = slot.track.play(data).ok();
-        slot.sound.as_ref()?;
+        if slot.sound.is_none() {
+            self.pool.release(id);
+            return None;
+        }
         Some(id)
     }
 }
@@ -316,6 +353,9 @@ impl AudioOut for KiraAudio {
 
     fn set_listener(&mut self, pos: DVec3, orientation: DQuat) {
         let q = orientation.as_quat();
+        if !(pos.as_vec3().is_finite() && q.is_finite()) {
+            return;
+        }
         self.listener
             .set_position(mint_pos(pos), tween(FAST_TWEEN_MS));
         self.listener.set_orientation(
@@ -352,6 +392,9 @@ impl AudioOut for KiraAudio {
     }
 
     fn set_source_position(&mut self, id: SourceId, pos: DVec3) {
+        if !pos.as_vec3().is_finite() {
+            return;
+        }
         if let Some(idx) = self.pool.slot_of(id) {
             self.tracks[idx]
                 .track
@@ -360,20 +403,15 @@ impl AudioOut for KiraAudio {
     }
 
     fn apply_source(&mut self, id: SourceId, acoustics: &SourceAcoustics) {
-        let Some(idx) = self.pool.slot_of(id) else {
-            return;
-        };
-        let t = tween(FAST_TWEEN_MS);
-        let slot = &mut self.tracks[idx];
-        slot.track.set_volume(Decibels(acoustics.gain_db), t);
-        slot.filter
-            .set_cutoff(f64::from(acoustics.lowpass_cutoff_hz), t);
-        let _ = slot
-            .track
-            .set_send(self.send_id, Decibels(acoustics.reverb_send_db), t);
+        if let Some(idx) = self.pool.slot_of(id) {
+            self.tracks[idx].apply(self.send_id, acoustics, tween(FAST_TWEEN_MS));
+        }
     }
 
     fn set_source_pitch(&mut self, id: SourceId, factor: f32) {
+        if !factor.is_finite() {
+            return;
+        }
         let Some(idx) = self.pool.slot_of(id) else {
             return;
         };
@@ -411,15 +449,22 @@ impl AudioOut for KiraAudio {
     }
 
     fn apply_listener(&mut self, acoustics: &ListenerAcoustics) {
+        let &ListenerAcoustics {
+            reverb_feedback,
+            reverb_damping,
+            reverb_mix,
+            ..
+        } = acoustics;
+        if !finite([reverb_feedback, reverb_damping, reverb_mix]) {
+            return;
+        }
         let t = tween(ENV_TWEEN_MS);
         // Reverb CHARACTER (decay/damping) tweens on the effect; room
         // WETNESS is the aux-send level (the reverb itself stays fully
         // wet — see `KiraAudio::with_capacity`).
-        self.reverb
-            .set_feedback(f64::from(acoustics.reverb_feedback), t);
-        self.reverb
-            .set_damping(f64::from(acoustics.reverb_damping), t);
-        self.send.set_volume(mix_to_db(acoustics.reverb_mix), t);
+        self.reverb.set_feedback(f64::from(reverb_feedback), t);
+        self.reverb.set_damping(f64::from(reverb_damping), t);
+        self.send.set_volume(mix_to_db(reverb_mix), t);
     }
 }
 
@@ -431,21 +476,194 @@ fn needs_reopen(kind: ErrorKind) -> bool {
     )
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[test]
-fn keep_a_live_stream_after_an_underrun_or_automatic_reroute() {
-    for kind in [
-        ErrorKind::Xrun,
-        ErrorKind::DeviceChanged,
-        ErrorKind::RealtimeDenied,
-    ] {
-        assert!(!needs_reopen(kind));
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+
+    use kira::backend::Renderer;
+
+    use super::*;
+
+    const RATE: u32 = 48_000;
+
+    /// A kira backend that renders on request.
+    pub struct Offline(Option<Renderer>);
+
+    impl kira::backend::Backend for Offline {
+        type Settings = ();
+        type Error = Infallible;
+
+        fn setup((): (), _: usize) -> Result<(Self, u32), Infallible> {
+            Ok((Self(None), RATE))
+        }
+
+        fn start(&mut self, renderer: Renderer) -> Result<(), Infallible> {
+            self.0 = Some(renderer);
+            Ok(())
+        }
     }
-    for kind in [
-        ErrorKind::BackendError,
-        ErrorKind::DeviceNotAvailable,
-        ErrorKind::StreamInvalidated,
-    ] {
-        assert!(needs_reopen(kind));
+
+    impl Offline {
+        #[cfg(not(target_arch = "wasm32"))]
+        #[allow(clippy::unused_self)]
+        pub fn pop_error(&mut self) -> Option<kira::backend::cpal::cpal::Error> {
+            None
+        }
+    }
+
+    /// The next `ms` milliseconds of stereo output.
+    fn render(audio: &mut KiraAudio, ms: usize) -> Vec<f32> {
+        let renderer = audio.manager.backend_mut().0.as_mut().expect("started");
+        let mut out = vec![0.0; RATE as usize / 1000 * ms * 2];
+        for block in out.chunks_mut(256) {
+            renderer.on_start_processing();
+            renderer.process(block, 2);
+        }
+        out
+    }
+
+    fn rms(samples: &[f32]) -> f32 {
+        (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+    }
+
+    fn clear() -> SourceAcoustics {
+        SourceAcoustics::clear(&AcousticsConfig::default())
+    }
+
+    const ROOM: ListenerAcoustics = ListenerAcoustics {
+        mean_free_path: 20.0,
+        openness: 0.0,
+        reverb_feedback: 0.8,
+        reverb_damping: 0.2,
+        reverb_mix: 0.5,
+    };
+
+    /// The reverb left over after a click has stopped.
+    fn reverb_tail(acoustics: &SourceAcoustics) -> f32 {
+        let mut audio = KiraAudio::with_capacity(1).unwrap();
+        audio.apply_listener(&ROOM);
+        render(&mut audio, 1100);
+        let click = audio.register(&SoundBuffer {
+            sample_rate: RATE,
+            samples: vec![0.5; 480],
+        });
+        audio.play(click, DVec3::X, Some(acoustics)).unwrap();
+        rms(&render(&mut audio, 300)[200 * 2 * 48..])
+    }
+
+    /// kira feeds the reverb after the track's volume, so the occlusion gain
+    /// must not count twice.
+    #[test]
+    fn the_reverb_send_has_its_own_level() {
+        let muffled = SourceAcoustics {
+            gain_db: -24.0,
+            reverb_send_db: -12.0,
+            ..clear()
+        };
+        let db = 20.0 * (reverb_tail(&muffled) / reverb_tail(&clear())).log10();
+        assert!((db + 12.0).abs() < 0.1, "{db} dB");
+    }
+
+    /// A muffled sound must not start at the level of the one before it.
+    #[test]
+    fn a_new_sound_starts_at_its_own_level() {
+        let muffled = SourceAcoustics {
+            gain_db: -40.0,
+            ..clear()
+        };
+        let mut audio = KiraAudio::with_capacity(1).unwrap();
+        let click = audio.register(&SoundBuffer {
+            sample_rate: RATE,
+            samples: vec![0.5; 480],
+        });
+        let mut peak = |acoustics: &SourceAcoustics| {
+            audio.play(click, DVec3::X, Some(acoustics)).unwrap();
+            render(&mut audio, 100).into_iter().fold(0.0, f32::max)
+        };
+        let loud = peak(&clear());
+        assert!(loud > 0.1);
+        assert!(peak(&muffled) < loud * 0.02);
+    }
+
+    #[test]
+    fn a_loop_that_fails_to_start_frees_its_voice() {
+        let mut audio = KiraAudio::with_capacity(1).unwrap();
+        let hum = audio.register(&crate::synth::hum(RATE));
+        // Nothing renders, so the stolen sounds pile up to kira's limit.
+        while audio.play(hum, DVec3::X, None).is_some() {}
+        assert_eq!(audio.play_loop(hum, DVec3::X, None), None);
+        render(&mut audio, 100);
+        assert!(audio.play(hum, DVec3::X, None).is_some());
+    }
+
+    /// One NaN inside a filter or the reverb would silence it for good.
+    #[test]
+    fn non_finite_parameters_are_ignored() {
+        type Case = (&'static str, fn(&mut KiraAudio, SourceId, SoundKey));
+        const NAN_SOURCE: SourceAcoustics = SourceAcoustics {
+            transmission: f32::NAN,
+            gain_db: f32::NAN,
+            lowpass_cutoff_hz: f32::NAN,
+            reverb_send_db: f32::NAN,
+        };
+        let cases: [Case; 7] = [
+            ("source", |a, id, _| a.apply_source(id, &NAN_SOURCE)),
+            ("initial", |a, _, hum| {
+                a.play(hum, DVec3::X, Some(&NAN_SOURCE));
+            }),
+            ("play position", |a, _, hum| {
+                a.play(hum, DVec3::NAN, None);
+            }),
+            ("position", |a, id, _| {
+                a.set_source_position(id, DVec3::INFINITY);
+            }),
+            ("pitch", |a, id, _| a.set_source_pitch(id, f32::NAN)),
+            ("listener", |a, _, _| a.set_listener(DVec3::NAN, DQuat::NAN)),
+            ("room", |a, _, _| {
+                a.apply_listener(&ListenerAcoustics {
+                    reverb_feedback: f32::NAN,
+                    reverb_mix: f32::NAN,
+                    ..ROOM
+                });
+            }),
+        ];
+        for (name, poison) in cases {
+            let mut audio = KiraAudio::with_options(2, true).unwrap();
+            audio.apply_listener(&ROOM);
+            let hum = audio.register(&crate::synth::hum(RATE));
+            let id = audio.play_loop(hum, DVec3::X, None).unwrap();
+            render(&mut audio, 50);
+            poison(&mut audio, id, hum);
+            audio.set_listener_lowpass(f32::NAN);
+            render(&mut audio, 200);
+            // Valid values again: the sound must be there.
+            audio.apply_source(id, &clear());
+            audio.apply_listener(&ROOM);
+            audio.set_source_position(id, DVec3::X);
+            audio.set_source_pitch(id, 1.0);
+            audio.set_listener(DVec3::ZERO, DQuat::IDENTITY);
+            render(&mut audio, 200);
+            let level = rms(&render(&mut audio, 200));
+            assert!(level > 0.01, "{name}: level {level}");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn keep_a_live_stream_after_an_underrun_or_automatic_reroute() {
+        for kind in [
+            ErrorKind::Xrun,
+            ErrorKind::DeviceChanged,
+            ErrorKind::RealtimeDenied,
+        ] {
+            assert!(!needs_reopen(kind));
+        }
+        for kind in [
+            ErrorKind::BackendError,
+            ErrorKind::DeviceNotAvailable,
+            ErrorKind::StreamInvalidated,
+        ] {
+            assert!(needs_reopen(kind));
+        }
     }
 }

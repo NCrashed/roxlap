@@ -282,7 +282,7 @@ pub fn path_thickness_weighted(
 /// - Returns the transmitted loudness (`base_loudness × transmission`),
 ///   before [`FogOfWar::hear`] caps the blob radius, so a very loud
 ///   source can reveal less than this. `0.0` when the source is
-///   inaudible (buried), OUTSIDE the grid footprint (a passing ship's
+///   inaudible (buried, or beyond [`AcousticsConfig::max_distance`]), OUTSIDE the grid footprint (a passing ship's
 ///   noise doesn't reveal this grid — review #2), or too faint to cover
 ///   a cell (a barely-audible source reveals nothing rather than a
 ///   crisp live actor — review #5). A non-zero return means a reveal
@@ -306,6 +306,11 @@ pub fn hear_source(
     else {
         return 0.0;
     };
+    // `source_acoustics` reports such a source as clear without looking for
+    // walls.
+    if source.distance(listener) > cfg.max_distance {
+        return 0.0;
+    }
     let ac = source_acoustics(scene, source, listener, cfg);
     let loudness = base_loudness * ac.transmission;
     if loudness > 0.0 && fow.hear_world(&transform, footprint, source, loudness) {
@@ -434,7 +439,10 @@ fn grid_thickness(
                     last_weight
                 }
             };
-            thickness += (t_next - t_prev) * w;
+            // A cell only touched must not turn an infinite weight into NaN.
+            if t_next > t_prev {
+                thickness += (t_next - t_prev) * w;
+            }
         }
         if t_max[ax] >= len {
             break;
@@ -479,7 +487,8 @@ pub fn source_acoustics(
     // CLEAR, not buried — the backend's distance attenuation owns far
     // sources, and clamping to "muffled" would put a step function at
     // the boundary (a far source in open air is quiet, not lowpassed).
-    if dist > cfg.max_distance || dist < 1e-9 {
+    // A NaN position is clear too.
+    if !(1e-9..=cfg.max_distance).contains(&dist) {
         return SourceAcoustics::clear(cfg);
     }
     let dir = seg / dist;
@@ -508,7 +517,12 @@ pub fn source_acoustics(
         // legacy arithmetic (bit-identical, pinned tests).
         let t =
             path_thickness_weighted(scene, origin, listener, &cfg.material_map, &cfg.absorption);
-        energy += (-cfg.absorption_per_voxel * t).exp();
+        // An infinite absorption times no solid would be NaN.
+        energy += if t == 0.0 {
+            1.0
+        } else {
+            (-cfg.absorption_per_voxel * t).exp()
+        };
     }
     #[allow(clippy::cast_possible_truncation)]
     let transmission = (energy / f64::from(rays)).clamp(0.0, 1.0) as f32;
@@ -632,6 +646,67 @@ mod tests {
             &cfg,
         );
         assert_eq!(out, 0.0, "off-footprint source reveals nothing");
+    }
+
+    /// Beyond `max_distance` nothing is marched, so walls can't be ruled out.
+    #[test]
+    fn a_source_beyond_max_distance_is_not_heard() {
+        use roxlap_scene::VisionConfig;
+        let mut scene = scene_with(|g| wall(g, 30, 60));
+        let id = scene.grids().next().expect("one grid").0;
+        scene.grid_mut(id).expect("grid").gpu_residency_hint = Some(([0; 3], [1; 3]));
+        let mut fow = FogOfWar::new(VisionConfig::for_decks(vec![roxlap_scene::DeckBand {
+            z_top: 90,
+            z_bottom: 200,
+        }]));
+        let cfg = AcousticsConfig::default();
+        let source = DVec3::new(20.5, 5.5, 140.5);
+        let mut hear = |distance| {
+            let listener = source + DVec3::X * distance;
+            hear_source(&scene, &mut fow, id, source, listener, 1.0, &cfg)
+        };
+        assert!(hear(cfg.max_distance - 1.0) < 1e-3, "buried");
+        assert_eq!(hear(cfg.max_distance + 1.0), 0.0, "too far");
+    }
+
+    /// Infinite absorption means soundproof, not NaN where a ray crosses no
+    /// solid.
+    #[test]
+    fn infinite_absorption_is_soundproof() {
+        let src = DVec3::new(10.0, 64.0, 140.5);
+        let dst = DVec3::new(60.0, 64.0, 140.5);
+        let everything = AcousticsConfig {
+            absorption_per_voxel: f64::INFINITY,
+            ..AcousticsConfig::default()
+        };
+        let glass = AcousticsConfig {
+            material_map: vec![(GLASS.rgb_part(), GLASS_ID)],
+            absorption: vec![(GLASS_ID, f32::INFINITY)],
+            ..AcousticsConfig::default()
+        };
+        let open = scene_with(|_| {});
+        let walled = scene_with(|g| {
+            g.set_rect(
+                IVec3::new(30, 0, 100),
+                IVec3::new(33, 127, 180),
+                Some(GLASS),
+            );
+        });
+        for cfg in [everything, glass] {
+            assert_eq!(source_acoustics(&open, src, dst, &cfg).transmission, 1.0);
+            assert_eq!(source_acoustics(&walled, src, dst, &cfg).transmission, 0.0);
+            // A ray ending exactly on the wall only touches it.
+            let touching = path_thickness_weighted(
+                &walled,
+                src,
+                DVec3::new(30.0, 64.0, 140.5),
+                &cfg.material_map,
+                &cfg.absorption,
+            );
+            assert_eq!(touching, 0.0);
+        }
+        let lost = source_acoustics(&open, DVec3::NAN, dst, &AcousticsConfig::default());
+        assert_eq!(lost.transmission, 1.0);
     }
 
     #[test]

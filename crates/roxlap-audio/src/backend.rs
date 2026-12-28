@@ -12,15 +12,17 @@ use glam::{DQuat, DVec3};
 
 use crate::{ListenerAcoustics, SourceAcoustics, synth::SoundBuffer};
 
-/// A registered sound asset (backend-owned decoded buffer).
+/// A registered sound asset (backend-owned decoded buffer). The number is
+/// the backend's own handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SoundKey(pub(crate) usize);
+pub struct SoundKey(pub usize);
 
 /// One live spatial source (a pooled backend track). Stale after the
 /// source is stopped or stolen — backend calls on a stale id are
-/// no-ops by contract.
+/// no-ops by contract. The number is the backend's own handle; one that
+/// uses [`SourcePool`] gets it from there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SourceId(pub(crate) u64);
+pub struct SourceId(pub u64);
 
 /// The playback backend the acoustics core drives. Implementations
 /// apply parameter changes with **tweens** (~120 ms for per-source
@@ -136,7 +138,8 @@ enum SlotUse {
 /// kira one, or a host's own [`AudioOut`]) inherits the same behaviour
 /// (hazard 2: tracks are created up front and reused; a per-shot
 /// allocation storm is the classic mistake). One-shots are stealable
-/// (oldest first) when the pool is full; loops hold their slot until
+/// (oldest first) when the pool is full, and of several free slots the one
+/// stopped longest ago is used, so a sound can fade out. Loops hold their slot until
 /// explicitly stopped.
 #[derive(Debug)]
 pub struct SourcePool {
@@ -149,7 +152,8 @@ pub struct SourcePool {
 struct Slot {
     used: SlotUse,
     id: SourceId,
-    started: u64,
+    /// [`SourcePool::clock`] when the slot was last taken or stopped.
+    changed: u64,
 }
 
 impl SourcePool {
@@ -161,7 +165,7 @@ impl SourcePool {
                 Slot {
                     used: SlotUse::Free,
                     id: SourceId(0),
-                    started: 0,
+                    changed: 0,
                 };
                 capacity.max(1)
             ],
@@ -173,8 +177,7 @@ impl SourcePool {
     /// Allocate a slot for a new source. `finished` reports whether the
     /// backend says slot `i`'s current sound has stopped on its own
     /// (finished one-shots are reclaimed eagerly). Returns
-    /// `(slot index, fresh id)`; `None` only when every slot holds a
-    /// loop or a younger one-shot than everything stealable.
+    /// `(slot index, fresh id)`; `None` only when every slot holds a loop.
     #[must_use]
     pub fn allocate(
         &mut self,
@@ -188,17 +191,12 @@ impl SourcePool {
                 self.slots[i].used = SlotUse::Free;
             }
         }
-        // A free slot, else steal the OLDEST one-shot.
-        let idx = match self.slots.iter().position(|s| s.used == SlotUse::Free) {
-            Some(i) => i,
-            None => self
-                .slots
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.used == SlotUse::OneShot)
-                .min_by_key(|(_, s)| s.started)
-                .map(|(i, _)| i)?,
+        let oldest = |used| {
+            (0..self.slots.len())
+                .filter(|&i| self.slots[i].used == used)
+                .min_by_key(|&i| self.slots[i].changed)
         };
+        let idx = oldest(SlotUse::Free).or_else(|| oldest(SlotUse::OneShot))?;
         let id = SourceId(self.next_id);
         self.next_id += 1;
         self.slots[idx] = Slot {
@@ -208,7 +206,7 @@ impl SourcePool {
                 SlotUse::OneShot
             },
             id,
-            started: self.clock,
+            changed: self.clock,
         };
         Some((idx, id))
     }
@@ -225,7 +223,9 @@ impl SourcePool {
     /// Free `id`'s slot (explicit stop). Stale ids are ignored.
     pub fn release(&mut self, id: SourceId) -> Option<usize> {
         let i = self.slot_of(id)?;
+        self.clock += 1;
         self.slots[i].used = SlotUse::Free;
+        self.slots[i].changed = self.clock;
         Some(i)
     }
 }
@@ -248,6 +248,23 @@ mod tests {
         // Finished slots are reclaimed before stealing.
         let (i3, _d) = p.allocate(false, |i| i == i1).expect("reclaim finished");
         assert_eq!(i3, i1);
+    }
+
+    /// A stopped sound still fades out on its track, so other free slots go
+    /// first.
+    #[test]
+    fn the_slot_stopped_last_is_reused_last() {
+        let mut p = SourcePool::new(3);
+        let ids: Vec<_> = (0..3)
+            .map(|_| p.allocate(true, |_| false).unwrap())
+            .collect();
+        for i in [1, 0, 2] {
+            p.release(ids[i].1);
+        }
+        let order: Vec<_> = (0..3)
+            .map(|_| p.allocate(true, |_| false).unwrap().0)
+            .collect();
+        assert_eq!(order, [1, 0, 2]);
     }
 
     #[test]
