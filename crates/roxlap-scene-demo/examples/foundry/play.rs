@@ -726,8 +726,7 @@ impl Playground {
         self.listen();
         let hits = self.impacts.as_slice();
         if let Some(city) = &mut self.city {
-            city.shot_sound(&self.world, &self.works, hits);
-            city.landing_sound(&self.works, self.impacts.terrain());
+            city.contact_sounds(&self.world, &self.works, &self.chips, &self.impacts);
             city.crushing
                 .contacts(&mut self.world, &mut self.works, hits)
         } else if let Some(arcade) = &mut self.arcade {
@@ -958,7 +957,7 @@ mod tests {
             assert!(
                 p.take_sounds()
                     .iter()
-                    .any(|cue| cue.effect == crate::sound::city::Effect::Stone)
+                    .any(|cue| cue.effect == crate::sound::city::Effect::Ball)
             );
         }
         assert!(p.works.fragments() > 0);

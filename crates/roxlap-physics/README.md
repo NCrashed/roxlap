@@ -766,11 +766,27 @@ The check sweeps the skeleton through the moving piece's local voxel
 grid, including rotation. It ignores holes, slow movement below 2 m/s
 and impacts below 3 joules. Static piles and decorative dust are safe.
 
-[Stone sounds](../roxlap-scene-demo/examples/foundry/sound/city/synth/masonry.rs)
-separate the short impact of a shot, the failure of a building and the
-later landing of a heavy block. The strongest contact in a step sets
-the impact volume. A building must settle for three seconds before it
-can start a new collapse sound.
+[Impact sounds](../roxlap-scene-demo/examples/foundry/props/city/contacts.rs)
+use the materials of both surfaces before fracture changes the voxels.
+Drop a block on the steps, then on a lawn. Hard stone grinds against
+paving, sandstone sheds grains and soil muffles the landing. Breaking
+through the paved surface exposes the softer ground. Two moving pieces
+use their reduced mass. The projectile keeps its own short metallic hit.
+
+Each material pair has four takes for a chip and four for a block.
+The crossover is 24 kg. Closing speed and normal impulse determine the
+impact energy. Slow resting contacts and hits below 18 J stay silent.
+The strongest eligible contact per physics step competes for one voice
+per 320 ms. When several steps arrive together, the louder contact at
+the listener wins. A structural failure plays its own layered rumble.
+A building must settle for three seconds before it can start another.
+
+The audio worker prepares the [procedural stone bank](../roxlap-audio/src/synth/stone.rs)
+when it opens the device. Both the live game and the recorded tours
+position the mono source in space. To generate a sound in another project,
+call `roxlap_audio::synth::stone::spatial(pair, size, seed)` for a 48 kHz
+`SoundBuffer`, or `render` in the same module for stereo frames. Size 1.0
+gives a block and 0.55 gives a chip. Reuse prepared buffers during play.
 
 Across town, the road past the market leads to four farmhouses between
 the wheat fields and the vineyard. Walk between the rows of vines or

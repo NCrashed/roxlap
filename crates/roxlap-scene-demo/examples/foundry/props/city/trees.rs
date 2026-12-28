@@ -140,7 +140,7 @@ impl Tree {
         }
         let model = sprite(self.at, &cells)?;
         let cut: Vec<_> = cells.into_iter().map(|(p, _)| p).collect();
-        grid.carve_cells_with_colfunc(&cut, |p| paint(coast::surface(p.x, p.y)));
+        grid.carve_cells_with_colfunc(&cut, |p| paint(coast::surface(p.x, p.y).rgb()));
         Some(model)
     }
 }

@@ -2,20 +2,10 @@
 //! Short individual voices and a separate massed cheer for the arena.
 mod masonry;
 mod voices;
-use super::{Effect, RATE, SoundBuffer};
+use super::{Effect, RATE, Size, SoundBuffer};
+use roxlap_audio::synth::{Noise, stone};
 use std::f32::consts::{PI, TAU};
 const HZ: f32 = RATE as f32;
-
-struct Noise(u32);
-impl Noise {
-    fn unit(&mut self) -> f32 {
-        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        (self.0 >> 8) as f32 / 16_777_216.
-    }
-    fn white(&mut self) -> f32 {
-        2. * self.unit() - 1.
-    }
-}
 
 struct Formant {
     a: f32,
@@ -171,9 +161,9 @@ pub(super) fn takes(effect: Effect) -> usize {
         Effect::Market => voices::TRADERS.len(),
         Effect::Cry => voices::CALLS.len(),
         Effect::Wilhelm => 1,
-        Effect::Stone => 7,
+        Effect::Ball => 7,
         Effect::Collapse => 5,
-        Effect::Landing => 6,
+        Effect::Contact(..) => 4,
         _ => 2,
     }
 }
@@ -182,8 +172,7 @@ fn duration(effect: Effect, variant: usize) -> f32 {
     match effect {
         Effect::Market => 1.36,
         Effect::Steel => 0.75,
-        Effect::Stone => 0.46 + 0.006 * variant as f32,
-        Effect::Landing => 1.16 + 0.041 * variant as f32,
+        Effect::Ball => 0.46 + 0.006 * variant as f32,
         Effect::Collapse => 2.42 + 0.12 * variant as f32,
         Effect::Cry => voices::CALLS[variant].seconds,
         _ => 2.25,
@@ -191,6 +180,13 @@ fn duration(effect: Effect, variant: usize) -> f32 {
 }
 
 pub(super) fn clip(effect: Effect, variant: usize) -> SoundBuffer {
+    if let Effect::Contact(pair, size) = effect {
+        let scale = match size {
+            Size::Chip => 0.55,
+            Size::Block => 1.,
+        };
+        return stone::spatial(pair, scale, variant as u32 + 1);
+    }
     if effect == Effect::Wilhelm {
         // Sunset Editorial / USC, CC0. Source and conversion in wilhelm.md.
         let samples = include_bytes!("wilhelm.s16le")
@@ -211,7 +207,7 @@ pub(super) fn clip(effect: Effect, variant: usize) -> SoundBuffer {
 }
 
 fn render(effect: Effect, variant: usize) -> Vec<f32> {
-    let mut noise = Noise(1987 + variant as u32 * 777);
+    let mut noise = Noise::new(1987 + variant as u32 * 777);
     let secs = duration(effect, variant);
     let mut samples = vec![0.; (HZ * secs) as usize];
     match effect {
@@ -219,10 +215,8 @@ fn render(effect: Effect, variant: usize) -> Vec<f32> {
         Effect::Market => voices::phrase(&mut samples, &mut noise, variant),
         Effect::Cry => voices::CALLS[variant].render(&mut samples, &mut noise),
         Effect::Steel => clang(&mut samples, &mut noise, variant),
-        Effect::Stone | Effect::Landing => {
-            masonry::impact(&mut samples, &mut noise, effect == Effect::Landing);
-        }
-        Effect::Collapse => masonry::collapse(&mut samples, &mut noise),
+        Effect::Ball => masonry::shot(&mut samples, &mut noise),
+        Effect::Collapse => masonry::collapse(&mut samples, &mut noise, variant),
         _ => eruption(&mut samples, &mut noise, effect),
     }
     samples

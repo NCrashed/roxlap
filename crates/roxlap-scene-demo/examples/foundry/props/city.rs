@@ -3,6 +3,7 @@ mod arena;
 pub(crate) use arena::{festival_camera, tour_camera};
 mod buildings;
 mod coast;
+mod contacts;
 mod country;
 pub(crate) mod eruption;
 use eruption::{END, VENT, arrival};
@@ -229,12 +230,7 @@ impl City {
 
     // One audible attack for the strongest projectile contact in a step.
     // Includes glancing blows on masonry that did not dislodge a voxel.
-    pub fn shot_sound(
-        &mut self,
-        world: &PhysicsWorld,
-        works: &Works,
-        hits: &[roxlap_physics::Impact],
-    ) {
+    fn shot_sound(&mut self, world: &PhysicsWorld, works: &Works, hits: &[roxlap_physics::Impact]) {
         use crate::sound::city::{Cue, Effect};
         let Some(id) = works.shot else { return };
         let hit = hits
@@ -246,23 +242,20 @@ impl City {
         {
             let at = ball.position + ball.rotation * h.point;
             let gain = (0.14 + 0.075 * h.impulse.sqrt()).min(0.52) as f32;
-            self.sounds.push(Cue::new(Effect::Stone, at, gain));
+            self.sounds.push(Cue::new(Effect::Ball, at, gain));
         }
     }
 
-    // Resting masonry generates many support contacts. Only a fast, heavy
-    // landing warrants its own sound, and only the strongest in a step.
-    pub fn landing_sound(&mut self, works: &Works, hits: &[roxlap_physics::TerrainImpact]) {
-        use crate::sound::city::{Cue, Effect};
-        let hit = hits
-            .iter()
-            .filter(|h| h.speed >= 3.5 && h.energy() >= 180.)
-            .max_by(|a, b| a.energy().total_cmp(&b.energy()));
-        if let Some(h) = hit
-            && works.kind(h.body) == Some(Kind::DEBRIS)
-        {
-            let gain = (0.25 + 0.005 * h.energy().sqrt()).min(0.48) as f32;
-            self.sounds.push(Cue::new(Effect::Landing, h.point, gain));
+    pub fn contact_sounds(
+        &mut self,
+        world: &PhysicsWorld,
+        works: &Works,
+        chips: &TerrainChipping,
+        hits: &roxlap_physics::Impacts,
+    ) {
+        self.shot_sound(world, works, hits.as_slice());
+        if let Some(cue) = contacts::loudest(self.grid, world, works, chips, hits) {
+            self.sounds.push(cue);
         }
     }
 

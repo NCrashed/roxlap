@@ -1,7 +1,15 @@
 //! Short, overlapping spatial events. No long-lived sources to strand on load.
 use crate::props::city::eruption::{VENT, arrival_at};
 use glam::DVec3;
+use roxlap_audio::synth::stone::Pair;
 use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Size {
+    Chip,
+    Block,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
     Market,
@@ -9,12 +17,12 @@ pub(crate) enum Effect {
     Cheer,
     Cry,
     Boom,
-    Stone,
+    Ball,
     Ash,
     Rush,
     Wilhelm,
     Collapse,
-    Landing,
+    Contact(Pair, Size),
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cue {
@@ -78,18 +86,23 @@ mod synth;
 use super::{RATE, SoundBuffer};
 pub(crate) use recording::Mix;
 
-const ALL: [Effect; 11] = [
+const ALL: [Effect; 16] = [
     Effect::Market,
     Effect::Steel,
     Effect::Cheer,
     Effect::Cry,
     Effect::Boom,
-    Effect::Stone,
+    Effect::Ball,
     Effect::Ash,
     Effect::Rush,
     Effect::Wilhelm,
     Effect::Collapse,
-    Effect::Landing,
+    Effect::Contact(Pair::Granite, Size::Chip),
+    Effect::Contact(Pair::Granite, Size::Block),
+    Effect::Contact(Pair::Sandstone, Size::Chip),
+    Effect::Contact(Pair::Sandstone, Size::Block),
+    Effect::Contact(Pair::Soil, Size::Chip),
+    Effect::Contact(Pair::Soil, Size::Block),
 ];
 
 pub(super) struct Bank<T> {
@@ -133,9 +146,9 @@ impl<T> Bank<T> {
     // deliver several simulation ticks together. Only consume audible takes.
     pub fn at(&mut self, kind: Effect, now: Duration) -> Option<&T> {
         let (deadline, millis) = match kind {
-            Effect::Stone => (&mut self.next_hit, 165),
+            Effect::Ball => (&mut self.next_hit, 165),
             Effect::Collapse => (&mut self.next_collapse, 540),
-            Effect::Landing => (&mut self.next_landing, 780),
+            Effect::Contact(..) => (&mut self.next_landing, 320),
             Effect::Cry => (&mut self.next_cry, 1000),
             Effect::Wilhelm if self.played_wilhelm => return None,
             Effect::Wilhelm => (&mut self.next_cry, 1250),
@@ -152,26 +165,38 @@ impl<T> Bank<T> {
     fn started(&mut self, kind: Effect, now: Duration) {
         self.played_wilhelm |= kind == Effect::Wilhelm;
         if kind == Effect::Collapse {
-            self.next_landing = now + Duration::from_millis(780);
+            // Let the break speak before the first block hits the ground.
+            self.next_landing = self.next_landing.max(now + Duration::from_millis(220));
         }
     }
 
     fn next(&mut self, kind: Effect) -> &T {
-        let index = kind as usize;
+        let index = ALL
+            .iter()
+            .position(|&e| e == kind)
+            .expect("registered city effect");
         let v = self.variant[index];
         self.variant[index] = (v + 1) % self.clips[index].len();
         &self.clips[index][v]
     }
 }
 
+impl Size {
+    fn radius(self) -> f32 {
+        match self {
+            Self::Chip => 125.,
+            Self::Block => 235.,
+        }
+    }
+}
 impl Effect {
     fn radius(self) -> f32 {
         match self {
             Effect::Boom => 1150.,
             Effect::Ash => 520.,
-            Effect::Stone => 175.,
+            Effect::Ball => 175.,
             Effect::Collapse => 310.,
-            Effect::Landing => 235.,
+            Effect::Contact(_, size) => size.radius(),
             Effect::Cry | Effect::Wilhelm => 225.,
             Effect::Market => 105.,
             _ => 154.,
@@ -192,9 +217,54 @@ impl Cue {
     }
 }
 
+// Physics snapshots can batch several ticks. The closest loud contact wins
+// the shared slot, and a distant cue cannot spend it before a nearby impact.
+// Process structural failures first so their brief masking interval also
+// applies to contacts in the same frame. No allocation or sorting.
+pub(super) fn audible(
+    eye: DVec3,
+    events: impl Iterator<Item = Cue>,
+) -> impl Iterator<Item = (Cue, f32)> {
+    let mut best: Option<(Cue, f32)> = None;
+    events
+        .map(Some)
+        .chain(std::iter::once(None))
+        .filter_map(move |event| {
+            let Some(cue) = event else { return best.take() };
+            let level = cue.level(eye);
+            if level < 0.008 {
+                return None;
+            }
+            if !matches!(cue.effect, Effect::Contact(..)) {
+                return Some((cue, level));
+            }
+            if best.is_none_or(|(_, old)| level > old) {
+                best = Some((cue, level));
+            }
+            None
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_loudest_audible_contact_in_a_frame_spends_a_voice() {
+        let stone = Effect::Contact(Pair::Granite, Size::Block);
+        let grit = Effect::Contact(Pair::Sandstone, Size::Chip);
+        let events = [
+            Cue::new(stone, DVec3::X * 900., 0.6),
+            Cue::new(Effect::Ball, DVec3::Y, 0.3),
+            Cue::new(grit, DVec3::X, 0.28),
+            Cue::new(stone, DVec3::X * 290., 0.21),
+        ];
+        let chosen: Vec<_> = audible(DVec3::ZERO, events.into_iter())
+            .map(|(cue, _)| cue.effect)
+            .collect();
+        assert_eq!(chosen, [Effect::Ball, grit]);
+        let far = Cue::new(stone, DVec3::X * 8000., 0.24);
+        assert_eq!(audible(DVec3::ZERO, [far].into_iter()).count(), 0);
+    }
     #[test]
     fn city_sources_have_finite_distinct_takes_and_clean_ends() {
         let mut bank = Bank::new(|clip| clip);
@@ -217,30 +287,24 @@ mod tests {
     #[test]
     fn chips_are_short_and_collapses_do_not_rattle_on_every_contact() {
         let mut bank = Bank::new(|clip| clip);
-        let hit = bank.at(Effect::Stone, Duration::ZERO).unwrap();
+        let hit = bank.at(Effect::Ball, Duration::ZERO).unwrap();
         assert!(hit.samples.len() < RATE as usize / 2);
-        assert!(bank.at(Effect::Stone, Duration::from_millis(164)).is_none());
-        assert!(bank.at(Effect::Stone, Duration::from_millis(165)).is_some());
+        assert!(bank.at(Effect::Ball, Duration::from_millis(164)).is_none());
+        assert!(bank.at(Effect::Ball, Duration::from_millis(165)).is_some());
         let collapse = Cue::collapse(DVec3::ZERO).effect;
-        assert_ne!(collapse, Effect::Stone);
+        assert_ne!(collapse, Effect::Ball);
         let start = Duration::from_millis(10);
         let rubble = bank.at(collapse, start).unwrap();
         assert!(rubble.samples.len() > RATE as usize);
         assert!(bank.at(collapse, Duration::from_millis(100)).is_none());
         assert!(bank.at(collapse, Duration::from_millis(680)).is_some());
-        assert!(bank.at(Effect::Stone, Duration::from_millis(690)).is_some());
-        assert!(
-            bank.at(Effect::Landing, Duration::from_millis(1459))
-                .is_none()
-        );
-        assert!(
-            bank.at(Effect::Landing, Duration::from_millis(1460))
-                .is_some()
-        );
-        assert!(
-            bank.at(Effect::Landing, Duration::from_millis(1550))
-                .is_none()
-        );
+        assert!(bank.at(Effect::Ball, Duration::from_millis(690)).is_some());
+        let stone = Effect::Contact(Pair::Granite, Size::Block);
+        let grit = Effect::Contact(Pair::Sandstone, Size::Chip);
+        assert!(bank.at(stone, Duration::from_millis(899)).is_none());
+        assert!(bank.at(stone, Duration::from_millis(900)).is_some());
+        assert!(bank.at(grit, Duration::from_millis(1219)).is_none());
+        assert!(bank.at(grit, Duration::from_millis(1220)).is_some());
     }
 
     #[test]

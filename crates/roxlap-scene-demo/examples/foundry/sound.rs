@@ -134,11 +134,7 @@ impl Device {
         listener: glam::DVec3,
         events: impl Iterator<Item = city::Cue>,
     ) {
-        for cue in events {
-            let gain = cue.level(listener);
-            if gain < 0.008 {
-                continue;
-            }
+        for (cue, gain) in city::audible(listener, events) {
             let Some(&key) = self.city.at(cue.effect, self.started.elapsed()) else {
                 continue;
             };

@@ -65,26 +65,40 @@ fn forum(x: i32, y: i32) -> u32 {
     }
 }
 
-pub(super) fn surface(x: i32, y: i32) -> u32 {
+// Keep the walking surface together with its colour. The chipping map
+// describes the soil beneath roads and cannot distinguish paving from grass.
+pub(super) enum Surface {
+    Paved(u32),
+    Soft(u32),
+}
+impl Surface {
+    pub(super) fn rgb(self) -> u32 {
+        match self {
+            Self::Paved(rgb) | Self::Soft(rgb) => rgb,
+        }
+    }
+}
+
+pub(super) fn surface(x: i32, y: i32) -> Surface {
     if !country::in_town(x, y) || country::avenue(x, y) {
         return country::surface(x, y);
     }
     let v = y.abs();
     if (-59..=83).contains(&x) && v <= 67 {
-        return forum(x, y);
+        return Surface::Paved(forum(x, y));
     }
     if x < -59 && v <= 21 {
-        return stair(x, y);
+        return Surface::Paved(stair(x, y));
     }
     if street(x, y) {
-        return paving(x, y);
+        return Surface::Paved(paving(x, y));
     }
     let patch = grain(x.div_euclid(6), y.div_euclid(6));
     let n = grain(x, y);
     if n < 3 {
-        0xf5_c2_4d
+        Surface::Soft(0xf5_c2_4d)
     } else {
-        0x51_83_34 + ((patch / 12 + n / 14) * 0x01_01_00)
+        Surface::Soft(0x51_83_34 + ((patch / 12 + n / 14) * 0x01_01_00))
     }
 }
 

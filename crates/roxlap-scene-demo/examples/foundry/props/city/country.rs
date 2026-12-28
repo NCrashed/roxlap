@@ -2,7 +2,7 @@
 //! and the farmsteads sit on terraces within one continuous height field.
 use super::{
     arena,
-    coast::{cypress, grain, paving, span, town},
+    coast::{Surface, cypress, grain, paving, span, town},
 };
 use glam::IVec3;
 use roxlap_scene::ColumnSpan;
@@ -114,7 +114,7 @@ fn fields(x: i32, y: i32) -> u32 {
     }
 }
 
-pub(super) fn surface(x: i32, y: i32) -> u32 {
+pub(super) fn surface(x: i32, y: i32) -> Surface {
     if (-58..=236).contains(&x)
         && (210..=443).contains(&y)
         && let Some(s) = arena::paving(x, y)
@@ -122,9 +122,9 @@ pub(super) fn surface(x: i32, y: i32) -> u32 {
         return s;
     }
     if lane(x, y) || crossroad(x, y) {
-        return paving(x, y);
+        return Surface::Paved(paving(x, y));
     }
-    fields(x, y)
+    Surface::Soft(fields(x, y))
 }
 
 pub(super) fn shore(cols: &mut Vec<ColumnSpan>, x: i32, y: i32) {
@@ -139,7 +139,7 @@ pub(super) fn shore(cols: &mut Vec<ColumnSpan>, x: i32, y: i32) {
     let color = match bank {
         0..=5 => 0xff_da_8d,
         6..=19 => rock + 0x1d_19_16_u32,
-        _ => super::coast::surface(x, y),
+        _ => super::coast::surface(x, y).rgb(),
     };
     span(cols, x, y, top, top, color);
 }

@@ -23,9 +23,9 @@ impl Mix {
     pub fn add(&mut self, camera: Camera, wave: Option<usize>, cues: Vec<Cue>) {
         let eye = DVec3::from_array(camera.pos);
         let rush = self.passage.hear(wave, eye);
-        for cue in cues.into_iter().chain(rush.into_iter().flatten()) {
+        let events = cues.into_iter().chain(rush.into_iter().flatten());
+        for (cue, gain) in super::audible(eye, events) {
             let pan = (cue.at - eye).normalize_or_zero().dot(camera.right.into()) as f32;
-            let gain = cue.level(eye);
             let weights = [
                 (1. - pan * 0.86).sqrt() * gain,
                 (1. + pan * 0.86).sqrt() * gain,

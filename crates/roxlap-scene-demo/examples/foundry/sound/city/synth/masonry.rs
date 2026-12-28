@@ -66,27 +66,19 @@ fn courtyard(buf: &mut [f32], noise: &mut Noise, feedback: f32) {
     }
 }
 
-pub(super) fn impact(buf: &mut [f32], noise: &mut Noise, landing: bool) {
-    // A landing has a deeper fundamental, a slower rebound and a last
-    // softer knock as the block settles back on its edge.
-    let (hz, feedback) = if landing {
-        (53. + noise.unit() * 26., 0.76)
-    } else {
-        (88. + noise.unit() * 39., 0.63)
-    };
+// Preserve the sharp ringing attack of the player's projectile.
+pub(super) fn shot(buf: &mut [f32], noise: &mut Noise) {
+    let hz = 88. + noise.unit() * 39.;
     block(buf, noise, 0., hz, 1.);
-    if landing {
-        let t = 0.063 + noise.unit() * 0.079;
-        block(buf, noise, t, hz * 1.65, 0.55);
-        block(buf, noise, t * 2.67, hz * 2.31, 0.23);
-    } else {
-        let t = 0.011 + noise.unit() * 0.019;
-        block(buf, noise, t, hz * 2.8, 0.47);
-    }
-    courtyard(buf, noise, feedback);
+    let t = 0.011 + noise.unit() * 0.019;
+    block(buf, noise, t, hz * 2.8, 0.47);
+    courtyard(buf, noise, 0.63);
 }
 
-pub(super) fn collapse(buf: &mut [f32], noise: &mut Noise) {
+// One composite voice per structural event. The low roar is continuous,
+// with separate cracks as the load reaches different courses of masonry.
+pub(super) fn collapse(buf: &mut [f32], noise: &mut Noise, variant: usize) {
+    use roxlap_audio::synth::stone::{self, Pair};
     let fall = 0.109 + 0.156 * noise.unit();
     let mut air = Mode::new(51., 29.);
     let mut roll = Mode::new(115., 83.);
@@ -94,18 +86,24 @@ pub(super) fn collapse(buf: &mut [f32], noise: &mut Noise) {
         let t = i as f32 / HZ;
         let w = noise.white();
         let envelope = (t / fall).min(1.) * (-1.84 * (t - fall).max(0.)).exp();
-        *sample = envelope * (0.55 * air.ring(w) + 0.41 * roll.ring(w));
+        *sample = envelope * (0.32 * air.ring(w) + 0.23 * roll.ring(w));
     }
-    block(buf, noise, 0., 142., 0.92);
-    block(buf, noise, fall, 61., 1.28);
-    // Fewer, individually audible boulders as the pile settles.
-    let mut t = fall;
-    for i in 0..8 {
-        t += 0.055 + (0.108 + 0.021 * i as f32) * noise.unit();
-        let hz = 59. + noise.unit().powi(2) * 157.;
-        block(buf, noise, t, hz, 0.84 * (1. - i as f32 * 0.105));
+    for (i, (pair, scale, t, gain)) in [
+        (Pair::Sandstone, 0.72, 0., 0.92),
+        (Pair::Granite, 1.14, fall, 1.15),
+        (Pair::Sandstone, 1., 0.56 + 0.29 * noise.unit(), 0.74),
+        (Pair::Granite, 0.59, 1.16 + 0.32 * noise.unit(), 0.43),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seed = 100 + (variant * 4 + i) as u32;
+        let stone = stone::spatial(pair, scale, seed);
+        for (out, x) in buf.iter_mut().skip((t * HZ) as usize).zip(stone.samples) {
+            *out += gain * x;
+        }
     }
-    courtyard(buf, noise, 0.78);
+    courtyard(buf, noise, 0.63);
 }
 
 #[cfg(test)]
@@ -128,7 +126,7 @@ mod tests {
 
     #[test]
     fn masonry_retains_a_low_tail_after_the_attack() {
-        for effect in [Effect::Stone, Effect::Landing, Effect::Collapse] {
+        for effect in [Effect::Ball, Effect::Collapse] {
             for i in 0..takes(effect) {
                 let s = clip(effect, i).samples;
                 let range = |ms: usize| HZ as usize * ms / 1000;

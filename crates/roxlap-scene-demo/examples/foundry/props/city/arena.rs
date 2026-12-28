@@ -1,6 +1,9 @@
 //! Twenty-four bays around an elliptical sand floor. The arch, its orders,
 //! and the seating all share angular coordinates across the four load domains.
-use super::{coast::grain, plan::Mason};
+use super::{
+    coast::{Surface, grain},
+    plan::Mason,
+};
 use std::f64::consts::TAU;
 
 const CREAM: u32 = 0xff_eb_bc;
@@ -42,15 +45,15 @@ impl Bay {
     }
 }
 
-pub(super) fn paving(x: i32, y: i32) -> Option<u32> {
+pub(super) fn paving(x: i32, y: i32) -> Option<Surface> {
     let b = Bay::at(x, y);
     let sandy = 0xe3_af_6a + (grain(x, y) % 18) * 0x01_01_01;
     match b.depth {
-        54.. => Some(sandy),
-        50..=53 => Some(OCHRE),
-        -6 | -12 => Some(RED),
-        -11..=-7 if (x + y).rem_euclid(8) < 4 => Some(GOLD),
-        -16.. => Some(super::coast::paving(x, y)),
+        54.. => Some(Surface::Soft(sandy)),
+        50..=53 => Some(Surface::Paved(OCHRE)),
+        -6 | -12 => Some(Surface::Paved(RED)),
+        -11..=-7 if (x + y).rem_euclid(8) < 4 => Some(Surface::Paved(GOLD)),
+        -16.. => Some(Surface::Paved(super::coast::paving(x, y))),
         _ => None,
     }
 }
