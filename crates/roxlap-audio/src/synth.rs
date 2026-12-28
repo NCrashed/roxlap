@@ -7,6 +7,35 @@
 //! purpose. Real assets can replace them at the playback layer (the
 //! kira backend also accepts encoded files via its own loaders).
 
+pub mod stone;
+
+/// Deterministic excitation for procedural sound effects. Seed each take
+/// independently so a change of playback order never changes its timbre.
+pub struct Noise(u32);
+
+impl Noise {
+    /// Start a reproducible 32-bit noise sequence.
+    #[must_use]
+    pub const fn new(seed: u32) -> Self {
+        Self(seed)
+    }
+
+    /// Uniform noise in the half-open interval `[0, 1)`.
+    pub fn unit(&mut self) -> f32 {
+        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (self.0 >> 8) as f32 / 16_777_216.
+    }
+
+    /// Bipolar white noise in `[-1, 1)`.
+    pub fn white(&mut self) -> f32 {
+        2. * self.unit() - 1.
+    }
+
+    fn vary(&mut self, amount: f32) -> f32 {
+        1. + amount * self.white()
+    }
+}
+
 use std::f32::consts::TAU;
 
 /// A mono PCM buffer in `-1..=1` floats — the backend-agnostic sound
