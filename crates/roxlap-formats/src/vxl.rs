@@ -147,7 +147,8 @@ impl Vxl {
         let n_cols = vsid as usize * vsid as usize;
         let columns = std::iter::repeat_n(&EMPTY_COLUMN_SLAB[..], n_cols);
         let mut vxl = Self::from_columns(vsid, columns);
-        let headroom = n_cols * DEFAULT_EDIT_HEADROOM_PER_COLUMN;
+        // More than a 32-bit `usize` on the web for large maps.
+        let headroom = n_cols.saturating_mul(DEFAULT_EDIT_HEADROOM_PER_COLUMN);
         vxl.reserve_edit_capacity(headroom.min(MAX_DEFAULT_HEADROOM));
         vxl
     }
