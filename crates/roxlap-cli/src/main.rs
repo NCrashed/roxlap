@@ -1,11 +1,11 @@
 //! roxlap-cli — asset tool for the roxlap voxel engine.
 //!
-//! Three subcommands:
+//! Subcommands:
 //!
 //! - `info <file>` — identify + summarise any roxlap-readable asset
 //!   (`.vox`, `.kv6`, `.kvx`, `.vxl`, `.kfa`, `.rvc`, `.rkc`, scene
-//!   snapshots). Detection is magic-based where the format has one,
-//!   extension-based for the two that don't (`.kvx`, `.vxl`).
+//!   snapshots). Detection is magic-based, except for `.kvx`, which has
+//!   no magic and goes by extension.
 //! - `vox2kv6 <in.vox> <out.kv6>` — MagicaVoxel → kv6 sprite model(s).
 //!   A multi-model file writes `out_0.kv6`, `out_1.kv6`, ….
 //! - `vox2rvc <in.vox> <out.rvc> [frame_ms]` — MagicaVoxel models as
@@ -20,7 +20,7 @@
 //! - `png2rvc <in.png> <out.rvc> [thickness]` — APNG (or a single
 //!   still PNG) → billboard voxel clip. For a numbered frame
 //!   sequence, pass the frames then the output:
-//!   `png2rvc <f0.png> <f1.png> … <out.rvc>` (80 ms per frame).
+//!   `png2rvc <f0.png> <f1.png> … <out.rvc>` (100 ms per frame).
 //! - `chunks <snapshot> <grid>` — list a snapshot grid's resident
 //!   chunks with their edit versions (`grid` = the raw id `info`
 //!   prints).
@@ -33,80 +33,184 @@
 //!
 //! Exit codes: `0` ok, `1` operation failed, `2` usage error.
 
+use std::ffi::{OsStr, OsString};
+use std::fmt::Display;
+use std::io::{ErrorKind, Write as _};
 use std::path::Path;
 use std::process::ExitCode;
 
 use roxlap_formats::voxel_clip::{LoopMode, VoxelClip};
 use roxlap_formats::{character, kfa, kv6, kvx, vox, vxl};
 
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let str_args: Vec<&str> = args.iter().map(String::as_str).collect();
-    match str_args.as_slice() {
-        ["info", path] => run(info(Path::new(path))),
-        ["vox2kv6", input, output] => run(vox2kv6(Path::new(input), Path::new(output))),
-        ["vox2rvc", input, output] => run(vox2rvc(Path::new(input), Path::new(output), 80)),
-        ["vox2rvc", input, output, ms] => match ms.parse::<u32>() {
-            Ok(ms) if ms > 0 => run(vox2rvc(Path::new(input), Path::new(output), ms)),
-            _ => usage(&format!("frame_ms must be a positive integer, got {ms:?}")),
-        },
-        ["kv62vox", input, output] => run(kv62vox(Path::new(input), Path::new(output))),
-        ["gif2rvc", input, output] => run(gif2rvc(Path::new(input), Path::new(output), 1)),
-        ["gif2rvc", input, output, th] => match th.parse::<u32>() {
-            Ok(th) if th > 0 => run(gif2rvc(Path::new(input), Path::new(output), th)),
-            _ => usage(&format!("thickness must be a positive integer, got {th:?}")),
-        },
-        ["png2rvc", input, output] => run(png2rvc_apng(Path::new(input), Path::new(output), 1)),
-        ["png2rvc", input, output, th] if th.parse::<u32>().is_ok_and(|t| t > 0) => {
-            let th = th.parse::<u32>().expect("guard checked");
-            run(png2rvc_apng(Path::new(input), Path::new(output), th))
-        }
-        ["png2rvc", parts @ ..] if parts.len() > 2 => {
-            let frames: Vec<&Path> = parts[..parts.len() - 1].iter().map(Path::new).collect();
-            run(png2rvc_frames(&frames, Path::new(parts[parts.len() - 1])))
-        }
-        ["chunks", snap, grid] => match grid.parse::<u32>() {
-            Ok(grid) => run(list_chunks(Path::new(snap), grid)),
-            Err(_) => usage(&format!("grid must be the raw integer id, got {grid:?}")),
-        },
-        ["extract", snap, grid, chunk, out] => {
-            match (grid.parse::<u32>(), parse_chunk_idx(chunk)) {
-                (Ok(grid), Some(idx)) => run(extract(Path::new(snap), grid, idx, Path::new(out))),
-                (Err(_), _) => usage(&format!("grid must be the raw integer id, got {grid:?}")),
-                (_, None) => usage(&format!(
-                    "chunk must be three comma-separated integers (chx,chy,chz), got {chunk:?}"
-                )),
-            }
-        }
-        _ => usage("expected a subcommand"),
+const USAGE: &str = "\
+Usage:
+  roxlap-cli info <file>
+  roxlap-cli vox2kv6 <in.vox> <out.kv6>
+  roxlap-cli vox2rvc <in.vox> <out.rvc> [frame_ms]
+  roxlap-cli kv62vox <in.kv6> <out.vox>
+  roxlap-cli gif2rvc <in.gif> <out.rvc> [thickness]
+  roxlap-cli png2rvc <in.(a)png> <out.rvc> [thickness]
+  roxlap-cli png2rvc <frame0.png> <frame1.png> … <out.rvc>
+  roxlap-cli chunks <snapshot> <grid>
+  roxlap-cli extract <snapshot> <grid> <chx,chy,chz> <out.(vxl|kv6|vox)>
+";
+
+/// Default `vox2rvc` frame duration, in ms.
+const DEFAULT_FRAME_MS: u32 = 80;
+
+enum Error {
+    /// The arguments make no sense; the usage text is shown too.
+    Usage(String),
+    /// The operation itself failed.
+    Failed(String),
+}
+
+impl From<String> for Error {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
     }
 }
 
-fn run(result: Result<(), String>) -> ExitCode {
-    match result {
+fn main() -> ExitCode {
+    // Not `env::args`, which panics on file names that aren't UTF-8.
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let args: Vec<&Path> = args.iter().map(Path::new).collect();
+    match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
+        Err(Error::Failed(e)) => {
             eprintln!("roxlap-cli: {e}");
             ExitCode::FAILURE
         }
+        Err(Error::Usage(problem)) => {
+            eprint!("roxlap-cli: {problem}\n\n{USAGE}");
+            ExitCode::from(2)
+        }
     }
 }
 
-fn usage(problem: &str) -> ExitCode {
-    eprintln!(
-        "roxlap-cli: {problem}\n\n\
-         Usage:\n  \
-         roxlap-cli info <file>\n  \
-         roxlap-cli vox2kv6 <in.vox> <out.kv6>\n  \
-         roxlap-cli vox2rvc <in.vox> <out.rvc> [frame_ms]\n  \
-         roxlap-cli kv62vox <in.kv6> <out.vox>\n  \
-         roxlap-cli gif2rvc <in.gif> <out.rvc> [thickness]\n  \
-         roxlap-cli png2rvc <in.(a)png> <out.rvc> [thickness]\n  \
-         roxlap-cli png2rvc <frame0.png> <frame1.png> … <out.rvc>\n  \
-         roxlap-cli chunks <snapshot> <grid>\n  \
-         roxlap-cli extract <snapshot> <grid> <chx,chy,chz> <out.(vxl|kv6|vox)>"
-    );
-    ExitCode::from(2)
+fn run(args: &[&Path]) -> Result<(), Error> {
+    let Some((command, args)) = args.split_first() else {
+        return Err(Error::Usage("expected a subcommand".to_string()));
+    };
+    let command = command.to_string_lossy();
+    match (&*command, args) {
+        ("help" | "--help" | "-h", _) => print(USAGE)?,
+        ("info", [path]) => info(path)?,
+        ("vox2kv6", [input, output]) => {
+            check_output(&[input], output)?;
+            vox2kv6(input, output)?;
+        }
+        ("vox2rvc", [input, output, ms @ ..]) if ms.len() < 2 => {
+            check_output(&[input], output)?;
+            vox2rvc(input, output, positive("frame_ms", ms, DEFAULT_FRAME_MS)?)?;
+        }
+        ("kv62vox", [input, output]) => {
+            check_output(&[input], output)?;
+            kv62vox(input, output)?;
+        }
+        ("gif2rvc", [input, output, thickness @ ..]) if thickness.len() < 2 => {
+            check_output(&[input], output)?;
+            gif2rvc(input, output, positive("thickness", thickness, 1)?)?;
+        }
+        // Three arguments are `in out thickness` or `frame frame out`.
+        // Only the first form has a number or a stray word after an `.rvc`.
+        ("png2rvc", [input, output, thickness @ ..])
+            if thickness.is_empty()
+                || thickness.len() == 1
+                    && (is_integer(thickness[0])
+                        || extension(output).as_deref() == Some("rvc")) =>
+        {
+            check_output(&[input], output)?;
+            png2rvc_apng(input, output, positive("thickness", thickness, 1)?)?;
+        }
+        ("png2rvc", [frames @ .., output]) if frames.len() > 1 => {
+            check_output(frames, output)?;
+            png2rvc_frames(frames, output)?;
+        }
+        ("chunks", [snapshot, grid]) => list_chunks(snapshot, grid_id(grid)?)?,
+        ("extract", [snapshot, grid, chunk, output]) => {
+            let grid = grid_id(grid)?;
+            let index = chunk.to_str().and_then(parse_chunk_idx).ok_or_else(|| {
+                Error::Usage(format!(
+                    "chunk must be three comma-separated integers (chx,chy,chz), got {:?}",
+                    chunk.to_string_lossy()
+                ))
+            })?;
+            extract(snapshot, grid, index, output)?;
+        }
+        (
+            "info" | "vox2kv6" | "vox2rvc" | "kv62vox" | "gif2rvc" | "png2rvc" | "chunks"
+            | "extract",
+            _,
+        ) => {
+            return Err(Error::Usage(format!(
+                "wrong number of arguments for {command}"
+            )));
+        }
+        _ => return Err(Error::Usage(format!("unknown subcommand {command:?}"))),
+    }
+    Ok(())
+}
+
+fn is_integer(arg: &Path) -> bool {
+    arg.to_str().is_some_and(|s| s.parse::<i64>().is_ok())
+}
+
+/// An optional trailing argument that must be a positive integer.
+fn positive(name: &str, arg: &[&Path], default: u32) -> Result<u32, Error> {
+    let Some(arg) = arg.first() else {
+        return Ok(default);
+    };
+    arg.to_str()
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| n > 0)
+        .ok_or_else(|| {
+            Error::Usage(format!(
+                "{name} must be a positive integer, got {:?}",
+                arg.to_string_lossy()
+            ))
+        })
+}
+
+fn grid_id(arg: &Path) -> Result<u32, Error> {
+    arg.to_str().and_then(|s| s.parse().ok()).ok_or_else(|| {
+        Error::Usage(format!(
+            "grid must be the raw integer id, got {:?}",
+            arg.to_string_lossy()
+        ))
+    })
+}
+
+/// Refuse an output with an input's extension. `png2rvc *.png` without an
+/// output name would otherwise overwrite the last frame.
+fn check_output(inputs: &[&Path], output: &Path) -> Result<(), Error> {
+    match extension(output) {
+        Some(ext) if inputs.iter().any(|i| extension(i).as_ref() == Some(&ext)) => {
+            Err(Error::Usage(format!(
+                "the output {} has the same extension as the input",
+                output.display()
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The lowercase file extension.
+fn extension(path: &Path) -> Option<String> {
+    Some(path.extension()?.to_str()?.to_ascii_lowercase())
+}
+
+/// Print to stdout. A reader that stops early (`| head`) is not an error.
+fn print(text: &str) -> Result<(), String> {
+    match std::io::stdout().write_all(text.as_bytes()) {
+        Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(format!("writing to stdout: {e}")),
+        _ => Ok(()),
+    }
+}
+
+/// Put the file name in front of an error.
+fn in_file<E: Display>(path: &Path) -> impl Fn(E) -> String {
+    move |e| format!("{}: {e}", path.display())
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
@@ -115,8 +219,11 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
 
 fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| format!("writing {}: {e}", path.display()))?;
-    println!("wrote {} ({} bytes)", path.display(), bytes.len());
-    Ok(())
+    print(&format!(
+        "wrote {} ({} bytes)\n",
+        path.display(),
+        bytes.len()
+    ))
 }
 
 // ---- info ---------------------------------------------------------------
@@ -135,8 +242,8 @@ enum Kind {
 }
 
 /// Sniff the format. Magic bytes win (`.vox`/`.kv6`/`.kfa`/`.rvc`/
-/// `.rkc`/snapshots all carry one); `.kvx` and `.vxl` have none, so
-/// they fall back to the file extension.
+/// `.rkc`/`.vxl`/snapshots all carry one); `.kvx` has none, so it falls
+/// back to the file extension.
 fn sniff(path: &Path, bytes: &[u8]) -> Option<Kind> {
     if bytes.len() >= 4 {
         match &bytes[..4] {
@@ -145,16 +252,12 @@ fn sniff(path: &Path, bytes: &[u8]) -> Option<Kind> {
             b"Kwlk" => return Some(Kind::Kfa),
             b"RVCL" => return Some(Kind::Rvc),
             b"RKCH" => return Some(Kind::Rkc),
+            [0x00, 0x20, 0x07, 0x09] => return Some(Kind::Vxl),
             m if *m == roxlap_scene::snapshot::SNAPSHOT_MAGIC => return Some(Kind::Snapshot),
             _ => {}
         }
     }
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
+    match extension(path).as_deref() {
         Some("kvx") => Some(Kind::Kvx),
         Some("vxl") => Some(Kind::Vxl),
         _ => None,
@@ -165,16 +268,12 @@ fn info(path: &Path) -> Result<(), String> {
     let bytes = read(path)?;
     let kind = sniff(path, &bytes).ok_or_else(|| {
         format!(
-            "{}: unrecognised format (no known magic; .kvx/.vxl are \
+            "{}: unrecognised format (no known magic; .kvx is \
              detected by extension)",
             path.display()
         )
     })?;
-    print!(
-        "{}",
-        summarize(kind, &bytes).map_err(|e| format!("{}: {e}", path.display()))?
-    );
-    Ok(())
+    print(&summarize(kind, &bytes).map_err(in_file(path))?)
 }
 
 /// Parse `bytes` as `kind` and render the human summary. Separated
@@ -228,7 +327,7 @@ fn summarize(kind: Kind, bytes: &[u8]) -> Result<String, String> {
             let m = kfa::parse(bytes).map_err(|e| e.to_string())?;
             let _ = writeln!(
                 w,
-                "kfa animation rig: for {:?}, {} hinge(s), {} frame(s), {} sequence entrie(s)",
+                "kfa animation rig: for {:?}, {} hinge(s), {} frame(s), {} sequence step(s)",
                 String::from_utf8_lossy(&m.kv6_name),
                 m.hinges.len(),
                 m.frmval.len(),
@@ -238,10 +337,10 @@ fn summarize(kind: Kind, bytes: &[u8]) -> Result<String, String> {
         Kind::Rvc => {
             // `voxel_clip::ParseError` is Debug-only (no Display).
             let c = VoxelClip::parse(bytes).map_err(|e| format!("{e:?}"))?;
-            let total_ms: u32 = if c.durations.is_empty() {
-                c.default_frame_ms * u32::try_from(c.frames.len()).unwrap_or(0)
+            let total_ms: u64 = if c.durations.is_empty() {
+                u64::from(c.default_frame_ms) * c.frames.len() as u64
             } else {
-                c.durations.iter().sum()
+                c.durations.iter().map(|&ms| u64::from(ms)).sum()
             };
             let _ = writeln!(
                 w,
@@ -267,7 +366,7 @@ fn summarize(kind: Kind, bytes: &[u8]) -> Result<String, String> {
             );
         }
         Kind::Snapshot => {
-            let scene = roxlap_scene::Scene::load_snapshot(bytes).map_err(|e| format!("{e:?}"))?;
+            let scene = roxlap_scene::Scene::load_snapshot(bytes).map_err(|e| e.to_string())?;
             let _ = writeln!(w, "scene snapshot: {} grid(s)", scene.grid_count());
             for (id, g) in scene.grids() {
                 let edited = g.chunk_versions().values().filter(|&&v| v != 0).count();
@@ -300,22 +399,24 @@ fn parse_vox_models(bytes: &[u8]) -> Result<Vec<roxlap_formats::kv6::Kv6>, Strin
 }
 
 fn vox2kv6(input: &Path, output: &Path) -> Result<(), String> {
-    let models = parse_vox_models(&read(input)?)?;
+    let models = parse_vox_models(&read(input)?).map_err(in_file(input))?;
     if models.len() == 1 {
         return write(output, &kv6::serialize(&models[0]));
     }
     // Multi-model: out.kv6 → out_0.kv6, out_1.kv6, …
-    let stem = output.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
-    let ext = output.extension().and_then(|e| e.to_str()).unwrap_or("kv6");
+    let stem = output.file_stem().unwrap_or(OsStr::new("out"));
+    let ext = output.extension().unwrap_or(OsStr::new("kv6"));
     for (i, m) in models.iter().enumerate() {
-        let path = output.with_file_name(format!("{stem}_{i}.{ext}"));
-        write(&path, &kv6::serialize(m))?;
+        let mut name = stem.to_os_string();
+        name.push(format!("_{i}."));
+        name.push(ext);
+        write(&output.with_file_name(name), &kv6::serialize(m))?;
     }
     Ok(())
 }
 
 fn vox2rvc(input: &Path, output: &Path, frame_ms: u32) -> Result<(), String> {
-    let clip = vox_to_clip(&read(input)?, frame_ms)?;
+    let clip = vox_to_clip(&read(input)?, frame_ms).map_err(in_file(input))?;
     write(output, &clip.serialize())
 }
 
@@ -328,9 +429,19 @@ fn vox_to_clip(bytes: &[u8], frame_ms: u32) -> Result<VoxelClip, String> {
 }
 
 fn kv62vox(input: &Path, output: &Path) -> Result<(), String> {
-    let kv6 = kv6::parse(&read(input)?).map_err(|e| e.to_string())?;
-    let file = vox::VoxFile::from_kv6(&kv6);
-    write(output, &vox::serialize(&file))
+    let kv6 = kv6::parse(&read(input)?).map_err(in_file(input))?;
+    write(output, &kv6_to_vox(&kv6).map_err(in_file(input))?)
+}
+
+/// `.vox` stores coordinates as bytes, so readers reject longer models.
+fn kv6_to_vox(kv6: &kv6::Kv6) -> Result<Vec<u8>, String> {
+    let (x, y, z) = (kv6.xsiz, kv6.ysiz, kv6.zsiz);
+    if [x, y, z].iter().any(|size| !(1..=256).contains(size)) {
+        return Err(format!(
+            "a {x}x{y}x{z} model doesn't fit a .vox, which holds 1 to 256 voxels per side"
+        ));
+    }
+    Ok(vox::serialize(&vox::VoxFile::from_kv6(kv6)))
 }
 
 fn gif2rvc(input: &Path, output: &Path, thickness: u32) -> Result<(), String> {
@@ -339,7 +450,7 @@ fn gif2rvc(input: &Path, output: &Path, thickness: u32) -> Result<(), String> {
         thickness,
         ..GifImportOpts::default()
     };
-    let clip = voxel_clip_from_gif(&read(input)?, &opts).map_err(|e| e.to_string())?;
+    let clip = voxel_clip_from_gif(&read(input)?, &opts).map_err(in_file(input))?;
     write(output, &clip.serialize())
 }
 
@@ -349,7 +460,7 @@ fn png2rvc_apng(input: &Path, output: &Path, thickness: u32) -> Result<(), Strin
         thickness,
         ..PngImportOpts::default()
     };
-    let clip = voxel_clip_from_apng(&read(input)?, &opts).map_err(|e| e.to_string())?;
+    let clip = voxel_clip_from_apng(&read(input)?, &opts).map_err(in_file(input))?;
     write(output, &clip.serialize())
 }
 
@@ -378,7 +489,7 @@ fn parse_chunk_idx(s: &str) -> Option<glam::IVec3> {
 
 fn load_scene(path: &Path) -> Result<roxlap_scene::Scene, String> {
     roxlap_scene::Scene::load_snapshot(&read(path)?)
-        .map_err(|e| format!("{}: not a readable scene snapshot: {e:?}", path.display()))
+        .map_err(|e| format!("{}: not a readable scene snapshot: {e}", path.display()))
 }
 
 /// Find a grid by the raw id `info` prints.
@@ -396,26 +507,26 @@ fn grid_by_raw(scene: &roxlap_scene::Scene, raw: u32) -> Result<&roxlap_scene::G
 fn list_chunks(snap: &Path, grid_raw: u32) -> Result<(), String> {
     let scene = load_scene(snap)?;
     let grid = grid_by_raw(&scene, grid_raw)?;
-    let mut idxs: Vec<(glam::IVec3, u64)> = grid
-        .chunk_versions()
-        .iter()
-        .map(|(&i, &v)| (i, v))
-        .collect();
-    idxs.sort_by_key(|(i, _)| (i.z, i.y, i.x));
-    println!(
-        "grid {grid_raw} ({}): {} chunk(s)",
+    print(&chunk_table(grid_raw, grid))
+}
+
+fn chunk_table(grid_raw: u32, grid: &roxlap_scene::Grid) -> String {
+    use std::fmt::Write as _;
+    // Not `chunk_versions`: it leaves out chunks that were never edited.
+    let mut chunks: Vec<glam::IVec3> = grid.chunk_indices().copied().collect();
+    chunks.sort_unstable_by_key(|i| (i.z, i.y, i.x));
+    let mut out = format!(
+        "grid {grid_raw} ({}): {} chunk(s)\n",
         grid.name.as_deref().unwrap_or("-"),
-        idxs.len()
+        chunks.len()
     );
-    for (i, v) in idxs {
-        let state = if v == 0 {
-            "pristine".to_string()
-        } else {
-            format!("edited v{v}")
+    for i in chunks {
+        let _ = match grid.chunk_version(i) {
+            0 => writeln!(out, "  ({}, {}, {}) pristine", i.x, i.y, i.z),
+            v => writeln!(out, "  ({}, {}, {}) edited v{v}", i.x, i.y, i.z),
         };
-        println!("  ({}, {}, {}) {state}", i.x, i.y, i.z);
     }
-    Ok(())
+    out
 }
 
 /// The chunk as a kv6 model: every voxel of the chunk except the
@@ -447,17 +558,10 @@ fn extract_chunk_bytes(
             idx.x, idx.y, idx.z
         )
     })?;
-    match out
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
+    match extension(out).as_deref() {
         Some("vxl") => Ok(vxl::serialize(chunk)),
         Some("kv6") => Ok(kv6::serialize(&chunk_to_kv6(chunk))),
-        Some("vox") => Ok(vox::serialize(&vox::VoxFile::from_kv6(&chunk_to_kv6(
-            chunk,
-        )))),
+        Some("vox") => kv6_to_vox(&chunk_to_kv6(chunk)),
         other => Err(format!(
             "unsupported output extension {other:?} (use .vxl, .kv6 or .vox)"
         )),
@@ -542,10 +646,6 @@ mod tests {
         assert!(s.contains("3x3x3, 1 voxels"), "got: {s}");
     }
 
-    /// Snapshot → chunk → every export format round-trips: `.vxl`
-    /// reparses as the same chunk, `.kv6`/`.vox` carry the edited
-    /// voxels (minus the bedrock placeholder plane, dropped by
-    /// design).
     /// CT.8 — extracting a carved-through chunk: empty-sentinel and
     /// air-terminal columns export cleanly in every format (no phantom
     /// bedrock voxels reappear on the way out).
@@ -598,6 +698,10 @@ mod tests {
         vox::parse(&vox_bytes).expect("carved vox parses");
     }
 
+    /// Snapshot → chunk → every export format round-trips: `.vxl`
+    /// reparses as the same chunk, `.kv6`/`.vox` carry the edited
+    /// voxels (minus the bedrock placeholder plane, dropped by
+    /// design).
     #[test]
     fn extract_chunk_all_formats() {
         use glam::{DVec3, IVec3};
