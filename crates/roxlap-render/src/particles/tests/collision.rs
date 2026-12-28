@@ -124,3 +124,57 @@ fn bounce_uses_the_grid_of_the_surface() {
     let want = Vec3::new(-0.5, 0.125, -0.25);
     assert!(Vec3::from_array(vel).distance(want) < 1e-6, "{vel:?}");
 }
+
+fn scene_with(origin: DVec3, voxels: &[[i32; 3]]) -> Scene {
+    let mut scene = Scene::new();
+    let id = scene.add_grid(GridTransform::at(origin));
+    let grid = scene.grid_mut(id).unwrap();
+    for &voxel in voxels {
+        grid.set_voxel(voxel.into(), Some(VoxColor(0x80FF_FFFF)));
+    }
+    scene
+}
+
+/// A step can cross the plane of a side face before it reaches the top.
+#[test]
+fn bounce_flips_only_the_face_that_was_hit() {
+    let half = DVec3::new(0.5, 0.0, 0.0);
+    let top = scene_with(half, &[[1, 0, 10]]);
+    assert_eq!(
+        bounce(&top, [1.4, 0.5, 9.0], [1.0, 0.0, 4.0]),
+        [0.5, 0.0, -2.0]
+    );
+    // Mirrored.
+    assert_eq!(
+        bounce(&top, [2.6, 0.5, 9.0], [-1.0, 0.0, 4.0]),
+        [-0.5, 0.0, -2.0]
+    );
+    // Past the top edge first, then into the side.
+    let side = bounce(&top, [1.0, 0.5, 9.9], [4.0, 0.0, 1.0]);
+    assert_eq!(side, [-2.0, 0.0, 0.5]);
+    // Exactly on the edge.
+    let edge = scene_with(DVec3::ZERO, &[[1, 0, 10]]);
+    assert_eq!(
+        bounce(&edge, [0.5, 0.5, 9.5], [4.0, 0.0, 4.0]),
+        [-2.0, 0.0, -2.0]
+    );
+}
+
+/// The surface counts, not the voxel inside the wall where the step ends.
+#[test]
+fn bounce_of_a_fast_particle_uses_the_first_surface() {
+    let scene = scene_with_floor();
+    let vel = bounce(&scene, [0.9, 0.5, 9.5], [2.0, 0.0, 8.0]);
+    assert_eq!(vel, [1.0, 0.0, -4.0]);
+}
+
+/// Deep inside a wall there is no surface to bounce off.
+#[test]
+fn bounce_inside_a_wall_goes_back() {
+    let mut scene = scene_with(DVec3::ZERO, &[]);
+    let id = scene.grids().next().unwrap().0;
+    let grid = scene.grid_mut(id).unwrap();
+    grid.set_rect(IVec3::ZERO, IVec3::splat(8), Some(VoxColor(0x80FF_FFFF)));
+    let vel = bounce(&scene, [4.5, 4.5, 4.5], [1.0, 0.5, 2.0]);
+    assert_eq!(vel, [-0.5, -0.25, -1.0]);
+}

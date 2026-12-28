@@ -1,4 +1,6 @@
-use glam::Vec3;
+use glam::{IVec3, Vec3};
+use roxlap_formats::VoxColor;
+use roxlap_scene::GridTransform;
 
 use super::super::particle::{fade_alpha, particle_xf};
 use super::super::random::cone_dir;
@@ -86,6 +88,60 @@ fn strong_drag_stops_a_particle_but_never_turns_it_back() {
     assert_eq!(sys.particles()[0].vel, [8.0, 0.0, 0.0]);
     sys.update(0.1);
     assert_eq!(sys.particles()[0].vel, [0.0, 0.0, 0.0]);
+}
+
+/// Not even by a rounding error, and gravity still pulls.
+#[test]
+fn drag_never_changes_the_direction() {
+    for (drag, dt) in [
+        (100.0, 0.1),
+        (10.0, 0.1),
+        (9.999_999, 0.1),
+        (3.0, 1.0 / 3.0),
+        (59.999_996, 1.0 / 60.0),
+    ] {
+        for i in 1..=2_000 {
+            let speed = i as f32 * 0.013;
+            let mut sys = ParticleSystem::new(86);
+            sys.add_emitter(ParticleEmitterDef {
+                spawn: SpawnMode::Burst(1),
+                velocity: VelocityDef {
+                    base: [speed, -speed, 0.0],
+                    ..Default::default()
+                },
+                gravity: [0.0, 0.0, 10.0],
+                drag,
+                ..base_def()
+            });
+            sys.update(dt);
+            let [x, y, z] = sys.particles()[0].vel;
+            assert!(x >= 0.0 && y <= 0.0, "drag {drag}, speed {speed}: {x} {y}");
+            assert_eq!(z, 10.0 * dt as f32);
+        }
+    }
+}
+
+/// The particle has stopped, so the wall behind it is out of reach.
+#[test]
+fn a_stopped_particle_does_not_hit_the_wall_behind_it() {
+    let mut scene = Scene::new();
+    let id = scene.add_grid(GridTransform::identity());
+    let grid = scene.grid_mut(id).unwrap();
+    grid.set_voxel(IVec3::ZERO, Some(VoxColor(0x80FF_FFFF)));
+    let mut sys = ParticleSystem::new(87);
+    sys.add_emitter(ParticleEmitterDef {
+        pos: [1.25, 0.5, 0.5],
+        spawn: SpawnMode::Burst(1),
+        velocity: VelocityDef {
+            base: [0.9, 0.0, 0.0],
+            ..Default::default()
+        },
+        drag: 100.0,
+        collision: CollisionMode::Kill,
+        ..base_def()
+    });
+    sys.update_with_scene(0.1, &scene);
+    assert_eq!(sys.particle_count(), 1);
 }
 
 #[test]

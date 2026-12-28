@@ -85,7 +85,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Scene::resolve_voxel` and `SceneRenderer::pick` find the voxel on finely
   scaled grids and at a slant. They looked half a world unit further in, which
   could be past a thin or finely scaled surface, and took the first grid
-  instead of the nearest. A NaN position no longer counts as voxel 0.
+  instead of the nearest. Positions that are NaN or outside the voxel range no
+  longer resolve to a voxel at the edge or at 0.
+- `Scene::raycast` no longer hits the surface a ray starts on when the ray
+  leaves it.
 - Particles bounce off the surface they hit and keep their sideways speed. Most
   flew straight back.
 - Strong particle drag no longer reverses particles in a long frame.

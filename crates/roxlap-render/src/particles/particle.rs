@@ -1,6 +1,6 @@
 //! One particle: its flight, its collisions and its looks.
 
-use glam::{IVec3, Vec3};
+use glam::{DVec3, IVec3, Vec3};
 use roxlap_scene::{Grid, Scene};
 
 #[cfg(doc)]
@@ -74,17 +74,17 @@ impl Particle {
         // Semi-implicit Euler. A bounce keeps the pre-step position.
         let mut vel = Vec3::from_array(self.vel);
         // Drag can stop the particle in one long step, not turn it back.
-        let drag = def.drag.min(dt.recip());
-        vel += (Vec3::from_array(def.gravity) - drag * vel) * dt;
+        vel *= (1.0 - def.drag * dt).max(0.0);
+        vel += Vec3::from_array(def.gravity) * dt;
         let pos = Vec3::from_array(self.pos);
         let next = pos + vel * dt;
         let contact = scene
             .filter(|_| def.collision != CollisionMode::None)
-            .and_then(|scene| solid_ahead(scene, next, vel));
+            .and_then(|scene| Some((scene, solid_ahead(scene, next, vel)?)));
         match (contact, def.collision) {
             (None, _) => self.pos = next.to_array(),
-            (Some((grid, voxel)), CollisionMode::Bounce { restitution }) => {
-                vel = reflect(grid, voxel, pos, vel) * restitution;
+            (Some((scene, contact)), CollisionMode::Bounce { restitution }) => {
+                vel = reflect(scene, contact, pos, next, vel) * restitution;
             }
             (Some(_), _) => return false,
         }
@@ -113,26 +113,38 @@ fn solid_ahead(scene: &Scene, pos: Vec3, vel: Vec3) -> Option<(&Grid, IVec3)> {
     Some((scene.grid(grid)?, voxel))
 }
 
-/// `vel` after hitting `voxel` from `pos`. Flips the grid axes of the
-/// voxel's open faces on the side of `pos`. Without one, for example inside
-/// a wall, the whole velocity reverses.
-fn reflect(grid: &Grid, voxel: IVec3, pos: Vec3, vel: Vec3) -> Vec3 {
-    let from = grid.transform.world_to_local(pos.as_dvec3());
-    let side = (from.floor().as_ivec3().saturating_sub(voxel)).signum();
-    let mut local = grid.transform.world_dir_to_local(vel.as_dvec3());
-    let mut reflected = false;
-    for (axis, unit) in IVec3::AXES.into_iter().enumerate() {
-        let open = side[axis] != 0 && !grid.voxel_solid(voxel.saturating_add(unit * side[axis]));
-        if open {
-            local[axis] = -local[axis];
-            reflected = true;
-        }
-    }
-    if reflected {
-        (grid.transform.rotation * local).as_vec3()
-    } else {
-        -vel
-    }
+/// `vel` after flying from `pos` to `next` and hitting `contact`. Flips the
+/// grid axis of the face that was hit, or of several on an edge. Without an
+/// open face, for example inside a wall, the whole velocity reverses.
+fn reflect(scene: &Scene, contact: (&Grid, IVec3), pos: Vec3, next: Vec3, vel: Vec3) -> Vec3 {
+    let (pos, step) = (pos.as_dvec3(), (next - pos).as_dvec3());
+    // `contact` lies ahead of `next`. A long step can enter the wall earlier.
+    let on_the_way = scene
+        .raycast(pos, step, step.length() + 0.5)
+        .and_then(|hit| Some((scene.grid(hit.grid)?, hit.voxel)));
+    on_the_way
+        .into_iter()
+        .chain([contact])
+        .find_map(|(grid, voxel)| {
+            let from = grid.transform.world_to_local(pos);
+            let mut local = grid.transform.world_dir_to_local(vel.as_dvec3());
+            let back = -local.signum().as_ivec3();
+            let near =
+                voxel.as_dvec3() + DVec3::select(local.cmplt(DVec3::ZERO), DVec3::ONE, DVec3::ZERO);
+            let still = local.cmpeq(DVec3::ZERO);
+            // The ray is in the voxel once it has passed the last near face.
+            let times = DVec3::select(still, DVec3::NEG_INFINITY, (near - from) / local);
+            let mut hit = false;
+            for (axis, unit) in IVec3::AXES.into_iter().enumerate() {
+                let open = || !grid.voxel_solid(voxel.saturating_add(unit * back[axis]));
+                if times[axis] == times.max_element() && open() {
+                    local[axis] = -local[axis];
+                    hit = true;
+                }
+            }
+            hit.then(|| (grid.transform.rotation * local).as_vec3())
+        })
+        .unwrap_or(-vel)
 }
 
 /// Per-channel lerp of two [`Rgb`] tints.

@@ -379,7 +379,7 @@ fn first_solid_near_agrees_with_the_full_walk() {
         }
         let dir = dir.as_dvec3().normalize();
         let limit = f64::from(random(16)) / 32.0;
-        let near = first_solid_near(grid, origin, dir, limit);
+        let near = first_solid_near(grid, origin, dir, limit, i32::MIN);
         let full = voxel_dda(grid, origin, dir, limit, i32::MIN);
         assert_eq!(
             near.map(|(voxel, _)| voxel),
@@ -392,4 +392,89 @@ fn first_solid_near_agrees_with_the_full_walk() {
         }
     }
     assert!(hits > 5_000, "{hits} hits");
+}
+
+#[test]
+fn resolve_voxel_starts_at_the_point_itself() {
+    // The fine floor starts 0.01 below the coarse one.
+    let mut scene = Scene::new();
+    let near = thin_floor(&mut scene, DVec3::ZERO, 1.0);
+    thin_floor(&mut scene, DVec3::new(0.0, 0.0, 8.76), 0.125);
+    let hit = scene.resolve_voxel(DVec3::new(0.5, 0.5, 10.0), DVec3::Z);
+    assert_eq!(hit, Some((near, IVec3::new(0, 0, 10))));
+
+    // The ray leaves the voxel it hit almost at once, whichever way it goes.
+    let floor = scene_with(&[
+        IVec3::new(4, 4, 10),
+        IVec3::new(5, 4, 10),
+        IVec3::new(3, 4, 10),
+    ]);
+    for (x, dir) in [(4.995, 1.0), (4.005, -1.0)] {
+        for z in [(10.0, 1.0), (11.0, -1.0)] {
+            let hit = floor.resolve_voxel(DVec3::new(x, 4.5, z.0), DVec3::new(dir, 0.0, z.1));
+            assert_eq!(hit.map(|h| h.1), Some(IVec3::new(4, 4, 10)), "{x} {z:?}");
+        }
+    }
+}
+
+/// The depth a renderer gives can lie just in front of a cut face, inside a
+/// voxel that is cut away.
+#[test]
+fn resolve_voxel_prefers_the_face_a_cutaway_shows() {
+    let mut scene = Scene::new();
+    let id = scene.add_grid(GridTransform::identity());
+    let grid = scene.grid_mut(id).unwrap();
+    grid.set_rect(
+        IVec3::ZERO,
+        IVec3::new(7, 7, 20),
+        Some(VoxColor(0x80ff_ffff)),
+    );
+    grid.z_clip = Some(10);
+    for error in [-1e-3, 0.0, 1e-3] {
+        let hit = scene.resolve_voxel(DVec3::new(4.5, 4.5, 10.0 + error), DVec3::Z);
+        assert_eq!(hit, Some((id, IVec3::new(4, 4, 10))), "error {error}");
+    }
+    // Hidden voxels still count when nothing visible is near.
+    let hit = scene.resolve_voxel(DVec3::new(4.5, 4.5, 5.0), DVec3::Z);
+    assert_eq!(hit, Some((id, IVec3::new(4, 4, 5))));
+}
+
+#[test]
+fn resolve_voxel_ignores_points_outside_the_voxel_range() {
+    let (first, last) = (IVec3::splat(i32::MIN), IVec3::splat(i32::MAX));
+    let scene = scene_with(&[first, last]);
+    let at = |voxel: IVec3, offset| scene.resolve_voxel(voxel.as_dvec3() + offset, DVec3::Z);
+    for axis in [DVec3::X, DVec3::Y] {
+        for far in [1.0, 0.8e9] {
+            assert_eq!(at(last, 0.5 + axis * far), None, "{axis} {far}");
+            assert_eq!(at(first, 0.5 - axis * far), None, "{axis} {far}");
+        }
+    }
+    // A path may still enter the range.
+    let hit = |point: DVec3, dir| scene.resolve_voxel(point, dir).map(|h| h.1);
+    assert_eq!(
+        hit(first.as_dvec3() + DVec3::new(0.5, 0.5, -0.25), DVec3::Z),
+        Some(first)
+    );
+    assert_eq!(
+        hit(last.as_dvec3() + DVec3::new(0.5, 0.5, 1.25), DVec3::NEG_Z),
+        Some(last)
+    );
+}
+
+/// On a border the ray starts on the side it goes to.
+#[test]
+fn a_ray_leaving_a_surface_does_not_hit_it() {
+    let scene = scene_with(&[IVec3::splat(10)]);
+    for axis in 0..3 {
+        let mut dir = DVec3::ZERO;
+        for (face, sign) in [(10.0, 1.0), (11.0, -1.0)] {
+            let mut origin = DVec3::splat(10.5);
+            origin[axis] = face;
+            dir[axis] = sign;
+            assert_eq!(scene.raycast(origin, dir, 5.0).map(|h| h.t), Some(0.0));
+            assert!(scene.raycast(origin, -dir, 5.0).is_none(), "{axis} {sign}");
+            assert_eq!(scene.resolve_voxel(origin, -dir), None);
+        }
+    }
 }

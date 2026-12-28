@@ -108,9 +108,10 @@ impl Scene {
     /// Resolve a world-space surface hit to the owning grid + its
     /// grid-local voxel — the picking back half. `ray_dir` is the view
     /// direction the hit was found along (need not be normalised). The
-    /// search starts just past `world` and follows it for half a voxel
-    /// of each grid, but at most half a world unit. Returns the solid
-    /// voxel nearest to `world`, or `None` if there is none.
+    /// search follows it from `world` for half a voxel of each grid, but
+    /// at most half a world unit. Returns the first solid voxel, or `None`
+    /// if there is none. Voxels hidden by [`Grid::z_clip`] only count if
+    /// there is no other.
     ///
     /// Backend-agnostic: pair with a renderer depth read to turn a
     /// click into a voxel — `world = cam.pos + t · normalize(ray_dir)`,
@@ -123,30 +124,41 @@ impl Scene {
             return None;
         }
         let dir = ray_dir / len;
-        let mut best: Option<(f64, GridId, IVec3)> = None;
-        for (id, grid) in self.query_grids() {
-            let vws = grid.transform.voxel_world_size;
-            let reach = 0.5 * vws.recip().min(1.0);
-            // Depth isn't exact, and the voxel in front of the surface may
-            // be solid but cut away. The offset keeps the start out of it.
-            let start = reach / 32.0;
-            let local_dir = grid.transform.world_dir_to_local(dir);
-            let origin = grid.transform.world_to_local(world) + local_dir * start;
-            if let Some((voxel, t)) = first_solid_near(grid, origin, local_dir, reach - start) {
-                let distance = (start + t) * vws;
-                if best.is_none_or(|(nearest, ..)| distance < nearest) {
-                    best = Some((distance, id, voxel));
+        let nearest = |cut_away: bool| {
+            let mut best: Option<(f64, GridId, IVec3)> = None;
+            for (id, grid) in self.query_grids() {
+                let z_min = match (cut_away, grid.z_clip) {
+                    (false, z_clip) => z_clip.unwrap_or(i32::MIN),
+                    (true, Some(_)) => i32::MIN,
+                    (true, None) => continue,
+                };
+                let vws = grid.transform.voxel_world_size;
+                let reach = 0.5 * vws.recip().min(1.0);
+                let origin = grid.transform.world_to_local(world);
+                let local_dir = grid.transform.world_dir_to_local(dir);
+                if let Some((voxel, t)) = first_solid_near(grid, origin, local_dir, reach, z_min)
+                    && best.is_none_or(|(nearest, ..)| t * vws < nearest)
+                {
+                    best = Some((t * vws, id, voxel));
                 }
             }
-        }
-        best.map(|(_, id, voxel)| (id, voxel))
+            best
+        };
+        let (_, id, voxel) = nearest(false).or_else(|| nearest(true))?;
+        Some((id, voxel))
     }
+}
+
+/// The cell a ray is in at `at`. On a border that is the cell it goes into.
+fn cell_at(at: DVec3, dir: DVec3) -> IVec3 {
+    DVec3::select(dir.cmplt(DVec3::ZERO), at.ceil() - 1.0, at.floor()).as_ivec3()
 }
 
 /// Clip to the half-open populated bounds before converting to i32.
 /// The upper face can lie one past the largest representable cell.
 fn clip(origin: DVec3, dir: DVec3, (lo, hi): (DVec3, DVec3), limit: f64) -> Option<(f64, f64)> {
-    let away_below = origin.cmplt(lo) & dir.cmple(DVec3::ZERO);
+    let away_below =
+        (origin.cmplt(lo) & dir.cmple(DVec3::ZERO)) | (origin.cmple(lo) & dir.cmplt(DVec3::ZERO));
     let away_above = origin.cmpge(hi) & dir.cmpge(DVec3::ZERO);
     if (away_below | away_above).any() {
         return None;
@@ -188,7 +200,7 @@ impl Walk {
             origin,
             dir,
             step: IVec3::select(dir.cmpeq(DVec3::ZERO), IVec3::ZERO, dir.signum().as_ivec3()),
-            cell: (origin + dir * t).floor().as_ivec3(),
+            cell: cell_at(origin + dir * t, dir),
             t,
             end,
             next: DVec3::INFINITY,
@@ -282,26 +294,36 @@ fn voxel_dda(
 
 /// [`voxel_dda`] for a path shorter than one voxel, where each axis can
 /// cross only one face. Needs neither the grid's bounds nor a walk.
-fn first_solid_near(grid: &Grid, origin: DVec3, dir: DVec3, limit: f64) -> Option<(IVec3, f64)> {
+fn first_solid_near(
+    grid: &Grid,
+    origin: DVec3,
+    dir: DVec3,
+    limit: f64,
+    z_min: i32,
+) -> Option<(IVec3, f64)> {
+    let range = (
+        DVec3::splat(i32::MIN.into()),
+        DVec3::splat(f64::from(i32::MAX) + 1.0),
+    );
+    let (start, end) = clip(origin, dir, range, limit)?;
     // The path rarely leaves its first chunk, so look that up only once.
-    let mut cell = origin.floor().as_ivec3();
+    let mut cell = cell_at(origin + dir * start, dir);
     let (first, _) = voxel_split(cell);
     let chunk = grid.chunk(first);
-    let solid = |cell| {
+    let solid = |cell: IVec3| {
         let (index, voxel) = voxel_split(cell);
         let chunk = if index == first {
             chunk
         } else {
             grid.chunk(index)
         };
-        chunk.is_some_and(|chunk| Grid::chunk_voxel_solid(chunk, voxel))
+        cell.z >= z_min && chunk.is_some_and(|chunk| Grid::chunk_voxel_solid(chunk, voxel))
     };
     if solid(cell) {
-        return Some((cell, 0.0));
+        return Some((cell, start));
     }
-    // Ending exactly on a face counts as crossing it, in both directions.
-    let end = origin + dir * limit;
-    let last = DVec3::select(dir.cmplt(DVec3::ZERO), end.ceil() - 1.0, end.floor()).as_ivec3();
+    // Ending exactly on a face counts as crossing it.
+    let last = cell_at(origin + dir * end, dir);
     if cell == last {
         return None;
     }
