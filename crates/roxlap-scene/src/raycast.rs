@@ -1,7 +1,7 @@
 //! World queries: [`Scene::raycast`] and [`Scene::resolve_voxel`].
 //!
 //! Below them is the ray traversal of one grid. It measures time: at `t` the
-//! ray is at `origin + dir * t`, in voxels.
+//! ray is at `origin + dir * t`, in the grid's axes and in world units.
 
 use glam::{DVec3, IVec3};
 
@@ -68,7 +68,7 @@ impl Scene {
         if len < 1e-12 || !len.is_finite() || max_dist <= 0.0 {
             return None;
         }
-        let dir = without_factor(dir);
+        let dir = shortest(dir);
         let len = dir.length();
         let mut best: Option<RayHit> = None;
         for (id, grid) in self.query_grids() {
@@ -111,7 +111,7 @@ impl Scene {
         if len < 1e-9 || !(world.is_finite() && len.is_finite()) {
             return None;
         }
-        let ray_dir = without_factor(ray_dir);
+        let ray_dir = shortest(ray_dir);
         let nearest = |cut_away: bool| {
             let mut best: Option<(f64, GridId, IVec3)> = None;
             for (id, grid) in self.query_grids() {
@@ -134,17 +134,30 @@ impl Scene {
     }
 }
 
-/// `dir` divided by the largest odd number that divides all its parts. This is
-/// exact, unlike normalizing. `(1, 1, 1)` and `(3, 3, 3)` become the same ray,
-/// so they round the same way. Powers of two never change the rounding.
-fn without_factor(dir: DVec3) -> DVec3 {
-    let odd_part = |value: f64| {
+/// Directions in whole numbers stay below this. Then `f64` holds them exactly
+/// and finds their length to less than half a unit.
+const WHOLE: f64 = (1_u64 << 50) as f64;
+
+/// The shortest direction in whole numbers that points where `dir` points.
+/// This is exact, unlike normalizing. `(1, 1, 1)` and `(3, 3, 3)` become the
+/// same ray, so they round the same way. If the numbers get too long, `dir`
+/// only loses its odd factor. Powers of two never change the rounding.
+fn shortest(dir: DVec3) -> DVec3 {
+    let (mut factor, mut unit) = (0, f64::INFINITY);
+    for value in dir.abs().to_array().into_iter().filter(|&v| v > 0.0) {
         let fraction = value.to_bits() & ((1 << 52) - 1);
         let digits = fraction | u64::from(value.is_normal()) << 52;
-        digits >> digits.trailing_zeros().min(63)
-    };
-    let factor = dir.to_array().map(odd_part).into_iter().fold(0, odd_gcd);
-    dir / factor as f64
+        let odd = digits >> digits.trailing_zeros();
+        factor = odd_gcd(factor, odd);
+        unit = unit.min(value / odd as f64);
+    }
+    let dir = dir / factor as f64;
+    let whole = dir / unit;
+    if whole.abs().max_element() < WHOLE {
+        whole
+    } else {
+        dir
+    }
 }
 
 /// The greatest common divisor of two numbers that are odd or zero.
@@ -163,36 +176,57 @@ fn odd_gcd(mut a: u64, mut b: u64) -> u64 {
 /// The first solid voxel of `grid` on a world ray, and its world distance if
 /// that is at most `range`.
 fn cast(grid: &Grid, origin: DVec3, dir: DVec3, range: f64, z_clip: i32) -> Option<(IVec3, f64)> {
-    /// Rounding can put the limit just before a hit that is in range, so the
-    /// walk goes a little further. The distance of the hit decides.
-    const SLACK: f64 = 1.0 + 16.0 * f64::EPSILON;
-    let size = grid.transform.voxel_world_size;
-    let origin = grid.transform.world_to_local(origin);
+    let origin = grid
+        .transform
+        .world_dir_to_local(origin - grid.transform.origin);
     // Not normalized: rounding would part faces that the ray reaches together.
     let dir = grid.transform.world_dir_to_local(dir);
-    let limit = range / size / dir.length() * SLACK;
-    let (voxel, t) = voxel_dda(grid, origin, dir, limit, z_clip)?;
-    // `t * dir.length()` would round once more than the length of the way.
-    let distance = (dir * t).length() * size;
-    (distance <= range).then_some((voxel, distance))
+    let walk = voxel_dda(grid, origin, dir, range / dir.length(), z_clip)?;
+    let distance = walk.distance();
+    (distance <= range).then_some((walk.cell, distance))
 }
 
-/// The cell a ray is in at `at`. On a border that is the cell it goes into.
-fn cell_at(at: DVec3, dir: DVec3) -> IVec3 {
-    DVec3::select(dir.cmplt(DVec3::ZERO), at.ceil() - 1.0, at.floor()).as_ivec3()
+/// Both parts of a sum: rounded, and what rounding took from it.
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let sum = a + b;
+    let b_part = sum - a;
+    (sum, (a - (sum - b_part)) + (b - b_part))
 }
 
-/// Amanatides–Woo traversal. A ray that reaches several faces at once crosses
-/// X before Y before Z. Each crossing time is one division that depends only
-/// on the ray and the plane, so equal times stay equal after rounding, and
-/// where a walk starts or jumps cannot change the order.
+/// The sign of a sum without rounding, as a number below, at or above zero.
+/// This is Shewchuk's expansion sum: the parts never overlap, so the last one
+/// that is not zero is larger than all before it together.
+fn sign_of_sum(terms: [f64; 8]) -> f64 {
+    let mut parts = [0.0; 8];
+    for (count, mut sum) in terms.into_iter().enumerate() {
+        for part in &mut parts[..count] {
+            (sum, *part) = two_sum(sum, *part);
+        }
+        parts[count] = sum;
+    }
+    let last = parts.into_iter().rev().find(|&part| part != 0.0);
+    last.unwrap_or(0.0)
+}
+
+/// Rounding moves a time or a distance by less than this factor.
+const SLACK: f64 = 1.0 + 16.0 * f64::EPSILON;
+
+/// Amanatides–Woo traversal. The faces between cells are at `n * size`, as
+/// `f64` rounds it. A ray crosses them in a strict order: by time, and X before
+/// Y before Z at the same time. [`Self::before`] decides that without rounding,
+/// and the last face crossed determines the cell. So it does not matter where
+/// a walk starts or how it jumps.
+#[derive(Clone, Debug)]
 struct Walk {
     origin: DVec3,
     dir: DVec3,
+    size: f64,
     step: IVec3,
     cell: IVec3,
     t: f64,
     end: f64,
+    /// The axis of the last face crossed.
+    entry: usize,
     next: DVec3,
     /// The crossings after `next`. A division is slow, so each one starts a
     /// crossing early.
@@ -200,7 +234,13 @@ struct Walk {
 }
 
 impl Walk {
-    fn new(origin: DVec3, dir: DVec3, bounds: (DVec3, DVec3), limit: f64) -> Option<Self> {
+    fn new(
+        origin: DVec3,
+        dir: DVec3,
+        size: f64,
+        bounds: (DVec3, DVec3),
+        limit: f64,
+    ) -> Option<Self> {
         if !origin.is_finite() || !dir.is_finite() || limit.is_nan() {
             return None;
         }
@@ -210,115 +250,199 @@ impl Walk {
         }
         let backward = dir.cmplt(DVec3::ZERO);
 
-        // Clip to the half-open bounds before converting to i32. The upper
-        // face can lie one past the largest cell.
-        let (lo, hi) = bounds;
+        // The bounds are half-open.
+        let (lo, hi) = (bounds.0 * size, bounds.1 * size);
         let beside = origin.cmplt(lo) | origin.cmpge(hi);
         let leaving = (origin.cmple(lo) & backward) | (origin.cmpge(hi) & dir.cmpgt(DVec3::ZERO));
         if ((still & beside) | leaving).any() {
             return None;
         }
-        let near = (DVec3::select(backward, hi, lo) - origin) / dir;
         let far = (DVec3::select(backward, lo, hi) - origin) / dir;
-        let t = DVec3::select(still, DVec3::ZERO, near)
-            .max_element()
-            .max(0.0);
-        let end = DVec3::select(still, DVec3::INFINITY, far)
-            .min_element()
-            .min(limit);
-        if t > end {
-            return None;
-        }
+        let far = DVec3::select(still, DVec3::INFINITY, far).min_element();
 
         let mut walk = Self {
             origin,
             dir,
+            size,
             step: IVec3::select(
                 still,
                 IVec3::ZERO,
                 IVec3::select(backward, IVec3::NEG_ONE, IVec3::ONE),
             ),
-            cell: cell_at(origin, dir),
-            t,
-            end,
+            cell: IVec3::ZERO,
+            t: 0.0,
+            end: far.min(limit) * SLACK,
+            entry: 0,
             next: DVec3::INFINITY,
             after: DVec3::INFINITY,
         };
-        if t > 0.0 {
-            // The last face crossed on the way into the bounds.
-            let axis = (0..3).rev().find(|&axis| near[axis] == t)?;
-            walk.cell[axis] = DVec3::select(backward, hi - 1.0, lo)[axis] as i32;
-            walk.settle(axis);
+        let near = DVec3::select(backward, hi, lo);
+        // The ray is in the bounds once it has crossed the last of these.
+        let outside = (origin.cmplt(lo) & !backward) | (origin.cmpgt(hi) & backward);
+        let entry = (0..3)
+            .filter(|&axis| outside.test(axis))
+            .map(|axis| (axis, near[axis]))
+            .reduce(|a, b| if walk.before(a, b) { b } else { a });
+        if let Some((axis, face)) = entry {
+            walk.cell[axis] = DVec3::select(backward, bounds.1 - 1.0, bounds.0)[axis] as i32;
+            walk.reach(axis, walk.time((axis, face)))?;
         }
-        walk.find_boundaries();
+        walk.settle(entry)?;
         Some(walk)
     }
 
-    fn times(&self, planes: DVec3) -> DVec3 {
-        DVec3::select(
-            self.step.cmpeq(IVec3::ZERO),
-            DVec3::INFINITY,
-            (planes - self.origin) / self.dir,
-        )
+    /// When the ray crosses a face, given as its axis and position.
+    fn time(&self, (axis, face): (usize, f64)) -> f64 {
+        (face - self.origin[axis]) / self.dir[axis]
     }
 
-    fn boundaries(&self, cell: IVec3) -> DVec3 {
-        self.times(cell.as_dvec3() + self.step.max(IVec3::ZERO).as_dvec3())
-    }
-
-    fn find_boundaries(&mut self) {
-        let (cell, step) = (self.cell.as_dvec3(), self.step.as_dvec3());
-        let planes = cell + step.max(DVec3::ZERO);
-        self.next = self.times(planes);
-        self.after = self.times(planes + step);
-    }
-
-    fn cross(&mut self, axis: usize, time: f64) -> Option<()> {
-        if time > self.end {
-            return None;
+    /// Whether the ray crosses face `a` before face `b`, on two different axes.
+    fn before(&self, a: (usize, f64), b: (usize, f64)) -> bool {
+        let (time_a, time_b) = (self.time(a), self.time(b));
+        if time_a * SLACK < time_b || time_b * SLACK < time_a {
+            return time_a < time_b;
         }
-        self.cell[axis] = self.cell[axis].checked_add(self.step[axis])?;
-        self.t = time;
-        Some(())
+        // Too close for rounded numbers. Compare the times multiplied by both
+        // speeds, in parts that `f64` holds exactly.
+        let scaled = |(axis, face): (usize, f64), speed: f64| {
+            let (gap, rest) = two_sum(face, -self.origin[axis]);
+            let speed = speed.abs() * self.dir[axis].signum();
+            let (large, small) = (gap * speed, rest * speed);
+            [
+                large,
+                gap.mul_add(speed, -large),
+                small,
+                rest.mul_add(speed, -small),
+            ]
+        };
+        let [a0, a1, a2, a3] = scaled(a, self.dir[b.0]);
+        let [b0, b1, b2, b3] = scaled(b, self.dir[a.0]);
+        let order = sign_of_sum([a0, a1, a2, a3, -b0, -b1, -b2, -b3]);
+        order < 0.0 || (order == 0.0 && a.0 < b.0)
+    }
+
+    /// The faces in front of the ray in `cell`.
+    fn faces(&self, cell: IVec3) -> DVec3 {
+        (cell.as_dvec3() + self.step.max(IVec3::ZERO).as_dvec3()) * self.size
+    }
+
+    fn times(&self, faces: DVec3) -> DVec3 {
+        let still = self.step.cmpeq(IVec3::ZERO);
+        DVec3::select(still, DVec3::INFINITY, (faces - self.origin) / self.dir)
+    }
+
+    /// The axis on which the ray leaves `cell`. `times` are its crossings.
+    fn exit(&self, cell: IVec3, times: DVec3) -> usize {
+        let axis = times.min_position();
+        let close = times.cmple(DVec3::splat(times[axis] * SLACK));
+        if close.bitmask().is_power_of_two() {
+            return axis;
+        }
+        self.exact_exit(cell)
+    }
+
+    #[cold]
+    fn exact_exit(&self, cell: IVec3) -> usize {
+        let faces = self.faces(cell);
+        (0..3)
+            .filter(|&axis| self.step[axis] != 0)
+            .map(|axis| (axis, faces[axis]))
+            .reduce(|a, b| if self.before(b, a) { b } else { a })
+            .map_or(0, |(axis, _)| axis)
+    }
+
+    fn reach(&mut self, axis: usize, time: f64) -> Option<()> {
+        (self.t, self.entry) = (time, axis);
+        (time <= self.end).then_some(())
     }
 
     fn advance(&mut self) -> Option<()> {
-        // min_position breaks ties in X, Y, Z order, one face at a time.
-        let axis = self.next.min_position();
-        self.cross(axis, self.next[axis])?;
+        let axis = self.exit(self.cell, self.next);
+        self.reach(axis, self.next[axis])?;
+        self.cell[axis] = self.cell[axis].checked_add(self.step[axis])?;
         self.next[axis] = self.after[axis];
-        let plane =
-            f64::from(self.cell[axis]) + f64::from(self.step[axis] + self.step[axis].max(0));
-        self.after[axis] = (plane - self.origin[axis]) / self.dir[axis];
+        let ahead = f64::from(self.step[axis] + self.step[axis].max(0));
+        self.after[axis] = self.time((axis, (f64::from(self.cell[axis]) + ahead) * self.size));
         Some(())
     }
 
     fn skip_chunk(&mut self, base: IVec3) -> Option<()> {
         let last = base + self.step.max(IVec3::ZERO) * (CHUNK_SIZE - IVec3::ONE);
-        let exits = self.boundaries(last);
-        let axis = exits.min_position();
-        self.cell[axis] = last[axis];
-        self.cross(axis, exits[axis])?;
-        self.settle(axis);
-        self.find_boundaries();
+        let faces = self.faces(last);
+        let times = self.times(faces);
+        let axis = self.exit(last, times);
+        self.reach(axis, times[axis])?;
+        self.cell[axis] = last[axis].checked_add(self.step[axis])?;
+        self.settle(Some((axis, faces[axis])))
+    }
+
+    /// Find the cell on the other axes when the ray crosses the face `entry`, or
+    /// on all of them where it starts. `None` if an `i32` cannot hold it.
+    fn settle(&mut self, entry: Option<(usize, f64)>) -> Option<()> {
+        let at = self.origin + self.dir * self.t;
+        for axis in 0..3 {
+            if entry.is_some_and(|(crossed, _)| crossed == axis) {
+                continue;
+            }
+            // `at` is rounded, but by far less than half a cell. So only the
+            // nearest face is in doubt.
+            let nearest = (at[axis] / self.size).round();
+            let face = nearest * self.size;
+            let backward = self.step[axis] < 0;
+            let crossed = match entry {
+                Some(entry) if self.step[axis] != 0 => self.before((axis, face), entry),
+                _ if backward => self.origin[axis] <= face,
+                _ => self.origin[axis] >= face,
+            };
+            let cell = if crossed == backward {
+                nearest - 1.0
+            } else {
+                nearest
+            };
+            self.cell[axis] = cell as i32;
+            if f64::from(self.cell[axis]) != cell {
+                return None;
+            }
+        }
+        let faces = self.faces(self.cell);
+        self.next = self.times(faces);
+        self.after = self.times(self.faces(self.cell.saturating_add(self.step)));
         Some(())
     }
 
-    /// Move the other axes to the cell they are in when `axis` crosses at `t`.
-    fn settle(&mut self, axis: usize) {
-        // Projection can round to either side of an integer. Compare the
-        // nearest plane's time with `t` to resolve that side exactly.
-        // On a tie only axes earlier than `axis` have crossed.
-        let planes = (self.origin + self.dir * self.t).round();
-        let times = self.times(planes);
-        for other in 0..3 {
-            if other == axis || self.step[other] == 0 {
-                continue;
-            }
-            let crossed = times[other] < self.t || (times[other] == self.t && other < axis);
-            let below = (self.step[other] > 0) != crossed;
-            self.cell[other] = (planes[other] - f64::from(below)) as i32;
+    /// How far the ray went from its start to the face it crossed last.
+    fn distance(&self) -> f64 {
+        // The caller may have the limit as a plain number or as the length of
+        // the way. Both have to match.
+        let way = || (self.dir * self.t).length();
+        self.whole_distance().unwrap_or_else(way)
+    }
+
+    /// The distance if `f64` holds it without rounding. For that `dir` needs a
+    /// whole length.
+    fn whole_distance(&self) -> Option<f64> {
+        let dir = self.dir.abs();
+        if self.t == 0.0 || dir != dir.trunc() || dir.max_element() >= WHOLE {
+            return None;
         }
+        let len = dir.length().round();
+        // `len` is so close that comparing the lowest 64 bits is enough.
+        let square = |whole: f64| (whole as i64).wrapping_mul(whole as i64);
+        let squares = dir.to_array().map(square);
+        if squares.into_iter().fold(0, i64::wrapping_add) != square(len) {
+            return None;
+        }
+        let axis = self.entry;
+        let near = f64::from(self.cell[axis]) + f64::from(self.step[axis] < 0);
+        let (gap, rest) = two_sum(near * self.size, -self.origin[axis]);
+        // `gap * len / speed`, with what each step rounds off.
+        let (gap, speed) = (gap.abs(), dir[axis]);
+        let product = gap * len;
+        let lost = gap.mul_add(len, -product);
+        let left = |distance: f64| (-distance).mul_add(speed, product) + lost;
+        let rounded = product / speed;
+        let distance = rounded + left(rounded) / speed;
+        (rest == 0.0 && left(distance) == 0.0).then_some(distance)
     }
 }
 
@@ -333,7 +457,8 @@ fn cell_range() -> (DVec3, DVec3) {
 fn walk_bounds(grid: &Grid, dir: DVec3, limit: f64) -> Option<(DVec3, DVec3)> {
     /// Chunks scanned in the time it takes to jump across an absent one.
     const SCANNED_PER_JUMP: f64 = 16.0;
-    let jumps = limit * (dir.abs() / CHUNK_SIZE.as_dvec3()).element_sum();
+    let chunk = CHUNK_SIZE.as_dvec3() * grid.transform.voxel_world_size;
+    let jumps = limit * (dir.abs() / chunk).element_sum();
     if jumps * SCANNED_PER_JUMP < grid.chunk_count() as f64 {
         Some(cell_range())
     } else {
@@ -341,21 +466,17 @@ fn walk_bounds(grid: &Grid, dir: DVec3, limit: f64) -> Option<(DVec3, DVec3)> {
     }
 }
 
-fn voxel_dda(
-    grid: &Grid,
-    origin: DVec3,
-    dir: DVec3,
-    limit: f64,
-    z_clip: i32,
-) -> Option<(IVec3, f64)> {
+fn voxel_dda(grid: &Grid, origin: DVec3, dir: DVec3, limit: f64, z_clip: i32) -> Option<Walk> {
     let bounds = walk_bounds(grid, dir, limit)?;
-    walk_grid(grid, Walk::new(origin, dir, bounds, limit)?, z_clip)
+    let size = grid.transform.voxel_world_size;
+    walk_grid(grid, Walk::new(origin, dir, size, bounds, limit)?, z_clip)
 }
 
-/// Look up each chunk once, then walk its slabs in place or jump across air.
+/// Walk until the first solid voxel. Looks up each chunk once, then walks its
+/// slabs in place or jumps across air.
 // Long rays are about a third slower when this is inlined into its caller.
 #[inline(never)]
-fn walk_grid(grid: &Grid, mut walk: Walk, z_clip: i32) -> Option<(IVec3, f64)> {
+fn walk_grid(grid: &Grid, mut walk: Walk, z_clip: i32) -> Option<Walk> {
     loop {
         let (index, offset) = voxel_split(walk.cell);
         let base = walk.cell - offset.as_ivec3();
@@ -366,7 +487,7 @@ fn walk_grid(grid: &Grid, mut walk: Walk, z_clip: i32) -> Option<(IVec3, f64)> {
         let mut local = offset;
         while local.cmplt(CHUNK_SIZE.as_uvec3()).all() {
             if walk.cell.z >= z_clip && Grid::chunk_voxel_solid(chunk, local) {
-                return Some((walk.cell, walk.t));
+                return Some(walk);
             }
             walk.advance()?;
             // Negative offsets also fall outside the unsigned chunk extent.

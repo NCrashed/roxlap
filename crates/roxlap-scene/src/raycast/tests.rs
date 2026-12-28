@@ -135,7 +135,7 @@ fn chunk_jumps_match_individual_steps_on_edges_and_corners() {
                     continue;
                 }
                 let origin = bounds.0 + DVec3::new(64.0, 64.0, 128.0);
-                let start = || super::Walk::new(origin, dir, bounds, f64::INFINITY).unwrap();
+                let start = || super::Walk::new(origin, dir, 1.0, bounds, f64::INFINITY).unwrap();
                 let mut reference = start();
                 while (reference.cell - base)
                     .as_uvec3()
@@ -158,10 +158,13 @@ fn chunk_jumps_match_individual_steps_on_edges_and_corners() {
 fn parallel_rays_include_only_the_lower_face() {
     let bounds = (DVec3::ZERO, DVec3::splat(4.0));
     let segment = |x| {
-        super::Walk::new(DVec3::new(x, -1.0, 2.0), DVec3::Y, bounds, 8.0)
+        super::Walk::new(DVec3::new(x, -1.0, 2.0), DVec3::Y, 1.0, bounds, 8.0)
             .map(|w| (w.cell, w.t, w.end))
     };
-    assert_eq!(segment(0.0), Some((IVec3::new(0, 0, 2), 1.0, 5.0)));
+    assert_eq!(
+        segment(0.0),
+        Some((IVec3::new(0, 0, 2), 1.0, 5.0 * super::SLACK))
+    );
     assert_eq!(segment(-1.0), None);
     assert_eq!(segment(4.0), None);
 }
@@ -169,7 +172,7 @@ fn parallel_rays_include_only_the_lower_face() {
 #[test]
 fn invalid_local_rays_cannot_start_a_walk() {
     let bounds = (DVec3::ZERO, DVec3::ONE);
-    let start = |o, d, limit| super::Walk::new(o, d, bounds, limit);
+    let start = |o, d, limit| super::Walk::new(o, d, 1.0, bounds, limit);
     assert!(start(DVec3::ZERO, DVec3::ZERO, 1.0).is_none());
     assert!(start(DVec3::NAN, DVec3::X, 1.0).is_none());
     assert!(start(DVec3::ZERO, DVec3::NAN, 1.0).is_none());
@@ -460,12 +463,13 @@ fn a_walk_does_not_need_the_bounds_of_the_grid() {
         let dir = (aim.as_dvec3() - origin).normalize();
         let limit = f64::from(random(2000));
         let hit = |bounds| {
-            let walk = super::Walk::new(origin, dir, bounds, limit)?;
-            super::walk_grid(grid, walk, i32::MIN)
+            let walk = super::Walk::new(origin, dir, 1.0, bounds, limit)?;
+            super::walk_grid(grid, walk, i32::MIN).map(|w| (w.cell, w.t))
         };
         let expected = hit(grid.voxel_bounds().unwrap());
         assert_eq!(hit(super::cell_range()), expected, "{origin} {dir} {limit}");
-        assert_eq!(voxel_dda(grid, origin, dir, limit, i32::MIN), expected);
+        let walk = voxel_dda(grid, origin, dir, limit, i32::MIN);
+        assert_eq!(walk.map(|w| (w.cell, w.t)), expected);
         hits += u32::from(expected.is_some());
         short += u32::from(super::walk_bounds(grid, dir, limit) == Some(super::cell_range()));
     }
@@ -515,8 +519,8 @@ fn bounds_do_not_change_the_order_of_crossings() {
             let origin = through.as_dvec3() - step.as_dvec3() * f64::from(random(9)) * 0.5;
             let dir = step.as_dvec3().normalize();
             let hit = |bounds| {
-                let walk = super::Walk::new(origin, dir, bounds, 200.0)?;
-                super::walk_grid(grid, walk, i32::MIN)
+                let walk = super::Walk::new(origin, dir, 1.0, bounds, 200.0)?;
+                super::walk_grid(grid, walk, i32::MIN).map(|w| (w.cell, w.t))
             };
             let expected = hit(super::cell_range());
             assert_eq!(
@@ -547,8 +551,14 @@ fn crossings_match_exact_arithmetic() {
         // In quarters of a voxel.
         let start: [i64; 3] = std::array::from_fn(|_| random(1200) - 600);
         let to_f64 = |v: [i64; 3]| DVec3::from_array(v.map(|v| v as f64));
-        let mut walk =
-            super::Walk::new(to_f64(start) / 4.0, to_f64(dir), super::cell_range(), 60.0).unwrap();
+        let mut walk = super::Walk::new(
+            to_f64(start) / 4.0,
+            to_f64(dir),
+            1.0,
+            super::cell_range(),
+            60.0,
+        )
+        .unwrap();
         // On a border the ray starts on the side it goes to.
         let mut cell: [i64; 3] = std::array::from_fn(|a| {
             if dir[a] < 0 {
@@ -785,18 +795,161 @@ fn the_length_of_a_known_way_is_the_limit() {
     }
 }
 
+/// `dir` is in whole numbers and has the length `len`. The ray enters voxel 0
+/// through the face on `axis`, `gap` away, or a fraction of it for long gaps.
+fn check_whole_distance(scene: &Scene, dir: [i64; 3], len: i64, axis: usize, gap: i64) {
+    let size = scene.grids().next().unwrap().1.transform.voxel_world_size;
+    let speed = dir[axis].abs();
+    let distance = i128::from(gap) * i128::from(len);
+    if speed == 0 || distance % i128::from(speed) != 0 {
+        return;
+    }
+    let distance = distance / i128::from(speed);
+    if distance >= 1 << 53 {
+        return;
+    }
+    let unit = if gap < 1 << 20 { 1.0 } else { 0.5_f64.powi(36) };
+    let (gap, distance) = (gap as f64 * unit, distance as f64 * unit);
+    let dir = DVec3::from_array(dir.map(|d| d as f64));
+    let t = gap / speed as f64;
+    // Off the middle, so that rounding `origin` cannot reach an edge.
+    let mut face = DVec3::splat(size * 0.5);
+    let mut origin = face - dir * t;
+    face[axis] = if dir[axis] > 0.0 { 0.0 } else { size };
+    origin[axis] = face[axis] - gap.copysign(dir[axis]);
+    let at = |limit| scene.raycast(origin, dir, limit).map(|h| (h.voxel, h.t));
+    let hit = Some((IVec3::ZERO, distance));
+    assert_eq!(at(distance), hit, "{origin} {dir}");
+    assert_eq!(at(distance.next_down()), None, "{origin} {dir}");
+}
+
 #[test]
-fn only_the_common_factor_leaves_the_direction() {
+fn a_distance_without_rounding_is_reported_as_it_is() {
+    let scene = scene_with(&[IVec3::new(0, 3, 10)]);
+    let (origin, dir) = (DVec3::new(-1.0, 0.5, 10.5), DVec3::new(5.0, 14.0, 2.0));
+    assert_eq!(scene.raycast(origin, dir, 3.0).map(|h| h.t), Some(3.0));
+    let scene = scene_with(&[IVec3::new(0, 5, 26)]);
+    let (origin, dir) = (DVec3::new(-3.0, 0.25, 0.25), DVec3::new(5.0, 8.0, 44.0));
+    assert!(scene.raycast(origin, dir, 27.0_f64.next_down()).is_none());
+
+    let scenes = [1.0, 3.0, 5.0, 7.0, 10.0].map(|size| scaled_scene(IVec3::ZERO, size));
+    let mut random = random_numbers(11);
+    for (a, b, c) in (0..5832).map(|i| (i % 18, i / 18 % 18, i / 324)) {
+        // Every whole-number box with a whole diagonal has this form.
+        let len = a * a + b * b + c * c;
+        let sides = [a * a - b * b - c * c, 2 * a * b, 2 * a * c];
+        if len == 0 {
+            continue;
+        }
+        for axis in 0..3 {
+            let flip = [random(2), random(2), random(2)].map(|side| 2 * side - 1);
+            let dir = std::array::from_fn(|i| sides[(i + axis) % 3] * flip[i]);
+            // The last one needs almost all digits of an `f64`.
+            let long = (1 << 42) / len * dir[axis].abs() + dir[axis].abs() * random(1 << 30);
+            for gap in [1, 2, 3, 7, 30, 1 + random(100_000), long] {
+                let scene = &scenes[random(5) as usize];
+                if gap > 0 {
+                    check_whole_distance(scene, dir, len, axis, gap);
+                }
+            }
+        }
+    }
+    // Triangles with squares that no longer fit an `f64`.
+    for _ in 0..2_000 {
+        let (m, n) = (1 + random(30_000_000), 1 + random(30_000_000));
+        let dir = [m * m - n * n, 2 * m * n, 0];
+        if m != n {
+            check_whole_distance(&scenes[0], dir, m * m + n * n, 1, dir[1]);
+        }
+    }
+}
+
+fn check_line_of_sight(scene: &Scene, eye: DVec3, way: DVec3) {
+    for dir in [way, way * 0.25] {
+        let at = |limit| scene.raycast(eye, dir, limit).map(|h| h.t);
+        assert_eq!(at(way.length()), Some(way.length()), "{eye} {way}");
+        assert_eq!(at(way.length().next_down()), None, "{eye} {way}");
+    }
+}
+
+#[test]
+fn the_length_of_a_line_of_sight_is_the_limit() {
+    let scene = scene_with(&[IVec3::new(0, 0, 10)]);
+    let mut random = random_numbers(13);
+    let mut part = || random(1 << 53) as f64 / (1_u64 << 53) as f64;
+    let mut long = 0;
+    for _ in 0..20_000 {
+        let target = DVec3::new(0.0, 0.1 + 0.8 * part(), 10.1 + 0.8 * part());
+        let eye = DVec3::new(-20.0 * part() - 1.0, 9.0 * part(), 9.0 * part());
+        let way = target - eye;
+        check_line_of_sight(&scene, eye, way);
+        // Its true length, 5 parts, can need one digit more than an `f64` has.
+        // Without that, the true length counts and not the rounded one.
+        let part = (part() * 2.0_f64.powi(51)).trunc() * 2.0_f64.powi(-49);
+        let way = DVec3::new(part * 4.0, 0.0, part * 3.0);
+        let eye = DVec3::new(-way.x, 0.5, 10.0 - way.z);
+        if part.mul_add(5.0, -(part * 5.0)) != 0.0 {
+            assert_eq!(10.0 - eye.z, way.z);
+            long += 1;
+            check_line_of_sight(&scene, eye, way);
+        }
+    }
+    assert!(long > 1000, "{long}");
+}
+
+/// The way from the eye to the face needs more digits than an `f64` has. The
+/// caller sees it rounded, and so does the ray.
+#[test]
+fn a_line_of_sight_from_a_finer_point_reaches_its_limit() {
+    let scene = scene_with(&[IVec3::new(200, 0, 0)]);
+    let mut random = random_numbers(19);
+    let mut rounded = 0;
+    for _ in 0..5_000 {
+        // About (200, 150, 0), with a length of 5 parts.
+        let part = 50.0 - random(1 << 20) as f64 * 2.0_f64.powi(-45);
+        let eye = DVec3::new(200.0 - part * 4.0 + 1e-18, 0.5 - part * 3.0, 0.5);
+        let way = DVec3::new(200.0, 0.5, 0.5) - eye;
+        if way == DVec3::new(part * 4.0, part * 3.0, 0.0) && eye.x != 200.0 - part * 4.0 {
+            check_line_of_sight(&scene, eye, way);
+            // Here the exact length of the rounded way would be wrong.
+            let exact = part.mul_add(5.0, -(part * 5.0)) == 0.0;
+            rounded += u32::from(exact && way.length() != part * 5.0);
+        }
+    }
+    assert!(rounded > 100, "{rounded}");
+}
+
+/// The ray leaves the largest `y` just before it reaches the smallest `x`.
+#[test]
+fn a_ray_past_the_corner_of_all_cells_hits_nothing() {
+    let scene = scene_with(&[IVec3::new(i32::MIN, i32::MAX, 0)]);
+    let (edge, way) = (2.0_f64.powi(31), 2.0_f64.powi(30));
+    let hit = |y| {
+        scene.raycast(
+            DVec3::new(-edge - way, y, 0.5),
+            DVec3::ONE.with_z(0.0),
+            1e12,
+        )
+    };
+    let inside = edge - way;
+    assert!(hit(inside).is_some());
+    assert!(hit(inside.next_down()).is_some());
+    assert_eq!(hit(edge.next_up() - way), None);
+}
+
+#[test]
+fn a_direction_becomes_the_shortest_whole_one() {
     let check = |dir: [f64; 3], expected: [f64; 3]| {
-        assert_eq!(super::without_factor(dir.into()), expected.into());
+        assert_eq!(super::shortest(dir.into()), expected.into());
     };
     check([15.0, -10.0, 0.0], [3.0, -2.0, 0.0]);
-    check([0.0, 0.0, -12.0], [0.0, 0.0, -4.0]);
-    check([0.75, 1.5, 3.0], [0.25, 0.5, 1.0]);
+    check([0.0, 0.0, -12.0], [0.0, 0.0, -1.0]);
+    check([0.75, 1.5, 3.0], [1.0, 2.0, 4.0]);
+    // Too long for whole numbers, then only the odd factor goes.
     check([0.1, 0.7, 0.3], [0.1, 0.7, 0.3]);
-    // Tiny numbers have fewer digits.
     let tiny = f64::from_bits(1);
     check([3.0, tiny * 9.0, 0.0], [1.0, tiny * 3.0, 0.0]);
+    check([tiny * 9.0, tiny * 3.0, 0.0], [3.0, 1.0, 0.0]);
 }
 
 #[test]
@@ -824,4 +977,108 @@ fn whole_distances_are_exact_at_the_limit() {
             }
         }
     }
+}
+
+/// The first voxel on a ray in exact whole numbers, found without a walk: a ray
+/// is in a voxel between its last way in and its first way out. Faces are
+/// `size` apart. A time is a fraction, X before Y before Z when equal.
+fn first_voxel(voxels: &[IVec3], size: i64, start: [i64; 3], dir: [i64; 3]) -> Option<IVec3> {
+    type Crossing = (i128, i128, usize);
+    let earlier = |a: &Crossing, b: &Crossing| {
+        let order = (a.0 * b.1).cmp(&(b.0 * a.1));
+        order.then(a.2.cmp(&b.2))
+    };
+    let crossing = |axis: usize, face: i64| -> Crossing {
+        let gap = i128::from(face - start[axis]) * i128::from(dir[axis].signum());
+        (gap, i128::from(dir[axis].abs()), axis)
+    };
+    let entry = |voxel: IVec3| -> Option<Crossing> {
+        let (mut ins, mut outs) = (vec![(0, 1, 0)], vec![]);
+        for (axis, cell) in voxel.to_array().into_iter().enumerate() {
+            let (low, high) = (i64::from(cell) * size, i64::from(cell + 1) * size);
+            match dir[axis] {
+                0 if (low..high).contains(&start[axis]) => {}
+                0 => return None,
+                d => {
+                    let (near, far) = if d > 0 { (low, high) } else { (high, low) };
+                    let way_in = crossing(axis, near);
+                    ins.extend((way_in.0 > 0).then_some(way_in));
+                    outs.push(crossing(axis, far));
+                }
+            }
+        }
+        let last_in = ins.into_iter().max_by(earlier)?;
+        let first_out = outs.into_iter().min_by(earlier)?;
+        (first_out.0 > 0 && earlier(&last_in, &first_out).is_lt()).then_some(last_in)
+    };
+    let entries = voxels.iter().filter_map(|&v| Some((entry(v)?, v)));
+    entries.min_by(|a, b| earlier(&a.0, &b.0)).map(|(_, v)| v)
+}
+
+/// Rays that pass edges and corners as closely as `f64` can tell.
+#[test]
+fn rays_next_to_edges_match_exact_whole_numbers() {
+    let mut random = random_numbers(17);
+    let (mut hits, mut misses) = (0, 0);
+    for size in [1, 3, 5, 7, 10] {
+        for _ in 0..8 {
+            // On both sides of a chunk corner and of the origin.
+            let voxels: Vec<_> = (0..60)
+                .map(|i| {
+                    let corner = crate::addr::CHUNK_SIZE * (i % 2);
+                    corner + IVec3::from_array(std::array::from_fn(|_| random(6) as i32 - 3))
+                })
+                .collect();
+            let mut scene = Scene::new();
+            let id = scene.add_grid(GridTransform::at_scale(DVec3::ZERO, size as f64));
+            for &voxel in &voxels {
+                let grid = scene.grid_mut(id).unwrap();
+                grid.set_voxel(voxel, Some(VoxColor(0x8011_2233)));
+            }
+            for _ in 0..1000 {
+                let corner = voxels[random(60) as usize].to_array().map(i64::from);
+                // Whole numbers of a unit that use all digits of an `f64`. Far
+                // away from anywhere, or close to 0 with much finer digits
+                // than the way to the voxel has.
+                let near = random(2) == 0;
+                let (digits, dir, back) = if near {
+                    let dir = corner.map(|c| c + random(5) - 2);
+                    (50, dir, size * (995 + random(10)))
+                } else {
+                    let dir = std::array::from_fn(|_| random(2001) - 1000);
+                    (43, dir, 1 + random(100))
+                };
+                if dir == [0; 3] {
+                    continue;
+                }
+                // Rounding this leaves the edge by less than a unit.
+                let start: [i64; 3] = std::array::from_fn(|a| {
+                    let way = (i128::from(dir[a] * back) << digits) / 1000;
+                    ((corner[a] * size) << digits) - i64::try_from(way).unwrap()
+                });
+                let unit = 0.5_f64.powi(digits);
+                let expected = first_voxel(&voxels, size << digits, start, dir);
+                let to_f64 = |v: [i64; 3]| DVec3::from_array(v.map(|v| v as f64));
+                let (origin, dir) = (to_f64(start) * unit, to_f64(dir));
+                if (0..3).any(|a| (origin[a] / unit) as i64 != start[a]) {
+                    continue;
+                }
+                let hit = scene.raycast(origin, dir, f64::INFINITY);
+                assert_eq!(hit.map(|h| h.voxel), expected, "{size} {origin} {dir}");
+                hits += u32::from(expected.is_some());
+                misses += u32::from(expected.is_none());
+            }
+        }
+    }
+    assert!(hits > 5_000 && misses > 1_000, "{hits} {misses}");
+}
+
+#[test]
+fn the_sign_of_a_sum_survives_cancellation() {
+    let sign = |terms: [f64; 8]| super::sign_of_sum(terms).partial_cmp(&0.0).unwrap();
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let (big, tiny) = (1e100, 1e-100);
+    assert_eq!(sign([big, 1.0, -tiny, 0.0, -big, 0.0, -1.0, 0.0]), Less);
+    assert_eq!(sign([tiny, big, 1.0, -big, -1.0, 0.0, 0.0, 0.0]), Greater);
+    assert_eq!(sign([0.1, 0.2, 0.3, -0.3, -0.2, -0.1, big, -big]), Equal);
 }
