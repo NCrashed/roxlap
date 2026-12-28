@@ -182,9 +182,9 @@ fn duration(effect: Effect, variant: usize) -> f32 {
     match effect {
         Effect::Market => 1.36,
         Effect::Steel => 0.75,
-        Effect::Stone => 0.34 + 0.018 * variant as f32,
-        Effect::Landing => 0.66,
-        Effect::Collapse => 1.64 + 0.12 * variant as f32,
+        Effect::Stone => 0.46 + 0.006 * variant as f32,
+        Effect::Landing => 1.16 + 0.041 * variant as f32,
+        Effect::Collapse => 2.42 + 0.12 * variant as f32,
         Effect::Cry => voices::CALLS[variant].seconds,
         _ => 2.25,
     }
@@ -219,8 +219,9 @@ fn render(effect: Effect, variant: usize) -> Vec<f32> {
         Effect::Market => voices::phrase(&mut samples, &mut noise, variant),
         Effect::Cry => voices::CALLS[variant].render(&mut samples, &mut noise),
         Effect::Steel => clang(&mut samples, &mut noise, variant),
-        Effect::Stone => masonry::impact(&mut samples, &mut noise),
-        Effect::Landing => masonry::landing(&mut samples, &mut noise),
+        Effect::Stone | Effect::Landing => {
+            masonry::impact(&mut samples, &mut noise, effect == Effect::Landing);
+        }
         Effect::Collapse => masonry::collapse(&mut samples, &mut noise),
         _ => eruption(&mut samples, &mut noise, effect),
     }

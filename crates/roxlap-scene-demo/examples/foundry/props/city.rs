@@ -250,7 +250,7 @@ impl City {
         if let Some(h) = hit
             && works.kind(h.body) == Some(Kind::DEBRIS)
         {
-            let gain = (0.18 + 0.004 * h.energy().sqrt()).min(0.39) as f32;
+            let gain = (0.25 + 0.005 * h.energy().sqrt()).min(0.48) as f32;
             self.sounds.push(Cue::new(Effect::Landing, h.point, gain));
         }
     }
