@@ -64,6 +64,7 @@ audio = ["foundry-audio"]
 workspace = true
 
 [dev-dependencies]
+crossbeam-channel.workspace = true
 serde.workspace = true
 tempfile = { version = "3.27", default-features = false }
 roxlap-physics = { path = "../roxlap-physics" }

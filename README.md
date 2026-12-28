@@ -36,6 +36,7 @@ The first five GIFs come from [`roxlap-scene-demo`](https://ncrashed.github.io/r
 at 480×270 with [Bayer-dithered posterization](https://ncrashed.github.io/roxlap/render-pipeline.html).
 
 The last GIF shows live physics in [the Sun Foundry](https://github.com/NCrashed/roxlap/tree/master/crates/roxlap-physics#walk-through-the-sun-foundry).
+Press **F10** in any Foundry scene to [record gameplay and the stereo game mix to MP4](crates/roxlap-physics/README.md#record-live-gameplay).
 Swing the bell, cross a suspended bridge, push the gate and release a
 counterweight to launch a crate. Walk with **WASD**. Hold **left mouse** to
 drag a prop by the point under the reticle and scroll to change its distance.

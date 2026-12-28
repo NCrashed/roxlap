@@ -112,6 +112,8 @@
               # wasm32-unknown-unknown target.
               rustToolchain
               pkg-config
+              # Foundry F10 uses the same library set as the game.
+              ffmpeg-headless
               # R10.0: wasm32-unknown-unknown needs an LLD-class
               # linker; nixpkgs's `rustc` doesn't bundle `rust-lld`,
               # so we provide the system one. Cargo finds it via

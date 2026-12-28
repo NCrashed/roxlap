@@ -77,6 +77,10 @@ impl Playback {
         .ok()
     }
 
+    pub fn capture_mix(&mut self) -> Option<roxlap_audio::MixCapture> {
+        self.output.get()?.audio.capture_mix()
+    }
+
     pub fn reset(&mut self) {
         if let Some(device) = self.output.get() {
             device.passage = city::Passage::default();

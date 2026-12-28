@@ -501,7 +501,11 @@ fn save_hint(
     if let Some(text) = notice {
         return Some((area.top() + 69., text, mint));
     }
-    (!mouse).then_some((area.bottom() - 68., "F5  Save     F9  Load", ivory))
+    (!mouse).then_some((
+        area.bottom() - 68.,
+        "F5  Save     F9  Load     F10  Record",
+        ivory,
+    ))
 }
 
 fn actions(kind: crate::props::Kind) -> &'static str {

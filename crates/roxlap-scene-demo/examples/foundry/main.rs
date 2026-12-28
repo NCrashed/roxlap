@@ -7,6 +7,7 @@ mod play;
 mod props;
 mod quality;
 mod quarry;
+mod recorder;
 mod slots;
 mod sound;
 mod tiles;
@@ -51,6 +52,7 @@ impl Meter {
         shadows: bool,
         automatic: bool,
         summary: &str,
+        recording: Option<&str>,
     ) {
         self.frames += 1;
         self.reused += u32::from(self.last_reused);
@@ -65,7 +67,8 @@ impl Meter {
             } else {
                 format!(" ({} reused)", self.reused)
             };
-            window.set_title(&format!("The Sun Foundry   |   {:?}   {fps:.0} FPS{cached}   |   {w} × {h} {mode}  [− / + / 0]    Shadows {sun}  [L]{}",renderer.backend(), summary));
+            let rec = recording.map_or_else(String::new, |s| format!("  ·  {s}"));
+            window.set_title(&format!("The Sun Foundry{rec}   |   {:?}   {fps:.0} FPS{cached}   |   {w} × {h} {mode}  [− / + / 0]    Shadows {sun}  [L]{}",renderer.backend(), summary));
             self.frames = 0;
             self.reused = 0;
             self.since = Instant::now();
@@ -167,6 +170,7 @@ struct Screen {
     bench_size: Option<(u32, u32)>,
     shadows: bool,
     meter: Meter,
+    recorder: recorder::Recorder,
 }
 
 impl Viewer {
@@ -235,6 +239,7 @@ impl Viewer {
                 quality,
                 bench_size: None,
                 shadows: !cpu && !std::env::args().any(|a| a == "--no-shadows"),
+                recorder: recorder::Recorder::default(),
                 meter: Meter {
                     since: Instant::now(),
                     frames: 0,
@@ -658,6 +663,19 @@ impl Viewer<Live> {
                 self.screen.shadows = !self.screen.shadows;
                 self.screen.quality.reset_timing();
             }
+            KeyCode::F10 => {
+                let size = self.screen.window.inner_size();
+                self.screen.recorder.toggle((size.width, size.height), || {
+                    #[cfg(feature = "foundry-audio")]
+                    if let Some(playback) = &mut self.screen.playback {
+                        return playback
+                            .capture_mix()
+                            .map(Some)
+                            .ok_or_else(|| std::io::Error::other("Audio not ready · retry F10"));
+                    }
+                    Ok(None)
+                });
+            }
             KeyCode::KeyH => self.screen.hud = !self.screen.hud,
             KeyCode::Tab => self.grab(!self.screen.mouse),
             _ => {}
@@ -757,6 +775,10 @@ impl Viewer<Live> {
             None => roxlap_render::RenderResolution::Scale(scale),
         };
         self.screen.renderer.set_render_resolution(resolution);
+        let capture = self.screen.recorder.next_slot();
+        if capture.is_some() {
+            self.screen.renderer.request_capture();
+        }
         self.screen.meter.last_reused = self.play.render(
             &mut self.screen.renderer,
             &mut self.screen.sky,
@@ -768,8 +790,9 @@ impl Viewer<Live> {
             self.screen.shadows,
             self.screen.quality.automatic(),
             &self.play.summary,
+            self.screen.recorder.status(),
         );
-        let notice = self.save_notice();
+        let notice = self.save_notice().or_else(|| self.screen.recorder.status());
         if self.screen.hud {
             view::overlay(
                 &self.screen.gui,
@@ -781,6 +804,11 @@ impl Viewer<Live> {
             );
         } else {
             self.screen.renderer.present();
+        }
+        if let Some(slot) = capture {
+            self.screen
+                .recorder
+                .captured(slot, &mut self.screen.renderer);
         }
     }
 
@@ -960,6 +988,7 @@ impl ApplicationHandler for App {
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
         if let Some(v) = &mut self.0 {
+            v.screen.recorder.shutdown();
             v.screen.renderer.wait_idle();
         }
     }

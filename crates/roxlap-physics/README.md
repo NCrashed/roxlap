@@ -59,6 +59,7 @@ comes from the same collision world, including the 72 kg walker.
 | B | Blast the Foundry supports or notch the centre pier of the aqueduct |
 | F | Release the weight in the rear courtyard |
 | F5, F9 | Save the current scene, load its last save |
+| F10 | Start or stop recording gameplay with game audio to MP4 |
 | R | Reset the scene in memory. Press F5 afterwards to replace its save |
 | − / +, 0 | Choose and hold a render resolution, resume automatic adjustment |
 | L | Toggle sun shadows |
@@ -868,6 +869,34 @@ any remain. It excludes the separate layer of settled rubble. Use
 eruption and its aftermath. Use `--colosseum --tour arena-frames` for
 a second route from the farms through the arena, ending above the bay
 as the surge reaches the stands.
+
+### Record live gameplay
+
+Press **F10** in any interactive Foundry scene, including Helios. Wait for
+**REC**, play, then press **F10** again. The game stays interactive while
+**Finishing MP4** is visible. Wait for **Saved** before starting another
+take. Closing the window normally also finishes the current take.
+
+Use FFmpeg with `libx264` and AAC on `PATH` (`nix develop` includes it).
+Clips go to `~/Videos/Roxlap/` by default (`~/Movies/Roxlap/` on macOS).
+The terminal prints the full path. To choose another directory, run
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --city --fresh --record-dir=./clips
+```
+
+The MP4 contains the scene without the HUD and the stereo game mix
+after spatial processing and reverb. Microphone and desktop audio stay
+out of the recording. With `--mute` or a build without playback, **REC**
+shows **No audio** and the clip is video only. If the device is still
+starting, wait for `Foundry audio ready` and press **F10** again.
+
+Video is H.264 at 30 fps. The first window size sets the output dimensions
+rounded down to even pixels. Resizing keeps the aspect ratio with black
+bars as needed. When the game or encoder falls behind, the previous
+picture holds to keep real time. The encoder streams video to disk and
+temporarily stores the mix as stereo floats (about 23 MB/min at 48 kHz).
+The final pass copies the video and encodes the mix to 48 kHz AAC.
 
 ### Record the festival
 
