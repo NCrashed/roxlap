@@ -22,6 +22,8 @@ roxlap-scene = { path = "../roxlap-scene", version = "0.33" }
 # Chunk indices in the `chunks` / `extract` subcommands are IVec3
 # (roxlap-scene's own coordinate type).
 glam = { workspace = true }
+# Tell whether an output is an input under another name.
+same-file = "1"
 
 [dev-dependencies]
 # QE — encode tiny in-memory GIF/PNG fixtures for the gif2rvc /

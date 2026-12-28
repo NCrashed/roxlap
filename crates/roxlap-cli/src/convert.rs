@@ -1,7 +1,7 @@
 //! Conversions between asset files.
 
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use roxlap_formats::gif_import::{GifImportOpts, voxel_clip_from_gif};
 use roxlap_formats::kv6::{self, Kv6};
@@ -9,7 +9,7 @@ use roxlap_formats::png_import::{PngImportOpts, voxel_clip_from_apng, voxel_clip
 use roxlap_formats::vox;
 use roxlap_formats::voxel_clip::{LoopMode, VoxelClip};
 
-use crate::{in_file, read, write};
+use crate::{in_file, is_same_file, read, write};
 
 fn parse_vox_models(bytes: &[u8]) -> Result<Vec<Kv6>, String> {
     let f = vox::parse(bytes).map_err(|e| e.to_string())?;
@@ -28,11 +28,19 @@ pub fn vox2kv6(input: &Path, output: &Path) -> Result<(), String> {
     // Multi-model: out.kv6 → out_0.kv6, out_1.kv6, …
     let stem = output.file_stem().unwrap_or(OsStr::new("out"));
     let ext = output.extension().unwrap_or(OsStr::new("kv6"));
-    for (i, m) in models.iter().enumerate() {
+    let numbered = |i| {
         let mut name = stem.to_os_string();
         name.push(format!("_{i}."));
         name.push(ext);
-        write(&output.with_file_name(name), &kv6::serialize(m))?;
+        output.with_file_name(name)
+    };
+    let outputs: Vec<PathBuf> = (0..models.len()).map(numbered).collect();
+    // Before writing any of them.
+    if let Some(clash) = outputs.iter().find(|path| is_same_file(input, path)) {
+        return Err(format!("the output {} is also the input", clash.display()));
+    }
+    for (path, model) in outputs.iter().zip(&models) {
+        write(path, &kv6::serialize(model))?;
     }
     Ok(())
 }
@@ -173,6 +181,17 @@ mod tests {
             kv6::parse(&std::fs::read(&p).unwrap_or_else(|e| panic!("read {p:?}: {e}")))
                 .expect("numbered kv6 parses");
         }
+    }
+
+    #[test]
+    fn a_numbered_output_never_overwrites_the_input() {
+        let d = scratch("vox2kv6-linked");
+        let input = d.join("multi.vox");
+        std::fs::write(&input, test_vox(2)).expect("write fixture");
+        std::fs::hard_link(&input, d.join("multi_1.kv6")).expect("link");
+        vox2kv6(&input, &d.join("multi.kv6")).expect_err("the second output is the input");
+        assert_eq!(std::fs::read(&input).expect("read input"), test_vox(2));
+        assert!(!d.join("multi_0.kv6").exists(), "nothing is written");
     }
 
     /// `vox2rvc` + `kv62vox` end-to-end through the filesystem: the

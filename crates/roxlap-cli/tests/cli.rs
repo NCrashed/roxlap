@@ -148,11 +148,13 @@ fn an_input_is_never_the_output() {
     write_scene(&d.join("s"));
     let read = || names.map(|name| std::fs::read(d.join(name)).unwrap());
     let (before, scene) = (read(), std::fs::read(d.join("s")).unwrap());
+    std::fs::hard_link(d.join("a.png"), d.join("linked.rvc")).unwrap();
     for args in [
         "png2rvc a.png b.png c.apng",
         "png2rvc a.png c.apng",
         "png2rvc c.apng d.aPNG",
         "png2rvc frame frame",
+        "png2rvc a.png linked.rvc",
         "png2rvc frame ./frame",
         "png2rvc a.png frame frame",
         "png2rvc frame frame 2",

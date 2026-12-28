@@ -196,10 +196,8 @@ fn check_output(inputs: &[&Path], output: &Path) -> Result<(), Error> {
         Some(ext) if ext == "apng" => Some("png".to_string()),
         ext => ext,
     };
-    // Fails for an output that doesn't exist yet.
-    let file = |path: &Path| path.canonicalize().ok();
-    let (output_format, output_file) = (format(output), file(output));
-    let problem = if output_file.is_some() && inputs.iter().any(|i| file(i) == output_file) {
+    let output_format = format(output);
+    let problem = if inputs.iter().any(|input| is_same_file(input, output)) {
         "is also an input"
     } else if output_format.is_some() && inputs.iter().any(|i| format(i) == output_format) {
         "has the same format as the input"
@@ -210,6 +208,12 @@ fn check_output(inputs: &[&Path], output: &Path) -> Result<(), Error> {
         "the output {} {problem}",
         output.display()
     )))
+}
+
+/// Whether both names lead to one file, also through links. Not the case for
+/// an output that doesn't exist yet.
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    same_file::is_same_file(a, b).unwrap_or(false)
 }
 
 /// The lowercase file extension.
