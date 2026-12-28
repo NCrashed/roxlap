@@ -52,7 +52,13 @@ struct Device {
 impl Playback {
     pub fn open() -> Option<Self> {
         output::Output::start(|| {
-            let mut audio = KiraAudio::new().map_err(|e| e.to_string())?;
+            // PipeWire may run with a 1024 or 2048 frame quantum while
+            // ALSA offers a 512 frame period. Give it a full block in reserve.
+            #[cfg(target_os = "linux")]
+            let device = KiraAudio::with_output_buffer(2048);
+            #[cfg(not(target_os = "linux"))]
+            let device = KiraAudio::new();
+            let mut audio = device.map_err(|e| e.to_string())?;
             let bell = audio.register(&synth::bell(RATE));
             let city = city::Bank::new(|buffer| audio.register(&buffer));
             Ok(Device {

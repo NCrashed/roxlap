@@ -187,6 +187,43 @@ pub struct KiraAudio {
     sounds: Vec<StaticSoundData>,
 }
 
+// A biquad fed silence can spend the rest of the session processing
+// subnormal feedback. Keep its state normal without changing the thread's
+// floating point mode. Remove the inaudible seed after the final mix.
+enum FilterGuard {
+    Seed,
+    Silence,
+}
+
+impl kira::effect::EffectBuilder for FilterGuard {
+    type Handle = ();
+    fn build(self) -> (Box<dyn kira::effect::Effect>, ()) {
+        (Box::new(self), ())
+    }
+}
+
+impl kira::effect::Effect for FilterGuard {
+    fn process(&mut self, frames: &mut [Frame], _: f64, _: &kira::info::Info) {
+        match self {
+            Self::Seed => {
+                // Balanced pairs have no DC component, even in odd-sized blocks.
+                let bias = Frame::new(1e-19, 1e-19);
+                for pair in frames.chunks_exact_mut(2) {
+                    pair[0] += bias;
+                    pair[1] -= bias;
+                }
+            }
+            Self::Silence => {
+                for frame in frames {
+                    if frame.left.abs().max(frame.right.abs()) < 1e-14 {
+                        *frame = Frame::ZERO;
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl KiraAudio {
     /// Open the default audio device and build the reverb send + the
     /// spatial-track pool (24 voices; [`with_capacity`](Self::with_capacity)
@@ -223,7 +260,41 @@ impl KiraAudio {
         pool: usize,
         listener_lowpass: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open(pool, listener_lowpass, AudioManagerSettings::default())
+    }
+
+    /// Open the default spatial pool with a preferred device period in frames.
+    /// Hosts with a large audio quantum can outlast the default two-period
+    /// ALSA queue. Keep the system's device, channel count and sample rate.
+    /// Fall back to the device defaults if the requested period is rejected.
+    ///
+    /// # Errors
+    /// As [`KiraAudio::new`].
+    #[cfg(not(test))]
+    pub fn with_output_buffer(frames: u32) -> Result<Self, Box<dyn std::error::Error>> {
+        use kira::backend::cpal::cpal::{
+            self,
+            traits::{DeviceTrait, HostTrait},
+        };
         let mut settings = AudioManagerSettings::<Backend>::default();
+        if let Some(device) = cpal::default_host().default_output_device()
+            && let Ok(default) = device.default_output_config()
+        {
+            let mut config = default.config();
+            config.buffer_size = cpal::BufferSize::Fixed(frames);
+            settings.backend_settings.config = Some(config);
+            if let Ok(audio) = Self::open(DEFAULT_POOL, false, settings) {
+                return Ok(audio);
+            }
+        }
+        Self::new()
+    }
+
+    fn open(
+        pool: usize,
+        listener_lowpass: bool,
+        mut settings: AudioManagerSettings<Backend>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let listener_filter = listener_lowpass.then(|| {
             settings.main_track_builder.add_effect(
                 FilterBuilder::new()
@@ -231,6 +302,7 @@ impl KiraAudio {
                     .cutoff(f64::from(crate::LISTENER_LOWPASS_OPEN_HZ)),
             )
         });
+        settings.main_track_builder.add_effect(FilterGuard::Silence);
         let mut manager = AudioManager::<Backend>::new(settings)?;
         let listener = manager.add_listener(
             mint_pos(DVec3::ZERO),
@@ -268,6 +340,7 @@ impl KiraAudio {
             let mut builder = SpatialTrackBuilder::new()
                 .distances(distances)
                 .with_send(send_id, Decibels(0.0));
+            builder.add_effect(FilterGuard::Seed);
             let filter = builder.add_effect(
                 FilterBuilder::new()
                     .mode(FilterMode::LowPass)
@@ -557,6 +630,20 @@ mod tests {
 
     fn rms(samples: &[f32]) -> f32 {
         (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn idle_filters_return_to_digital_silence_after_a_burst() {
+        let mut audio = KiraAudio::new().unwrap();
+        let k = audio.register(&SoundBuffer {
+            samples: vec![0.4; 2400],
+            sample_rate: RATE,
+        });
+        for _ in 0..DEFAULT_POOL {
+            audio.play(k, DVec3::X, None).unwrap();
+        }
+        assert!(rms(&render(&mut audio, 100)) > 0.1);
+        assert!(render(&mut audio, 50).iter().all(|&x| x == 0.0));
     }
 
     fn clear() -> SourceAcoustics {
