@@ -521,11 +521,13 @@ pub enum DirtyExtent {
 impl Grid {
     /// Find populated chunks near the eye, reporting squared distance
     /// to their bounds in local voxel units. Large maps only visit the
-    /// neighbourhood, even when the camera is inside a moving grid.
+    /// neighbourhood, unless `radius` covers more than the whole map.
     pub fn nearby_chunks(&self, eye: DVec3, radius: f64, mut visit: impl FnMut(IVec3, f64)) {
         let local = self.transform.world_to_local(eye);
         let distance = |idx| streaming::chunk_aabb_dist_sq(local, idx);
-        if self.chunk_count() < 1024 {
+        let count = self.chunk_count();
+        let neighbourhood = (radius * 2.0 / CHUNK_SIZE.as_dvec3() + 3.0).element_product();
+        if count < 1024 || neighbourhood > count as f64 {
             for &idx in self.chunk_indices() {
                 let d = distance(idx);
                 if d <= radius * radius {
@@ -1130,11 +1132,10 @@ impl Scene {
 
     /// Resolve a world-space surface hit to the owning grid + its
     /// grid-local voxel — the picking back half. `ray_dir` is the view
-    /// direction the hit was found along (need not be normalised); the
-    /// point is nudged half a voxel along it, past the surface and into
-    /// the solid cell, before each grid's [`Grid::voxel_solid`] test.
-    /// Returns the first grid that is solid there (transform-correct
-    /// for rotated/translated grids), or `None` if none claims it.
+    /// direction the hit was found along (need not be normalised). The
+    /// search starts just past `world` and follows it for half a voxel
+    /// of each grid, but at most half a world unit. Returns the solid
+    /// voxel nearest to `world`, or `None` if there is none.
     ///
     /// Backend-agnostic: pair with a renderer depth read to turn a
     /// click into a voxel — `world = cam.pos + t · normalize(ray_dir)`,
@@ -1143,18 +1144,29 @@ impl Scene {
     #[must_use]
     pub fn resolve_voxel(&self, world: DVec3, ray_dir: DVec3) -> Option<(GridId, IVec3)> {
         let len = ray_dir.length();
-        if len < 1e-9 {
+        if len < 1e-9 || !(world.is_finite() && len.is_finite()) {
             return None;
         }
-        let inside = world + ray_dir * (0.5 / len); // half a voxel inward
+        let dir = ray_dir / len;
+        let mut best: Option<(f64, GridId, IVec3)> = None;
         for (id, grid) in self.query_grids() {
-            let glp = addr::world_to_grid_local(inside, &grid.transform);
-            let v = addr::voxel_global(glp.chunk, glp.voxel);
-            if grid.voxel_solid(v) {
-                return Some((id, v));
+            let vws = grid.transform.voxel_world_size;
+            let reach = 0.5 * vws.recip().min(1.0);
+            // Depth isn't exact, and the voxel in front of the surface may
+            // be solid but cut away. The offset keeps the start out of it.
+            let start = reach / 32.0;
+            let local_dir = grid.transform.world_dir_to_local(dir);
+            let origin = grid.transform.world_to_local(world) + local_dir * start;
+            if let Some((voxel, t)) =
+                raycast::first_solid_near(grid, origin, local_dir, reach - start)
+            {
+                let distance = (start + t) * vws;
+                if best.is_none_or(|(nearest, ..)| distance < nearest) {
+                    best = Some((distance, id, voxel));
+                }
             }
         }
-        None
+        best.map(|(_, id, voxel)| (id, voxel))
     }
 
     /// Cast a world-space ray and return the nearest solid voxel hit
@@ -1493,8 +1505,11 @@ where
     // covers the half-open chunk-AABB upper edge plus the case
     // where the camera sits exactly on a chunk boundary and the
     // closest chunk is one index off.
-    let reach = (r_active / size).ceil().as_ivec3() + 1;
-    // A distant destination can saturate this cast.
+    // Both casts saturate, for a huge radius or a distant destination.
+    let reach = (r_active / size)
+        .ceil()
+        .as_ivec3()
+        .saturating_add(IVec3::ONE);
     let centre = (cam_local / size).floor().as_ivec3();
     let (lo, hi) = (centre.saturating_sub(reach), centre.saturating_add(reach));
     for chz in lo.z..=hi.z {
@@ -1800,6 +1815,72 @@ mod tests {
              voxel-local units (20 > 6) — the t-conversion must decide by world"
         );
         assert!((hit.t - 10.0).abs() < 1e-4, "world t≈10, got {}", hit.t);
+    }
+
+    /// A one-voxel floor at z = 10 in a grid of the given scale.
+    fn thin_floor(scene: &mut Scene, origin: DVec3, voxel_world_size: f64) -> GridId {
+        let id = scene.add_grid(GridTransform::at_scale(origin, voxel_world_size));
+        scene.grid_mut(id).unwrap().set_rect(
+            IVec3::new(0, 0, 10),
+            IVec3::new(15, 15, 10),
+            Some(VoxColor(0x80ff_ffff)),
+        );
+        id
+    }
+
+    #[test]
+    fn resolve_voxel_finds_the_voxel_under_the_point_at_any_scale() {
+        for scale in [0.0625, 0.25, 1.0, 4.0] {
+            let mut scene = Scene::new();
+            let id = thin_floor(&mut scene, DVec3::ZERO, scale);
+            // The last ray is nearly level with the floor.
+            for dir in [
+                DVec3::Z,
+                DVec3::new(1.0, 0.0, 1.0),
+                DVec3::new(3.0, -1.0, 0.1),
+            ] {
+                // A renderer's depth is not exact: try both sides of the surface.
+                for error in [-1e-3, 0.0, 1e-3] {
+                    let surface = DVec3::new(5.75, 5.25, 10.0) + dir.normalize() * error;
+                    let hit = scene.resolve_voxel(surface * scale, dir);
+                    let want = Some((id, IVec3::new(5, 5, 10)));
+                    assert_eq!(hit, want, "scale {scale}, ray {dir}, error {error}");
+                }
+            }
+            let above = DVec3::new(5.5, 5.5, 9.0) * scale;
+            assert_eq!(scene.resolve_voxel(above, DVec3::Z), None, "scale {scale}");
+            assert_eq!(scene.resolve_voxel(above, DVec3::ZERO), None);
+            assert_eq!(scene.resolve_voxel(above, DVec3::NAN), None);
+            // Voxel 0 is solid, and a bad point must not be taken for it.
+            let grid = scene.grid_mut(id).unwrap();
+            grid.set_voxel(IVec3::ZERO, Some(VoxColor(0x80ff_ffff)));
+            for bad in [f64::NAN, f64::INFINITY, -1e300] {
+                assert_eq!(scene.resolve_voxel(DVec3::splat(bad), DVec3::Z), None);
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_voxel_prefers_the_grid_at_the_point() {
+        let mut scene = Scene::new();
+        // The coarse floor starts 0.3 units below the fine one.
+        thin_floor(&mut scene, DVec3::new(0.0, 0.0, -37.2), 4.0);
+        let fine = thin_floor(&mut scene, DVec3::ZERO, 0.25);
+        let hit = scene.resolve_voxel(DVec3::new(1.1, 1.1, 2.5), DVec3::Z);
+        assert_eq!(hit, Some((fine, IVec3::new(4, 4, 10))));
+    }
+
+    #[test]
+    fn nearby_chunks_accepts_any_radius_on_a_large_grid() {
+        let mut grid = Grid::new(GridTransform::identity());
+        for x in 0..1024 {
+            grid.chunks.insert(IVec3::new(x, 0, 0), Vxl::empty(1));
+        }
+        for (radius, want) in [(f64::INFINITY, 1024), (1e12, 1024), (300.0, 3)] {
+            let mut seen = 0;
+            grid.nearby_chunks(DVec3::ZERO, radius, |_, _| seen += 1);
+            assert_eq!(seen, want, "radius {radius}");
+        }
     }
 
     #[test]

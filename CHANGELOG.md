@@ -79,6 +79,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `Scene::resolve_voxel` and `SceneRenderer::pick` find the voxel on finely
+  scaled grids and at a slant. They looked half a world unit further in, which
+  could be past a thin or finely scaled surface, and took the first grid
+  instead of the nearest. A NaN position no longer counts as voxel 0.
+- Particles bounce off the surface they hit and keep their sideways speed. Most
+  flew straight back.
+- Strong particle drag no longer reverses particles in a long frame.
+- `Grid::nearby_chunks` no longer overflows or hangs with a huge radius.
 - On the CPU backend, `SceneRenderer::pick` and `pick_depth` missed the clicked
   surface away from the centre of the screen.
 - `ImageFacing::Billboard` images were mirrored. They now extend from `origin`

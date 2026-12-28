@@ -143,3 +143,46 @@ pub(super) fn voxel_dda(
         }
     }
 }
+
+/// [`voxel_dda`] for a path shorter than one voxel, where each axis can
+/// cross only one face. Needs neither the grid's bounds nor a walk.
+pub(super) fn first_solid_near(
+    grid: &Grid,
+    origin: DVec3,
+    dir: DVec3,
+    limit: f64,
+) -> Option<(IVec3, f64)> {
+    // The path rarely leaves its first chunk, so look that up only once.
+    let mut cell = origin.floor().as_ivec3();
+    let (first, _) = voxel_split(cell);
+    let chunk = grid.chunk(first);
+    let solid = |cell| {
+        let (index, voxel) = voxel_split(cell);
+        let chunk = if index == first {
+            chunk
+        } else {
+            grid.chunk(index)
+        };
+        chunk.is_some_and(|chunk| Grid::chunk_voxel_solid(chunk, voxel))
+    };
+    if solid(cell) {
+        return Some((cell, 0.0));
+    }
+    // Ending exactly on a face counts as crossing it, in both directions.
+    let end = origin + dir * limit;
+    let last = DVec3::select(dir.cmplt(DVec3::ZERO), end.ceil() - 1.0, end.floor()).as_ivec3();
+    if cell == last {
+        return None;
+    }
+    let faces = (cell.max(last).as_dvec3() - origin) / dir;
+    let mut times = DVec3::select(cell.cmpeq(last), DVec3::INFINITY, faces);
+    while cell != last {
+        let axis = times.min_position();
+        cell[axis] = last[axis];
+        if solid(cell) {
+            return Some((cell, times[axis]));
+        }
+        times[axis] = f64::INFINITY;
+    }
+    None
+}

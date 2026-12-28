@@ -23,7 +23,8 @@
 
 use std::ops::Range;
 
-use glam::Vec3;
+use glam::{IVec3, Vec3};
+use roxlap_scene::{Grid, Scene};
 
 use crate::Rgb;
 use crate::{
@@ -111,9 +112,9 @@ pub struct VelocityDef {
 
 /// How particles react to solid voxels (PS.3) — checked only by the
 /// `_with_scene` update/tick variants; the scene-free ones never
-/// collide. The test is a point sample of the post-step position,
-/// nudged half a voxel along the velocity ([`Scene::resolve_voxel`]'s
-/// picking nudge, reused): contact registers slightly before visual
+/// collide. The test looks for a solid voxel from the post-step position
+/// up to half a voxel along the velocity ([`Scene::resolve_voxel`],
+/// reused): contact registers slightly before visual
 /// interpenetration, fast particles can tunnel through walls thinner
 /// than one step's travel, and a **resting** particle (zero velocity)
 /// is never re-tested — all acceptable for effects, none of this is a
@@ -127,11 +128,9 @@ pub enum CollisionMode {
     None,
     /// Die on contact (impact sparks, raindrops).
     Kill,
-    /// Reflect off the surface: velocity flips on the axes whose voxel
-    /// boundary was crossed this step (the cheapest normal estimate —
-    /// exact for axis-aligned grids, approximate for rotated ones),
-    /// then the whole velocity scales by `restitution` — tangential
-    /// damping included, deliberately arcade.
+    /// Reflect off the surface: velocity flips on the grid axes of the
+    /// voxel faces that were hit, then the whole velocity scales by
+    /// `restitution` — tangential damping included, deliberately arcade.
     Bounce {
         /// Energy kept per bounce, `0..=1` (`0.5` = half).
         restitution: f32,
@@ -165,7 +164,8 @@ pub struct ParticleEmitterDef {
     /// z** (default `[0, 0, 22]`, a decent arcade fall).
     pub gravity: [f32; 3],
     /// Linear drag coefficient, 1/s: each step removes
-    /// `drag · vel · dt`. `0.0` = ballistic; smoke wants ~1-3.
+    /// `drag · vel · dt`, at most the whole velocity. `0.0` = ballistic;
+    /// smoke wants ~1-3.
     pub drag: f32,
     /// Voxel-collision reaction (PS.3; default [`CollisionMode::None`]).
     /// Only the `_with_scene` update/tick variants test it.
@@ -328,18 +328,20 @@ impl Particle {
 
         // Semi-implicit Euler. A bounce keeps the pre-step position.
         let mut vel = Vec3::from_array(self.vel);
-        vel += (Vec3::from_array(def.gravity) - def.drag * vel) * dt;
+        // Drag can stop the particle in one long step, not turn it back.
+        let drag = def.drag.min(dt.recip());
+        vel += (Vec3::from_array(def.gravity) - drag * vel) * dt;
         let pos = Vec3::from_array(self.pos);
         let next = pos + vel * dt;
-        if def.collision != CollisionMode::None
-            && scene.is_some_and(|scene| scene_solid_ahead(scene, next, vel))
-        {
-            let CollisionMode::Bounce { restitution } = def.collision else {
-                return false;
-            };
-            vel = bounce_velocity(pos, next, vel, restitution);
-        } else {
-            self.pos = next.to_array();
+        let contact = scene
+            .filter(|_| def.collision != CollisionMode::None)
+            .and_then(|scene| solid_ahead(scene, next, vel));
+        match (contact, def.collision) {
+            (None, _) => self.pos = next.to_array(),
+            (Some((grid, voxel)), CollisionMode::Bounce { restitution }) => {
+                vel = reflect(grid, voxel, pos, vel) * restitution;
+            }
+            (Some(_), _) => return false,
         }
         self.vel = vel.to_array();
         self.animate(def, dt);
@@ -359,16 +361,26 @@ impl Particle {
     }
 }
 
-/// Reflect only crossed axes. A nudge can find a wall before any boundary
-/// was crossed, in which case the whole velocity reverses.
-fn bounce_velocity(pos: Vec3, next: Vec3, vel: Vec3, restitution: f32) -> Vec3 {
-    let crossed = pos.floor().cmpne(next.floor());
-    let reflected = if crossed.any() {
-        Vec3::select(crossed, -vel, vel)
+/// `vel` after hitting `voxel` from `pos`. Flips the grid axes of the
+/// voxel's open faces on the side of `pos`. Without one, for example inside
+/// a wall, the whole velocity reverses.
+fn reflect(grid: &Grid, voxel: IVec3, pos: Vec3, vel: Vec3) -> Vec3 {
+    let from = grid.transform.world_to_local(pos.as_dvec3());
+    let side = (from.floor().as_ivec3().saturating_sub(voxel)).signum();
+    let mut local = grid.transform.world_dir_to_local(vel.as_dvec3());
+    let mut reflected = false;
+    for (axis, unit) in IVec3::AXES.into_iter().enumerate() {
+        let open = side[axis] != 0 && !grid.voxel_solid(voxel.saturating_add(unit * side[axis]));
+        if open {
+            local[axis] = -local[axis];
+            reflected = true;
+        }
+    }
+    if reflected {
+        (grid.transform.rotation * local).as_vec3()
     } else {
         -vel
-    };
-    reflected * restitution
+    }
 }
 
 /// Per-emitter live state.
@@ -1109,16 +1121,11 @@ fn cone_dir(rng: &mut Pcg32, axis: [f32; 3], half_angle_deg: f32) -> Vec3 {
     w * cz + u * cp + v * sp
 }
 
-/// Whether a solid voxel sits at `pos` nudged half a voxel along
-/// `vel` — [`Scene::resolve_voxel`]'s picking nudge doing collision
-/// look-ahead duty. Zero velocity returns `false` (a resting particle
-/// never re-collides).
-///
-/// [`Scene::resolve_voxel`]: roxlap_scene::Scene::resolve_voxel
-fn scene_solid_ahead(scene: &roxlap_scene::Scene, pos: Vec3, vel: Vec3) -> bool {
-    scene
-        .resolve_voxel(pos.as_dvec3(), vel.as_dvec3())
-        .is_some()
+/// The solid voxel up to half a voxel ahead of `pos` along `vel`. `None`
+/// without velocity: a resting particle never collides again.
+fn solid_ahead(scene: &Scene, pos: Vec3, vel: Vec3) -> Option<(&Grid, IVec3)> {
+    let (grid, voxel) = scene.resolve_voxel(pos.as_dvec3(), vel.as_dvec3())?;
+    Some((scene.grid(grid)?, voxel))
 }
 
 /// Per-channel lerp of two [`Rgb`] tints.
@@ -1876,28 +1883,72 @@ mod tests {
         );
     }
 
-    #[test]
-    fn bounce_reflects_crossed_axes_or_the_whole_velocity_on_early_contact() {
-        let scene = scene_with_floor();
+    /// Velocity after one bounce with `restitution` 0.5.
+    fn bounce(scene: &roxlap_scene::Scene, pos: [f32; 3], vel: [f32; 3]) -> [f32; 3] {
         let mut sys = ParticleSystem::new(84);
-        for pos in [[0.25, 0.25, 9.5], [0.25, 0.25, 9.25], [0.875, 0.25, 9.5]] {
-            sys.add_emitter(ParticleEmitterDef {
-                pos,
-                spawn: SpawnMode::Burst(1),
-                velocity: VelocityDef {
-                    base: [1., 0.5, 2.],
-                    ..Default::default()
-                },
-                collision: CollisionMode::Bounce { restitution: 0.5 },
-                ..base_def()
-            });
+        sys.add_emitter(ParticleEmitterDef {
+            pos,
+            spawn: SpawnMode::Burst(1),
+            velocity: VelocityDef {
+                base: vel,
+                ..Default::default()
+            },
+            collision: CollisionMode::Bounce { restitution: 0.5 },
+            ..base_def()
+        });
+        sys.update_with_scene(0.25, scene);
+        let p = sys.particles()[0];
+        assert_eq!(p.pos, pos, "a bounce keeps the position");
+        p.vel
+    }
+
+    #[test]
+    fn bounce_off_a_floor_keeps_the_sideways_direction() {
+        let scene = scene_with_floor();
+        // Into the floor voxel below, into its neighbour, and stopping just
+        // short of the floor.
+        for pos in [[0.25, 0.25, 9.5], [0.875, 0.25, 9.5], [0.25, 0.25, 9.25]] {
+            assert_eq!(bounce(&scene, pos, [1.0, 0.5, 2.0]), [0.5, 0.25, -1.0]);
         }
-        sys.update_with_scene(0.25, &scene);
-        let p = sys.particles();
-        assert_eq!(p[0].pos, [0.25, 0.25, 9.5]);
-        assert_eq!(p[0].vel, [0.5, 0.25, -1.0]);
-        assert_eq!(p[1].vel, [-0.5, -0.25, -1.0]);
-        assert_eq!(p[2].vel, [-0.5, 0.25, -1.0]);
+    }
+
+    #[test]
+    fn bounce_uses_the_grid_of_the_surface() {
+        use glam::{DQuat, DVec3, IVec3};
+        // The same floor as a wall: rotated, scaled and off the integer grid.
+        let mut scene = roxlap_scene::Scene::new();
+        let id = scene.add_grid(roxlap_scene::GridTransform {
+            origin: DVec3::new(0.4, 0.0, 0.0),
+            rotation: DQuat::from_rotation_y(std::f64::consts::FRAC_PI_2),
+            voxel_world_size: 0.25,
+        });
+        scene.grid_mut(id).unwrap().set_rect(
+            IVec3::new(-16, -16, 10),
+            IVec3::new(16, 16, 12),
+            Some(roxlap_formats::VoxColor(0x80FF_FFFF)),
+        );
+        // The grid's +z is the world's +x, so the wall starts at x = 2.9.
+        let vel = bounce(&scene, [2.7, 0.1, 0.1], [1.0, 0.25, -0.5]);
+        let want = Vec3::new(-0.5, 0.125, -0.25);
+        assert!(Vec3::from_array(vel).distance(want) < 1e-6, "{vel:?}");
+    }
+
+    #[test]
+    fn strong_drag_stops_a_particle_but_never_turns_it_back() {
+        let mut sys = ParticleSystem::new(85);
+        sys.add_emitter(ParticleEmitterDef {
+            spawn: SpawnMode::Burst(1),
+            velocity: VelocityDef {
+                base: [8.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            drag: 100.0,
+            ..base_def()
+        });
+        sys.update(0.0);
+        assert_eq!(sys.particles()[0].vel, [8.0, 0.0, 0.0]);
+        sys.update(0.1);
+        assert_eq!(sys.particles()[0].vel, [0.0, 0.0, 0.0]);
     }
 
     #[test]

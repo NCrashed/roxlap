@@ -1,3 +1,4 @@
+use super::{first_solid_near, voxel_dda};
 use crate::{GridTransform, Scene, VoxColor};
 use glam::{DVec3, IVec3};
 
@@ -172,4 +173,48 @@ fn invalid_local_rays_cannot_start_a_walk() {
     assert!(start(DVec3::NAN, DVec3::X, 1.0).is_none());
     assert!(start(DVec3::ZERO, DVec3::NAN, 1.0).is_none());
     assert!(start(DVec3::ZERO, DVec3::X, f64::NAN).is_none());
+}
+
+/// The short walk agrees with the full one, also on voxel borders, exact
+/// diagonals and chunk borders.
+#[test]
+fn first_solid_near_agrees_with_the_full_walk() {
+    let mut state = 1_u64;
+    let mut random = |n: u64| {
+        // Xorshift.
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n) as i32
+    };
+    let mut voxel = || IVec3::new(random(8), random(8), random(8)) + IVec3::new(124, -4, 252);
+    let solid: Vec<_> = (0..200).map(|_| voxel()).collect();
+    let scene = scene_with(&solid);
+    let (_, grid) = scene.grids().next().unwrap();
+    let mut hits = 0;
+    for i in 0..20_000 {
+        // Every other start lies on quarters, so on borders too.
+        let steps = if i % 2 == 0 { 32 } else { 1 << 20 };
+        let mut coordinate = || f64::from(random(steps)) * 8.0 / steps as f64;
+        let start = DVec3::new(coordinate(), coordinate(), coordinate());
+        let origin = start + DVec3::new(124.0, -4.0, 252.0);
+        let dir = IVec3::new(random(5), random(5), random(5)) - 2;
+        if dir == IVec3::ZERO {
+            continue;
+        }
+        let dir = dir.as_dvec3().normalize();
+        let limit = f64::from(random(16)) / 32.0;
+        let near = first_solid_near(grid, origin, dir, limit);
+        let full = voxel_dda(grid, origin, dir, limit, i32::MIN);
+        assert_eq!(
+            near.map(|(voxel, _)| voxel),
+            full.map(|(voxel, _)| voxel),
+            "from {origin} along {dir}, limit {limit}"
+        );
+        if let (Some((_, a)), Some((_, b))) = (near, full) {
+            assert!((a - b).abs() < 1e-9);
+            hits += 1;
+        }
+    }
+    assert!(hits > 5_000, "{hits} hits");
 }
