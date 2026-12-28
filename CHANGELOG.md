@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `GridTransform::world_to_local` and `GridTransform::world_dir_to_local`.
 - `roxlap_audio::listener_orientation`.
+- The numbers inside `roxlap_audio::SoundKey` and `SourceId` are public. An
+  `AudioOut` written outside the crate had no way to make a `SoundKey`.
 
 ### Changed
 
@@ -182,6 +184,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   positions outside `i32` voxel space.
 - On the CPU, voxels added while a grid is drawn at a coarser mip now cast
   shadows.
+- `KiraAudio`: a muffled source is no longer muffled twice in the reverb, so
+  sounds behind walls echo more, as `send_occlusion_frac` describes. A new
+  sound no longer starts at the loudness of the voice it replaces, not even
+  when it is updated right away, and doesn't play with invalid settings. A loop
+  that fails to start no longer takes up a voice for good, and NaN or
+  infinite parameters are ignored instead of silencing the output for good.
+- `SourcePool` reuses the slot that was stopped longest ago, so a stopped
+  sound can fade out.
+- `CavityEstimator` keeps the last room size and wall damping while no wall is
+  in reach. Leaving for open space, or coming back, briefly sounded like a
+  huge hall.
+- `hear_source` ignores sources beyond `AcousticsConfig::max_distance`. They
+  were heard at full loudness through any wall.
+- An infinite absorption in `AcousticsConfig` makes walls soundproof instead
+  of giving NaN.
 
 ## [0.33.0] — 2026-12-10
 
