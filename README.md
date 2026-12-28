@@ -63,7 +63,10 @@ cargo run --release -p roxlap-scene-demo --example foundry
 Press **F4** for [Helios](crates/roxlap-physics/README.md#helios-on-the-coast).
 Turn around at the overlook and press **X** to wake the volcano. Follow
 the falling rocks back towards the forum and watch a pyroclastic surge
-sweep down the avenue. Aim at one building and press **B** to undermine it.
+sweep down the avenue. Walls shelter the street behind them. Arches
+let the pressure through, and exposed piers can snap together. Aim at
+one building and press **B** to undermine it. Add `--scripted-collapse`
+for the original full-city demolition.
 
 Walk down the avenue to hear the stallholders at the market. Follow the
 cypresses to the Colosseum or start at its gate with `--colosseum --fresh`.

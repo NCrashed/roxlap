@@ -249,6 +249,9 @@ pub fn render(
         }
     });
     renderer.render(scene, camera, &frame);
+    if let Some(ash) = &sky.ash {
+        ash.draw_surge(renderer, camera);
+    }
 }
 
 /// World-space UI data from the same step as the rendered poses.

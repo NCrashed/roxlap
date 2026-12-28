@@ -136,9 +136,11 @@ colliders on load. Shots, mouse springs, dust, transient contact forces
 and unfinished fracture jobs are discarded. The next impacts may differ
 from a continuous run. Leave rubble enabled for saves with a pile layer.
 
-Foundry reads earlier saves. The next **F5** writes version 6 for Helios
-and version 3 for the other scenes. Keep a backup if you plan to use an
-older binary.
+Foundry reads earlier saves. The next **F5** writes version 7 for Helios
+and version 3 for the other scenes. A version 7 city save includes the
+pressure field, partially accumulated loads and queued forces. An eruption
+already in progress in an older save finishes with its original charges.
+Keep a backup if you plan to use an older binary.
 Terrain is stored in independent chunks. A second save in the same scene
 skips capturing unchanged chunks. After a reload, the first save compares
 the captured bytes against records in the slot. Identical records for
@@ -813,21 +815,37 @@ crater and wakes its structural solver.
 
 ![The vent throwing hot basalt above the lookout](../../docs/gallery/city-eruption.png)
 
-The pyroclastic surge follows the rocks downhill. Filled translucent KV6
-sprites form a rolling wall of ash with a glowing lower edge. The demo
-uses distance from the vent to time the surge. As the front reaches a
-building it cuts one load-bearing course and pushes released masonry
-away from the volcano. Cypresses and umbrella pines topple in the same
-direction as the wave reaches their trunks. The standing voxels are removed
-from the grid. A short-lived sprite carries the remaining foliage through
-the ash without adding a rigid body for every tree. The cleared ground
-persists in saves. The falling sprite is transient. The flow is scripted
-and does not simulate gas pressure or heat damage to the player. **X** during an eruption leaves
-it running. **F5** and **F9** preserve the eruption clock, airborne rocks,
-player, holes, debris, pending work and temporary simulation regions.
+The pyroclastic surge follows the rocks downhill. The vent and rock trails
+use filled translucent KV6 sprites. Each puff in the advancing cloud uses
+[three depth-tested slices](../roxlap-scene-demo/examples/foundry/view/ash/slices.rs)
+sampled from the same shape. This keeps the cost down when ash fills
+the screen. Behind that visual effect, a
+[pressure front](../roxlap-scene-demo/examples/foundry/props/city/pressure.rs)
+moves one world unit per physics tick. It carries 360 directions across
+the town and 24 height samples per direction, four voxels apart above
+the local terrace. A wall absorbs part of the pulse. An opening lets it
+pass. Adjacent directions exchange pressure, so a narrow obstacle casts
+a shorter shadow. Pressure falls with distance.
 
-Each person flinches when the alarm spreads. When the surge reaches them,
-their current pose and momentum carry into a 15-point [ragdoll](../roxlap-scene-demo/examples/foundry/props/city/people/ragdoll.rs).
+The solver groups impacts over twelve ticks by height and side of each
+building and applies them to actual occupied cells. An off-centre hit
+can twist the supports. Glass, timber, ceramic, sandstone and granite
+differ in resistance and strength. A falling block catches the trailing
+gust according to its size, speed and exposure. A second **X** during
+the eruption leaves it running. Press **B** for a deliberate cut under
+the building in the crosshair. Launch with `--scripted-collapse` to have
+**X** sever a course under every plot for the original full-city stress test.
+
+This is a sampled game simulation. It follows the island height map and
+reads the editable source grid. It omits reflections, gas dynamics, heat
+damage and occlusion by moving fragments. The ash sprites follow the
+eruption clock. They can pass through a sheltered area.
+
+Exposed cypresses and umbrella pines topple with the flow. A short-lived
+sprite carries the foliage. The cleared ground persists in saves.
+People flinch at the alarm. When enough pressure reaches someone's chest,
+their pose and momentum carry into a 15-point
+[ragdoll](../roxlap-scene-demo/examples/foundry/props/city/people/ragdoll.rs).
 Removing the ground beneath them can trigger a fall earlier. Limbs
 collide with the editable voxel grid even outside the active Rapier
 regions. People pass through the player, other people and moving rubble.
@@ -849,8 +867,8 @@ and the physics radius. Hits and the surge wake distant structures.
 A local physics anchor keeps falling pieces active for three seconds
 after the latest release. The city prefetches debris and rubble 208
 voxels beyond active physics and retains them for 256. Ruins remain
-visible from the overlook after their physics anchor expires. The wave
-leaves foundations, streets and trees in place.
+visible from the overlook after their physics anchor expires. Foundations
+and streets remain walkable. Sheltered structures and trees can survive.
 
 ![The coast and the volcano seen from offshore](../../docs/gallery/city-sea.png)
 
@@ -867,11 +885,21 @@ Six sailing boats sit at the waterline. The painted waves, foam and boats
 are scenery and add no colliders or save data.
 
 To time rendering during the wave, append
-`--bench --bench-x --bench-pan --fixed-resolution` to the launch command. Use
-`--bench-demolition --settle` for 2,400 headless ticks. The final audit
-counts original voxels above every cut in the source grid and fails if
-any remain. It excludes the separate layer of settled rubble. Use
-`--tour helios-frames` with a new directory for a 30-second tour of the
+`--bench --bench-x --bench-pan --fixed-resolution` to the launch command.
+Run both headless audits from fresh terrain for 2,400 ticks each.
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --city --fresh --bench-wave --settle
+cargo run --release -p roxlap-scene-demo --example foundry -- --city --fresh --bench-demolition --settle
+```
+
+The wave audit reports how many structures took pressure, how many original
+voxels remain above the audit levels and how many solves are pending. It
+fails if the wave misses all structures, leaves no damage or fails to settle.
+The demolition audit still uses scripted charges and requires zero original
+voxels above the cuts. Both exclude the separate layer of settled rubble.
+
+Use `--tour helios-frames` with a new directory for a 30-second tour of the
 eruption and its aftermath. Use `--colosseum --tour arena-frames` for
 a second route from the farms through the arena, ending above the bay
 as the surge reaches the stands.
@@ -960,6 +988,12 @@ batches. The example checks that all 159 loose voxels became rigid bodies.
   `Impacts::terrain_loads()` to `Destruction::step`. Use `apply_force`
   for a one-step directional load. Use `wake` for an explicit off-screen
   solve or after changing material IDs without changing terrain.
+- Opt into `Destruction::with_simultaneous_failures()` for a short pulse
+  across several piers. The solve walks from the supports upward and skips
+  sections that lost all their supports in that pass. Independent failed
+  joints share the same atomic cut and cell budget. A cancelled cut retains
+  its explicit forces until publication. Save `pending_forces(id)` separately
+  alongside `save_damage` and replay them once after `load_damage`.
 - Workers follow solid edges onto neighbouring pages until they have
   the supports for the selected area. A continuous fixed floor alone
   does not pull in the whole map. An intervening edit invalidates the

@@ -1,5 +1,5 @@
-//! Filled KV6 plumes in world space. A single shared model provides the
-//! depth profile, the instance tint and extinction control heat and age.
+//! One billow profile for the KV6 plume, bomb trails and the depth
+//! slices of the surge. Tint and extinction control heat and age.
 use super::{Eruption, VENT, paint};
 use crate::props::{city::eruption::SURGE, pose};
 use glam::{DQuat, DVec3};
@@ -7,10 +7,18 @@ use roxlap_render::{
     Kv6, Material, Rgb, SceneRenderer, ShadowFlags, SpriteInstanceId, SpriteModelId,
 };
 
+mod slices;
+
 const ASH: u8 = 3;
 const FIRE: u8 = 4;
 
 const RADIUS: f64 = 4.2;
+
+fn sample(p: DVec3) -> Option<u32> {
+    let lobes = (p.x * 1.1).cos() * (p.y * 0.88).sin() + (p.y * 0.71 + p.z).cos() * 0.72;
+    let light = (195. + p.z * 8. + lobes * 17.).clamp(124., 255.) as u32;
+    (p.length() + 0.68 * lobes < RADIUS).then_some(light)
+}
 
 fn billow() -> Kv6 {
     Kv6::from_fn_keep_interior(
@@ -19,9 +27,7 @@ fn billow() -> Kv6 {
         10,
         |x, y, z| {
             let p = DVec3::new(f64::from(x), f64::from(y), f64::from(z)) - DVec3::splat(4.5);
-            let lobes = (p.x * 1.1).cos() * (p.y * 0.88).sin() + (p.y * 0.71 + p.z).cos() * 0.72;
-            let light = (195. + p.z * 8. + lobes * 17.).clamp(124., 255.) as u32;
-            (p.length() + 0.68 * lobes < RADIUS).then(|| paint(light * 0x01_01_01))
+            sample(p).map(|light| paint(light * 0x01_01_01))
         },
         |_| true,
     )
@@ -147,7 +153,7 @@ fn surge(out: &mut Vec<Puff>, tick: f64) {
         return;
     }
     // Fan out from the vent, then wrap around the terraces on the same
-    // circle that determines the instant each foundation gives way.
+    // circle as the pressure front.
     let extent = (radius * 0.037).clamp(7., 16.);
     for i in -16..=16 {
         let lane = f64::from(i);
@@ -263,6 +269,7 @@ impl Windfall {
 
 pub(super) struct Clouds {
     trees: Windfall,
+    bank: Option<slices::Bank>,
     model: SpriteModelId,
     lava: (SpriteModelId, SpriteInstanceId),
     slots: Vec<SpriteInstanceId>,
@@ -291,6 +298,7 @@ impl Clouds {
         r.set_sprite_instance_material(id, FIRE);
         Self {
             trees: Windfall::default(),
+            bank: slices::Bank::new(r),
             lava: (rock, id),
             model: r.add_sprite_model(&billow()),
             slots: Vec::new(),
@@ -310,7 +318,12 @@ impl Clouds {
         let heat = ramp(t / 80.) * ramp((990. - t) / 250.);
         r.set_sprite_instance_alpha(self.lava.1, (heat * 255.) as u8);
         plume(&mut self.puffs, t);
-        surge(&mut self.puffs, t);
+        if let Some(bank) = &mut self.bank {
+            bank.puffs.clear();
+            surge(&mut bank.puffs, t);
+        } else {
+            surge(&mut self.puffs, t);
+        }
         trails(&mut self.puffs, event);
         for id in self.slots.drain(self.puffs.len().min(self.slots.len())..) {
             r.remove_sprite_instance(id);
@@ -337,7 +350,16 @@ impl Clouds {
         }
     }
 
+    pub fn draw_surge(&self, r: &mut SceneRenderer, camera: &roxlap_core::Camera) {
+        if let Some(bank) = &self.bank {
+            bank.draw(r, camera);
+        }
+    }
+
     pub fn clear(&mut self, r: &mut SceneRenderer) {
+        if let Some(bank) = self.bank.take() {
+            bank.clear(r);
+        }
         self.trees.retain(r, |_| false);
         for id in self.slots.drain(..) {
             r.remove_sprite_instance(id);
@@ -369,4 +391,18 @@ fn city_surge_tracks_the_damage_circle_and_clears_after_the_coast() {
     plume(&mut clouds, super::END as f64 - 1.);
     assert!(clouds.is_empty());
     assert_eq!([0, 96, super::END].map(super::shade), [0, 24, 0]);
+}
+
+#[test]
+fn city_ash_layers_keep_a_dense_core_and_clear_corners() {
+    for z in -1..=1 {
+        let texture = slices::section(z);
+        let centre = (10 * 20 + 10) * 4;
+        if z == 0 {
+            assert_eq!(texture[centre + 3], 255);
+        }
+        assert!(texture[centre + 3] > 170);
+        assert!(texture[3] == 0 && texture[79] == 0);
+        assert!(texture.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255));
+    }
 }
