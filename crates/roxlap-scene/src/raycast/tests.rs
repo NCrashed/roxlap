@@ -602,7 +602,6 @@ fn crossings_match_exact_arithmetic() {
     }
 }
 
-/// The inverse of such a direction is infinite.
 #[test]
 fn a_nearly_still_axis_does_not_break_the_walk() {
     let scene = scene_with(&[IVec3::new(0, 0, 10)]);
@@ -611,10 +610,101 @@ fn a_nearly_still_axis_does_not_break_the_walk() {
             // Along the border at `x = 0` and through the middle.
             for origin in [DVec3::new(0.0, 0.5, 0.0), DVec3::new(0.5, 0.5, 0.0)] {
                 let hit = scene.raycast(origin, DVec3::new(x, 0.0, 1.0), 20.0);
-                let expected =
-                    (origin.x > 0.0 || x > 0.0 || x.recip().is_infinite()).then_some(10.0);
+                let expected = (origin.x > 0.0 || x > 0.0).then_some(10.0);
                 assert_eq!(hit.map(|h| h.t), expected, "{x} {origin}");
             }
         }
     }
+}
+
+#[test]
+fn a_direction_too_long_to_measure_hits_nothing() {
+    let scene = scene_with(&[IVec3::ZERO]);
+    for dir in [DVec3::splat(1e200), DVec3::X * f64::INFINITY, DVec3::NAN] {
+        let origin = DVec3::splat(0.5);
+        assert!(scene.raycast(origin, dir, 5.0).is_none(), "{dir}");
+        assert!(scene.resolve_voxel(origin, dir).is_none(), "{dir}");
+    }
+}
+
+/// The first solid voxel on the way from `start` to `start + dir`, in exact
+/// fractions. `start` is in quarters of a voxel. The end is inclusive.
+fn exact_hit(solid: &[IVec3], start: [i64; 3], dir: [i64; 3]) -> Option<IVec3> {
+    // On a border the ray starts on the side it goes to.
+    let mut cell: [i64; 3] =
+        std::array::from_fn(|a| (start[a] - i64::from(dir[a] < 0)).div_euclid(4));
+    loop {
+        let voxel = IVec3::from_array(cell.map(|c| c as i32));
+        if solid.contains(&voxel) {
+            return Some(voxel);
+        }
+        // `min_by` keeps the first of equal times: X before Y before Z.
+        let (distance, speed, axis) = (0..3)
+            .filter(|&a| dir[a] != 0)
+            .map(|a| {
+                let plane = 4 * (cell[a] + i64::from(dir[a] > 0));
+                ((plane - start[a]).abs(), 4 * dir[a].abs(), a)
+            })
+            .min_by(|a, b| (a.0 * b.1).cmp(&(b.0 * a.1)))?;
+        if distance > speed {
+            return None;
+        }
+        cell[axis] += dir[axis].signum();
+    }
+}
+
+#[test]
+fn rays_in_any_direction_match_exact_fractions() {
+    let voxels = [IVec3::new(0, 1, 10), IVec3::new(0, 2, 10)];
+    let origin = DVec3::new(-3.0, 0.0, 10.5);
+    let hit = scene_with(&voxels).raycast(origin, DVec3::new(3.0, 2.0, 0.0), 5.0);
+    assert_eq!(hit.map(|h| h.voxel), Some(voxels[0]));
+    let origin = DVec3::new(-40.0, 0.5, 10.5);
+    let dir = DVec3::new(40.0, 9.0, 0.0);
+    let hit = scene_with(&[IVec3::new(0, 9, 10)]).raycast(origin, dir, 41.0);
+    assert_eq!(hit.map(|h| h.t), Some(41.0));
+
+    let mut state = 3_u64;
+    let mut random = |n: u64| {
+        // Xorshift.
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n) as i64
+    };
+    let (mut hits, mut misses) = (0, 0);
+    for _ in 0..60 {
+        let voxels: Vec<_> = (0..150)
+            .map(|_| IVec3::new(random(12) as i32, random(12) as i32, random(12) as i32) - 6)
+            .collect();
+        let scene = scene_with(&voxels);
+        for _ in 0..500 {
+            let mut dir: [i64; 3] = std::array::from_fn(|_| random(41) - 20);
+            dir[random(3) as usize] *= random(2);
+            if dir == [0; 3] {
+                continue;
+            }
+            // Halfway or at the end it is on a corner or in the middle of a
+            // face, so faces are often reached together.
+            let through: [i64; 3] = std::array::from_fn(|_| 2 * (random(25) - 12));
+            let halves = 2 * (1 + random(2));
+            let start = std::array::from_fn(|a| through[a] - halves * dir[a]);
+            let expected = exact_hit(&voxels, start, dir);
+            let to_f64 = |v: [i64; 3]| DVec3::from_array(v.map(|v| v as f64));
+            let (origin, dir) = (to_f64(start) / 4.0, to_f64(dir));
+            let hit = scene.raycast(origin, dir, dir.length());
+            assert_eq!(hit.map(|h| h.voxel), expected, "{origin} {dir}");
+            hits += u32::from(expected.is_some());
+            misses += u32::from(expected.is_none());
+
+            // Picking looks half a voxel ahead.
+            let near = scene.resolve_voxel(origin, dir).map(|h| h.1);
+            let same = scene.raycast(origin, dir, 0.5).map(|h| h.voxel);
+            assert_eq!(near, same, "{origin} {dir}");
+        }
+    }
+    assert!(
+        hits > 5_000 && misses > 5_000,
+        "{hits} hits, {misses} misses"
+    );
 }

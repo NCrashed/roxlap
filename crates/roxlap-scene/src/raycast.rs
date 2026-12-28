@@ -1,7 +1,7 @@
 //! World queries: [`Scene::raycast`] and [`Scene::resolve_voxel`].
 //!
-//! Below them is the ray traversal of one grid, with all distances in
-//! voxels.
+//! Below them is the ray traversal of one grid. It measures time: at `t` the
+//! ray is at `origin + dir * t`, in voxels.
 
 use glam::{DVec3, IVec3};
 
@@ -65,37 +65,31 @@ impl Scene {
         apply_clip: bool,
     ) -> Option<RayHit> {
         let len = dir.length();
-        if len < 1e-12 || max_dist <= 0.0 {
+        if len < 1e-12 || !len.is_finite() || max_dist <= 0.0 {
             return None;
         }
-        let dn = dir / len; // unit world direction → t is world distance
         let mut best: Option<RayHit> = None;
         for (id, grid) in self.query_grids() {
-            // World ray → grid-local voxel space. `ld` stays
-            // UNIT (rotation preserves length), so `voxel_dda` marches
-            // in voxel units and returns a voxel-distance `t`. SC — the
-            // grid's `voxel_world_size` scales the boundary both ways:
-            // the origin divides into voxel coords, the world march cap
-            // divides into voxel units, and the returned voxel `t`
-            // multiplies back to a WORLD distance so it stays
-            // comparable across grids of different scale. `vws == 1.0`
-            // is the pre-SC path, bit-for-bit.
-            let vws = grid.transform.voxel_world_size;
+            // World ray → grid-local voxel space. The walk measures in
+            // lengths of `dir`, `scale` world units each. Normalizing
+            // `dir` would round it, and faces that the ray reaches
+            // together would no longer tie.
+            let scale = len * grid.transform.voxel_world_size;
             let lo = grid.transform.world_to_local(origin);
-            let ld = grid.transform.world_dir_to_local(dn);
+            let ld = grid.transform.world_dir_to_local(dir);
             // CA.4 — the clipped variant applies each grid's OWN clip.
             let z_clip = if apply_clip {
                 grid.z_clip.unwrap_or(i32::MIN)
             } else {
                 i32::MIN
             };
-            if let Some((voxel, t_local)) = voxel_dda(grid, lo, ld, max_dist / vws, z_clip) {
-                let t = t_local * vws;
+            if let Some((voxel, t_local)) = voxel_dda(grid, lo, ld, max_dist / scale, z_clip) {
+                let t = t_local * scale;
                 if best.as_ref().is_none_or(|b| t < b.t) {
                     best = Some(RayHit {
                         grid: id,
                         voxel,
-                        world: origin + dn * t,
+                        world: origin + dir * (t / len),
                         t,
                         color: grid.voxel_color(voxel),
                     });
@@ -123,7 +117,6 @@ impl Scene {
         if len < 1e-9 || !(world.is_finite() && len.is_finite()) {
             return None;
         }
-        let dir = ray_dir / len;
         let nearest = |cut_away: bool| {
             let mut best: Option<(f64, GridId, IVec3)> = None;
             for (id, grid) in self.query_grids() {
@@ -133,16 +126,16 @@ impl Scene {
                     (true, None) => continue,
                 };
                 let vws = grid.transform.voxel_world_size;
-                let reach = 0.5 * vws.recip().min(1.0);
+                let (reach, scale) = (0.5 * vws.min(1.0), len * vws);
                 let origin = grid.transform.world_to_local(world);
-                let local_dir = grid.transform.world_dir_to_local(dir);
+                let local_dir = grid.transform.world_dir_to_local(ray_dir);
                 // No bounds: such a short walk ends sooner than they are found.
-                let hit = Walk::new(origin, local_dir, cell_range(), reach)
+                let hit = Walk::new(origin, local_dir, cell_range(), reach / scale)
                     .and_then(|walk| walk_grid(grid, walk, z_min));
                 if let Some((voxel, t)) = hit
-                    && best.is_none_or(|(nearest, ..)| t * vws < nearest)
+                    && best.is_none_or(|(nearest, ..)| t * scale < nearest)
                 {
-                    best = Some((t * vws, id, voxel));
+                    best = Some((t * scale, id, voxel));
                 }
             }
             best
@@ -158,17 +151,20 @@ fn cell_at(at: DVec3, dir: DVec3) -> IVec3 {
 }
 
 /// Amanatides–Woo traversal. A ray that reaches several faces at once crosses
-/// X before Y before Z. Each crossing time depends only on the ray and the
-/// plane, so where a walk starts or jumps cannot change the order.
+/// X before Y before Z. Each crossing time is one division that depends only
+/// on the ray and the plane, so equal times stay equal after rounding, and
+/// where a walk starts or jumps cannot change the order.
 struct Walk {
     origin: DVec3,
     dir: DVec3,
-    inverse: DVec3,
     step: IVec3,
     cell: IVec3,
     t: f64,
     end: f64,
     next: DVec3,
+    /// The crossings after `next`. A division is slow, so each one starts a
+    /// crossing early.
+    after: DVec3,
 }
 
 impl Walk {
@@ -176,11 +172,7 @@ impl Walk {
         if !origin.is_finite() || !dir.is_finite() || limit.is_nan() {
             return None;
         }
-        // An axis too slow to ever reach a face stands still. Its inverse
-        // would be infinite.
-        let still = !dir.recip().is_finite_mask();
-        let dir = DVec3::select(still, DVec3::ZERO, dir);
-        let inverse = DVec3::select(still, DVec3::ZERO, dir.recip());
+        let still = dir.cmpeq(DVec3::ZERO);
         if still.all() {
             return None;
         }
@@ -194,9 +186,11 @@ impl Walk {
         if ((still & beside) | leaving).any() {
             return None;
         }
-        let near = (DVec3::select(backward, hi, lo) - origin) * inverse;
-        let far = (DVec3::select(backward, lo, hi) - origin) * inverse;
-        let t = near.max_element().max(0.0);
+        let near = (DVec3::select(backward, hi, lo) - origin) / dir;
+        let far = (DVec3::select(backward, lo, hi) - origin) / dir;
+        let t = DVec3::select(still, DVec3::ZERO, near)
+            .max_element()
+            .max(0.0);
         let end = DVec3::select(still, DVec3::INFINITY, far)
             .min_element()
             .min(limit);
@@ -207,7 +201,6 @@ impl Walk {
         let mut walk = Self {
             origin,
             dir,
-            inverse,
             step: IVec3::select(
                 still,
                 IVec3::ZERO,
@@ -217,6 +210,7 @@ impl Walk {
             t,
             end,
             next: DVec3::INFINITY,
+            after: DVec3::INFINITY,
         };
         if t > 0.0 {
             // The last face crossed on the way into the bounds.
@@ -224,7 +218,7 @@ impl Walk {
             walk.cell[axis] = DVec3::select(backward, hi - 1.0, lo)[axis] as i32;
             walk.settle(axis);
         }
-        walk.next = walk.boundaries(walk.cell);
+        walk.find_boundaries();
         Some(walk)
     }
 
@@ -232,12 +226,19 @@ impl Walk {
         DVec3::select(
             self.step.cmpeq(IVec3::ZERO),
             DVec3::INFINITY,
-            (planes - self.origin) * self.inverse,
+            (planes - self.origin) / self.dir,
         )
     }
 
     fn boundaries(&self, cell: IVec3) -> DVec3 {
         self.times(cell.as_dvec3() + self.step.max(IVec3::ZERO).as_dvec3())
+    }
+
+    fn find_boundaries(&mut self) {
+        let (cell, step) = (self.cell.as_dvec3(), self.step.as_dvec3());
+        let planes = cell + step.max(DVec3::ZERO);
+        self.next = self.times(planes);
+        self.after = self.times(planes + step);
     }
 
     fn cross(&mut self, axis: usize, time: f64) -> Option<()> {
@@ -253,8 +254,10 @@ impl Walk {
         // min_position breaks ties in X, Y, Z order, one face at a time.
         let axis = self.next.min_position();
         self.cross(axis, self.next[axis])?;
-        let plane = f64::from(self.cell[axis]) + f64::from(self.step[axis].max(0));
-        self.next[axis] = (plane - self.origin[axis]) * self.inverse[axis];
+        self.next[axis] = self.after[axis];
+        let plane =
+            f64::from(self.cell[axis]) + f64::from(self.step[axis] + self.step[axis].max(0));
+        self.after[axis] = (plane - self.origin[axis]) / self.dir[axis];
         Some(())
     }
 
@@ -265,7 +268,7 @@ impl Walk {
         self.cell[axis] = last[axis];
         self.cross(axis, exits[axis])?;
         self.settle(axis);
-        self.next = self.boundaries(self.cell);
+        self.find_boundaries();
         Some(())
     }
 
@@ -293,7 +296,7 @@ fn cell_range() -> (DVec3, DVec3) {
     (DVec3::splat(min), DVec3::splat(max + 1.0))
 }
 
-/// Bounds for a walk of `limit` voxels. The grid's own bounds take a scan of
+/// Bounds for a walk that ends at `limit`. The grid's own bounds take a scan of
 /// all its chunks. A ray that crosses few chunks is faster without them.
 fn walk_bounds(grid: &Grid, dir: DVec3, limit: f64) -> Option<(DVec3, DVec3)> {
     /// Chunks scanned in the time it takes to jump across an absent one.
