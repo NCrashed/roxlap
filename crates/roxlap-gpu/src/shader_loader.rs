@@ -13,7 +13,7 @@ use crate::{march::MarchPipelines, post::PostPipelines, sprite_pass::SpritePass}
 pub enum ShaderStage {
     /// Terrain with shadow traversal.
     Terrain,
-    /// Terrain without shadow traversal.
+    /// Terrain without shadow traversal and the sun-only specialization.
     TerrainSimple,
     /// Sprite marcher, including shadows on capable devices.
     Sprites,
@@ -70,9 +70,11 @@ impl ShaderLoader {
     pub fn prepare(&self, mut ready: impl FnMut(ShaderStage)) {
         for &stage in self.stages() {
             match stage {
-                ShaderStage::Terrain | ShaderStage::TerrainSimple => {
-                    self.terrain()
-                        .opaque_variant(&self.0.device, stage == ShaderStage::TerrainSimple);
+                ShaderStage::Terrain => {
+                    self.terrain().opaque_variant(&self.0.device, false);
+                }
+                ShaderStage::TerrainSimple => {
+                    self.terrain().sun_only(&self.0.device);
                 }
                 ShaderStage::Sprites | ShaderStage::SpritesSimple => {
                     self.sprites()

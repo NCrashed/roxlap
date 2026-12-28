@@ -23,6 +23,7 @@ pub(super) struct MarchPipelines {
     module: wgpu::ShaderModule,
     entry: &'static str,
     specialize: bool,
+    sun_only: OnceLock<wgpu::ComputePipeline>,
     shadowed: OnceLock<wgpu::ComputePipeline>,
     simple: OnceLock<wgpu::ComputePipeline>,
     layered: OnceLock<Lighting>,
@@ -43,6 +44,7 @@ impl MarchPipelines {
             layout,
             entry,
             specialize,
+            sun_only: OnceLock::new(),
             shadowed: OnceLock::new(),
             simple: OnceLock::new(),
             layered: OnceLock::new(),
@@ -51,16 +53,30 @@ impl MarchPipelines {
     }
 
     fn build(&self, device: &wgpu::Device, simple: bool, layered: bool) -> wgpu::ComputePipeline {
+        self.compile(
+            device,
+            &[
+                ("SIMPLE_MARCH", f64::from(u8::from(simple))),
+                ("LAYERED_MARCH", f64::from(u8::from(layered))),
+            ],
+        )
+    }
+
+    pub(super) fn sun_only(&self, device: &wgpu::Device) -> &wgpu::ComputePipeline {
+        // Keep a switch to unshadowed rendering free of shader compilation.
+        self.opaque_variant(device, true);
+        self.sun_only
+            .get_or_init(|| self.compile(device, &[("SUN_ONLY", 1.0)]))
+    }
+
+    fn compile(&self, device: &wgpu::Device, constants: &[(&str, f64)]) -> wgpu::ComputePipeline {
         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(self.entry),
             layout: Some(&self.layout),
             module: &self.module,
             entry_point: Some(self.entry),
             compilation_options: wgpu::PipelineCompilationOptions {
-                constants: &[
-                    ("SIMPLE_MARCH", f64::from(u8::from(simple))),
-                    ("LAYERED_MARCH", f64::from(u8::from(layered))),
-                ],
+                constants,
                 ..Default::default()
             },
             cache: None,
@@ -126,6 +142,9 @@ impl MarchPipelines {
     /// the terrain shader's translucent-layer traversal.
     pub(super) fn unlayered(&self, device: &wgpu::Device, shadows: bool) -> &wgpu::ComputePipeline {
         // Keep both variants ready even for callers without a loading screen.
+        if !shadows && self.sun_only.get().is_some() {
+            return self.opaque_variant(device, true);
+        }
         let shadowed = self.opaque_variant(device, false);
         let simple = self.opaque_variant(device, true);
         if shadows { shadowed } else { simple }

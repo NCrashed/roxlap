@@ -51,6 +51,7 @@ pub struct GpuRenderer {
     ssaa: u32,
     grade: Grade,
     view_cutout: Option<GpuViewCutout>,
+    fog_mask_enabled: bool,
     fog: DistanceFog,
     pub(crate) aerial: [[f32; 4]; 6],
     pub(crate) sprite_lod_px: f32,
@@ -228,6 +229,7 @@ impl GpuRenderer {
             ssaa: 1,
             grade: Grade::default(),
             view_cutout: None,
+            fog_mask_enabled: false,
             fog: DistanceFog {
                 color: [0.66, 0.74, 0.88],
                 near: 0.0,
@@ -415,6 +417,7 @@ impl GpuRenderer {
     /// [`pack_fog_mask`](crate::fow::pack_fog_mask), or switch it off with
     /// an empty slice. It stays in effect until the next call.
     pub fn set_fog_mask(&mut self, words: &[u32]) {
+        self.fog_mask_enabled = words.first().is_some_and(|&flags| flags != 0);
         let off = crate::fow::disabled_fog_mask();
         let words = if words.is_empty() { &off } else { words };
         self.scene_inputs
@@ -491,6 +494,26 @@ impl GpuRenderer {
         Some((texture, view))
     }
 
+    // Only the terrain pass is specialized. Sprites use world-space lights
+    // and their own shadow and visibility tests.
+    fn sun_only(&self, view: &SceneView) -> bool {
+        self.scene_lights.enabled
+            && self.scene_lights.sun_casts_shadow
+            && !self.terrain.translucent
+            && !self.fog_mask_enabled
+            && self.view_cutout.is_none()
+            && view
+                .grid_world
+                .iter()
+                .all(|grid| grid.cutout_focus_z == i32::MIN)
+            && !self
+                .scene_lights
+                .grid_point_lights
+                .iter()
+                .flatten()
+                .any(|light| light.casts_shadow)
+    }
+
     /// Draw the grids and sprites of one frame. [`Self::present`] shows
     /// it, after any overlays. `fog` hides sprites the player can't see;
     /// terrain fog comes from [`Self::set_fog_mask`].
@@ -498,6 +521,9 @@ impl GpuRenderer {
     /// # Panics
     /// If there isn't exactly one camera per grid.
     pub fn render_scene(&mut self, view: &SceneView, fog: Option<SpriteFog>) {
+        // A failed acquisition must not make an older image reusable for
+        // a new camera or newly edited scene.
+        self.scene_depth_valid = false;
         self.last_fov_y_rad = view.fov_y_rad; // picking uses the same projection
         let Some(frame) = self.begin_frame() else {
             return;
@@ -505,6 +531,7 @@ impl GpuRenderer {
         self.prepare_targets();
         let sprites = self.cull_sprites(view, fog);
         let shadows = self.scene_lights.needs_shadows();
+        let sun_only = self.sun_only(view);
 
         // Only sprites in view cast, and only this cull knows them.
         let cast = self.sprite_shadows_capable && shadows && sprites.is_some();
@@ -569,7 +596,11 @@ impl GpuRenderer {
         dispatch_pixels(
             &mut encoder,
             "roxlap-gpu scene",
-            march.select(device, shadows, self.terrain.translucent),
+            if sun_only {
+                march.sun_only(device)
+            } else {
+                march.select(device, shadows, self.terrain.translucent)
+            },
             &scene_group,
             targets.march.size,
         );
@@ -608,15 +639,48 @@ impl GpuRenderer {
             &uniform,
             self.sprite_shadows_capable,
         );
-        targets.finish(
-            queue,
+        self.finish_scene(frame, encoder);
+    }
+
+    /// Reuse the last scene colour and depth for a new frame, applying the
+    /// current post-processing, without tracing rays. The caller must know
+    /// the world, camera and lighting are unchanged. Draw overlays again.
+    /// Returns false if a normal render is needed instead.
+    pub fn redraw_last_scene(&mut self) -> bool {
+        if !self.scene_depth_valid
+            || !self.targets.as_ref().is_some_and(|targets| {
+                targets.fits(self.render_dims(), self.logical_dims(), self.surface_dims())
+            })
+        {
+            return false;
+        }
+        let Some(frame) = self.begin_frame() else {
+            // The surface is unavailable. Skip as render_scene would.
+            return true;
+        };
+        let encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("roxlap-gpu reuse scene"),
+            });
+        self.finish_scene(frame, encoder);
+        true
+    }
+
+    fn finish_scene(
+        &mut self,
+        frame: (wgpu::SurfaceTexture, wgpu::TextureView),
+        mut encoder: wgpu::CommandEncoder,
+    ) {
+        self.targets.as_mut().expect("prepared scene").finish(
+            &self.queue,
             &mut encoder,
             self.shaders.post(),
             &frame.1,
             self.grade,
             self.flip_x,
         );
-        queue.submit([encoder.finish()]);
+        self.queue.submit([encoder.finish()]);
         self.scene_depth_valid = true;
         self.pending_frame = Some(frame);
     }

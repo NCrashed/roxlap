@@ -462,7 +462,7 @@ fn shade_lit(
             if (ndl > 0.0 && cone > 0.0) {
                 let atten = point_falloff(dist, lrad);
                 var sh = 1.0;
-                if (!SIMPLE_MARCH && pl.casts_shadow != 0u) {
+                if (!SUN_ONLY && !SIMPLE_MARCH && pl.casts_shadow != 0u) {
                     // PF.3 — the ray origin is biased off the surface, but the
                     // parameterisation `origin + t·(to_light/dist)` still lands
                     // exactly on the light at `t == dist`, so `dist` replaces
@@ -819,7 +819,7 @@ fn march_grid(
                 // The occupancy bit gates the cone math (two sqrt) so
                 // only actual solid cells pay it — never the far more
                 // numerous marched air cells above the plane.
-                if (cell_occupied && cell_z_abs < cut_z_mip) {
+                if (!SUN_ONLY && cell_occupied && cell_z_abs < cut_z_mip) {
                     let pc = chunk_origin_world
                         + (vec3<f32>(p_voxel) + vec3<f32>(0.5)) * vsize;
                     let dv = pc - ray_origin;

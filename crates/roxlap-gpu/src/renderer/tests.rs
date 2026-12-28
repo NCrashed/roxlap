@@ -121,18 +121,59 @@ fn draw(gpu: &mut GpuRenderer, scene: &GpuSceneResident) -> Vec<u32> {
     frame
 }
 
+fn check_sun_variant(gpu: &mut GpuRenderer, scene: &GpuSceneResident) {
+    let cameras = [CAMERA];
+    let view = view(scene, &cameras);
+    let original = gpu.scene_lights.clone();
+    assert!(!gpu.sun_only(&view), "point shadows require a full march");
+    let mut lights = original.clone();
+    lights.grid_point_lights[0][0].casts_shadow = false;
+    lights.world_points[0].casts_shadow = false;
+    gpu.set_scene_lights(lights);
+    assert!(gpu.sun_only(&view));
+    let sun = draw(gpu, scene);
+    // With no focus plane the cone has no effect, but forces the full shader.
+    gpu.set_view_cutout(Some(GpuViewCutout {
+        tan_outer: 1.,
+        tan_inner: 0.5,
+        margin: 0.,
+    }));
+    assert!(!gpu.sun_only(&view));
+    assert_eq!(draw(gpu, scene), sun);
+    gpu.set_view_cutout(None);
+    gpu.set_fog_mask(&[1, 0, 0, 0]);
+    assert!(!gpu.sun_only(&view));
+    gpu.set_fog_mask(&[]);
+    assert!(gpu.sun_only(&view));
+    gpu.terrain.translucent = true;
+    assert!(!gpu.sun_only(&view));
+    gpu.terrain.translucent = false;
+    gpu.set_scene_lights(original);
+}
+
 fn exercise_frame(gpu: &mut GpuRenderer) {
     gpu.surface_config.usage |= wgpu::TextureUsages::COPY_SRC;
     gpu.surface.configure(&gpu.device, &gpu.surface_config);
     let scene = floor(gpu.device(), 1);
     assert!(gpu.read_frame_pixels().is_none());
+    assert!(!gpu.redraw_last_scene());
     let plain = draw(gpu, &scene);
+    assert!(gpu.redraw_last_scene());
+    check_surface_pixel(gpu);
+    assert_eq!(gpu.read_frame_pixels().unwrap().0, plain);
+    gpu.present();
+    gpu.render_clear_deferred();
+    gpu.present();
+    assert!(!gpu.redraw_last_scene());
+    assert_eq!(draw(gpu, &scene), plain);
     let center = (SIZE.1 / 2 * SIZE.0 + SIZE.0 / 2) as usize;
     assert_eq!(plain[center], 0xb0_50_18);
     assert!(!resolved(gpu));
     assert!((gpu.read_depth_pixel(24, 16).unwrap() - 16.).abs() < 0.02);
     gpu.set_tint(Some((0x12_34_56, 255)));
-    let tinted = draw(gpu, &scene);
+    assert!(gpu.redraw_last_scene());
+    let tinted = gpu.read_frame_pixels().unwrap().0;
+    gpu.present();
     assert!(tinted.iter().all(|&pixel| pixel == 0x12_34_56));
     gpu.set_tint(None);
     assert_eq!(
@@ -153,10 +194,12 @@ fn exercise_frame(gpu: &mut GpuRenderer) {
     assert!(resolved(gpu));
     assert_eq!(ssaa[center], plain[center]);
     gpu.set_render_resolution(RenderResolution::Fixed { w: 24, h: 16 });
+    assert!(!gpu.redraw_last_scene());
     assert_eq!(draw(gpu, &scene).len(), 24 * 16);
     // Same march size, new logical image. Both dimensions key the targets.
     gpu.set_ssaa(1);
     gpu.set_render_resolution(RenderResolution::Fixed { w: 48, h: 32 });
+    assert!(!gpu.redraw_last_scene());
     assert_eq!(draw(gpu, &scene), plain);
     let point = GpuLight {
         position: [14., 16., 6.],
@@ -182,6 +225,7 @@ fn exercise_frame(gpu: &mut GpuRenderer) {
         grid_point_lights: vec![vec![point]],
         ..Default::default()
     });
+    check_sun_variant(gpu, &scene);
     let lit = draw(gpu, &scene);
     assert_ne!(lit, plain);
     assert_eq!(draw(gpu, &scene), lit);

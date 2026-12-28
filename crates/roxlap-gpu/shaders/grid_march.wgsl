@@ -5,6 +5,10 @@
 // `grid_static_meta`, `grid_cameras`, `fog_mask`) and, in its uniform `u`,
 // the occupancy pages, step limits, `grid_count` and `mip_scan_dist`.
 
+// Opaque terrain with only sun shadows, no fog-of-war mask or cutout.
+// Sprite and volume passes always use the general lookup.
+override SUN_ONLY: bool = false;
+
 const CHUNK_Z: u32 = 256u;
 const MAX_GPU_MIPS: u32 = 6u; // GPU.11 — must match scene::MAX_GPU_MIPS
 
@@ -120,6 +124,7 @@ struct FowV { hidden: bool, dim: f32, desat: f32, dynamic: bool };
 // the fog is off or `g` is not the fog grid (caller need not pre-check).
 fn fow_lookup(g: u32, cxm: i32, cym: i32, czm: i32, mip: u32) -> FowV {
     var v = FowV(false, 1.0, 0.0, true);
+    if (SUN_ONLY) { return v; }
     if (fog_mask[FOG_ENABLED] == 0u || g != fog_mask[FOG_GRID]) {
         return v;
     }
