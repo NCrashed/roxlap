@@ -537,6 +537,9 @@ fn surface_color(
     return apply_fog(base_color, t_hit, world_dir, u.sky_cam.pos.z);
 }
 
+// Behind layers that let less light through, nothing is visible.
+const MIN_TRANS: f32 = 1.0 / 256.0;
+
 // One march through one grid, up to the nearest solid cell. With `layers` it
 // blends translucent cells on the way and stops at the nearest opaque one. It
 // returns the cell's address, so the lanes can fetch and light it together.
@@ -562,6 +565,8 @@ fn march_grid(
     best_t: f32,
     world_dir: vec3<f32>,
     layers: bool,
+    // Stop where the layers let less light than this through.
+    min_trans: f32,
 ) -> GridHit {
     var out: GridHit;
     out.t = T_INF;
@@ -910,7 +915,7 @@ fn march_grid(
                             out.dim_t = t_hit;
                         }
                         prev_mat = mat_id;
-                        if (out.trans < (1.0 / 256.0)) {
+                        if (out.trans < min_trans) {
                             out.t = t_hit;
                             return out;
                         }
@@ -997,7 +1002,7 @@ fn march_grid(
     return out;
 }
 
-struct Layer { t: f32, rgb: vec3<f32>, trans: f32, dim_t: f32 };
+struct Layer { t: f32, rgb: vec3<f32>, trans: f32, dim_t: f32, grid: u32 };
 
 // The layers of all grids on one ray, and the nearest opaque cell behind them.
 struct Layers {
@@ -1021,7 +1026,7 @@ fn march_layers(ray: vec2<f32>, world_dir: vec3<f32>) -> Layers {
         out.count = 0u;
         out.solid_t = T_INF;
         for (var g: u32 = 0u; g < u.grid_count; g = g + 1u) {
-            let hit = march_grid(g, grid_cameras[g].pos, grid_ray(g, ray), out.best.t, world_dir, true);
+            let hit = march_grid(g, grid_cameras[g].pos, grid_ray(g, ray), out.best.t, world_dir, true, MIN_TRANS);
             if (hit.hit && hit.t < out.best.t) {
                 out.best = hit;
                 out.best_grid = g;
@@ -1029,7 +1034,7 @@ fn march_layers(ray: vec2<f32>, world_dir: vec3<f32>) -> Layers {
             if (hit.layer_t >= T_INF) { continue; }
             layer_end = max(layer_end, hit.layer_end);
             if (!hit.hit) { out.solid_t = min(out.solid_t, hit.t); }
-            var layer = Layer(hit.layer_t, hit.rgb, hit.trans, hit.dim_t);
+            var layer = Layer(hit.layer_t, hit.rgb, hit.trans, hit.dim_t, g);
             for (var i: u32 = 0u; i < out.count; i = i + 1u) {
                 if (layer.t < out.near[i].t) {
                     let farther = out.near[i];
@@ -1045,22 +1050,31 @@ fn march_layers(ray: vec2<f32>, world_dir: vec3<f32>) -> Layers {
                 let last = out.near[out.count - 1u];
                 out.near[out.count - 1u] =
                     Layer(last.t, last.rgb + last.trans * layer.rgb, last.trans * layer.trans,
-                          max(last.dim_t, layer.dim_t));
+                          max(last.dim_t, layer.dim_t), last.grid);
             }
         }
         if (layer_end <= out.best.t) { break; }
     }
-    // Layers of several grids can be too dense only together. They are at the
-    // latest where the last of them starts.
+    // Layers of several grids can be too dense only together. March the grid
+    // where that happens again, with the light that the nearer ones let through.
     var trans = 1.0;
     var dim_t = 0.0;
     for (var i: u32 = 0u; i < out.count; i = i + 1u) {
-        trans *= out.near[i].trans;
-        dim_t = max(dim_t, out.near[i].dim_t);
-        if (trans < 1.0 / 256.0) {
+        let layer = out.near[i];
+        dim_t = max(dim_t, layer.dim_t);
+        if (trans * layer.trans < MIN_TRANS) {
+            if (i > 0u) {
+                let g = layer.grid;
+                let hit = march_grid(g, grid_cameras[g].pos, grid_ray(g, ray), out.best.t, world_dir,
+                                     true, MIN_TRANS / trans);
+                // Grids without room of their own are not in this march. They
+                // are too dense at the latest where the last layer starts.
+                dim_t = select(dim_t, min(dim_t, hit.t), !hit.hit);
+            }
             out.solid_t = min(out.solid_t, dim_t);
             break;
         }
+        trans *= layer.trans;
     }
     return out;
 }
@@ -1103,7 +1117,7 @@ fn render_scene(@builtin(global_invocation_id) gid: vec3<u32>) {
     best.t = T_INF;
     var best_grid = 0u;
     for (var g: u32 = 0u; g < u.grid_count; g = g + 1u) {
-        let hit = march_grid(g, grid_cameras[g].pos, grid_ray(g, ray), best.t, world_dir, false);
+        let hit = march_grid(g, grid_cameras[g].pos, grid_ray(g, ray), best.t, world_dir, false, MIN_TRANS);
         if (hit.hit && hit.t < best.t) {
             best = hit;
             best_grid = g;

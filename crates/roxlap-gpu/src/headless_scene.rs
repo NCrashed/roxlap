@@ -478,6 +478,27 @@ pub(crate) mod tests {
         assert!(pixel.along_x(vec![planes(&[near])]).1 > 1e28);
     }
 
+    /// The far grid goes on after the pane that makes both too dense.
+    #[test]
+    fn dense_volumes_end_at_the_same_pane_in_one_grid_or_several() {
+        let Some(pixel) = Pixel::new(Material::volumetric(240)) else {
+            return;
+        };
+        let panes = |at: &[u32]| planes(&at.iter().map(|&x| (x, GLASS)).collect::<Vec<_>>());
+        let depth = |grids: &[&[u32]]| pixel.along_x(grids.iter().map(|g| panes(g)).collect()).1;
+        let one = depth(&[&[10, 14, 20]]);
+        assert!((one - 10.0).abs() < 0.01, "{one}");
+        for grids in [
+            &[&[10][..], &[14, 20]][..],
+            &[&[14, 20], &[10]],
+            &[&[10], &[14], &[20]],
+            &[&[20], &[14], &[10]],
+            &[&[10, 14], &[20]],
+        ] {
+            assert_eq!(depth(grids), one, "{grids:?}");
+        }
+    }
+
     #[test]
     fn an_opaque_voxel_around_the_camera_hides_glass_there() {
         for glass in [Material::alpha_blend(100), Material::volumetric(100)] {
