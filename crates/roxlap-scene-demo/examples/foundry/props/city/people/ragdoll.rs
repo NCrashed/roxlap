@@ -8,11 +8,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize)]
 pub(super) struct Doll {
     pub now: Pose,
-    prev: Pose,
-    age: u16,
+    pub(super) prev: Pose,
+    pub(super) age: u16,
 }
 
-const BONES: [(usize, usize, f64); 23] = [
+pub(super) const BONES: [(usize, usize, f64); 23] = [
     (0, 1, 8.),
     (1, 2, 4.),
     (0, 2, 11.8),
@@ -75,11 +75,19 @@ impl Pose {
 }
 
 impl Doll {
+    // Preserve the first half-second, which also times the other
+    // gladiator's transition out of the bout.
+    pub(super) fn wake(&mut self) {
+        self.age = self.age.min(60);
+    }
+
     pub(super) fn kick(&mut self, at: DVec3, travel: DVec3) {
-        let impulse = travel.clamp_length_max(3.);
+        self.wake();
+        let v = travel.clamp_length_max(3.);
+        let impulse = v - DVec3::Z * (v.truncate().length() * 0.20);
         for (p, prev) in self.now.0.iter().zip(&mut self.prev.0) {
             let local = 1. / (1. + p.distance_squared(at) / 30.);
-            *prev -= impulse * (0.25 + 0.5 * local);
+            *prev -= impulse * (0.72 + 0.60 * local);
         }
     }
 
@@ -116,7 +124,7 @@ impl Doll {
         self.age = self.age.saturating_add(1);
         let before = self.now;
         for (i, p) in self.now.0.iter_mut().enumerate() {
-            let velocity = (*p - self.prev.0[i]).clamp_length_max(2.5);
+            let velocity = (*p - self.prev.0[i]).clamp_length_max(3.8);
             *p += velocity * 0.985 + DVec3::Z * (9.81 * crate::play::SCALE * DT * DT);
         }
         self.prev = before;
@@ -139,7 +147,7 @@ impl Doll {
     }
 }
 
-fn radius(i: usize) -> f64 {
+pub(super) fn radius(i: usize) -> f64 {
     match i {
         0 | 1 => 2.35,
         2 => 3.,

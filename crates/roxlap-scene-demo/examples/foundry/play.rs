@@ -8,7 +8,7 @@ use crate::{
     props::{
         Kind, Works,
         cascade::{Arcade, Cut},
-        city::City,
+        city::{City, people::Grip},
     },
     quarry::Selection,
 };
@@ -43,8 +43,14 @@ pub struct Controls {
 }
 
 #[derive(Clone, Copy)]
+enum Handle {
+    Rigid(JointId),
+    Resident(Grip),
+}
+
+#[derive(Clone, Copy)]
 struct Drag {
-    joint: JointId,
+    handle: Handle,
     depth: f64,
 }
 
@@ -450,15 +456,21 @@ impl Playground {
             self.works.fire(&mut self.world, muzzle, dir, heavy)?;
             // Rapier starts the sphere outside the player capsule. Cover the
             // gap to the muzzle as well when firing at arm's length.
-            self.sweep_ball(eye, muzzle);
+            if let Some(city) = &mut self.city {
+                city.people.new_shot();
+            }
+            self.sweep_ball(eye, muzzle)?;
         }
         Ok(())
     }
 
-    fn sweep_ball(&mut self, from: DVec3, to: DVec3) {
-        if let Some(city) = &mut self.city {
-            city.people.strike(&self.scene, from, to, &mut city.sounds);
+    fn sweep_ball(&mut self, from: DVec3, to: DVec3) -> io::Result<()> {
+        if let Some(city) = &mut self.city
+            && city.people.strike(&self.scene, from, to, &mut city.sounds)
+        {
+            self.works.hit_person(&mut self.world)?;
         }
+        Ok(())
     }
 
     pub fn selection(&self) -> Option<Selection> {
@@ -552,8 +564,31 @@ impl Playground {
             .map(|id| (id, hit.world)))
     }
 
+    // Bound the pick ray before touching the rubble stream. Either the voxel
+    // surface or a nearer Rapier prop can occlude a fallen resident.
+    fn pick_resident(&self) -> Option<Drag> {
+        let city = self.city.as_ref()?;
+        let camera = self.camera();
+        let eye = DVec3::from_array(camera.pos);
+        let dir = DVec3::from_array(camera.forward);
+        let limit = self.scene.raycast(eye, dir, REACH).map_or(REACH, |h| h.t);
+        let limit = self
+            .world
+            .ray(eye, dir, limit, Some(self.walker))
+            .map_or(limit, |h| eye.distance(h.point));
+        let (grip, depth) = city.people.pick(eye, dir, limit)?;
+        Some(Drag {
+            handle: Handle::Resident(grip),
+            depth,
+        })
+    }
+
     pub fn begin_drag(&mut self) -> io::Result<()> {
         self.end_drag();
+        if let Some(drag) = self.pick_resident() {
+            self.drag = Some(drag);
+            return Ok(());
+        }
         let Some((id, point)) = self.interact()? else {
             return Ok(());
         };
@@ -569,13 +604,20 @@ impl Playground {
             },
         )?;
         let depth = point.distance(self.camera().pos.into());
-        self.drag = Some(Drag { joint, depth });
+        self.drag = Some(Drag {
+            handle: Handle::Rigid(joint),
+            depth,
+        });
         Ok(())
     }
 
     pub fn end_drag(&mut self) {
-        if let Some(drag) = self.drag.take() {
-            self.world.disconnect(drag.joint);
+        if let Some(Drag {
+            handle: Handle::Rigid(joint),
+            ..
+        }) = self.drag.take()
+        {
+            self.world.disconnect(joint);
         }
     }
 
@@ -593,8 +635,11 @@ impl Playground {
     }
 
     pub fn drag_point(&self) -> Option<DVec3> {
-        let drag = self.drag?;
-        let [_, Attachment::Local(id, local)] = self.world.joint_attachments(drag.joint)? else {
+        let joint = match self.drag?.handle {
+            Handle::Rigid(joint) => joint,
+            Handle::Resident(grip) => return grip.point(&self.city.as_ref()?.people),
+        };
+        let [_, Attachment::Local(id, local)] = self.world.joint_attachments(joint)? else {
             return None;
         };
         let body = self.world.body(id)?;
@@ -610,9 +655,17 @@ impl Playground {
         if self
             .drag_point()
             .is_none_or(|point| point.distance(eye) > REACH + SCALE)
-            || !self.world.move_pin(drag.joint, goal)?
         {
             self.end_drag();
+            return Ok(());
+        }
+        match drag.handle {
+            Handle::Rigid(joint) => {
+                if !self.world.move_pin(joint, goal)? {
+                    self.end_drag();
+                }
+            }
+            Handle::Resident(grip) => grip.pull(&mut self.city.as_mut().unwrap().people, goal),
         }
         Ok(())
     }
@@ -783,10 +836,10 @@ impl Playground {
     // Sample the projectile on both sides of the same successful physics step.
     // A tick waiting on streamed terrain has no new trajectory to test.
     fn step_bodies(&mut self) -> io::Result<bool> {
-        let from = self
-            .city
-            .as_ref()
-            .and_then(|_| self.works.ball_position(&self.world));
+        let from = self.city.as_mut().and_then(|city| {
+            city.people.before_step(&self.works, &self.world);
+            self.works.ball_position(&self.world)
+        });
         if !self
             .world
             .step_with_impacts(&self.scene, &self.anchors, &mut self.impacts)?
@@ -798,7 +851,11 @@ impl Playground {
             self.sweep_ball(
                 start,
                 self.works.ball_position(&self.world).unwrap_or(start),
-            );
+            )?;
+        }
+        if let Some(city) = &mut self.city {
+            city.people
+                .after_step(&self.works, &self.world, &mut city.sounds);
         }
         Ok(true)
     }
@@ -884,6 +941,43 @@ mod tests {
             p.take_sounds()
                 .iter()
                 .any(|cue| cue.effect == crate::sound::city::Effect::Cry)
+        );
+    }
+
+    #[test]
+    fn city_mouse_picks_a_downed_customer_then_lifts_and_drops_them() {
+        let mut p = Playground::open(Location::City).unwrap();
+        p.world.remove(p.walker);
+        p.walker = walker(&mut p.world, DVec3::new(-10., -39., 140.)).unwrap();
+        p.yaw = -std::f64::consts::FRAC_PI_2;
+        p.pitch = 0.12;
+        let mut c = Controls::default();
+        run(&mut p, &mut c, 10);
+        p.begin_drag().unwrap();
+        assert!(p.drag_point().is_none(), "walkers are not loose props");
+        let cam = p.camera();
+        let eye = DVec3::from_array(cam.pos);
+        let dir = DVec3::from_array(cam.forward);
+        let city = p.city.as_mut().unwrap();
+        city.people
+            .strike(&p.scene, eye + dir * 22., eye + dir * 27., &mut city.sounds);
+        p.begin_drag().unwrap();
+        let start = p.drag_point().expect("downed customer under the cursor");
+        p.scroll(1.);
+        p.pitch = -0.55;
+        run(&mut p, &mut c, 1);
+        assert!(p.drag_point().unwrap().distance(start) < 6.);
+        run(&mut p, &mut c, 65);
+        let lifted = p.drag_point().unwrap();
+        assert!(lifted.z < start.z - 9., "{start} to {lifted}");
+        assert!(lifted.distance(eye) < start.distance(eye));
+        p.end_drag();
+        assert!(p.drag_point().is_none());
+        run(&mut p, &mut c, 300);
+        p.begin_drag().unwrap();
+        assert!(
+            p.drag_point().is_none(),
+            "fell out of the original sight line"
         );
     }
 
@@ -1986,7 +2080,10 @@ mod tests {
         c.forward = 1.;
         run(&mut p, &mut c, 70);
         assert!(p.drag_point().is_none());
-        assert!(!p.world.disconnect(grip.joint));
+        let Handle::Rigid(joint) = grip.handle else {
+            panic!("expected bell")
+        };
+        assert!(!p.world.disconnect(joint));
     }
 
     #[test]

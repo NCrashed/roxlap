@@ -119,6 +119,23 @@ fn fight(i: usize, tick: u32) -> Actor {
     a
 }
 
+// Finish the current stance, lower both arms and stop circling. Use the
+// fallen opponent's age so saving halfway through does not restart the bout.
+pub(super) fn stand_down(i: usize, tick: u32, elapsed: u32) -> Actor {
+    let mut a = fight(i, tick.wrapping_sub(elapsed));
+    let t = (f64::from(elapsed) / 30.).min(1.);
+    let blend = t * t * (3. - 2. * t);
+    let yaw = if i == 12 { 0. } else { PI };
+    let rest = SAND - DVec3::new(yaw.cos(), yaw.sin(), 0.) * 15.5;
+    a.at = a.at.lerp(rest, blend);
+    a.yaw += (yaw - a.yaw) * blend;
+    a.lift += (11.4 + (f64::from(tick) * 0.055).sin() * 0.18 - a.lift) * blend;
+    a.lean *= 1. - blend;
+    a.hands[0] = a.hands[0].lerp(DVec3::new(4., -4., -12.), blend);
+    a.hands[1] = a.hands[1].lerp(DVec3::new(-1., 5., -11.), blend);
+    a
+}
+
 fn spectator(i: usize, tick: u32, t: f64) -> Actor {
     let angle: [f64; 18] = [
         0.39, 0.61, 0.81, 1.04, -0.41, -0.62, -0.85, -1.06, 2.1, 2.34, 2.56, 2.78, -2.16, -2.4,

@@ -246,6 +246,17 @@ impl Works {
         world.body(self.shot?).map(|ball| ball.position)
     }
 
+    // Transfer momentum once on contact. The light shot slows more than
+    // the heavy one for the same impulse, and both keep their Rapier path.
+    pub fn hit_person(&self, world: &mut PhysicsWorld) -> io::Result<()> {
+        if let Some(id) = self.shot
+            && let Some(ball) = world.body(id)
+        {
+            world.apply_impulse(id, -0.65 * ball.velocity)?;
+        }
+        Ok(())
+    }
+
     pub fn fire(
         &mut self,
         world: &mut PhysicsWorld,
@@ -269,6 +280,22 @@ mod tests {
     use super::super::Prop;
     use super::*;
     use roxlap_physics::Config;
+
+    #[test]
+    fn both_shots_slow_down_at_a_resident_but_heavy_retains_more_speed() {
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let mut works = Works::default();
+        for (heavy, fraction) in [(false, 0.48), (true, 1. - 0.65 / 3.5)] {
+            works
+                .fire(&mut world, DVec3::ZERO, DVec3::X, heavy)
+                .unwrap();
+            let id = works.shot.unwrap();
+            let velocity = world.body(id).unwrap().velocity;
+            works.hit_person(&mut world).unwrap();
+            let after = world.body(id).unwrap().velocity;
+            assert!(after.distance(velocity * fraction) < 1e-6);
+        }
+    }
 
     fn strike_stone(works: &mut Works, world: &mut PhysicsWorld, half: IVec3) -> Impact {
         let body = Body::cuboid(DVec3::ZERO, half.as_dvec3(), 50.);

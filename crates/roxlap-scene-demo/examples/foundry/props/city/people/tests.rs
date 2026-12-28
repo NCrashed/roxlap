@@ -155,13 +155,17 @@ fn a_moving_ball_only_trips_the_exposed_actor_once() {
         .grid_mut(id)
         .unwrap()
         .set_rect(at - side, at + side, None);
-    group.strike(&scene, from, to, &mut audio);
-    group.strike(&scene, from, to, &mut audio);
+    assert!(group.strike(&scene, from, to, &mut audio));
+    assert!(!group.strike(&scene, from, to, &mut audio));
     assert_eq!(audio.len(), 1);
     assert_eq!(group.down.iter().flatten().count(), 1);
     assert!(group.down[5].is_some());
     group.advance(scene.grid(id).unwrap(), None, &mut audio);
-    assert!(group.poses()[5].0[2].y < head.y - 0.5);
+    assert!(
+        group.poses()[5].0[2].y < head.y - 2.6,
+        "head was {head}, now {}",
+        group.poses()[5].0[2]
+    );
 }
 
 #[test]
@@ -199,4 +203,112 @@ fn the_stalls_leave_room_between_phrases_and_alarms_are_staggered() {
     assert!((5..=9).contains(&calls.len()));
     assert!(calls.windows(2).all(|p| p[1] - p[0] >= 60));
     assert!(calls.last().unwrap() - calls[0] > 420);
+}
+
+#[test]
+fn the_last_gladiator_lowers_the_sword_and_stops_lunging() {
+    let (scene, _, _) = build().unwrap();
+    let ground = scene.grids().next().unwrap().1;
+    for victim in [12, 13] {
+        let mut group = People::default();
+        let other = 25 - victim;
+        let mut out = vec![];
+        let head = group.pose(victim).0[2];
+        group.knock(victim, head, DVec3::Y, &mut out);
+        for _ in 0..60 {
+            group.advance(ground, None, &mut out);
+        }
+        let rest = group.pose(other);
+        for _ in 0..BOUT * 2 {
+            group.advance(ground, None, &mut out);
+            let now = group.pose(other);
+            assert!(now.0[0].distance(rest.0[0]) < 0.6);
+            assert!(now.0[8].z > now.0[1].z + 4.);
+        }
+        assert!(
+            !out.iter()
+                .any(|e| matches!(e.effect, Effect::Steel | Effect::Cheer))
+        );
+        assert!(group.down[other].is_none());
+    }
+}
+
+#[test]
+fn flying_masonry_can_end_a_bout_but_slow_rubble_and_gaps_are_safe() {
+    use crate::{
+        architecture::paint,
+        edit::PIVOT,
+        play::SCALE,
+        props::{Kind, Works},
+    };
+    use roxlap_physics::{Anchor, Body, Config, PhysicsWorld};
+    for (speed, gap, expected) in [(0.25, false, false), (12., true, false), (12., false, true)] {
+        let mut group = People::default();
+        let head = group.pose(12).0[2];
+        let mut world = PhysicsWorld::new(Config {
+            units_per_meter: SCALE,
+            ..Config::default()
+        })
+        .unwrap();
+        let mut works = Works::default();
+        let start = head - DVec3::Z * 5.;
+        let mut body = Body::cuboid(start, DVec3::splat(2.), 12.);
+        body.velocity = DVec3::Z * (speed * SCALE);
+        works
+            .prop(&mut world, body, Kind::DEBRIS, |g| {
+                let paint = Some(paint(0xca_bb_84));
+                let half = glam::IVec3::splat(2);
+                let edge = glam::IVec3::X * 9;
+                for x in [-edge, edge] {
+                    g.set_rect(PIVOT + x - half, PIVOT + x + half, paint);
+                }
+                if !gap {
+                    g.set_rect(PIVOT - half, PIVOT + half, paint);
+                }
+            })
+            .unwrap();
+        let mut out = vec![];
+        group.before_step(&works, &world);
+        let step = world
+            .step(
+                &roxlap_scene::Scene::new(),
+                &[Anchor {
+                    center: head,
+                    radius: 128.,
+                }],
+            )
+            .unwrap();
+        assert!(step.advanced);
+        group.after_step(&works, &world, &mut out);
+        assert_eq!(
+            group.down[12].is_some(),
+            expected,
+            "speed {speed} gap {gap}"
+        );
+        assert!(group.down[13].is_none());
+        assert_eq!(out.len(), usize::from(expected));
+    }
+}
+
+#[test]
+fn a_sleeping_doll_can_be_picked_by_a_hand_but_not_through_a_wall() {
+    let (scene, _, _) = build().unwrap();
+    let ground = scene.grids().next().unwrap().1;
+    let mut group = People::default();
+    let mut out = vec![];
+    group.knock(5, group.pose(5).0[2], DVec3::ZERO, &mut out);
+    for _ in 0..300 {
+        group.advance(ground, None, &mut out);
+    }
+    let hand = group.pose(5).0[5];
+    let eye = hand - DVec3::Z * 20.;
+    assert!(group.pick(eye, DVec3::Z, 5.).is_none());
+    let (grip, _) = group.pick(eye, DVec3::Z, 40.).unwrap();
+    let start = grip.point(&group).unwrap();
+    for _ in 0..60 {
+        grip.pull(&mut group, start - DVec3::Z * 24.);
+        group.advance(ground, None, &mut out);
+    }
+    assert!(grip.point(&group).unwrap().z < start.z - 14.);
+    assert!(group.checked().is_ok());
 }

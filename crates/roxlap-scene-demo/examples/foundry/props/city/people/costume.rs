@@ -267,8 +267,10 @@ fn dress(j: &[DVec3; 15], fighter: bool, mut draw: impl FnMut(Part, DVec3, DQuat
     }
     if fighter {
         draw(Shield, j[5] + forward * 1.35, rot);
-        let reach = (j[8] - j[6]).dot(forward);
-        let angle = (reach - 1.) * 0.154;
+        let arm = j[8] - j[6];
+        let thrust = (arm.dot(forward) - 1.) * 0.154;
+        let lowered = ((arm.dot(down) - 3.) / 5.).clamp(0., 1.);
+        let angle = thrust + (2.31 - thrust) * lowered;
         draw(Sword, j[8], rot * DQuat::from_rotation_y(-angle));
     }
 }
@@ -296,6 +298,20 @@ mod tests {
                 .any(|v| f32::from(v.z) < face.zpiv - 5. / STEP);
             assert_eq!(crest, k >= 6);
             assert!(face.voxels.iter().any(|v| v.dir != 255));
+        }
+    }
+
+    #[test]
+    fn standing_down_points_the_blade_at_the_sand() {
+        for i in [12, 13] {
+            let joints = motion::stand_down(i, 150, 40).pose();
+            let mut blade = None;
+            dress(&joints.0, true, |part, _, rotation| {
+                if matches!(part, Part::Sword) {
+                    blade = Some(rotation * DVec3::NEG_Z);
+                }
+            });
+            assert!(blade.unwrap().z > 0.4);
         }
     }
 

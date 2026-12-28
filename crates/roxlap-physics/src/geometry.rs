@@ -266,6 +266,21 @@ impl VoxelShape {
         self.count
     }
 
+    /// Axis-aligned extent of the solid in body-local world units, including
+    /// the pivot offset. Independent of any simplified simulation collider.
+    #[must_use]
+    pub fn local_bounds(&self) -> [DVec3; 2] {
+        let bounds = |part: &Arc<Solid>| {
+            let aabb = part.shape.compute_local_aabb();
+            [crate::vec(aabb.mins), crate::vec(aabb.maxs)]
+        };
+        self.parts
+            .iter()
+            .map(bounds)
+            .reduce(|[a, b], [c, d]| [a.min(c), b.max(d)])
+            .expect("a baked voxel shape contains at least one solid")
+    }
+
     /// Pick this model at a body pose, even if its simulation uses a simpler collider.
     /// Rays starting inside solids have no entry face and return `None`.
     #[must_use]
@@ -307,6 +322,22 @@ impl VoxelShape {
 mod tests {
     use super::*;
     use roxlap_scene::{Grid, GridTransform};
+
+    #[test]
+    fn local_bounds_include_disconnected_solids_scale_and_pivot() {
+        let mut grid = Grid::new(GridTransform::identity());
+        for v in [IVec3::new(-4, 1, 7), IVec3::new(105, 5, 2)] {
+            grid.set_voxel(v, Some(VoxColor(0x80aa_9933)));
+        }
+        let shape = VoxelVolume::from_grid(&grid)
+            .bake(DVec3::splat(1.), 2.)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            shape.local_bounds(),
+            [DVec3::new(-10., 0., 2.), DVec3::new(210., 10., 14.)]
+        );
+    }
 
     #[test]
     fn page_uses_the_smaller_exact_cover_for_a_t_junction_on_either_axis() {

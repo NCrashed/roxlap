@@ -1,6 +1,9 @@
 //! The actors share a fixed-step clock with the wave. Scripted and falling
 //! bodies publish the same skeleton, including during the handoff.
 pub(crate) mod costume;
+mod debris;
+mod grip;
+pub(crate) use grip::Grip;
 mod motion;
 mod ragdoll;
 #[cfg(test)]
@@ -29,18 +32,16 @@ pub(crate) struct People {
     clock: u32,
     alarm: bool,
     down: [Option<Box<Doll>>; N],
+    // A projectile can intersect a moving limb for several successive steps.
+    #[serde(skip)]
+    hit_by_shot: [bool; N],
+    #[serde(skip)]
+    moving: Vec<(usize, roxlap_physics::BodyState)>,
 }
 
 impl People {
     pub fn poses(&self) -> Vec<Pose> {
-        (0..N)
-            .map(|i| {
-                self.down[i].as_ref().map_or_else(
-                    || motion::actor(i, self.clock, self.alarm).pose(),
-                    |body| body.now,
-                )
-            })
-            .collect()
+        (0..N).map(|i| self.pose(i)).collect()
     }
     pub fn checked(self) -> io::Result<Self> {
         if self.down.iter().flatten().all(|d| d.valid()) {
@@ -50,32 +51,63 @@ impl People {
         }
     }
 
-    // Sweep the actual Rapier displacement. A stopped shot or one waiting
-    // for a terrain page cannot trip a passer-by.
+    pub fn new_shot(&mut self) {
+        self.hit_by_shot.fill(false);
+    }
+
+    // One impulse per actor for this shot, including on an already fallen doll.
     pub fn strike(
         &mut self,
         scene: &roxlap_scene::Scene,
         from: DVec3,
         to: DVec3,
         out: &mut Vec<Cue>,
-    ) {
+    ) -> bool {
         let travel = to - from;
         if travel.length() < 2. * crate::play::SCALE * roxlap_physics::DT {
-            return;
+            return false;
         }
-        for (i, body) in self.down.iter_mut().enumerate() {
-            if body.is_some() {
+        let mut hit = false;
+        for i in 0..N {
+            if self.hit_by_shot[i] {
                 continue;
             }
-            let now = motion::actor(i, self.clock, self.alarm).pose();
+            let now = self.pose(i);
             if let Some(at) = now.contact(scene, from, travel) {
-                let prev = motion::actor(i, self.clock.wrapping_sub(1), self.alarm).pose();
-                let mut doll = Doll::new(&now, prev, DVec3::ZERO, i);
-                doll.kick(at, travel);
-                *body = Some(Box::new(doll));
-                out.push(fall_voice(i, self.clock, at).unwrap_or(Cue::new(Effect::Cry, at, 0.46)));
+                self.hit_by_shot[i] = true;
+                hit = true;
+                self.knock(i, at, travel, out);
             }
         }
+        hit
+    }
+
+    fn actor(&self, i: usize, clock: u32) -> motion::Actor {
+        if (12..=13).contains(&i)
+            && let Some(opponent) = &self.down[25 - i]
+        {
+            let elapsed = u32::from(opponent.age).saturating_sub(self.clock.wrapping_sub(clock));
+            return motion::stand_down(i, clock, elapsed);
+        }
+        motion::actor(i, clock, self.alarm)
+    }
+
+    fn pose(&self, i: usize) -> Pose {
+        self.down[i]
+            .as_ref()
+            .map_or_else(|| self.actor(i, self.clock).pose(), |body| body.now)
+    }
+
+    fn knock(&mut self, i: usize, at: DVec3, travel: DVec3, out: &mut Vec<Cue>) {
+        if let Some(body) = &mut self.down[i] {
+            body.kick(at, travel);
+            return;
+        }
+        let prev = self.actor(i, self.clock.wrapping_sub(1)).pose();
+        let mut doll = Doll::new(&self.pose(i), prev, DVec3::ZERO, i);
+        doll.kick(at, travel);
+        self.down[i] = Some(Box::new(doll));
+        out.push(fall_voice(i, self.clock, at).unwrap_or(Cue::new(Effect::Cry, at, 0.46)));
     }
 
     pub fn advance(&mut self, ground: &Grid, wave: Option<usize>, sounds: &mut Vec<Cue>) {
@@ -92,7 +124,7 @@ impl People {
     }
 
     fn act(&mut self, i: usize, ground: &Grid, wave: Option<usize>, sounds: &mut Vec<Cue>) {
-        let actor = motion::actor(i, self.clock, self.alarm);
+        let actor = self.actor(i, self.clock);
         let away = (actor.at - VENT).with_z(0.);
         let front = arrival_at(actor.at);
         let swept = wave.is_some_and(|t| t >= front);
@@ -102,7 +134,7 @@ impl People {
             } else {
                 DVec3::ZERO
             };
-            let before = motion::actor(i, self.clock.wrapping_sub(1), self.alarm).pose();
+            let before = self.actor(i, self.clock.wrapping_sub(1)).pose();
             self.down[i] = Some(Box::new(Doll::new(&actor.pose(), before, gust, i)));
             sounds.extend(fall_voice(i, self.clock, actor.at - DVec3::Z * 18.));
             return;
