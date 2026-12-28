@@ -4,8 +4,10 @@
 //   build the grid-local ray from per_grid_camera[i]
 //   outer DDA over chunks (skip via chunk_occupancy)
 //   inner DDA over voxels (bounded to current chunk)
-//   on hit at world-t < best_t: update best_color + best_t
-// emit best_color (or sky if no hit).
+//   keep the nearest solid cell
+// If that cell is translucent, march again for the layers of all grids
+// and the nearest opaque cell. Shade that cell, or the sky if there is
+// none, and blend the layers over it.
 //
 // All grids' chunks share one set of storage buffers; per-grid
 // offsets live in `grid_static_meta`. Per-grid camera state lives
@@ -17,95 +19,10 @@
 // transformed into grid-local — the `t` along the local ray equals
 // the world-space `t` (rigid transforms preserve distance).
 
-const OCC_WORDS_PER_COLUMN: u32 = 8u; // CHUNK_Z (256) / 32
-const CHUNK_Z: u32 = 256u;
 const MAX_INNER_STEPS: u32 = 768u;
-const MAX_GPU_MIPS: u32 = 6u; // GPU.11 — must match scene::MAX_GPU_MIPS
-
-struct PerGridCamera {
-    pos: vec3<f32>,
-    _pad0: f32,
-    right: vec3<f32>,
-    _pad1: f32,
-    down: vec3<f32>,
-    _pad2: f32,
-    forward: vec3<f32>,
-    // CA.0 — the grid's cutaway clip riding the old `_pad3` lane:
-    // grid-local absolute voxel z, a REAL i32 lane (an f32 bit-carrier
-    // would be a subnormal for any clip in 1..=0x7fffff, which the
-    // WGSL spec permits implementations to flush to zero on load).
-    // i32::MIN = disabled. Hide cells with `z < z_clip`.
-    z_clip: i32,
-    // DL — unit direction TO the sun in this grid's local frame (xyz; w
-    // unused). Packed here instead of a separate per-grid storage buffer
-    // (the 16 storage-buffer limit is already saturated). Zero ⇒ no sun
-    // (the uniform's `sun_flags` gates whether it's used).
-    sun_dir: vec4<f32>,
-    // XS.3 — this grid's world transform, for cross-grid shadows: a shadow
-    // ray (grid-local in the grid being shaded) is lifted to world space and
-    // tested against every grid. `world_origin.xyz` is the grid origin;
-    // `rot0/1/2.xyz` are the local→world rotation columns (world images of
-    // grid-local axes x/y/z). Packed here for the same buffer-limit reason.
-    // OC.0 — `rot0.w` carries the view cutout's focus-plane z in this
-    // grid's local frame (an exact integer-valued f32, NOT a
-    // bit-carrier; grid-local absolute voxel z, z-down; `i32::MIN` =
-    // no cutout — the hit branch's first-gate sentinel).
-    world_origin: vec4<f32>,
-    rot0: vec4<f32>,
-    rot1: vec4<f32>,
-    rot2: vec4<f32>,
-    // OC — the view cutout's focus in THIS grid's frame (xyz,
-    // march/world units; w spare), converted host-side in f64 by the
-    // same shared helper the CPU path uses — the kernel does no
-    // world→grid conversion of its own (review finding: the shader
-    // copy of the formula was a per-ray cost AND a second language to
-    // keep in lockstep). Zero while the cutout is off.
-    cutout_focus_local: vec4<f32>,
-};
-
-struct GridStaticMeta {
-    occupancy_offset: u32,
-    color_offsets_offset: u32,
-    colors_offset: u32,
-    chunk_colors_base_offset: u32,
-    chunk_occupancy_offset: u32,
-    slot_chunk_idx_offset: u32,
-    vsid: u32,
-    total_slots: u32,
-    pool_dims: vec3<u32>,
-    detail_colors: u32,
-    // GPU.11 — per-slot strides spanning the whole mip ladder, plus
-    // per-mip within-slot relative offsets. mip_*_rel[0] == 0 so
-    // mip-0 reads index exactly as the pre-mip layout did.
-    occ_words_per_slot: u32,
-    offsets_words_per_slot: u32,
-    mip_count: u32,
-    detail_stride: u32,
-    mip_occ_rel: array<u32, MAX_GPU_MIPS>,
-    mip_coff_rel: array<u32, MAX_GPU_MIPS>,
-    // GPU.13.0 — occupied chunk-AABB (inclusive) in chunk-index space.
-    // `@size(16)` is REQUIRED, not cosmetic: a bare `vec3<i32>` is 12
-    // bytes and WGSL places the next member at its own alignment (4
-    // for the u32 array below) — offset 140, while the host's
-    // explicit `[i32;3] + pad` pairs put it at 144: every tail field
-    // after the first bare vec3 read 4 bytes early (the GPU.13.1
-    // pyramid silently read `mip_off[3]` as its level count — 0 in
-    // small pools, i.e. the pyramid never fired). 112→144 padded.
-    @size(16) aabb_min: vec3<i32>,
-    @size(16) aabb_max: vec3<i32>,
-    // GPU.13.1 — chunk-occupancy pyramid: word offsets of levels 1..=4
-    // in `all_chunk_occupancy` (entry l-1 = level l) + the level count
-    // above L0. Mirrors the host's [u32;4] + u32 + [u32;3] pad
-    // (144→176).
-    chunk_occ_mip_off: array<u32, 4>,
-    chunk_occ_levels: u32,
-    // CA perf — grid-local SOLID voxel z-extent (inclusive): clamps
-    // the marchers' entry fast-forward box + ray caps to the real
-    // content slice of the chunk stack. Inverted sentinel when empty.
-    vox_z_lo: i32,
-    vox_z_hi: i32,
-    _pad4: u32,
-};
+const NO_COLUMN: u32 = 0xffffffffu;
+// Grids whose translucent cells one pixel blends in depth order.
+const MAX_LAYERED_GRIDS: u32 = 4u;
 
 struct Uniforms {
     fov_y_rad: f32,
@@ -119,9 +36,7 @@ struct Uniforms {
     // colour to keep std140 alignment simple.
     fog_color: vec4<f32>,
     fog_far: f32,
-    // GPU.9: gate the depth-buffer write. When the sprite pass is
-    // active this is 1 and `render_scene` records `best_t` per
-    // pixel; otherwise 0 and the no-sprite path stays unchanged.
+    // 1: write `depth_buffer`, for the passes and lookups after this one.
     write_depth: u32,
     // Occupancy paging: words per storage page, and the number of
     // real pages. `occ_num_pages == 1` (multi-GiB GPUs) takes a
@@ -210,48 +125,22 @@ struct Uniforms {
 // GPU.8: panoramic sky.
 @group(0) @binding(9) var sky_texture: texture_2d<f32>;
 @group(0) @binding(10) var sky_sampler: sampler;
-// GPU.9: per-pixel world-t depth (f32 bits as u32). Written here
-// when `u.write_depth != 0`, read+tested by the sprite splatter.
+// World distance per pixel, as f32 bits.
 @group(0) @binding(11) var<storage, read_write> depth_buffer: array<u32>;
 // Occupancy pages 1..3 (page 0 is binding 1). Unused pages bind a
 // 1-word dummy and are never indexed.
 @group(0) @binding(12) var<storage, read> occ_page1: array<u32>;
 @group(0) @binding(13) var<storage, read> occ_page2: array<u32>;
 @group(0) @binding(14) var<storage, read> occ_page3: array<u32>;
-// Per-grid world->grid cameras, one per grid (`grid_count` of them).
-// Moved out of the uniform (was a fixed `array<…, 16>`) into a runtime-
-// sized storage array so a scene can hold any number of grids — the cap
-// is now the device's storage limit, not a baked-in 16. The shader only
-// indexes `0..grid_count`, so a grid-less scene binds a 1-element dummy.
+// One camera per grid, in the grid's frame.
 @group(0) @binding(15) var<storage, read> grid_cameras: array<PerGridCamera>;
-// TV.6 — global voxel-material palette (256), `mode`: 0=Opaque,
-// 1=AlphaBlend, 2=Additive; alpha normalised 0..1. EV.2 — `emissive` is
-// the pre-scaled over-bright factor (~1.0..2.0, see `MaterialGpu`), or
-// 0.0 for a normal lit material. 16-byte stride, lockstep with lib.rs.
-struct Mat { alpha: f32, mode: u32, emissive: f32, _pad: u32 };
+// The material palette, 256 entries.
 @group(0) @binding(16) var<storage, read> materials_pal: array<Mat>;
 // TV.6 — terrain colour→material map: `.x` = rgb (0xRRGGBB), `.y` =
 // material id. A hit voxel's colour is matched here to find its material.
 @group(0) @binding(17) var<storage, read> terrain_map: array<vec2<u32>>;
-// DL — dynamic lighting. One point light in a grid's local frame (std430,
-// 64 bytes — four vec4). Mirrors `GpuPointLight` in lib.rs. SL added the
-// spot (cone) fields; `cos_outer == -1.0` marks an omnidirectional point.
-struct PointLight {
-    pos: vec3<f32>,
-    radius: f32,
-    color: vec3<f32>,
-    intensity: f32,
-    spot_dir: vec3<f32>,
-    cos_outer: f32,
-    cos_inner: f32,
-    casts_shadow: u32,
-    _p0: u32,
-    _p1: u32,
-};
-// DL binding 18 — per-grid point lights, grid-major: grid g's lights at
-// [g*point_light_count .. (g+1)*point_light_count]. DL.0 binds the buffer
-// but the hit-site shading that reads it lands in DL.1+. (The per-grid sun
-// direction rides in `grid_cameras[g].sun_dir`, binding 15.)
+// All lights in the frame of grid 0, then of grid 1, and so on. The sun is in
+// `grid_cameras`.
 @group(0) @binding(18) var<storage, read> grid_point_lights: array<PointLight>;
 
 // FW.3 — fog-of-war mask. A single self-describing storage buffer: a
@@ -260,118 +149,9 @@ struct PointLight {
 // (a 1-word dummy is bound when no fog grid is active), so a scene with
 // no fog reads one word and skips — byte-identical to pre-FW. Mirrors
 // `roxlap_scene::GpuFowMask`; the header layout must stay in lockstep
-// with `roxlap-render`'s packer. Binding 22 — 19..21 are the
-// conditional sprite-cast slots, so 22 is always free.
-@group(0) @binding(24) var solar_depth: texture_2d_array<u32>;
+// with `roxlap-render`'s packer.
 @group(0) @binding(22) var<storage, read> fog_mask: array<u32>;
-const FOG_ENABLED: u32 = 0u;    // flags word; 0 = off
-const FOG_FLAG_UNSEEN_OCCLUDES: u32 = 2u; // bit 1: unseen renders opaque black
-const FOG_SPAN_SHIFT: u32 = 8u; // bits 8-12: log2 of columns per mask cell
-const FOG_GRID: u32 = 1u;       // scene-grid index the mask applies to
-const FOG_DECKS_N: u32 = 2u;    // number of decks
-const FOG_ORIGIN_X: u32 = 3u;   // grid-local cell of buffer (0,0), i32
-const FOG_ORIGIN_Y: u32 = 4u;
-const FOG_WIDTH: u32 = 5u;      // cells
-const FOG_HEIGHT: u32 = 6u;
-const FOG_MEM_DIM: u32 = 7u;    // f32 bits
-const FOG_MEM_DESAT: u32 = 8u;  // f32 bits
-const FOG_DECK_BASE: u32 = 9u;  // (z_top, z_bottom) i32 pairs per deck
-const FOG_MAX_DECKS: u32 = 4u;
-const FOG_ACTIVE_DECK: u32 = 17u; // observer's deck (voxel classified vs it)
-const FOG_CELLS_BASE: u32 = 18u; // = FOG_ACTIVE_DECK + 1
-
-// FW.3 — the per-cell verdict, mirroring `roxlap_scene::FowRender`.
-// `hidden` ⇒ treat the cell as air (marcher/shadow continues);
-// otherwise `dim`/`desat` style the surface and `dynamic` gates the
-// light rig (0 = memory, baked only). `LIVE` default = shown, full.
-struct FowV { hidden: bool, dim: f32, desat: f32, dynamic: bool };
-
-// Look up the verdict for a hit in grid `g` at mip-cell `(cxm, cym,
-// czm)` (grid-local; `czm` is the absolute mip-z). Returns LIVE when
-// the fog is off or `g` is not the fog grid (caller need not pre-check).
-fn fow_lookup(g: u32, cxm: i32, cym: i32, czm: i32, mip: u32) -> FowV {
-    var v = FowV(false, 1.0, 0.0, true);
-    if (fog_mask[FOG_ENABLED] == 0u || g != fog_mask[FOG_GRID]) {
-        return v;
-    }
-    // mip-cell → mip-0 grid-local voxel at the coarse cell's CENTRE
-    // (review #2 — low-corner sampling leaked / popped at mip ≥ 1).
-    let half = (i32(1) << mip) >> 1u;
-    let m0x = (cxm << mip) + half;
-    let m0y = (cym << mip) + half;
-    let m0z = (czm << mip) + half;
-    // Visual-pass round 9 (#1): classify each voxel by its OWN deck
-    // (deck_for_z), then gate by that deck's state. A deck BELOW the
-    // observer occludes OPAQUE-DARK when unseen (returns an opaque black
-    // hit, dim 0), so you can't see down through your floor into an
-    // unexplored basement; a deck at or ABOVE the active one stays
-    // transparent (v.hidden) so a deck you're under still shows through
-    // (the swim). Round 6's window (claiming the whole next deck) let the
-    // lower deck render live.
-    let active_deck_i = i32(fog_mask[FOG_ACTIVE_DECK]);
-    let dc = i32(fog_mask[FOG_DECKS_N]);
-    let a_floor = bitcast<i32>(fog_mask[FOG_DECK_BASE + u32(active_deck_i) * 2u + 1u]);
-    var deck: i32 = -1;
-    for (var d: i32 = 0; d < dc; d = d + 1) {
-        let zt = bitcast<i32>(fog_mask[FOG_DECK_BASE + u32(d) * 2u]);
-        let zb = bitcast<i32>(fog_mask[FOG_DECK_BASE + u32(d) * 2u + 1u]);
-        if (m0z >= zt && m0z <= zb) { deck = d; break; }
-    }
-    if (deck < 0) {
-        // z in a gap between bands. Below the active floor = a sub-floor
-        // shaft → occlude dark; above = transparent.
-        if (m0z > a_floor) {
-            return FowV(false, 0.0, 0.0, false);
-        }
-        v.hidden = true;
-        return v;
-    }
-    let ox = bitcast<i32>(fog_mask[FOG_ORIGIN_X]);
-    let oy = bitcast<i32>(fog_mask[FOG_ORIGIN_Y]);
-    let w = i32(fog_mask[FOG_WIDTH]);
-    let h = i32(fog_mask[FOG_HEIGHT]);
-    // The mask may be coarser than the grid: a cell spans
-    // `1 << span` columns per axis, and the buffer is indexed in cells.
-    // An arithmetic shift is floor division, so a column left of the
-    // grid origin lands in the block it is inside.
-    let span = (fog_mask[FOG_ENABLED] >> FOG_SPAN_SHIFT) & 31u;
-    let lx = (m0x >> span) - ox;
-    let ly = (m0y >> span) - oy;
-    if (lx < 0 || lx >= w || ly < 0 || ly >= h) { v.hidden = true; return v; }
-    let idx = u32(deck) * u32(w) * u32(h) + u32(ly) * u32(w) + u32(lx);
-    let word = fog_mask[FOG_CELLS_BASE + (idx >> 2u)];
-    let mbyte = (word >> ((idx & 3u) * 8u)) & 0xffu;
-    let state = mbyte >> 6u;
-    if (state == 0u) { // Unseen
-        // Below the observer's deck → occlude opaque-dark; else
-        // transparent, unless the map asked for unexplored ground to be
-        // opaque everywhere (outdoors, transparent shows the SKY through
-        // the ground and reads as missing terrain, not unknown terrain).
-        if (deck > active_deck_i
-            || (fog_mask[FOG_ENABLED] & FOG_FLAG_UNSEEN_OCCLUDES) != 0u) {
-            return FowV(false, 0.0, 0.0, false);
-        }
-        v.hidden = true;
-        return v;
-    }
-    let inten = f32(mbyte & 63u) * (1.0 / 63.0);
-    let mdim = bitcast<f32>(fog_mask[FOG_MEM_DIM]);
-    let mdesat = bitcast<f32>(fog_mask[FOG_MEM_DESAT]);
-    v.dynamic = (state == 2u); // Visible
-    // Visual-pass round 6 (#3): a Visible cell is UNSTYLED (full
-    // brightness + colour) so the cone rim / peripheral ring no longer
-    // read as dim/desaturated smudges. The intensity taper shapes only
-    // Memory/Heard; the Visible→Memory handoff still lands continuous
-    // (a freshly-demoted t≈1 cell is dim≈1 / desat≈0).
-    if (v.dynamic) {
-        v.dim = 1.0;
-        v.desat = 0.0;
-    } else {
-        v.dim = mdim + (1.0 - mdim) * inten;
-        v.desat = mdesat * (1.0 - inten);
-    }
-    return v;
-}
+@group(0) @binding(24) var solar_depth: texture_2d_array<u32>;
 
 // FW.3 — apply a verdict's dim + desaturate to a linear-RGB surface
 // colour (matches the CPU `fow_style`; identity at dim=1, desat=0).
@@ -390,51 +170,6 @@ fn terrain_material_id(packed: u32) -> u32 {
         }
     }
     return 0u;
-}
-
-// Read one occupancy word by global index, selecting its page.
-// Single-page scenes (multi-GiB GPUs) skip the division — the
-// branch is uniform across the workgroup, so it's effectively free.
-fn occ_word(i: u32) -> u32 {
-    if (u.occ_num_pages <= 1u) {
-        return occ_page0[i];
-    }
-    let page = i / u.occ_page_words;
-    let local = i % u.occ_page_words;
-    if (page == 0u) { return occ_page0[local]; }
-    if (page == 1u) { return occ_page1[local]; }
-    if (page == 2u) { return occ_page2[local]; }
-    return occ_page3[local];
-}
-
-// GPU.11.1 — occupancy words per column at `mip`
-// (`(CHUNK_Z >> mip) / 32`, min 1). Mirrors
-// `decompress::occ_words_per_column_for_mip`.
-fn occ_words_per_col_for_mip(mip: u32) -> u32 {
-    return max(1u, (CHUNK_Z >> mip) / 32u);
-}
-
-// GPU.11.1 — word base of column `(p_voxel.x, p_voxel.y)`'s occupancy
-// at `mip` within slot `meta_id`. Indexes `grid_static_meta`
-// **directly** (storage address space): WGSL forbids dynamic
-// indexing of an array member once the struct is copied into a value
-// `let`. `mip_occ_rel[mip]` is the within-slot start of that mip's
-// sub-block (0 for mip-0).
-// slot.w holds a permanent backdrop id and a one-based shared detail page.
-// A missing page raises the finest permitted level for both ray types.
-fn available_mip(g: u32, payload: u32, wanted: u32) -> u32 {
-    let cold = grid_static_meta[g].detail_stride != 0u && (payload >> 20u) == 0u;
-    return max(wanted, u32(cold));
-}
-
-fn mask_base(g: u32, payload: u32, mip: u32) -> u32 {
-    if (mip == 0u && grid_static_meta[g].detail_stride != 0u) {
-        let side = grid_static_meta[g].vsid;
-        return grid_static_meta[g].mip_occ_rel[0] + ((payload >> 20u) - 1u) * side * side * 16u;
-    }
-    return grid_static_meta[g].occupancy_offset
-        + (payload & 0xfffffu) * grid_static_meta[g].occ_words_per_slot
-        + grid_static_meta[g].mip_occ_rel[mip];
 }
 
 fn col_word_base_mip(g: u32, meta_id: u32, mip: u32, p_voxel: vec3<i32>) -> u32 {
@@ -512,11 +247,8 @@ fn voxel_packed_in(g: u32, meta_id: u32, mip: u32, p_voxel: vec3<i32>) -> u32 {
 // words + 3 dependent loads) and shares it with the material lookup.
 fn voxel_color_in(packed: u32, face_shade: f32) -> vec3<f32> {
     let a = f32((packed >> 24u) & 0xffu);
-    let r = f32((packed >> 16u) & 0xffu);
-    let g_chan = f32((packed >> 8u) & 0xffu);
-    let b = f32(packed & 0xffu);
     let brightness = max(0.0, a - face_shade) * (1.0 / 128.0);
-    return vec3<f32>(r, g_chan, b) * (brightness / 255.0);
+    return channels(packed) * (brightness / 255.0);
 }
 
 // DL — face normal in grid-local space: it points back along the ray on
@@ -528,89 +260,15 @@ fn face_normal(axis: i32, ray_dir: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(0.0, 0.0, -sign(ray_dir.z));
 }
 
-// GPU.7 modular slot lookup. `pool_dims` are powers of 2 (asserted
-// on the host), so `chunk_idx & (pool_dims - 1)` is the slot index
-// per axis. Slot identity must be verified against
-// `all_slot_chunk_idx` — multiple chunk_idx values can map to the
-// same slot under the pool's collision invariant. PF.1: takes the
-// caller-hoisted `pool_dims` instead of `g` — `grid_static_meta[g]`
-// here made naga materialise the full 144-byte struct (both mip
-// arrays included) once per outer DDA step.
-fn slot_idx_of(pool_dims: vec3<u32>, chunk_idx: vec3<i32>) -> u32 {
-    let mask = vec3<i32>(pool_dims) - vec3<i32>(1, 1, 1);
-    let s = chunk_idx & mask;
-    return u32(s.x)
-        + u32(s.y) * pool_dims.x
-        + u32(s.z) * pool_dims.x * pool_dims.y;
-}
-
-// GPU.13.0 — has the outer DDA left the grid's occupied chunk-AABB
-// for good? A 3D-DDA ray is inside the box only while all three axes
-// are within `[aabb_min, aabb_max]`; once it crosses the far slab on
-// any axis (in its travel direction) it can never re-enter, so no
-// resident chunk lies ahead. An axis the ray is parallel to (`step ==
-// 0`) and already outside the box means the ray misses the grid
-// entirely. Either way the caller returns `out` (sky / no closer hit).
-// The empty-grid sentinel (min = i32::MAX, max = i32::MIN) makes every
-// branch fire immediately, so an empty grid contributes nothing.
-// PF.1: `mn`/`mx` are caller-hoisted (they're loop-invariant; reading
-// them from storage per outer step was pure waste).
-fn aabb_passed(mn: vec3<i32>, mx: vec3<i32>, p: vec3<i32>, step: vec3<i32>) -> bool {
-    if (step.x > 0 && p.x > mx.x) { return true; }
-    if (step.x < 0 && p.x < mn.x) { return true; }
-    if (step.x == 0 && (p.x < mn.x || p.x > mx.x)) { return true; }
-    if (step.y > 0 && p.y > mx.y) { return true; }
-    if (step.y < 0 && p.y < mn.y) { return true; }
-    if (step.y == 0 && (p.y < mn.y || p.y > mx.y)) { return true; }
-    if (step.z > 0 && p.z > mx.z) { return true; }
-    if (step.z < 0 && p.z < mn.z) { return true; }
-    if (step.z == 0 && (p.z < mn.z || p.z > mx.z)) { return true; }
-    return false;
-}
-
-// PF.1: `slot_base` = the caller-hoisted `slot_chunk_idx_offset / 4`
-// (vec4<i32> entries use 16-byte stride, hence the /4), `chunk_occ_off`
-// = the hoisted `chunk_occupancy_offset` — both loop-invariant.
-// The pyramid and identity use logical slots. Only present chunks
-// dereference the physical payload index stored alongside xyz.
-fn chunk_payload(slot_base: u32, chunk_occ_off: u32, slot_idx: u32, chunk_idx: vec3<i32>) -> i32 {
-    let stored = all_slot_chunk_idx[slot_base + slot_idx];
-    if (any(stored.xyz != chunk_idx)) { return -1; }
-    let bit = all_chunk_occupancy[chunk_occ_off + (slot_idx >> 5u)] & (1u << (slot_idx & 31u));
-    return select(-1, stored.w, bit != 0u);
-}
-
-// GPU.13.1 — is the level-`lvl` chunk-occupancy pyramid cell that
-// chunk `c` maps into EMPTY? The pyramid lives in slot space (the
-// modular pool), so the cell's bit is the OR of every resident slot
-// in the 2^lvl slot-block — a clear bit proves every chunk block
-// aliasing it (including the ray's) holds no resident voxels, and
-// the outer DDA may cross the whole block without touching memory
-// again. A set bit may be an aliased false positive; the caller just
-// descends (conservative, like `chunk_payload`'s identity check).
-fn chunk_block_empty(g: u32, pool_dims: vec3<u32>, lvl: u32, c: vec3<i32>) -> bool {
-    let d = max(pool_dims >> vec3<u32>(lvl), vec3<u32>(1u));
-    // Arithmetic >> floors negative chunk indices onto their block;
-    // the pow2 mask is the same modular trick as `slot_idx_of`.
-    let cell = (c >> vec3<u32>(lvl)) & (vec3<i32>(d) - vec3<i32>(1));
-    let idx = u32(cell.x) + u32(cell.y) * d.x + u32(cell.z) * d.x * d.y;
-    let off = grid_static_meta[g].chunk_occ_mip_off[lvl - 1u];
-    return (all_chunk_occupancy[off + (idx >> 5u)] & (1u << (idx & 31u))) == 0u;
-}
-
 // Voxlap-convention sky sample. The bundled `assets/sky.png` is
 // `width = elevation` (horizon → zenith), `height = azimuth`
 // (wraps 360°) — the OPPOSITE axes of a standard equirectangular
 // panorama. We sample `(elevation, azimuth)` in `(u, v)` to match
-// the CPU rasterizer's orientation, and rely on the sampler's
-// `Repeat` mode on both axes (elevation values stay in [0, 1] so
-// Repeat is a no-op there; azimuth needs the wrap).
+// the CPU rasterizer's orientation. The sampler wraps azimuth and
+// clamps elevation, so the poles don't mix.
 fn sky_color(dir: vec3<f32>) -> vec3<f32> {
     let pi = 3.1415926535897932;
-    // QE.8 follow-up: CPU sample_sky uses atan2(y, x) — the swapped
-    // argument order here rotated the panorama 90° AND mirrored the
-    // heading, so the two backends showed different panorama content
-    // at the same camera.
+    // The argument order matches the CPU's `sample_sky`.
     let azimuth = atan2(dir.y, dir.x) * (0.5 / pi) + 0.5;
     let elevation = clamp(acos(-dir.z) * (1.0 / pi), 0.0, 1.0);
     return textureSampleLevel(
@@ -621,339 +279,17 @@ fn sky_color(dir: vec3<f32>) -> vec3<f32> {
     ).rgb;
 }
 
-// GPU.11.1 — choose the mip a chunk is marched at, from the world-t
-// at which the ray enters it. mip-0 inside `mip_scan_dist`, then one
-// coarser level per distance-octave, clamped to the grid's ladder.
-fn pick_mip(t: f32, mip_count: u32) -> u32 {
-    if (u.mip_scan_dist <= 0.0 || mip_count <= 1u) {
-        return 0u;
-    }
-    let ratio = max(t, u.mip_scan_dist) / u.mip_scan_dist;
-    let lvl = u32(floor(log2(ratio)));
-    return min(lvl, mip_count - 1u);
-}
-
-// DL.3 — stylized hard shadow test. Is the segment from `origin` along unit
-// `dir` blocked by a solid voxel within grid `g` before `max_t`? Intra-grid
-// only (locked decision): outer chunk DDA skips empty chunks, inner voxel
-// DDA hit-tests the solid bitmap. Bounded by `u.max_outer_steps` chunks and
-// `u.shadow_max_steps` total voxel steps, so it always terminates. Returns
-// `true` on the first occluder.
-//
-// PF.2 — the march follows the primary ray's LOD policy: each chunk is
-// marched at `pick_mip(t_base + t_enter)`, where `t_base` is the shaded
-// pixel's own world-t. Near shadows (inside `mip_scan_dist`) stay
-// mip-0-exact; far shadows step coarser cells (2-8× fewer steps).
-// `mip_scan_dist == 0` (LOD off) keeps the pre-PF.2 all-mip-0 march.
-fn shadow_occluded(g: u32, origin: vec3<f32>, dir: vec3<f32>, max_t: f32, t_base: f32) -> bool {
-    // PF.1 — hoist every loop-invariant meta field ONCE per march. Field
-    // reads (not `let m = grid_static_meta[g]`): the whole-struct copy
-    // makes naga materialise both 6-word mip arrays.
-    let vsid = grid_static_meta[g].vsid;
-    let mip_count = grid_static_meta[g].mip_count;
-    let occ_off = grid_static_meta[g].occupancy_offset;
-    let occ_words_slot = grid_static_meta[g].occ_words_per_slot;
-    let pool_dims = grid_static_meta[g].pool_dims;
-    let slot_base = grid_static_meta[g].slot_chunk_idx_offset / 4u;
-    let chunk_occ_off = grid_static_meta[g].chunk_occupancy_offset;
-    let aabb_mn = grid_static_meta[g].aabb_min;
-    let aabb_mx = grid_static_meta[g].aabb_max;
-    let occ_levels = grid_static_meta[g].chunk_occ_levels;
-    // SC.4 — world-local march (chunk/voxel dims × vws); the world shadow ray
-    // `origin`/`dir` and `max_t` are already world, so a scaled grid occludes
-    // at its true world footprint and `shadow_max_dist` stays world-uniform.
-    let vws = grid_cameras[g].world_origin.w;
-    let chunk_dim = vec3<f32>(f32(vsid), f32(vsid), f32(CHUNK_Z)) * vws;
-    // CA.3 — cutaway: hidden cells occlude nothing ("world as if
-    // removed"), each grid applying its OWN clip — mirrors the CPU
-    // SceneOccluder. Sentinel i32::MIN survives the `>> mip` below
-    // any real cell, so no enable flag.
-    let z_clip = grid_cameras[g].z_clip;
-
-    // CA follow-up — fast-forward to the content box (see march_grid;
-    // voxel-granular in Z, cutaway-clipped): a cross-grid shadow ray
-    // from another grid's surface skips the approach void in one slab
-    // test; a ray that never reaches this grid's box within `max_t`
-    // rejects without loading anything else; and the ray CAP tightens
-    // to the box exit — nothing past it can occlude, so up-rays stop
-    // at the hull top instead of marching to the chunk-stack edge.
-    var t_ff: f32 = 0.0;
-    var t_cap = max_t;
-    {
-        let box_lo = vec3<f32>(
-            f32(aabb_mn.x) * chunk_dim.x,
-            f32(aabb_mn.y) * chunk_dim.y,
-            f32(max(grid_static_meta[g].vox_z_lo, z_clip)) * vws,
-        );
-        let box_hi = vec3<f32>(
-            f32(aabb_mx.x + 1) * chunk_dim.x,
-            f32(aabb_mx.y + 1) * chunk_dim.y,
-            f32(grid_static_meta[g].vox_z_hi + 1) * vws,
-        );
-        let t_a = (box_lo - origin) / dir;
-        let t_b = (box_hi - origin) / dir;
-        let t_lo = min(t_a, t_b);
-        let t_hi = max(t_a, t_b);
-        let t_in = max(max(t_lo.x, t_lo.y), t_lo.z);
-        let t_out = min(min(t_hi.x, t_hi.y), t_hi.z);
-        if (t_out < max(t_in, 0.0) || t_in > max_t) {
-            return false;
-        }
-        if (t_out < 1e29) {
-            t_cap = min(max_t, t_out + 1.0);
-        }
-        let ff = t_in - 1.0;
-        if (ff > 1.0 && ff < 1e30) {
-            t_ff = ff;
-        }
-    }
-
-    var p_chunk = vec3<i32>(floor((origin + dir * t_ff) / chunk_dim));
-    let step_chunk = vec3<i32>(sign(dir));
-    let t_delta_chunk = abs(chunk_dim / dir);
-    let next_boundary_chunk = vec3<f32>(
-        select(f32(p_chunk.x), f32(p_chunk.x + 1), step_chunk.x > 0) * chunk_dim.x,
-        select(f32(p_chunk.y), f32(p_chunk.y + 1), step_chunk.y > 0) * chunk_dim.y,
-        select(f32(p_chunk.z), f32(p_chunk.z + 1), step_chunk.z > 0) * chunk_dim.z,
-    );
-    var t_max_chunk = shield_parallel((next_boundary_chunk - origin) / dir, dir);
-    var t_enter: f32 = t_ff;
-    var steps: u32 = 0u;
-
-    let max_chunks = chunk_steps(u.max_outer_steps, dir, vws);
-    for (var oc: u32 = 0u; oc < max_chunks; oc = oc + 1u) {
-        if (t_enter > t_cap) { return false; }
-        // Left the occupied chunk-AABB along the ray ⇒ nothing ahead.
-        if (aabb_passed(aabb_mn, aabb_mx, p_chunk, step_chunk)) { return false; }
-        let logical = slot_idx_of(pool_dims, p_chunk);
-        let payload = chunk_payload(slot_base, chunk_occ_off, logical, p_chunk);
-        if (payload >= 0) {
-            let slot_id = u32(payload) & 0xfffffu;
-            // PF.2 — mip for this chunk from the receiver's screen distance
-            // plus the travel along the shadow ray (mirrors march_grid).
-            let mip = available_mip(g, u32(payload), pick_mip(t_base + t_enter, mip_count));
-            let vsize = f32(1u << mip) * vws; // SC.4 — world-unit voxel size
-            let vsid_mip_u = vsid >> mip;
-            let vsid_mip = i32(vsid_mip_u);
-            let cz_mip = i32(CHUNK_Z >> mip);
-            // CA.3 — same ceil formula as march_grid / the CPU sampler:
-            // ceil(z_clip / 2^mip). Round UP so a coarse cell straddling
-            // the plane is HIDDEN, not leaked (GPU_ZCLIP_MIP_BUG).
-            let z_clip_mip = (z_clip + ((1 << mip) - 1)) >> mip;
-            // CA follow-up — empty-block skip: the SOLID bitmaps of
-            // coarser mip levels double as brick maps (a clear bit
-            // proves every descendant cell empty — gated by the
-            // `solid_mips_are_child_supersets` test). Marching mip m,
-            // test the block containing the cell, coarsest tier first
-            // (32³ then 8³ at mip 0, like the CPU super/brick pair);
-            // empty ⇒ jump the whole box. This is what keeps long
-            // shadow rays affordable at fine mips.
-            var skip_gap = 0u;
-            var skip_vsid = 0u;
-            var skip_wpc = 0u;
-            var skip_col_base = 0u;
-            var sup_gap = 0u;
-            var sup_vsid = 0u;
-            var sup_wpc = 0u;
-            var sup_col_base = 0u;
-            if (mip + 2u < mip_count) {
-                let l = min(mip + 3u, mip_count - 1u);
-                skip_gap = l - mip;
-                skip_vsid = vsid >> l;
-                skip_wpc = occ_words_per_col_for_mip(l);
-                skip_col_base = occ_off
-                    + slot_id * occ_words_slot
-                    + grid_static_meta[g].mip_occ_rel[l]
-                    + skip_vsid * skip_vsid * skip_wpc;
-                let l2 = mip_count - 1u;
-                if (l2 > l) {
-                    sup_gap = l2 - mip;
-                    sup_vsid = vsid >> l2;
-                    sup_wpc = occ_words_per_col_for_mip(l2);
-                    sup_col_base = occ_off
-                        + slot_id * occ_words_slot
-                        + grid_static_meta[g].mip_occ_rel[l2]
-                        + sup_vsid * sup_vsid * sup_wpc;
-                }
-            }
-            // PF.1 — solid word base for this (slot, mip), hoisted out of
-            // the inner loop, plus a last-word cache.
-            let wpc = occ_words_per_col_for_mip(mip);
-            let solid_col_base = mask_base(g, u32(payload), mip)
-                + vsid_mip_u * vsid_mip_u * wpc;
-            var occ_idx_cached: u32 = 0xffffffffu;
-            var occ_word_cached: u32 = 0u;
-            let entry_world = origin + t_enter * dir;
-            let chunk_origin_world = vec3<f32>(p_chunk) * chunk_dim;
-            let entry_in_chunk = entry_world - chunk_origin_world;
-            var p_voxel = clamp(
-                vec3<i32>(floor(entry_in_chunk / vsize)),
-                vec3<i32>(0),
-                vec3<i32>(vsid_mip - 1, vsid_mip - 1, cz_mip - 1),
-            );
-            let next_voxel_world = vec3<f32>(
-                select(f32(p_voxel.x), f32(p_voxel.x + 1), step_chunk.x > 0) * vsize
-                    + chunk_origin_world.x,
-                select(f32(p_voxel.y), f32(p_voxel.y + 1), step_chunk.y > 0) * vsize
-                    + chunk_origin_world.y,
-                select(f32(p_voxel.z), f32(p_voxel.z + 1), step_chunk.z > 0) * vsize
-                    + chunk_origin_world.z,
-            );
-            var t_max_voxel = shield_parallel((next_voxel_world - origin) / dir, dir);
-            let t_delta_voxel = abs(vsize / dir);
-            // SC — coarse-mip self-shadow acne: at mip>0 the ray's ORIGIN cell
-            // is a big coarse block that also contains the shading surface, so
-            // the ray would immediately self-hit it (the thin "shell" on
-            // distant / scaled terrain). Skip that first cell — but only when
-            // the ray originates in this chunk (`t_enter == 0`), so a real
-            // cross-grid occluder (entered at `t_enter > 0`) is never skipped,
-            // there's no overshoot, and mip 0 stays byte-identical.
-            var skip_origin_cell = (t_enter == 0.0) && (mip > 0u);
-            loop {
-                // CA follow-up — empty-block skip (see the hoist above):
-                // if the containing coarse block is solid-free, jump to
-                // its exit, coarsest tier first. Axis advances use exact
-                // crossing COUNTS from t-differences (mirrors the CPU
-                // landing).
-                if (skip_gap > 0u) {
-                    var gap = 0u;
-                    if (sup_gap > 0u) {
-                        let bs = vec3<u32>(p_voxel) >> vec3<u32>(sup_gap);
-                        let bws = sup_col_base + (bs.x + bs.y * sup_vsid) * sup_wpc + (bs.z >> 5u);
-                        if ((occ_word(bws) & (1u << (bs.z & 31u))) == 0u) {
-                            gap = sup_gap;
-                        }
-                    }
-                    if (gap == 0u) {
-                        let b = vec3<u32>(p_voxel) >> vec3<u32>(skip_gap);
-                        let bw = skip_col_base + (b.x + b.y * skip_vsid) * skip_wpc + (b.z >> 5u);
-                        if ((occ_word(bw) & (1u << (b.z & 31u))) == 0u) {
-                            gap = skip_gap;
-                        }
-                    }
-                    if (gap > 0u) {
-                        // The block was empty, so the (unsampled) origin
-                        // cell was air — nothing left to suppress.
-                        skip_origin_cell = false;
-                        let bmask = vec3<i32>(i32((1u << gap) - 1u));
-                        // Cells to the block edge along the travel
-                        // direction, then the per-axis block-exit t.
-                        let to_edge = select(
-                            p_voxel & bmask,
-                            bmask - (p_voxel & bmask),
-                            step_chunk > vec3<i32>(0),
-                        );
-                        let t_exit_raw = t_max_voxel + vec3<f32>(to_edge) * t_delta_voxel;
-                        let t_exit = select(t_exit_raw, vec3<f32>(1e30), step_chunk == vec3<i32>(0));
-                        let t_box = min(t_exit.x, min(t_exit.y, t_exit.z));
-                        if (t_box > t_cap) { return false; }
-                        // Crossings of each axis at t ≤ t_box (`max(…, 0)`
-                        // keeps the parallel-axis lanes NaN-free).
-                        let num = max(vec3<f32>(t_box) - t_max_voxel, vec3<f32>(0.0));
-                        let crossed = t_max_voxel <= vec3<f32>(t_box);
-                        let k = select(
-                            vec3<i32>(0),
-                            vec3<i32>(num / t_delta_voxel) + vec3<i32>(1),
-                            crossed,
-                        );
-                        p_voxel = p_voxel + k * step_chunk;
-                        t_max_voxel = select(
-                            t_max_voxel + vec3<f32>(k) * t_delta_voxel,
-                            t_max_voxel,
-                            k == vec3<i32>(0),
-                        );
-                        steps = steps + 1u;
-                        if (steps >= u.shadow_max_steps) { return false; }
-                        if (p_voxel.x < 0 || p_voxel.x >= vsid_mip
-                            || p_voxel.y < 0 || p_voxel.y >= vsid_mip
-                            || p_voxel.z < 0 || p_voxel.z >= cz_mip) { break; }
-                        continue;
-                    }
-                }
-                // Solid-bit test with a last-word cache: consecutive
-                // z-steps land in the same 32-voxel word up to 32 times.
-                let z_u = u32(p_voxel.z);
-                let widx = solid_col_base
-                    + (u32(p_voxel.x) + u32(p_voxel.y) * vsid_mip_u) * wpc
-                    + (z_u >> 5u);
-                if (widx != occ_idx_cached) {
-                    occ_idx_cached = widx;
-                    occ_word_cached = occ_word(widx);
-                }
-                // CA.3 — clipped-away cells (abs mip-z above the cut,
-                // i.e. < z_clip_mip) never occlude.
-                // FW.3 review #1 — nor does a fog-Hidden cell: an unseen
-                // wall must cast no shadow, or its silhouette leaks onto
-                // visible floor (the CPU `SceneOccluder` fix, on GPU).
-                if (!skip_origin_cell
-                    && (p_chunk.z * cz_mip + p_voxel.z >= z_clip_mip)
-                    && (occ_word_cached & (1u << (z_u & 31u))) != 0u
-                    && !fow_lookup(
-                        g,
-                        p_chunk.x * i32(vsid_mip_u) + p_voxel.x,
-                        p_chunk.y * i32(vsid_mip_u) + p_voxel.y,
-                        p_chunk.z * cz_mip + p_voxel.z,
-                        mip,
-                    ).hidden) { return true; }
-                skip_origin_cell = false;
-                steps = steps + 1u;
-                if (steps >= u.shadow_max_steps) { return false; }
-                if (t_max_voxel.x < t_max_voxel.y && t_max_voxel.x < t_max_voxel.z) {
-                    if (t_max_voxel.x > t_cap) { return false; }
-                    p_voxel.x = p_voxel.x + step_chunk.x;
-                    t_max_voxel.x = t_max_voxel.x + t_delta_voxel.x;
-                    if (p_voxel.x < 0 || p_voxel.x >= vsid_mip) { break; }
-                } else if (t_max_voxel.y < t_max_voxel.z) {
-                    if (t_max_voxel.y > t_cap) { return false; }
-                    p_voxel.y = p_voxel.y + step_chunk.y;
-                    t_max_voxel.y = t_max_voxel.y + t_delta_voxel.y;
-                    if (p_voxel.y < 0 || p_voxel.y >= vsid_mip) { break; }
-                } else {
-                    if (t_max_voxel.z > t_cap) { return false; }
-                    p_voxel.z = p_voxel.z + step_chunk.z;
-                    t_max_voxel.z = t_max_voxel.z + t_delta_voxel.z;
-                    if (p_voxel.z < 0 || p_voxel.z >= cz_mip) { break; }
-                }
-            }
-        }
-        // GPU.13.1 — same read-free empty-block skip as march_grid
-        // (see there): shadow rays cross the same empty chunks.
-        var skip_lvl: u32 = 0u;
-        if (payload < 0 && occ_levels > 0u) {
-            loop {
-                if (skip_lvl >= occ_levels) { break; }
-                if (!chunk_block_empty(g, pool_dims, skip_lvl + 1u, p_chunk)) { break; }
-                skip_lvl = skip_lvl + 1u;
-            }
-        }
-        let block_id = p_chunk >> vec3<u32>(skip_lvl);
-        for (var sstep: u32 = 0u; sstep < 64u; sstep = sstep + 1u) {
-            if (t_max_chunk.x < t_max_chunk.y && t_max_chunk.x < t_max_chunk.z) {
-                t_enter = t_max_chunk.x;
-                p_chunk.x = p_chunk.x + step_chunk.x;
-                t_max_chunk.x = t_max_chunk.x + t_delta_chunk.x;
-            } else if (t_max_chunk.y < t_max_chunk.z) {
-                t_enter = t_max_chunk.y;
-                p_chunk.y = p_chunk.y + step_chunk.y;
-                t_max_chunk.y = t_max_chunk.y + t_delta_chunk.y;
-            } else {
-                t_enter = t_max_chunk.z;
-                p_chunk.z = p_chunk.z + step_chunk.z;
-                t_max_chunk.z = t_max_chunk.z + t_delta_chunk.z;
-            }
-            if (skip_lvl == 0u) { break; }
-            if (any((p_chunk >> vec3<u32>(skip_lvl)) != block_id)) { break; }
-            if (t_enter > t_cap) { break; }
-        }
-    }
-    return false;
-}
-
 // XS.3 — grid g local → world: `world = origin + R·local` (R columns = rot0/1/2).
 fn grid_local_to_world(g: u32, p: vec3<f32>) -> vec3<f32> {
     let c = grid_cameras[g];
     return c.world_origin.xyz + c.rot0.xyz * p.x + c.rot1.xyz * p.y + c.rot2.xyz * p.z;
 }
+// XS.3 — grid g local → world for a direction (rotation only).
+fn grid_dir_to_world(g: u32, d: vec3<f32>) -> vec3<f32> {
+    let c = grid_cameras[g];
+    return c.rot0.xyz * d.x + c.rot1.xyz * d.y + c.rot2.xyz * d.z;
+}
+
 // Match SunMap::visibility_loss. Compare each depth before filtering.
 // The depth ramp suppresses self-shadow on faces nearly parallel to a ray.
 fn sun_loss(p: vec4<f32>, layer: i32) -> f32 {
@@ -985,32 +321,13 @@ fn solar_light(world: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(1.0) - u.projected_sun[8].rgb * (blocked * lo.w);
 }
 
-// XS.3 — grid g local → world for a direction (rotation only).
-fn grid_dir_to_world(g: u32, d: vec3<f32>) -> vec3<f32> {
-    let c = grid_cameras[g];
-    return c.rot0.xyz * d.x + c.rot1.xyz * d.y + c.rot2.xyz * d.z;
-}
-// XS.3 — world → grid h local: `local = Rᵀ·(world − origin)` (Rᵀ rows = rot0/1/2).
-fn world_to_grid_local(g: u32, w: vec3<f32>) -> vec3<f32> {
-    let c = grid_cameras[g];
-    let v = w - c.world_origin.xyz;
-    return vec3<f32>(dot(c.rot0.xyz, v), dot(c.rot1.xyz, v), dot(c.rot2.xyz, v));
-}
-// XS.3 — world → grid h local for a direction (rotation only).
-fn world_dir_to_grid_local(g: u32, d: vec3<f32>) -> vec3<f32> {
-    let c = grid_cameras[g];
-    return vec3<f32>(dot(c.rot0.xyz, d), dot(c.rot1.xyz, d), dot(c.rot2.xyz, d));
-}
-
 // XS.3 — cross-grid hard shadow: a world-space shadow ray tested against EVERY
 // grid (transformed into each grid's local frame), so a caster in one grid
 // shadows surfaces in another. Returns `true` on the first occluder. The grid
 // the ray came from is included (its self-shadow is the old intra-grid test).
 //
-// XS.4.3 — `sprites_occlude` also tests sprite volumes so sprites CAST onto
-// terrain. On sprite-shadow-capable devices the renderer splices
-// scene_sprite_shadow.wgsl over the stub below (binds the sprite registry at
-// 19..21, the BVH at 23 and the real march); otherwise the stub returns false (no sprite cast).
+// `sprites_occlude` adds the sprites. On devices with enough storage buffers
+// `scene_sprite_shadow.wgsl` replaces the stub below.
 //XS4C_STUB_BEGIN
 fn sprites_occlude(origin_w: vec3<f32>, dir_w: vec3<f32>, max_t: f32) -> bool {
     return false;
@@ -1052,11 +369,7 @@ fn shade_lit(
     t_hit: f32,
 ) -> vec3<f32> {
     let a = f32((packed >> 24u) & 0xffu);
-    let albedo = vec3<f32>(
-        f32((packed >> 16u) & 0xffu),
-        f32((packed >> 8u) & 0xffu),
-        f32(packed & 0xffu),
-    ) * (1.0 / 255.0);
+    let albedo = channels(packed) * (1.0 / 255.0);
     // Baked brightness byte (with the per-face side-shade) = the ambient/AO
     // scalar, matching `voxel_color_in`'s brightness.
     let ao = max(0.0, a - face_shade) * (1.0 / 128.0);
@@ -1204,11 +517,7 @@ fn surface_color(
         // FW.3 review #6 — emissive is intrinsic and wins
         // even in memory (a remembered glowing crystal
         // stays lit, dimmed below), never dark rock.
-        let albedo = vec3<f32>(
-            f32((packed >> 16u) & 0xffu),
-            f32((packed >> 8u) & 0xffu),
-            f32(packed & 0xffu),
-        ) * (1.0 / 255.0);
+        let albedo = channels(packed) * (1.0 / 255.0);
         base_color = min(albedo * mm.emissive, vec3<f32>(1.0));
     } else if ((u.sun_flags & 4u) != 0u && fow.dynamic) {
         // FW.3 — memory (`dynamic == false`) suppresses the
@@ -1228,30 +537,26 @@ fn surface_color(
     return apply_fog(base_color, t_hit, world_dir, u.sky_cam.pos.z);
 }
 
-// Layered hits are composited during traversal. An opaque hit returns its
-// cell instead so the lanes can start their lighting rays together.
+// Behind layers that let less light through, nothing is visible.
+const MIN_TRANS: f32 = 1.0 / 256.0;
+
+// One march through one grid, up to the nearest solid cell. With `layers` it
+// blends translucent cells on the way and stops at the nearest opaque one. It
+// returns the cell's address, so the lanes can fetch and light it together.
 struct GridHit {
     surface: Surface,
     hit: bool,
+    // Of the hit, or where the layers got too dense to see through.
     t: f32,
-    color: vec3<f32>,
+    // Where the layers start, T_INF without any, and end.
+    layer_t: f32,
+    layer_end: f32,
+    // The start of the last layer that dims what is behind it.
+    dim_t: f32,
+    // Colour of the layers, and how much light still gets through them.
+    rgb: vec3<f32>,
+    trans: f32,
 };
-
-// TV.6 — finalize a translucent terrain ray that exited the grid: composite
-// the accumulated layers over the sky. `touched == false` ⇒ no contribution,
-// returns a non-hit (identical to the opaque path's plain exit). Depth is a
-// large finite value (far) so it loses to nearer opaque grids but still wins
-// over the T_INF sky seed in `render_scene`.
-fn finalize_sky_grid(touched: bool, accum: vec3<f32>, trans: f32, ray_dir: vec3<f32>) -> GridHit {
-    var o: GridHit;
-    o.hit = touched;
-    o.t = 1.0e29;
-    o.color = vec3<f32>(0.0);
-    if (touched) {
-        o.color = accum + trans * sky_color(ray_dir);
-    }
-    return o;
-}
 
 fn march_grid(
     g: u32,
@@ -1259,7 +564,14 @@ fn march_grid(
     ray_dir: vec3<f32>,
     best_t: f32,
     world_dir: vec3<f32>,
+    layers: bool,
+    // Stop where the layers let less light than this through.
+    min_trans: f32,
 ) -> GridHit {
+    var out: GridHit;
+    out.t = T_INF;
+    out.layer_t = T_INF;
+    out.trans = 1.0;
     // PF.1 — hoist loop-invariant meta fields once per march; a whole-struct
     // `let m = grid_static_meta[g]` would make naga materialise both 6-word
     // mip arrays (mip_occ_rel is instead read per chunk entry, where `mip`
@@ -1267,8 +579,6 @@ fn march_grid(
     // value copy anyway).
     let vsid = grid_static_meta[g].vsid;
     let mip_count = grid_static_meta[g].mip_count;
-    let occ_off = grid_static_meta[g].occupancy_offset;
-    let occ_words_slot = grid_static_meta[g].occ_words_per_slot;
     let pool_dims = grid_static_meta[g].pool_dims;
     let slot_base = grid_static_meta[g].slot_chunk_idx_offset / 4u;
     let chunk_occ_off = grid_static_meta[g].chunk_occupancy_offset;
@@ -1345,9 +655,7 @@ fn march_grid(
         let t_in = max(max(t_lo.x, t_lo.y), t_lo.z);
         let t_out = min(min(t_hi.x, t_hi.y), t_hi.z);
         if (t_out < max(t_in, 0.0)) {
-            // Nothing of this grid on the ray — pristine sky (the
-            // translucent accumulator hasn't started yet).
-            return finalize_sky_grid(false, vec3<f32>(0.0), 1.0, ray_dir);
+            return out; // nothing of this grid on the ray
         }
         if (t_out < 1e29) {
             t_gone = t_out + 1.0;
@@ -1378,31 +686,28 @@ fn march_grid(
     // boundary gets its real face axis, not a hardcoded z. Defaults to z
     // only for the first chunk (t_enter==0, ray starts inside it).
     var entry_axis: i32 = 2;
-    var out: GridHit;
-    out.hit = false;
-    out.t = T_INF;
-    out.color = vec3<f32>(0.0);
 
-    // Layered pipeline only. Reset the solid span at chunk borders.
-    var accum = vec3<f32>(0.0);
-    var trans = 1.0;
-    var touched = false;
+    // For `layers` only. A solid run continues across chunk borders.
     var prev_solid = false;
     var prev_mat = 0u;
+    // The last cell's colour and material. Voxels without a colour of their
+    // own share that of the one above, so the next one down has the same.
+    var packed = 0u;
+    var mat_id = 0u;
+    var buried_column = NO_COLUMN; // of the last cell, if it had no colour
 
     let max_chunks = chunk_steps(u.max_outer_steps, ray_dir, vws);
     for (var step: u32 = 0u; step < max_chunks; step = step + 1u) {
         if (t_enter > best_t || t_enter > t_gone) {
-            return finalize_sky_grid(touched, accum, trans, ray_dir);
+            return out;
         }
         // GPU.13.0 — once the ray has left the occupied chunk-AABB
         // along its travel direction, no resident chunk lies ahead:
         // stop instead of stepping empty space to max_outer_steps.
         if (aabb_passed(aabb_mn, aabb_mx, p_chunk, step_chunk)) {
-            return finalize_sky_grid(touched, accum, trans, ray_dir);
+            return out;
         }
         let logical = slot_idx_of(pool_dims, p_chunk);
-        prev_solid = false; // fresh chunk: start a new solid run
         let payload = chunk_payload(slot_base, chunk_occ_off, logical, p_chunk);
         if (payload >= 0) {
             let slot_id = u32(payload) & 0xfffffu;
@@ -1429,41 +734,8 @@ fn march_grid(
             // OC.2 — focus plane in mip-cells, the same floor formula
             // as the CPU's `focus_z >> sampler.mip` (OC.2 parity gate).
             let cut_z_mip = cut_focus_z >> mip;
-            // CA follow-up — empty-block skip (see shadow_occluded):
-            // the coarse SOLID mips double as brick maps, so rays
-            // cross in-chunk air in 2^gap-cell jumps instead of
-            // per-voxel steps. TWO tiers, like the CPU's brick/super
-            // pair: the coarsest level (32³ at mip 0) is tried first,
-            // then the mip+3 level (8³). Skipping solid-free boxes
-            // can't change any hit (mip-superset gate) — pure speed.
-            var skip_gap = 0u;
-            var skip_vsid = 0u;
-            var skip_wpc = 0u;
-            var skip_col_base = 0u;
-            var sup_gap = 0u;
-            var sup_vsid = 0u;
-            var sup_wpc = 0u;
-            var sup_col_base = 0u;
-            if (mip + 2u < mip_count) {
-                let l = min(mip + 3u, mip_count - 1u);
-                skip_gap = l - mip;
-                skip_vsid = vsid >> l;
-                skip_wpc = occ_words_per_col_for_mip(l);
-                skip_col_base = occ_off
-                    + slot_id * occ_words_slot
-                    + grid_static_meta[g].mip_occ_rel[l]
-                    + skip_vsid * skip_vsid * skip_wpc;
-                let l2 = mip_count - 1u;
-                if (l2 > l) {
-                    sup_gap = l2 - mip;
-                    sup_vsid = vsid >> l2;
-                    sup_wpc = occ_words_per_col_for_mip(l2);
-                    sup_col_base = occ_off
-                        + slot_id * occ_words_slot
-                        + grid_static_meta[g].mip_occ_rel[l2]
-                        + sup_vsid * sup_vsid * sup_wpc;
-                }
-            }
+            // Skipping empty blocks can't change a hit.
+            let maps = block_maps(g, slot_id, mip, mip_count);
             // PF.1 — solid-occupancy word base for this (slot, mip), hoisted
             // out of the inner loop (textured block first, solid after it),
             // plus a last-word cache: consecutive z-steps land in the same
@@ -1507,68 +779,18 @@ fn march_grid(
             var hit_axis: i32 = entry_axis;
 
             for (var iv: u32 = 0u; iv < MAX_INNER_STEPS; iv = iv + 1u) {
-                // CA follow-up — empty-block skip (mirror of the shadow
-                // march): jump solid-free coarse blocks, coarsest tier
-                // first. The landing cell is entered at `t_box` through
-                // the exit axis, so `t_hit`/`hit_axis` update exactly
-                // as a dense step would; skipped air resets the
-                // translucent run.
-                if (skip_gap > 0u) {
-                    var gap = 0u;
-                    if (sup_gap > 0u) {
-                        let bs = vec3<u32>(p_voxel) >> vec3<u32>(sup_gap);
-                        let bws = sup_col_base + (bs.x + bs.y * sup_vsid) * sup_wpc + (bs.z >> 5u);
-                        if ((occ_word(bws) & (1u << (bs.z & 31u))) == 0u) {
-                            gap = sup_gap;
-                        }
-                    }
-                    if (gap == 0u) {
-                        let b = vec3<u32>(p_voxel) >> vec3<u32>(skip_gap);
-                        let bw = skip_col_base + (b.x + b.y * skip_vsid) * skip_wpc + (b.z >> 5u);
-                        if ((occ_word(bw) & (1u << (b.z & 31u))) == 0u) {
-                            gap = skip_gap;
-                        }
-                    }
-                    if (gap > 0u) {
-                        let bmask = vec3<i32>(i32((1u << gap) - 1u));
-                        let to_edge = select(
-                            p_voxel & bmask,
-                            bmask - (p_voxel & bmask),
-                            step_chunk > vec3<i32>(0),
-                        );
-                        let t_exit_raw = t_max_voxel + vec3<f32>(to_edge) * t_delta_voxel;
-                        let t_exit = select(t_exit_raw, vec3<f32>(1e30), step_chunk == vec3<i32>(0));
-                        let t_box = min(t_exit.x, min(t_exit.y, t_exit.z));
-                        if (t_box >= best_t) {
-                            return finalize_sky_grid(touched, accum, trans, ray_dir);
-                        }
-                        let num = max(vec3<f32>(t_box) - t_max_voxel, vec3<f32>(0.0));
-                        let crossed = t_max_voxel <= vec3<f32>(t_box);
-                        let k = select(
-                            vec3<i32>(0),
-                            vec3<i32>(num / t_delta_voxel) + vec3<i32>(1),
-                            crossed,
-                        );
-                        p_voxel = p_voxel + k * step_chunk;
-                        t_max_voxel = select(
-                            t_max_voxel + vec3<f32>(k) * t_delta_voxel,
-                            t_max_voxel,
-                            k == vec3<i32>(0),
-                        );
-                        t_hit = t_box;
-                        if (t_exit.x <= t_exit.y && t_exit.x <= t_exit.z) {
-                            hit_axis = 0;
-                        } else if (t_exit.y <= t_exit.z) {
-                            hit_axis = 1;
-                        } else {
-                            hit_axis = 2;
-                        }
-                        prev_solid = false;
-                        if (p_voxel.x < 0 || p_voxel.x >= vsid_mip
-                            || p_voxel.y < 0 || p_voxel.y >= vsid_mip
-                            || p_voxel.z < 0 || p_voxel.z >= cz_mip) { break; }
-                        continue;
-                    }
+                let gap = empty_gap(maps, p_voxel);
+                if (gap > 0u) {
+                    let jump = leave_block(gap, p_voxel, step_chunk, t_max_voxel, t_delta_voxel);
+                    if (jump.t >= best_t) { return out; }
+                    p_voxel = p_voxel + jump.steps * step_chunk;
+                    t_max_voxel = advance_t_max(t_max_voxel, t_delta_voxel, jump.steps);
+                    t_hit = jump.t;
+                    hit_axis = jump.axis;
+                    prev_solid = false;
+                    if (any(p_voxel < vec3<i32>(0))
+                        || any(p_voxel >= vec3<i32>(vsid_mip, vsid_mip, cz_mip))) { break; }
+                    continue;
                 }
                 let z_u = u32(p_voxel.z);
                 let widx = solid_col_base
@@ -1651,56 +873,50 @@ fn march_grid(
                     && !cut_hidden
                     && !fow.hidden) {
                     if (t_hit >= best_t) {
-                        return finalize_sky_grid(touched, accum, trans, ray_dir);
+                        return out;
                     }
                     let surface = Surface(hit_axis, p_voxel, chunk_origin_world, vsize, u32(payload), mip, fow);
-                    if (!LAYERED_MARCH) {
+                    var mm = Mat(1.0, 0u, 0.0, 0u);
+                    if (layers) {
+                        let column = widx - (z_u >> 5u);
+                        let textured_word = occ_word(widx - vsid_mip_u * vsid_mip_u * wpc);
+                        let textured = (textured_word & (1u << (z_u & 31u))) != 0u;
+                        if (textured || !prev_solid || column != buried_column) {
+                            packed = voxel_packed_in(g, u32(payload), mip, p_voxel);
+                            mat_id = terrain_material_id(packed);
+                        }
+                        buried_column = select(column, NO_COLUMN, textured);
+                        mm = materials_pal[mat_id];
+                    }
+                    if (mm.mode == 0u) {
                         out.hit = true;
                         out.t = t_hit;
                         out.surface = surface;
                         return out;
                     }
-                    let packed = voxel_packed_in(g, u32(payload), mip, p_voxel);
-                    let mat_id = terrain_material_id(packed);
-                    let mm = materials_pal[mat_id];
-                    let lit = surface_color(g, ray_origin, ray_dir, world_dir, t_hit, surface, packed, mm);
-                    if (mm.mode == 0u) {
-                        // Opaque surface backs the translucent layers in front.
-                        out.hit = true;
-                        out.t = t_hit;
-                        out.color = select(lit, accum + trans * lit, touched);
-                        return out;
-                    }
-                    let a = mm.alpha;
-                    if (mm.mode == 3u) {
-                        // Volumetric (Beer–Lambert): per-cell opacity weighted
-                        // by the ray's path length (voxel units); occludes.
-                        // PF.3 — `ray_dir` is unit (normalized in render_scene),
-                        // so the t-span IS the world path length; /vsize only.
-                        let t_exit = min(t_max_voxel.x, min(t_max_voxel.y, t_max_voxel.z));
-                        let seg_len = max(t_exit - t_hit, 0.0) / vsize;
-                        let eff_a = 1.0 - pow(1.0 - a, seg_len);
-                        accum = accum + trans * eff_a * lit;
-                        trans = trans * (1.0 - eff_a);
-                        touched = true;
-                        prev_mat = mat_id;
-                        if (trans < (1.0 / 256.0)) {
-                            out.hit = true;
-                            out.t = t_hit;
-                            out.color = accum;
-                            return out;
+                    out.layer_t = min(out.layer_t, t_hit);
+                    // Volumetric (Beer–Lambert): every cell adds opacity by the
+                    // ray's path length inside it, in voxels. The others add
+                    // one layer per run of solid cells or change of material.
+                    if (mm.mode == 3u || !prev_solid || mat_id != prev_mat) {
+                        var a = mm.alpha;
+                        // A surface at the same distance hides the layer.
+                        out.layer_end = t_hit * 1.000001 + 1e-30; // above 0 at 0
+                        if (mm.mode == 3u) {
+                            let t_exit = min(t_max_voxel.x, min(t_max_voxel.y, t_max_voxel.z));
+                            out.layer_end = t_exit;
+                            let path = max(min(t_exit, best_t) - t_hit, 0.0) / vsize;
+                            a = 1.0 - pow(1.0 - a, path);
                         }
-                    } else if (!prev_solid || mat_id != prev_mat) {
-                        // AlphaBlend / Additive: one layer per solid-run entry
-                        // / material change (thickness-independent).
-                        accum = accum + trans * a * lit;
-                        if (mm.mode != 2u) { trans = trans * (1.0 - a); }
-                        touched = true;
+                        let lit = surface_color(g, ray_origin, ray_dir, world_dir, t_hit, surface, packed, mm);
+                        out.rgb += out.trans * a * lit;
+                        if (mm.mode != 2u) { // a glow hides nothing
+                            out.trans *= 1.0 - a;
+                            out.dim_t = t_hit;
+                        }
                         prev_mat = mat_id;
-                        if (trans < (1.0 / 256.0)) {
-                            out.hit = true;
+                        if (out.trans < min_trans) {
                             out.t = t_hit;
-                            out.color = accum;
                             return out;
                         }
                     }
@@ -1747,6 +963,7 @@ fn march_grid(
         // byte-identical, only the control flow over empty space
         // changes.
         var skip_lvl: u32 = 0u;
+        if (payload < 0) { prev_solid = false; }
         if (payload < 0 && occ_levels > 0u) {
             loop {
                 if (skip_lvl >= occ_levels) { break; }
@@ -1782,7 +999,103 @@ fn march_grid(
             if (t_enter > best_t) { break; }
         }
     }
-    return finalize_sky_grid(touched, accum, trans, ray_dir);
+    return out;
+}
+
+struct Layer { t: f32, rgb: vec3<f32>, trans: f32, dim_t: f32, grid: u32 };
+
+// The layers of all grids on one ray, and the nearest opaque cell behind them.
+struct Layers {
+    best: GridHit,
+    best_grid: u32,
+    near: array<Layer, MAX_LAYERED_GRIDS>, // nearest first
+    count: u32,
+    solid_t: f32, // where the layers get too dense to see through
+};
+
+// Grids are ordered by their nearest layer, and each grid's layers blend as
+// one. So the layers of two grids don't interleave: panes A, B, A blend as
+// A, A, B.
+fn march_layers(ray: vec2<f32>, world_dir: vec3<f32>) -> Layers {
+    var out: Layers;
+    out.best.t = T_INF;
+    // The opaque cell can turn out to be in front of an earlier grid's
+    // layers. Then march again, with its distance known.
+    for (var pass_index = 0u; pass_index < 2u; pass_index = pass_index + 1u) {
+        var layer_end = 0.0;
+        out.count = 0u;
+        out.solid_t = T_INF;
+        for (var g: u32 = 0u; g < u.grid_count; g = g + 1u) {
+            let hit = march_grid(g, grid_cameras[g].pos, grid_ray(g, ray), out.best.t, world_dir, true, MIN_TRANS);
+            if (hit.hit && hit.t < out.best.t) {
+                out.best = hit;
+                out.best_grid = g;
+            }
+            if (hit.layer_t >= T_INF) { continue; }
+            layer_end = max(layer_end, hit.layer_end);
+            if (!hit.hit) { out.solid_t = min(out.solid_t, hit.t); }
+            var layer = Layer(hit.layer_t, hit.rgb, hit.trans, hit.dim_t, g);
+            for (var i: u32 = 0u; i < out.count; i = i + 1u) {
+                if (layer.t < out.near[i].t) {
+                    let farther = out.near[i];
+                    out.near[i] = layer;
+                    layer = farther;
+                }
+            }
+            if (out.count < MAX_LAYERED_GRIDS) {
+                out.near[out.count] = layer;
+                out.count = out.count + 1u;
+            } else {
+                // Out of room: put the farthest one behind the last.
+                let last = out.near[out.count - 1u];
+                out.near[out.count - 1u] =
+                    Layer(last.t, last.rgb + last.trans * layer.rgb, last.trans * layer.trans,
+                          max(last.dim_t, layer.dim_t), last.grid);
+            }
+        }
+        if (layer_end <= out.best.t) { break; }
+    }
+    // Layers of several grids can be too dense only together. March the grid
+    // where that happens again, with the light that the nearer ones let through.
+    var trans = 1.0;
+    var dim_t = 0.0;
+    for (var i: u32 = 0u; i < out.count; i = i + 1u) {
+        let layer = out.near[i];
+        dim_t = max(dim_t, layer.dim_t);
+        if (trans * layer.trans < MIN_TRANS) {
+            if (i > 0u) {
+                let g = layer.grid;
+                let hit = march_grid(g, grid_cameras[g].pos, grid_ray(g, ray), out.best.t, world_dir,
+                                     true, MIN_TRANS / trans);
+                // Grids without room of their own are not in this march. They
+                // are too dense at the latest where the last layer starts.
+                dim_t = select(dim_t, min(dim_t, hit.t), !hit.hit);
+            }
+            out.solid_t = min(out.solid_t, dim_t);
+            break;
+        }
+        trans *= layer.trans;
+    }
+    return out;
+}
+
+// The pixel's unit ray in the frame of grid `g`.
+fn grid_ray(g: u32, ray: vec2<f32>) -> vec3<f32> {
+    let cam = grid_cameras[g];
+    return normalize(cam.forward + ray.x * cam.right - ray.y * cam.down);
+}
+
+struct Cell { packed: u32, material: Mat };
+
+fn fetch_cell(g: u32, at: GridHit) -> Cell {
+    var cell = Cell(0u, Mat(1.0, 0u, 0.0, 0u));
+    if (at.hit) {
+        cell.packed = voxel_packed_in(g, at.surface.payload, at.surface.mip, at.surface.voxel);
+        if (u.terrain_map_count != 0u) {
+            cell.material = materials_pal[terrain_material_id(cell.packed)];
+        }
+    }
+    return cell;
 }
 
 @compute @workgroup_size(8, 8)
@@ -1791,58 +1104,57 @@ fn render_scene(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let aspect = f32(u.screen_size.x) / f32(u.screen_size.y);
-    let half_h = tan(u.fov_y_rad * 0.5);
-    let half_w = half_h * aspect;
-    let ndc_x = (f32(gid.x) + 0.5) / f32(u.screen_size.x) * 2.0 - 1.0;
-    let ndc_y_top_pos = 1.0 - (f32(gid.y) + 0.5) / f32(u.screen_size.y) * 2.0;
-
-    var best_t: f32 = T_INF;
-    // Sky direction = the per-pixel ray of the dedicated world/sky
-    // camera. Valid regardless of grid_count (a grid-less scene has no
-    // grid ray), so a sprite-only / empty scene paints a real sky.
-    let sky_dir = normalize(
-        u.sky_cam.forward
-        + ndc_x * half_w * u.sky_cam.right
-        - ndc_y_top_pos * half_h * u.sky_cam.down
+    let ray = pixel_slope(gid.xy);
+    // The world ray, valid even without grids. It samples the sky and fog.
+    let world_dir = normalize(
+        u.sky_cam.forward + ray.x * u.sky_cam.right - ray.y * u.sky_cam.down
     );
-    var best_color = vec3<f32>(0.6, 0.7, 0.85);
-    var any_hit = false;
 
+    // Most rays end at the first solid cell, even in scenes with glass. Fetch
+    // its material after the march: neighbours hit on different iterations,
+    // and in the loop they would wait for each other's fetches.
+    var best: GridHit;
+    best.t = T_INF;
+    var best_grid = 0u;
     for (var g: u32 = 0u; g < u.grid_count; g = g + 1u) {
-        let cam = grid_cameras[g];
-        let ray_dir = normalize(
-            cam.forward
-            + ndc_x * half_w * cam.right
-            - ndc_y_top_pos * half_h * cam.down
-        );
-        let hit = march_grid(g, cam.pos, ray_dir, best_t, sky_dir);
-        if (hit.hit && hit.t < best_t) {
-            best_t = hit.t;
-            if (LAYERED_MARCH) {
-                best_color = hit.color;
-            } else {
-                // A shadow march inside the voxel loop serializes neighbours
-                // hitting on different iterations. Fetch and shade after the
-                // primary rays reconverge, still within this one dispatch.
-                let cell = hit.surface;
-                let packed = voxel_packed_in(g, cell.payload, cell.mip, cell.voxel);
-                var mm = Mat(1.0, 0u, 0.0, 0u);
-                if (u.terrain_map_count != 0u) {
-                    mm = materials_pal[terrain_material_id(packed)];
-                }
-                best_color = surface_color(g, cam.pos, ray_dir, sky_dir, hit.t, cell, packed, mm);
-            }
-            any_hit = true;
+        let hit = march_grid(g, grid_cameras[g].pos, grid_ray(g, ray), best.t, world_dir, false, MIN_TRANS);
+        if (hit.hit && hit.t < best.t) {
+            best = hit;
+            best_grid = g;
         }
     }
-    if (!any_hit) {
-        best_color = sky_color(sky_dir);
+    var cell = fetch_cell(best_grid, best);
+
+    var layers: Layers;
+    if (LAYERED_MARCH && cell.material.mode != 0u) {
+        layers = march_layers(ray, world_dir);
+        best = layers.best;
+        best_grid = layers.best_grid;
+        cell = fetch_cell(best_grid, best);
     }
 
-    output[gid.y * u.screen_size.x + gid.x] = pack4x8unorm(vec4<f32>(best_color, 1.0));
+    // Light the cell after the marches for the same reason.
+    var color: vec3<f32>;
+    if (best.hit) {
+        color = surface_color(best_grid, grid_cameras[best_grid].pos, grid_ray(best_grid, ray),
+                              world_dir, best.t, best.surface, cell.packed, cell.material);
+    } else {
+        color = sky_color(world_dir);
+    }
+    var depth = best.t;
+    if (LAYERED_MARCH && layers.count > 0u) {
+        for (var i = layers.count; i > 0u; i = i - 1u) {
+            let layer = layers.near[i - 1u];
+            color = layer.rgb + layer.trans * color;
+        }
+        // Later passes test against this depth. Layers over the sky keep a
+        // large finite one, and dense layers count as a surface.
+        depth = min(min(depth, layers.solid_t), 1.0e29);
+    }
+
+    let pix_idx = gid.y * u.screen_size.x + gid.x;
+    output[pix_idx] = pack4x8unorm(vec4<f32>(color, 1.0));
     if (u.write_depth != 0u) {
-        let pix_idx = gid.y * u.screen_size.x + gid.x;
-        depth_buffer[pix_idx] = bitcast<u32>(best_t);
+        depth_buffer[pix_idx] = bitcast<u32>(depth);
     }
 }

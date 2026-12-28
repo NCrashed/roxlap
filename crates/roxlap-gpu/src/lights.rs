@@ -122,9 +122,8 @@ impl SceneLights {
 }
 
 /// One point light packed for the GPU (binding 18, std430, 64 bytes —
-/// four `vec4<f32>`). Mirrors `PointLight` in `scene_dda.wgsl` and
-/// `sprite_model_dda.wgsl`. SL grew this 48→64 for the spot (cone) fields;
-/// a `-1.0` `cos_outer` marks a pure point light (cone mask skipped).
+/// four `vec4<f32>`). Mirrors `PointLight` in `common.wgsl`. A plain point
+/// light has a `cos_outer` of -1.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct GpuPointLight {

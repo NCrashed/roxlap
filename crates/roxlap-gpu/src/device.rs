@@ -4,9 +4,9 @@
 use crate::{GpuInitError, GpuRendererSettings, PowerPreference};
 
 /// Storage buffers per shader stage needed for GPU sprite shadows: the
-/// sprite pass binds its own 14 plus the 8 terrain buffers a shadow ray
+/// sprite pass binds its own 14 plus the 9 terrain buffers a shadow ray
 /// marches. Devices granting fewer draw sprites without shadows.
-pub(crate) const SPRITE_SHADOW_MIN_STORAGE_BUFFERS: u32 = 22;
+pub(crate) const SPRITE_SHADOW_MIN_STORAGE_BUFFERS: u32 = 23;
 
 /// Pick an adapter at the requested power preference. The browser path
 /// passes no surface, so that probing doesn't bind the canvas (see
