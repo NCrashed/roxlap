@@ -79,9 +79,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Shaded models and voxel clips reuse the direction for each distinct
   neighbourhood gradient.
 - `roxlap-cavegen` generates the same caves more than 10x faster.
+- A short `Scene::raycast` no longer scans all chunks of each grid.
 
 ### Fixed
 
+- `Scene::resolve_voxel` and `SceneRenderer::pick` find the voxel on finely
+  scaled grids and at a slant. They looked half a world unit further in, which
+  could be past a thin or finely scaled surface, and took the first grid
+  instead of the nearest. Positions that are NaN or outside the voxel range no
+  longer resolve to a voxel at the edge or at 0.
+- `Scene::raycast` no longer hits the surface a ray starts on when the ray
+  leaves it.
+- `Scene::raycast` through an exact voxel edge crosses X before Y before Z
+  everywhere. Where the grid begins, it could skip the voxel at the edge.
+- `Scene::raycast` never reports a hit past `max_dist`, and directions like
+  `(1, 1, 1)` and `(3, 3, 3)` give the same hit, also exactly at the limit or
+  on a voxel edge.
+- `Scene::raycast` no longer picks a neighbouring voxel when the ray passes very
+  close to an edge, starts far away or crosses a grid with an odd voxel size.
+- Distant rays stop at the grid bounds and keep the hit point and nearest
+  grid even when several voxel faces round to the same distance.
+- Particles bounce off the surface they hit and keep their sideways speed. Most
+  flew straight back.
+- Strong particle drag no longer reverses particles in a long frame.
+- `Grid::nearby_chunks` no longer overflows or hangs with a huge radius.
 - On the CPU backend, `SceneRenderer::pick` and `pick_depth` missed the clicked
   surface away from the centre of the screen.
 - `ImageFacing::Billboard` images were mirrored. They now extend from `origin`

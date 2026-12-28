@@ -1,4 +1,4 @@
-//! AVX2 version of [`super::first_solid`]: casts the rays of 8 neighbouring
+//! AVX2 version of [`super::ray::first_solid`]: casts the rays of 8 neighbouring
 //! pixels at once.
 //!
 //! Every `__m256` holds one value per ray. Masks are all-ones for "yes"
@@ -9,7 +9,8 @@ use std::arch::x86_64::*;
 
 use glam::{Mat3, Vec3};
 
-use super::{LANES, SpriteDense};
+use super::SpriteDense;
+use super::ray::LANES;
 use crate::camera_math::CameraState;
 use crate::grid_walk::{GridWalk, PARALLEL};
 use crate::opticast::OpticastSettings;
@@ -345,7 +346,7 @@ pub(super) struct Hits {
 }
 
 impl Hits {
-    /// What [`super::first_solid`] returns for ray `i`.
+    /// What [`super::ray::first_solid`] returns for ray `i`.
     #[inline]
     pub(super) fn get(&self, i: usize) -> Option<GridWalk> {
         if (self.mask >> i) & 1 == 0 {
@@ -399,8 +400,9 @@ fn floats(v: __m256) -> [f32; LANES] {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{first_solid, invert_basis, pixel_ray};
+    use super::super::ray::{first_solid, invert_basis};
     use super::*;
+    use crate::dda::pixel_ray;
     use crate::{Camera, camera_math};
     use glam::{EulerRot, Quat};
     use roxlap_formats::VoxColor;
