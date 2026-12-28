@@ -19,12 +19,14 @@ use std::time::Duration;
 use glam::{DQuat, DVec3};
 use kira::{
     AudioManager, AudioManagerSettings, Decibels, Easing, Frame, Mix, Tween,
-    clock::{ClockHandle, ClockSpeed},
     effect::{
         filter::{FilterBuilder, FilterHandle, FilterMode},
         reverb::{ReverbBuilder, ReverbHandle},
     },
-    sound::static_sound::{StaticSoundData, StaticSoundHandle, StaticSoundSettings},
+    sound::{
+        EndPosition, PlaybackPosition, Region,
+        static_sound::{StaticSoundData, StaticSoundHandle, StaticSoundSettings},
+    },
     track::{
         SendTrackBuilder, SendTrackHandle, SendTrackId, SpatialTrackBuilder, SpatialTrackDistances,
         SpatialTrackHandle,
@@ -56,10 +58,9 @@ const STEAL_TWEEN: Duration = Duration::from_millis(15);
 /// over one block (128 frames), so without the wait a muffled sound would
 /// start at the level of the track's previous one.
 const START_DELAY: Duration = Duration::from_millis(5);
-/// By this time a new sound plays. Until then a playhead at zero means that
-/// it is still waiting, and later that a loop has wrapped. Longer than
-/// [`START_DELAY`], because kira counts that from its next callback.
-const START_WINDOW_MS: f64 = 20.0;
+/// Silent frames in front of each sound. Loops start behind them, so only a
+/// sound that hasn't started has its playhead at zero.
+const LEAD_IN: usize = 1;
 /// Default spatial-track pool size ([`KiraAudio::new`]). Sources
 /// beyond this steal the oldest finished/one-shot slot. Public so a
 /// host opting into [`KiraAudio::with_options`] extras can keep the
@@ -120,17 +121,14 @@ struct PoolTrack {
     track: SpatialTrackHandle,
     filter: FilterHandle,
     sound: Option<StaticSoundHandle>,
-    /// Audio time when `sound` was started, in milliseconds.
-    started_ms: f64,
 }
 
 impl PoolTrack {
     /// How to change a parameter: smoothly, but at once while the sound
     /// hasn't started. Fading there would begin at the level of the track's
     /// previous sound.
-    fn tween(&self, now_ms: f64) -> Tween {
-        let waiting = now_ms - self.started_ms < START_WINDOW_MS
-            && self.sound.as_ref().is_some_and(|s| s.position() == 0.0);
+    fn tween(&self) -> Tween {
+        let waiting = self.sound.as_ref().is_some_and(|s| s.position() == 0.0);
         tween(if waiting { Duration::ZERO } else { FAST_TWEEN })
     }
 
@@ -162,8 +160,6 @@ pub struct KiraAudio {
     // thread. Native hosts can also poll it for output errors.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     manager: AudioManager<Backend>,
-    /// Counts milliseconds of audio.
-    clock: ClockHandle,
     /// The reverb aux send — its VOLUME is the room wetness (the reverb
     /// itself runs fully wet on the bus). Driven by `apply_listener`.
     send: SendTrackHandle,
@@ -236,8 +232,6 @@ impl KiraAudio {
             )
         });
         let mut manager = AudioManager::<Backend>::new(settings)?;
-        let mut clock = manager.add_clock(ClockSpeed::TicksPerSecond(1000.0))?;
-        clock.start();
         let listener = manager.add_listener(
             mint_pos(DVec3::ZERO),
             mint::Quaternion::from([0.0, 0.0, 0.0, 1.0]),
@@ -284,14 +278,12 @@ impl KiraAudio {
                 track,
                 filter,
                 sound: None,
-                started_ms: 0.0,
             });
         }
 
         let pool_len = tracks.len();
         Ok(Self {
             manager,
-            clock,
             send,
             listener,
             send_id,
@@ -314,17 +306,13 @@ impl KiraAudio {
             .map(|error| error.to_string())
     }
 
-    /// Milliseconds of audio so far, as of the latest callback.
-    fn now_ms(&self) -> f64 {
-        let time = self.clock.time();
-        time.ticks as f64 + time.fraction
-    }
-
     /// Convert a mono [`SoundBuffer`] to kira's stereo-frame static
     /// data (mono duped to both channels). Looping is applied per play
     /// in [`start`](Self::start), not baked here.
     fn to_static(sound: &SoundBuffer) -> StaticSoundData {
-        let frames: Arc<[Frame]> = sound.samples.iter().map(|&s| Frame::new(s, s)).collect();
+        let lead_in = std::iter::repeat_n(Frame::ZERO, LEAD_IN);
+        let samples = sound.samples.iter().map(|&s| Frame::new(s, s));
+        let frames: Arc<[Frame]> = lead_in.chain(samples).collect();
         StaticSoundData {
             sample_rate: sound.sample_rate,
             frames,
@@ -352,13 +340,23 @@ impl KiraAudio {
             return None;
         }
         let data = self.sounds.get(sound.0)?.start_time(START_DELAY);
+        // kira would hang on an empty loop.
+        if looping && data.frames.len() == LEAD_IN {
+            return None;
+        }
         let tracks = &self.tracks;
         let (idx, id) = self.pool.allocate(looping, |i| {
             // A one-shot slot is finished when its track has no sounds.
             tracks[i].track.num_sounds() == 0
         })?;
-        let data = if looping { data.loop_region(..) } else { data };
-        let now = self.now_ms();
+        let data = if looping {
+            data.loop_region(Region {
+                start: PlaybackPosition::Samples(LEAD_IN),
+                end: EndPosition::EndOfAudio,
+            })
+        } else {
+            data
+        };
         let slot = &mut self.tracks[idx];
         // If this slot was STOLEN from a still-playing voice, silence
         // the old sound first — dropping a `StaticSoundHandle` does NOT
@@ -372,7 +370,6 @@ impl KiraAudio {
         // Instant initial occlusion (or clear) — no ramp on a fresh voice.
         slot.apply(self.send_id, acoustics, tween(Duration::ZERO));
         slot.sound = slot.track.play(data).ok();
-        slot.started_ms = now;
         if slot.sound.is_none() {
             self.pool.release(id);
             return None;
@@ -431,18 +428,16 @@ impl AudioOut for KiraAudio {
             return;
         }
         if let Some(idx) = self.pool.slot_of(id) {
-            let now = self.now_ms();
             let slot = &mut self.tracks[idx];
-            let tween = slot.tween(now);
+            let tween = slot.tween();
             slot.track.set_position(mint_pos(pos), tween);
         }
     }
 
     fn apply_source(&mut self, id: SourceId, acoustics: &SourceAcoustics) {
         if let Some(idx) = self.pool.slot_of(id) {
-            let now = self.now_ms();
             let slot = &mut self.tracks[idx];
-            let tween = slot.tween(now);
+            let tween = slot.tween();
             slot.apply(self.send_id, acoustics, tween);
         }
     }
@@ -456,9 +451,8 @@ impl AudioOut for KiraAudio {
         };
         // AU2.2 — Doppler: the playback rate IS the pitch factor; the
         // fast tween keeps a flyby from zippering.
-        let now = self.now_ms();
         let slot = &mut self.tracks[idx];
-        let tween = slot.tween(now);
+        let tween = slot.tween();
         if let Some(sound) = slot.sound.as_mut() {
             sound.set_playback_rate(f64::from(factor), tween);
         }
@@ -682,30 +676,61 @@ mod tests {
         assert!(rms(&render(&mut audio, 40)) < 0.001);
     }
 
-    /// The playhead of a loop returns to zero, which isn't a new start.
+    /// Wherever the loop is, also right where it wraps.
     #[test]
-    fn updates_of_a_wrapping_loop_fade() {
-        let mut audio = KiraAudio::with_capacity(1).unwrap();
-        let tick = audio.register(&SoundBuffer {
-            sample_rate: RATE,
-            samples: vec![0.5; 479],
-        });
-        let id = audio.play_loop(tick, DVec3::X, None).unwrap();
-        render(&mut audio, 100);
-        let position = |audio: &KiraAudio| audio.tracks[0].sound.as_ref().unwrap().position();
-        let wrapped = (0..2000).any(|_| {
-            render(&mut audio, 1);
-            position(&audio) == 0.0
-        });
-        assert!(wrapped);
+    fn updates_of_a_short_loop_fade() {
         let silent = SourceAcoustics {
             gain_db: -60.0,
             ..clear()
         };
-        audio.apply_source(id, &silent);
-        // Even an instant change takes a block to arrive.
-        render(&mut audio, 10);
-        assert!(rms(&render(&mut audio, 30)) > 0.01);
+        for samples in [1, 48, 479, 480] {
+            for start in 8..40 {
+                let mut audio = KiraAudio::with_capacity(1).unwrap();
+                let tick = audio.register(&SoundBuffer {
+                    sample_rate: RATE,
+                    samples: vec![0.5; samples],
+                });
+                let id = audio.play_loop(tick, DVec3::X, None).unwrap();
+                for _ in 0..start {
+                    render(&mut audio, 1);
+                }
+                audio.apply_source(id, &silent);
+                // Even an instant change takes a block to arrive.
+                render(&mut audio, 10);
+                let level = rms(&render(&mut audio, 30));
+                assert!(level > 0.01, "{samples} samples, {start} ms: {level}");
+            }
+        }
+    }
+
+    /// The silent lead-in is not part of the loop.
+    #[test]
+    fn a_constant_loop_has_no_gaps() {
+        let mut audio = KiraAudio::with_capacity(1).unwrap();
+        let tick = audio.register(&SoundBuffer {
+            sample_rate: RATE,
+            samples: vec![0.5; 100],
+        });
+        audio.play_loop(tick, DVec3::X, None).unwrap();
+        render(&mut audio, 100);
+        let out = render(&mut audio, 100);
+        // The sound comes from the side, so the channels differ.
+        for frame in out.as_chunks::<2>().0 {
+            assert!((frame[0] - out[0]).abs() < 1e-3 && (frame[1] - out[1]).abs() < 1e-3);
+        }
+        assert!(rms(&out) > 0.1);
+    }
+
+    #[test]
+    fn an_empty_sound_doesn_t_loop() {
+        let mut audio = KiraAudio::with_capacity(1).unwrap();
+        let nothing = audio.register(&SoundBuffer {
+            sample_rate: RATE,
+            samples: Vec::new(),
+        });
+        assert_eq!(audio.play_loop(nothing, DVec3::X, None), None);
+        audio.play(nothing, DVec3::X, None).unwrap();
+        render(&mut audio, 50);
     }
 
     #[test]
