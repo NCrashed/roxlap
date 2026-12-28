@@ -174,6 +174,7 @@ pub(super) fn takes(effect: Effect) -> usize {
     match effect {
         Effect::Market => voices::TRADERS.len(),
         Effect::Cry => voices::CALLS.len(),
+        Effect::Wilhelm => 1,
         _ => 2,
     }
 }
@@ -188,6 +189,17 @@ fn duration(effect: Effect, variant: usize) -> f32 {
 }
 
 pub(super) fn clip(effect: Effect, variant: usize) -> SoundBuffer {
+    if effect == Effect::Wilhelm {
+        // Sunset Editorial / USC, CC0. Source and conversion in wilhelm.md.
+        let samples = include_bytes!("wilhelm.s16le")
+            .chunks_exact(2)
+            .map(|s| f32::from(i16::from_le_bytes([s[0], s[1]])) / 32768.)
+            .collect();
+        return SoundBuffer {
+            samples,
+            sample_rate: RATE,
+        };
+    }
     let mut noise = Noise(1987 + variant as u32 * 777);
     let secs = duration(effect, variant);
     let mut samples = vec![0.; (HZ * secs) as usize];

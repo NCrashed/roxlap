@@ -1,4 +1,4 @@
-//! Spatial playback and offline recordings share the same procedural sources.
+//! Spatial playback and offline recordings share the same sound bank.
 pub(crate) mod city;
 #[cfg(feature = "foundry-audio")]
 mod output;

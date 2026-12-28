@@ -73,7 +73,7 @@ impl People {
                 let mut doll = Doll::new(&now, prev, DVec3::ZERO, i);
                 doll.kick(at, travel);
                 *body = Some(Box::new(doll));
-                out.push(Cue::new(Effect::Cry, at, 0.46));
+                out.push(fall_voice(i, self.clock, at).unwrap_or(Cue::new(Effect::Cry, at, 0.46)));
             }
         }
     }
@@ -104,11 +104,12 @@ impl People {
             };
             let before = motion::actor(i, self.clock.wrapping_sub(1), self.alarm).pose();
             self.down[i] = Some(Box::new(Doll::new(&actor.pose(), before, gust, i)));
+            sounds.extend(fall_voice(i, self.clock, actor.at - DVec3::Z * 18.));
+            return;
         }
         // A single call at a time, starting uphill and reaching the
         // stands last. The wave can catch a speaker before their turn.
-        if !swept
-            && let Some(tick) = wave
+        if let Some(tick) = wave
             && let Some(gain) = warning(i, tick)
         {
             sounds.push(Cue::new(Effect::Cry, actor.at - DVec3::Z * 18., gain));
@@ -153,6 +154,16 @@ impl People {
             _ => {}
         }
     }
+}
+
+// Roll once on the transition to a doll. The fixed clock makes replay
+// deterministic without storing RNG state in a saved city.
+fn fall_voice(actor: usize, clock: u32, at: DVec3) -> Option<Cue> {
+    (super::coast::grain(actor as i32, clock as i32) < 16).then_some(Cue::new(
+        Effect::Wilhelm,
+        at,
+        0.64,
+    ))
 }
 
 fn warning(actor: usize, tick: usize) -> Option<f32> {

@@ -735,7 +735,10 @@ Six market voices take turns in short phrases with quiet intervals.
 During the eruption, eight different calls progress from the uphill street
 to the stands. The mixer keeps cries at least a second apart, even when
 one shot catches several people. Breathy onsets, pitch changes and vowel
-resonances suggest speech without words.
+resonances suggest speech without words. A fall from a shot, lost support
+or the ash front has a one-in-sixteen chance to trigger the
+[Wilhelm scream](../roxlap-scene-demo/examples/foundry/sound/city/wilhelm.md)
+(CC0). It shares the voice cooldown and plays at most once per scene load.
 The interactive mix follows the player and accounts for walls. The rush of
 ash crosses from the volcano side to the far side of the listener as the
 front passes. A recorded tour uses its own camera for that timing. Pass

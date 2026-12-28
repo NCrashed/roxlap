@@ -101,6 +101,32 @@ fn a_missing_bench_only_drops_its_occupant() {
 }
 
 #[test]
+fn the_rare_fall_voice_is_attached_to_the_victim_and_never_retriggered() {
+    let (mut scene, _, _) = build().unwrap();
+    let ground = scene.grids_mut().next().unwrap().1;
+    let actor = motion::actor(16, 0, false);
+    ground.set_voxel(actor.at.floor().as_ivec3(), None);
+    let mut heard = 0;
+    for clock in 0..256 {
+        let mut group = People {
+            clock,
+            ..People::default()
+        };
+        let mut sounds = Vec::new();
+        group.act(16, ground, None, &mut sounds);
+        assert!(group.down[16].is_some());
+        if let Some(&voice) = sounds.first() {
+            assert_eq!(voice.effect, Effect::Wilhelm);
+            heard += 1;
+            assert_eq!(voice.at, actor.at - DVec3::Z * 18.);
+            group.advance(ground, None, &mut sounds);
+            assert_eq!(sounds.iter().filter(|s| s.at == voice.at).count(), 1);
+        }
+    }
+    assert!((1..32).contains(&heard), "heard {heard} in 256 falls");
+}
+
+#[test]
 fn a_moving_ball_only_trips_the_exposed_actor_once() {
     let (mut scene, _, _) = build().unwrap();
     let mut group = People::default();

@@ -12,6 +12,7 @@ pub(crate) enum Effect {
     Stone,
     Ash,
     Rush,
+    Wilhelm,
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cue {
@@ -75,7 +76,7 @@ mod synth;
 use super::{RATE, SoundBuffer};
 pub(crate) use recording::Mix;
 
-const ALL: [Effect; 8] = [
+const ALL: [Effect; 9] = [
     Effect::Market,
     Effect::Steel,
     Effect::Cheer,
@@ -84,12 +85,14 @@ const ALL: [Effect; 8] = [
     Effect::Stone,
     Effect::Ash,
     Effect::Rush,
+    Effect::Wilhelm,
 ];
 
 pub(super) struct Bank<T> {
     clips: [Vec<T>; ALL.len()],
     variant: [usize; ALL.len()],
     next_cry: Duration,
+    played_wilhelm: bool,
 }
 
 impl<T> Bank<T> {
@@ -103,22 +106,33 @@ impl<T> Bank<T> {
             clips,
             variant: [0; ALL.len()],
             next_cry: Duration::ZERO,
+            played_wilhelm: false,
         }
     }
     #[cfg(feature = "foundry-audio")]
     pub fn reset(&mut self) {
         self.variant.fill(0);
         self.next_cry = Duration::ZERO;
+        self.played_wilhelm = false;
     }
 
     // A single ball can hit several people. A late render frame can also
     // deliver several simulation ticks together. Do not stack their voices.
     pub fn at(&mut self, kind: Effect, now: Duration) -> Option<&T> {
-        if kind == Effect::Cry {
+        if matches!(kind, Effect::Cry | Effect::Wilhelm) {
             if now < self.next_cry {
                 return None;
             }
-            self.next_cry = now + Duration::from_secs(1);
+            let pause = if kind == Effect::Wilhelm {
+                if self.played_wilhelm {
+                    return None;
+                }
+                self.played_wilhelm = true;
+                Duration::from_millis(1250)
+            } else {
+                Duration::from_secs(1)
+            };
+            self.next_cry = now + pause;
         }
         Some(self.next(kind))
     }
@@ -137,7 +151,7 @@ impl Cue {
             Effect::Boom => 1150.,
             Effect::Ash => 520.,
             Effect::Stone => 280.,
-            Effect::Cry => 225.,
+            Effect::Cry | Effect::Wilhelm => 225.,
             Effect::Market => 105.,
             _ => 154.,
         };
@@ -159,7 +173,9 @@ mod tests {
         let mut bank = Bank::new(|clip| clip);
         for effect in ALL {
             let sound = bank.next(effect).clone();
-            assert_ne!(sound, *bank.next(effect));
+            if effect != Effect::Wilhelm {
+                assert_ne!(sound, *bank.next(effect));
+            }
             assert_eq!(sound.sample_rate, 48000);
             assert!(sound.samples.iter().all(|v| v.abs() <= 1.));
             assert_eq!(sound.samples[0], 0.);
@@ -175,6 +191,24 @@ mod tests {
         assert!(bank.at(Effect::Cry, Duration::from_millis(999)).is_none());
         assert!(bank.at(Effect::Rush, Duration::from_millis(999)).is_some());
         assert!(bank.at(Effect::Cry, Duration::from_secs(1)).is_some());
+    }
+
+    #[test]
+    fn wilhelm_waits_for_a_gap_and_gets_the_whole_line_only_once() {
+        use Duration as D;
+        let mut bank = Bank::new(|clip| clip);
+        assert!(bank.at(Effect::Cry, D::ZERO).is_some());
+        assert!(bank.at(Effect::Wilhelm, D::from_millis(999)).is_none());
+        let cry = bank.at(Effect::Wilhelm, D::from_secs(1)).unwrap();
+        assert_eq!(cry.samples.len(), 60_000);
+        assert!(bank.at(Effect::Cry, D::from_millis(2249)).is_none());
+        assert!(bank.at(Effect::Cry, D::from_millis(2250)).is_some());
+        assert!(bank.at(Effect::Wilhelm, D::from_secs(20)).is_none());
+        #[cfg(feature = "foundry-audio")]
+        {
+            bank.reset();
+            assert!(bank.at(Effect::Wilhelm, D::ZERO).is_some());
+        }
     }
 
     #[test]
