@@ -100,10 +100,8 @@ pub(crate) fn pack_with(
         vbiti: 0,
     };
 
-    // 2. Reserve edit capacity. Cave columns average ~50-150 bytes, so
-    //    512 per column leaves room for later edits. Noisier grids need
-    //    more, and twice their size covers gaps in the pool.
-    vxl.reserve_edit_capacity((n_cols * 512).max(2 * packed_size_bound(grid, side)));
+    // 2. Reserve edit capacity.
+    vxl.reserve_edit_capacity(headroom(n_cols, packed_size_bound(grid, side)));
 
     // 3. Carve the air runs, sorted by (y, x) and then z.
     let mut air: Vec<Vspan> = Vec::new();
@@ -126,6 +124,17 @@ pub(crate) fn pack_with(
         color([x as u32, y as u32, z as u32])
     });
     vxl
+}
+
+/// Bytes to add to the seed columns for `packed` bytes of finished ones.
+///
+/// Cave columns average ~50-150 bytes, so 512 per column leaves room for
+/// later edits. Noisier grids need more, and twice their size covers gaps
+/// in the pool. Offsets into the pool are `u32`, so huge worlds get less.
+fn headroom(n_cols: usize, packed: usize) -> usize {
+    const MAX_POOL: usize = u32::MAX as usize & !3;
+    let wanted = n_cols.saturating_mul(512).max(packed.saturating_mul(2));
+    wanted.min(MAX_POOL.saturating_sub(n_cols * 8))
 }
 
 /// Upper bound for the packed columns in bytes: one word per solid voxel
@@ -374,6 +383,19 @@ mod tests {
                 assert_eq!(&decoded, column, "pattern {n}, column {i}");
             }
             assert!(packed <= packed_size_bound(&grid, 16), "pattern {n}");
+        }
+    }
+
+    #[test]
+    fn the_pool_of_a_huge_world_fits_u32_offsets() {
+        assert_eq!(headroom(16, 100), 16 * 512);
+        assert_eq!(headroom(16, 10_000), 20_000);
+        // 2048 x 2048 columns that pack into 2 GB, and quiet but larger worlds.
+        for (vsid, packed) in [(2048, 2_164_260_864), (4096, 100), (16_384, 100)] {
+            let n_cols = vsid * vsid;
+            let room = headroom(n_cols, packed);
+            assert!(room >= packed, "{vsid}");
+            assert!(u32::try_from(n_cols * 8 + room.next_multiple_of(4)).is_ok());
         }
     }
 
