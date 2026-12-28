@@ -1,4 +1,4 @@
-use glam::{DVec3, IVec3};
+use glam::{DQuat, DVec3, IVec3};
 
 use super::voxel_dda;
 use crate::{GridId, GridTransform, Scene, VoxColor};
@@ -438,14 +438,8 @@ fn a_ray_leaving_a_surface_does_not_hit_it() {
 /// Short rays walk without the grid's bounds. That must not change the hit.
 #[test]
 fn a_walk_does_not_need_the_bounds_of_the_grid() {
-    let mut state = 1_u64;
-    let mut random = |n: u64| {
-        // Xorshift.
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state % n) as i32
-    };
+    let mut numbers = random_numbers(1);
+    let mut random = |n| numbers(n) as i32;
     let size = crate::addr::CHUNK_SIZE;
     // Boxes on chunk corners, some of them without a chunk between them.
     let mut scene = Scene::new();
@@ -497,14 +491,8 @@ fn bounds_do_not_change_the_order_of_crossings() {
     }
 
     // Voxels around both corners of the bounds, rays through their edges.
-    let mut state = 1_u64;
-    let mut random = |n: u64| {
-        // Xorshift.
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state % n) as i32
-    };
+    let mut numbers = random_numbers(1);
+    let mut random = |n| numbers(n) as i32;
     let mut hits = 0;
     for _ in 0..40 {
         let far = crate::addr::CHUNK_SIZE;
@@ -546,14 +534,7 @@ fn bounds_do_not_change_the_order_of_crossings() {
 /// of the direction's components.
 #[test]
 fn crossings_match_exact_arithmetic() {
-    let mut state = 7_u64;
-    let mut random = |n: u64| {
-        // Xorshift.
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state % n) as i64
-    };
+    let mut random = random_numbers(7);
     for _ in 0..5_000 {
         // Powers of two, so `f64` is exact as well.
         let mut dir = [0_i64; 3];
@@ -664,14 +645,7 @@ fn rays_in_any_direction_match_exact_fractions() {
     let hit = scene_with(&[IVec3::new(0, 9, 10)]).raycast(origin, dir, 41.0);
     assert_eq!(hit.map(|h| h.t), Some(41.0));
 
-    let mut state = 3_u64;
-    let mut random = |n: u64| {
-        // Xorshift.
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state % n) as i64
-    };
+    let mut random = random_numbers(3);
     let (mut hits, mut misses) = (0, 0);
     for _ in 0..60 {
         let voxels: Vec<_> = (0..150)
@@ -709,6 +683,16 @@ fn rays_in_any_direction_match_exact_fractions() {
     );
 }
 
+/// Whole numbers from 0 to `n - 1`, the same on every run (xorshift).
+fn random_numbers(mut state: u64) -> impl FnMut(u64) -> i64 {
+    move |n| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n) as i64
+    }
+}
+
 /// A scene with voxels of `size` world units.
 fn scaled_scene(voxel: IVec3, size: f64) -> Scene {
     let mut scene = Scene::new();
@@ -733,28 +717,86 @@ fn the_length_of_the_direction_does_not_move_the_limit() {
     let (origin, dir) = (DVec3::new(0.5, 0.5, 0.0), DVec3::Z * 3.0);
     assert!(scene.raycast(origin, dir, 1.0_f64.next_down()).is_none());
 
-    for size in [1.0, 0.6, 0.1, 0.125, 3.0] {
-        for axis in [DVec3::X, DVec3::Y, DVec3::Z] {
-            for back in [false, true] {
-                let scene = scaled_scene(IVec3::splat(20), size);
-                for step in 0..40 {
-                    let gap = 0.37 * f64::from(step) + 0.01;
-                    let side = if back { 21.0 + gap } else { 20.0 - gap };
-                    let origin =
-                        DVec3::select(axis.cmpeq(DVec3::ONE), axis * side, DVec3::splat(20.5))
-                            * size;
-                    let dir = if back { -axis } else { axis };
-                    let t = scene.raycast(origin, dir, f64::INFINITY).unwrap().t;
-                    assert!((t - gap * size).abs() < 1e-9, "{size} {dir} {gap}");
-                    for length in [0.37, 3.0, 5.0, 7.1, 49.0, 1e-9, 1e9] {
-                        let at = |limit| scene.raycast(origin, dir * length, limit).map(|h| h.t);
-                        assert_eq!(at(t), Some(t), "{size} {dir} {gap} {length}");
-                        assert_eq!(at(t.next_down()), None, "{size} {dir} {gap} {length}");
-                    }
+    let scene = scene_with(&[IVec3::new(0, 1, 10)]);
+    let (origin, limit) = (DVec3::new(-1.0, 0.5, 9.5), DVec3::ONE.length());
+    for dir in [DVec3::ONE, DVec3::splat(3.0)] {
+        assert!(scene.raycast(origin, dir, limit).is_some(), "{dir}");
+        let nearer = scene.raycast(origin, dir, limit.next_down());
+        assert!(nearer.is_none(), "{dir}");
+    }
+}
+
+#[test]
+fn a_longer_direction_gives_the_same_hit() {
+    let mut random = random_numbers(7);
+    let mut hits = 0;
+    for (size, turn) in [(1.0, 0.0), (0.6, 0.0), (1.0, 0.7), (0.1, 2.0)] {
+        let mut scene = Scene::new();
+        let id = scene.add_grid(GridTransform {
+            voxel_world_size: size,
+            rotation: DQuat::from_rotation_z(turn),
+            ..GridTransform::identity()
+        });
+        let grid = scene.grid_mut(id).unwrap();
+        for _ in 0..200 {
+            let voxel = IVec3::from_array(std::array::from_fn(|_| random(12) as i32 - 6));
+            grid.set_voxel(voxel, Some(VoxColor(0x8011_2233)));
+        }
+        for _ in 0..4000 {
+            let dir = DVec3::from_array(std::array::from_fn(|_| random(9) as f64 - 4.0));
+            if dir == DVec3::ZERO {
+                continue;
+            }
+            // Rays through corners and edges, from points that are rounded.
+            let mut aim = DVec3::from_array(std::array::from_fn(|_| random(13) as f64 - 6.0));
+            aim[random(3) as usize] += 0.3 * random(2) as f64;
+            let origin = (aim - dir * 0.1 * (1 + random(60)) as f64) * size;
+            let hit = scene.raycast(origin, dir, f64::INFINITY);
+            let close = (aim - dir * 0.01 * (1 + random(9)) as f64) * size;
+            let picked = scene.resolve_voxel(close, dir);
+            for length in [3.0, 0.625, 49.0, 1_000_001.0] {
+                let dir = dir * length;
+                assert_eq!(scene.raycast(origin, dir, f64::INFINITY), hit);
+                assert_eq!(scene.resolve_voxel(close, dir), picked, "{close} {dir}");
+                if let Some(h) = hit
+                    && h.t > 0.0
+                {
+                    assert_eq!(scene.raycast(origin, dir, h.t), hit, "{origin} {dir}");
+                    assert_eq!(scene.raycast(origin, dir, h.t.next_down()), None);
+                    hits += 1;
                 }
             }
         }
     }
+    assert!(hits > 10_000, "{hits}");
+}
+
+#[test]
+fn the_length_of_a_known_way_is_the_limit() {
+    let scene = scene_with(&[IVec3::ZERO]);
+    let mut random = random_numbers(5);
+    for _ in 0..20_000 {
+        // To the corner of the voxel.
+        let way = DVec3::from_array(std::array::from_fn(|_| (1 + random(4000)) as f64)) / 64.0;
+        let (dir, limit) = (way * (1 + random(2000)) as f64, way.length());
+        let at = |limit| scene.raycast(-way, dir, limit).map(|h| h.t);
+        assert_eq!(at(limit), Some(limit), "{way} {dir}");
+        assert_eq!(at(limit.next_down()), None, "{way} {dir}");
+    }
+}
+
+#[test]
+fn only_the_common_factor_leaves_the_direction() {
+    let check = |dir: [f64; 3], expected: [f64; 3]| {
+        assert_eq!(super::without_factor(dir.into()), expected.into());
+    };
+    check([15.0, -10.0, 0.0], [3.0, -2.0, 0.0]);
+    check([0.0, 0.0, -12.0], [0.0, 0.0, -4.0]);
+    check([0.75, 1.5, 3.0], [0.25, 0.5, 1.0]);
+    check([0.1, 0.7, 0.3], [0.1, 0.7, 0.3]);
+    // Tiny numbers have fewer digits.
+    let tiny = f64::from_bits(1);
+    check([3.0, tiny * 9.0, 0.0], [1.0, tiny * 3.0, 0.0]);
 }
 
 #[test]

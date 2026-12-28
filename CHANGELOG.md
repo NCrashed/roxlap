@@ -92,8 +92,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   leaves it.
 - `Scene::raycast` through an exact voxel edge crosses X before Y before Z
   everywhere. Where the grid begins, it could skip the voxel at the edge.
-- `Scene::raycast` never reports a hit past `max_dist`, and the length of `dir`
-  no longer decides whether a hit exactly at the limit counts.
+- `Scene::raycast` never reports a hit past `max_dist`, and directions like
+  `(1, 1, 1)` and `(3, 3, 3)` give the same hit, also exactly at the limit or
+  on a voxel edge.
 - Particles bounce off the surface they hit and keep their sideways speed. Most
   flew straight back.
 - Strong particle drag no longer reverses particles in a long frame.

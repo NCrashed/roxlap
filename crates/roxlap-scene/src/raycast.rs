@@ -68,6 +68,8 @@ impl Scene {
         if len < 1e-12 || !len.is_finite() || max_dist <= 0.0 {
             return None;
         }
+        let dir = without_factor(dir);
+        let len = dir.length();
         let mut best: Option<RayHit> = None;
         for (id, grid) in self.query_grids() {
             // CA.4 — the clipped variant applies each grid's OWN clip.
@@ -109,6 +111,7 @@ impl Scene {
         if len < 1e-9 || !(world.is_finite() && len.is_finite()) {
             return None;
         }
+        let ray_dir = without_factor(ray_dir);
         let nearest = |cut_away: bool| {
             let mut best: Option<(f64, GridId, IVec3)> = None;
             for (id, grid) in self.query_grids() {
@@ -131,6 +134,32 @@ impl Scene {
     }
 }
 
+/// `dir` divided by the largest odd number that divides all its parts. This is
+/// exact, unlike normalizing. `(1, 1, 1)` and `(3, 3, 3)` become the same ray,
+/// so they round the same way. Powers of two never change the rounding.
+fn without_factor(dir: DVec3) -> DVec3 {
+    let odd_part = |value: f64| {
+        let fraction = value.to_bits() & ((1 << 52) - 1);
+        let digits = fraction | u64::from(value.is_normal()) << 52;
+        digits >> digits.trailing_zeros().min(63)
+    };
+    let factor = dir.to_array().map(odd_part).into_iter().fold(0, odd_gcd);
+    dir / factor as f64
+}
+
+/// The greatest common divisor of two numbers that are odd or zero.
+fn odd_gcd(mut a: u64, mut b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        return a | b;
+    }
+    while a != b && a > 1 {
+        let gap = a.abs_diff(b);
+        a = a.min(b);
+        b = gap >> gap.trailing_zeros();
+    }
+    a
+}
+
 /// The first solid voxel of `grid` on a world ray, and its world distance if
 /// that is at most `range`.
 fn cast(grid: &Grid, origin: DVec3, dir: DVec3, range: f64, z_clip: i32) -> Option<(IVec3, f64)> {
@@ -143,27 +172,9 @@ fn cast(grid: &Grid, origin: DVec3, dir: DVec3, range: f64, z_clip: i32) -> Opti
     let dir = grid.transform.world_dir_to_local(dir);
     let limit = range / size / dir.length() * SLACK;
     let (voxel, t) = voxel_dda(grid, origin, dir, limit, z_clip)?;
-    let distance = entry_distance(origin, dir, voxel, t) * size;
+    // `t * dir.length()` would round once more than the length of the way.
+    let distance = (dir * t).length() * size;
     (distance <= range).then_some((voxel, distance))
-}
-
-/// How far a ray went, in voxels, when it entered `cell` at time `t`.
-/// `t * dir.length()` would round twice and change with the length of `dir`.
-fn entry_distance(origin: DVec3, dir: DVec3, cell: IVec3, t: f64) -> f64 {
-    if t == 0.0 {
-        return 0.0;
-    }
-    let near = cell.as_dvec3() + DVec3::select(dir.cmplt(DVec3::ZERO), DVec3::ONE, DVec3::ZERO);
-    let gaps = near - origin;
-    let Some(axis) = (0..3).find(|&axis| gaps[axis] / dir[axis] == t) else {
-        return t * dir.length();
-    };
-    // `gap * len / speed`, corrected by the remainders of both steps.
-    let (gap, speed, len) = (gaps[axis].abs(), dir[axis].abs(), dir.length());
-    let product = gap * len;
-    let quotient = product / speed;
-    let rest = (-quotient).mul_add(speed, product) + gap.mul_add(len, -product);
-    quotient + rest / speed
 }
 
 /// The cell a ray is in at `at`. On a border that is the cell it goes into.
