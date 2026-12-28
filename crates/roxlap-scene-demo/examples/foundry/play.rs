@@ -780,10 +780,9 @@ impl Playground {
         Ok(advanced)
     }
 
-    fn step_world(&mut self, input: &mut Controls, missed: u32) -> io::Result<bool> {
-        if !self.prepare_step(input)? {
-            return Ok(false);
-        }
+    // Sample the projectile on both sides of the same successful physics step.
+    // A tick waiting on streamed terrain has no new trajectory to test.
+    fn step_bodies(&mut self) -> io::Result<bool> {
         let from = self
             .city
             .as_ref()
@@ -800,6 +799,13 @@ impl Playground {
                 start,
                 self.works.ball_position(&self.world).unwrap_or(start),
             );
+        }
+        Ok(true)
+    }
+
+    fn step_world(&mut self, input: &mut Controls, missed: u32) -> io::Result<bool> {
+        if !self.prepare_step(input)? || !self.step_bodies()? {
+            return Ok(false);
         }
         if missed > 0 {
             self.world
