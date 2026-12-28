@@ -473,6 +473,49 @@ mod tests {
     use roxlap_scene::{GridTransform, VoxColor};
 
     #[test]
+    fn local_carve_keeps_unedited_collision_pages_installed() {
+        let mut scene = Scene::new();
+        let id = scene.add_grid(GridTransform::identity());
+        let points = [
+            IVec3::new(-1, 0, 3),
+            IVec3::new(0, 0, 3),
+            IVec3::new(34, 0, 3),
+        ];
+        for p in points {
+            scene
+                .grid_mut(id)
+                .unwrap()
+                .set_voxel(p, Some(VoxColor::rgb(125, 44, 99)));
+        }
+        let mut world = crate::PhysicsWorld::with_paged_terrain(Config::default()).unwrap();
+        let anchors = [Anchor {
+            center: DVec3::ZERO,
+            radius: 64.,
+        }];
+        let start = std::time::Instant::now();
+        while !world.pump(&scene, &anchors).unwrap().is_ready() {
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let far = (Key(id, IVec3::ZERO), IVec3::X * 32);
+        let handle = world.terrain.installed[&far.0].handles[&far.1];
+        world.carve_cells(&mut scene, id, &points[..2], |_| VoxColor::rgb(1, 2, 3));
+        let next = world.pump(&scene, &anchors).unwrap();
+        assert!(next.is_ready());
+        assert_eq!(next.colliders, 1);
+        assert_eq!(world.terrain.installed[&far.0].handles[&far.1], handle);
+        assert!(!scene.grid(id).unwrap().voxel_solid(points[0]));
+        assert!(!scene.grid(id).unwrap().voxel_solid(points[1]));
+        // A prior external write must still force a complete rebuild.
+        scene
+            .grid_mut(id)
+            .unwrap()
+            .set_voxel(points[0], Some(VoxColor::rgb(5, 6, 7)));
+        world.carve_cells(&mut scene, id, &[points[0]], |_| VoxColor::rgb(1, 2, 3));
+        assert_eq!(world.pump(&scene, &anchors).unwrap().pending, 1);
+    }
+
+    #[test]
     fn large_maps_keep_local_requests_on_the_neighbourhood_path() {
         assert!(!prefer_sparse_index(128., 1_000_000));
         assert!(!prefer_sparse_index(2048., 4096));

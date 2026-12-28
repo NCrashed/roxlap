@@ -108,6 +108,8 @@ struct DestructionPeaks {
     regions: usize,
     pressure_ticks: [usize; 4],
     fragment_ticks: usize,
+    active: usize,
+    cells: usize,
 }
 
 impl DestructionPeaks {
@@ -115,6 +117,10 @@ impl DestructionPeaks {
         let stats = play.world.destruction_stats();
         self.pressure_ticks[pressure] += 1;
         self.fragment_ticks += fragments;
+        self.active = self.active.max(play.works.active_fragments(&play.world));
+        if let Some(city) = &play.city {
+            self.cells = self.cells.max(city.resident_cells);
+        }
         self.commits = self.commits.max(stats.commits);
         self.queued = self.queued.max(stats.queued);
         self.regions = self.regions.max(
@@ -126,6 +132,13 @@ impl DestructionPeaks {
 
     fn report(&self, play: &Playground) {
         let ticks: usize = self.pressure_ticks.iter().sum();
+        println!("Peak awake fragments {}", self.active);
+        if play.city.is_some() {
+            println!(
+                "Peak structural cells including reservations {}",
+                self.cells
+            );
+        }
         println!(
             "Ticks at debris pressure 0..3 {:?}, mean resident fragments {:.1}",
             self.pressure_ticks,
@@ -196,6 +209,9 @@ pub fn bench_demolition() -> io::Result<()> {
         commit.ok_or_else(|| io::Error::other("no demolition committed"))?;
     times.sort_unstable();
     let complete = report_collapse(&play);
+    let dt = Duration::from_secs_f64(roxlap_physics::DT);
+    let missed = ticks - times.partition_point(|&t| t <= dt);
+    println!("{missed}/{ticks} simulation ticks over {dt:?}, including terrain waits");
     peaks.report(&play);
     println!(
         "Foundry demolition, {ticks} ticks at radius {} (headless)",

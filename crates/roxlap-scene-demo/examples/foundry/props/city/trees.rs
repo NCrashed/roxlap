@@ -11,7 +11,7 @@ use crate::{
 use glam::{DVec3, IVec3};
 use roxlap_physics::{PhysicsWorld, TerrainImpact, VoxelVolume};
 use roxlap_render::Kv6;
-use roxlap_scene::Grid;
+use roxlap_scene::{Grid, GridId, Scene};
 use std::{io, sync::Arc};
 
 struct Tree {
@@ -81,13 +81,13 @@ impl Grove {
         Ok(())
     }
 
-    pub fn sweep(&mut self, grid: &mut Grid, tick: usize) {
+    pub fn sweep(&mut self, world: &mut PhysicsWorld, scene: &mut Scene, id: GridId, tick: usize) {
         self.falling.retain_mut(|tree| {
             tree.age += 1;
             tree.age < FALL_TICKS
         });
         for tree in self.sites.iter().filter(|tree| tree.tick == tick) {
-            if let Some(model) = tree.detach(grid) {
+            if let Some(model) = tree.detach(world, scene, id) {
                 self.falling.push(Falling {
                     root: tree.at,
                     model: Arc::new(model),
@@ -120,7 +120,8 @@ impl Tree {
         crate::quarry::release(grid, seed, |p| p.z > self.at.z + 2)
     }
 
-    fn detach(&self, grid: &mut Grid) -> Option<Kv6> {
+    fn detach(&self, world: &mut PhysicsWorld, scene: &mut Scene, id: GridId) -> Option<Kv6> {
+        let grid = scene.grid(id)?;
         let mut cells = vec![];
         // Clip each column to its own slope. The tree generator also puts
         // roots below grade, and some crowns overhang a higher terrace.
@@ -140,7 +141,7 @@ impl Tree {
         }
         let model = sprite(self.at, &cells)?;
         let cut: Vec<_> = cells.into_iter().map(|(p, _)| p).collect();
-        grid.carve_cells_with_colfunc(&cut, |p| paint(coast::surface(p.x, p.y).rgb()));
+        world.carve_cells(scene, id, &cut, |p| paint(coast::surface(p.x, p.y).rgb()));
         Some(model)
     }
 }
@@ -171,7 +172,8 @@ fn sprite(root: IVec3, cells: &[(IVec3, roxlap_scene::VoxColor)]) -> Option<Kv6>
 fn city_sweeps_both_species_and_never_resurrects_them() {
     use super::eruption::END;
     let (mut scene, _, _) = super::build().unwrap();
-    let grid = scene.grids_mut().next().unwrap().1;
+    let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
+    let (id, grid) = scene.grids_mut().next().unwrap();
     let mut grove = Grove::new();
     let at = grove.sites[0].at - IVec3::Z * 2;
     let marker = paint(0xf7_07_de);
@@ -180,9 +182,10 @@ fn city_sweeps_both_species_and_never_resurrects_them() {
     assert_eq!(grid.voxel_color(at), Some(marker));
     let mut count = 0;
     for tick in 0..END {
-        grove.sweep(grid, tick);
+        grove.sweep(&mut world, &mut scene, id, tick);
         count += grove.falling.iter().filter(|t| t.age == 0).count();
     }
+    let grid = scene.grid(id).unwrap();
     assert_eq!(count, grove.sites.len());
     assert!(count > 40);
     assert!(grove.falling.is_empty());
@@ -196,7 +199,7 @@ fn city_sweeps_both_species_and_never_resurrects_them() {
         );
     }
     for tick in 0..END {
-        grove.sweep(grid, tick);
+        grove.sweep(&mut world, &mut scene, id, tick);
         assert!(grove.falling.is_empty(), "second fall at {tick}");
     }
 }
@@ -204,7 +207,8 @@ fn city_sweeps_both_species_and_never_resurrects_them() {
 #[test]
 fn city_pine_keeps_one_connected_strip_but_releases_after_the_last_cut() {
     let (mut scene, _, _) = super::build().unwrap();
-    let grid = scene.grids_mut().next().unwrap().1;
+    let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
+    let (id, grid) = scene.grids_mut().next().unwrap();
     let grove = Grove::new();
     let tree = grove
         .sites
@@ -229,6 +233,9 @@ fn city_pine_keeps_one_connected_strip_but_releases_after_the_last_cut() {
     assert!(cells.voxel_solid(crate::edit::PIVOT + crown - origin));
     assert!(!grid.voxel_solid(crown) && grid.voxel_solid(stump));
     assert!(tree.release(grid).is_none());
-    assert!(tree.detach(grid).is_some(), "wave can still take the stump");
-    assert!(tree.detach(grid).is_none());
+    assert!(
+        tree.detach(&mut world, &mut scene, id).is_some(),
+        "wave can still take the stump"
+    );
+    assert!(tree.detach(&mut world, &mut scene, id).is_none());
 }

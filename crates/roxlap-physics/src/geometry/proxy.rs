@@ -12,8 +12,29 @@ fn volume(b: &Block) -> u32 {
     (b.hi - b.lo).as_uvec3().element_product()
 }
 
+// Keep the largest box, then prefer substantial patches far from existing
+// contacts. Picking only the largest runs tips long tapered pieces over.
+fn spread_contacts(boxes: &mut [Block], limit: usize) {
+    let mut scores = vec![f64::INFINITY; boxes.len()];
+    for i in 1..limit {
+        let last = boxes[i - 1];
+        let mut best = i;
+        for (j, b) in boxes.iter().enumerate().skip(i) {
+            let center = (b.hi.as_dvec3() + b.lo.as_dvec3()) * 0.5;
+            let closest = center.clamp(last.lo.as_dvec3(), last.hi.as_dvec3());
+            let score = center.distance_squared(closest) * f64::from(volume(b)).sqrt();
+            scores[j] = scores[j].min(score);
+            if scores[j] > scores[best] {
+                best = j;
+            }
+        }
+        boxes.swap(i, best);
+        scores.swap(i, best);
+    }
+}
+
 impl VoxelShape {
-    fn debris_boxes(&self) -> Vec<Block> {
+    fn debris_boxes(&self, limit: usize) -> Vec<Block> {
         // Reunite runs split at page boundaries before merging their faces.
         let mut runs: Vec<_> = self.runs().copied().collect();
         runs.sort_unstable_by_key(|r| (r.lo.x, r.lo.y, r.lo.z));
@@ -37,13 +58,16 @@ impl VoxelShape {
                 break;
             }
         }
-        boxes.truncate(keep);
+        if keep > limit {
+            spread_contacts(&mut boxes, limit);
+        }
+        boxes.truncate(keep.min(limit));
         boxes
     }
 
-    fn debris_collider(&self) -> rp::SharedShape {
+    fn debris_collider(&self, limit: usize) -> rp::SharedShape {
         let parts = self
-            .debris_boxes()
+            .debris_boxes(limit)
             .into_iter()
             .map(|b| b.part(self.scale, self.pivot))
             .collect();
@@ -83,6 +107,18 @@ impl PhysicsWorld {
     /// Call between steps with the exact snapshot used to create or rebuild
     /// the body. Stale shapes, joint endpoints and inactive bodies are skipped.
     pub fn simplify_debris(&mut self, id: BodyId, shape: &VoxelShape) -> bool {
+        self.simplify_debris_with_limit(id, shape, std::num::NonZeroUsize::MAX)
+    }
+
+    /// Like [`Self::simplify_debris`], with a hard limit on interior boxes.
+    /// Use for distant debris in a crowded scene. Thin or concave parts may
+    /// lose contact, so restore exact geometry before close interaction.
+    pub fn simplify_debris_with_limit(
+        &mut self,
+        id: BodyId,
+        shape: &VoxelShape,
+        limit: std::num::NonZeroUsize,
+    ) -> bool {
         let Some(body) = self.sim.bodies.get(id.0) else {
             return false;
         };
@@ -94,7 +130,7 @@ impl PhysicsWorld {
             return false;
         }
         let material = *self.sim.colliders[handles[0]].material();
-        let collider = rp::ColliderBuilder::new(shape.debris_collider())
+        let collider = rp::ColliderBuilder::new(shape.debris_collider(limit.get()))
             .mass_properties(body.mass_properties().local_mprops)
             .friction(material.friction)
             .friction_combine_rule(material.friction_combine_rule)
@@ -145,6 +181,36 @@ mod tests {
             .spawn_voxels(DVec3::Y, DQuat::IDENTITY, DVec3::X, &shape, 0.1)
             .unwrap();
         (world, id, shape)
+    }
+
+    #[test]
+    fn limited_stair_ties_keep_the_first_equal_support() {
+        let block = |x| super::Block {
+            lo: IVec3::new(x, 0, 0),
+            hi: IVec3::new(x + 1, 1, 1),
+        };
+        let mut row = [block(0), block(-2), block(2)];
+        super::spread_contacts(&mut row, 2);
+        assert_eq!(row[1].lo.x, -2);
+    }
+
+    #[test]
+    fn limited_stair_contacts_span_the_fragment_and_stay_inside_it() {
+        let mut v = VoxelVolume::default();
+        for x in 0..32 {
+            for y in 0..6 {
+                for z in 0..=x {
+                    v.set_voxel(IVec3::new(x, y, z), Some(VoxColor::rgb(3, 5, 6)));
+                }
+            }
+        }
+        let shape = v.bake(DVec3::ZERO, 1.).unwrap().unwrap();
+        assert!(shape.debris_boxes(usize::MAX).len() > 6);
+        let boxes = shape.debris_boxes(6);
+        assert_eq!(boxes.len(), 6);
+        assert!(boxes.iter().any(|b| b.lo.x < 6));
+        assert!(boxes.iter().any(|b| b.hi.x == 32));
+        assert!(boxes.iter().all(|b| b.hi.z <= b.lo.x + 1));
     }
 
     #[test]

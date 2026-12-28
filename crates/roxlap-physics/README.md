@@ -854,6 +854,12 @@ leaves foundations, streets and trees in place.
 
 ![The coast and the volcano seen from offshore](../../docs/gallery/city-sea.png)
 
+Scripted edits to the island use [`PhysicsWorld::carve_cells`](src/chips.rs)
+to refresh only the collision pages they touch. This requires paged
+terrain and the matching pre-edit revision. A stale tile takes the usual
+asynchronous rebuild path. The caller supplies colours for newly exposed
+faces and owns the material map.
+
 The [sea](../roxlap-scene-demo/examples/foundry/props/city/sea.rs) crosses
 the cliffs and the volcanic cone at world Z 206. Fine tiles along the
 shore blend into larger swells offshore, then fade into the panorama.
@@ -919,9 +925,11 @@ The demo builds the whole island, including the fields and headlands,
 at startup. The structural models, collision pages and debris stream
 independently. These are the next checks for a larger city.
 
-1. Bound the slowest simulation ticks when several roofs fall together.
-   Track frame times, completed ticks, peak live bodies and the structural
-   cell budget separately. A fast renderer can hide a slow physics step.
+1. Repeat the simultaneous roof collapse with the camera at the forum
+   and arena. The headless benchmark reports steps over 16.67 ms (including
+   terrain waits), peak awake fragments, resident fragments and the peak
+   structural cell charge including reservations. Compare against the
+   window benchmark separately. A fast renderer can hide a slow physics step.
 2. Load terrain from indexed pages. Cross a district boundary during a
    collapse and check that the far buildings finish settling.
 3. Save during the crossing, restart and repeat the same audit. Compare
@@ -1253,14 +1261,18 @@ change the sequence of impacts between runs.
 
 #### Contact detail and sleep
 
-At 24 fragments or under time pressure, the temple uses four constraint
-iterations per fixed tick. The default is eight. At most six stones per
-tick change contact detail. Beyond 52 world units, free stones can use
-[`simplify_debris`](src/geometry/proxy.rs). It combines voxel pages and
-keeps interior boxes covering at least 75% of the solid volume, with
-the exact original mass, inertia and render model. Small protrusions may
-pass through each other. Approaching within 32 units, grabbing, pushing
-or editing a stone restores exact contacts with `set_voxel_shape`.
+At 24 fragments or under time pressure, the temple and city use four
+constraint iterations per fixed tick. The default is eight. At most six
+stones per tick change contact detail. Beyond 52 world units, free stones
+use [`simplify_debris_with_limit`](src/geometry/proxy.rs) with at most six
+interior boxes each. The largest box stays. The other boxes favour broad
+patches far from existing contacts, so the two ends of a long fragment
+can support it. The uncapped `simplify_debris` still targets 75% coverage.
+
+Both paths preserve mass, inertia and the full editable render model.
+Small protrusions can pass through each other. Approaching within 32 units,
+grabbing, pushing or editing a stone restores exact contacts with
+`set_voxel_shape`.
 
 In a crowded pile, slow stones on the ground or on other resting stones
 can leave the active solver while keeping their poses and colliders.

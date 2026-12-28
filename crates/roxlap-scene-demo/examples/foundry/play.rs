@@ -764,7 +764,7 @@ impl Playground {
                 &mut self.scene,
                 self.impacts.terrain(),
             )?;
-            city.commands(&mut self.scene, blast);
+            city.commands(&mut self.world, &mut self.scene, blast);
             city.step(
                 &mut self.world,
                 &mut self.scene,

@@ -178,7 +178,7 @@ impl City {
                 prop.kind = Kind::DEBRIS;
                 self.sounds
                     .push(crate::sound::city::Cue::collapse(hit.cell.as_dvec3()));
-                self.crater(scene, hit);
+                self.crater(world, scene, hit);
             } else if t >= 720 {
                 prop.kind = Kind::DEBRIS;
             }
@@ -186,7 +186,7 @@ impl City {
         Ok(())
     }
 
-    fn crater(&mut self, scene: &mut Scene, hit: &TerrainImpact) {
+    fn crater(&mut self, world: &mut PhysicsWorld, scene: &mut Scene, hit: &TerrainImpact) {
         if hit.grid != self.grid || hit.speed < 3. {
             return;
         }
@@ -197,10 +197,20 @@ impl City {
         if radius == 0 {
             return;
         }
-        scene
-            .grid_mut(self.grid)
-            .unwrap()
-            .set_sphere(hit.cell, radius as u32, None);
+        let mut cells = Vec::new();
+        let grid = scene.grid(self.grid).unwrap();
+        for x in -radius..=radius {
+            for y in -radius..=radius {
+                for z in -radius..=radius {
+                    let delta = glam::IVec3::new(x, y, z);
+                    let at = hit.cell + delta;
+                    if delta.length_squared() <= radius * radius && grid.voxel_solid(at) {
+                        cells.push(at);
+                    }
+                }
+            }
+        }
+        world.carve_cells(scene, self.grid, &cells, |_| paint(0xdf_b5_7e));
         self.district.wake(self.buildings[i]);
         self.settling[i] = 180;
     }

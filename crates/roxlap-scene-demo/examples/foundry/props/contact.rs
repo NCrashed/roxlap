@@ -4,7 +4,9 @@
 use super::{Kind, Prop, Works};
 use glam::DVec3;
 use roxlap_physics::{BodyId, PhysicsWorld};
-use std::io;
+use std::{io, num::NonZeroUsize};
+
+const FAR_BOXES: NonZeroUsize = NonZeroUsize::new(6).unwrap();
 
 impl Works {
     pub fn resting_stones(&self, world: &PhysicsWorld) -> usize {
@@ -65,7 +67,9 @@ impl Works {
                 self.exact_contact(world, prop.id)?;
                 return Ok(true);
             }
-        } else if busy && distance > 52. * 52. && world.simplify_debris(prop.id, &prop.volume.shape)
+        } else if busy
+            && distance > 52. * 52.
+            && world.simplify_debris_with_limit(prop.id, &prop.volume.shape, FAR_BOXES)
         {
             world.set_damping(prop.id, 0., 0.7)?;
             return Ok(true);

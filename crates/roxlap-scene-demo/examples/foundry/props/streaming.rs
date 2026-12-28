@@ -32,6 +32,19 @@ impl Works {
         self.props.iter().filter(|p| p.fragment).count()
     }
 
+    pub fn active_fragments(&self, world: &PhysicsWorld) -> usize {
+        self.props
+            .iter()
+            .filter(|p| {
+                p.fragment
+                    && world
+                        .body(p.id)
+                        .is_some_and(|b| !b.sleeping && !b.suspended)
+                    && !world.resting_debris(p.id)
+            })
+            .count()
+    }
+
     pub fn debris_summary(&self, cold: usize) -> String {
         let live = self.fragments();
         let merged = self.rubble_count();

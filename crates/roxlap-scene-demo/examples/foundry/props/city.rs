@@ -130,6 +130,7 @@ pub(crate) struct City {
     settling: [u8; PLOTS.len()],
     shock: [u8; PLOTS.len()],
     resident: usize,
+    pub resident_cells: usize,
     pending: usize,
 }
 
@@ -181,6 +182,7 @@ impl City {
             settling: [0; PLOTS.len()],
             shock: [0; PLOTS.len()],
             resident: 0,
+            resident_cells: 0,
             pending: 0,
         })
     }
@@ -271,17 +273,22 @@ impl City {
         remaining
     }
 
-    fn undermine(&mut self, scene: &mut Scene, index: usize) {
+    fn undermine(&mut self, world: &mut PhysicsWorld, scene: &mut Scene, index: usize) {
         let plot = PLOTS[index];
         let [lo, hi] = plot.bounds().map(|p| p.with_z(plot.cut_level()));
-        scene.grid_mut(self.grid).unwrap().set_rect(lo, hi, None);
+        let g = scene.grid(self.grid).unwrap();
+        let cells: Vec<_> = (lo.x..=hi.x)
+            .flat_map(|x| (lo.y..=hi.y).map(move |y| IVec3::new(x, y, lo.z)))
+            .filter(|&p| g.voxel_solid(p))
+            .collect();
+        world.carve_cells(scene, self.grid, &cells, |_| paint(0xdf_b5_7e));
         self.shock[index] = 120;
         self.district.wake(self.buildings[index]);
     }
 
-    pub fn commands(&mut self, scene: &mut Scene, blast: Option<Camera>) {
+    pub fn commands(&mut self, world: &mut PhysicsWorld, scene: &mut Scene, blast: Option<Camera>) {
         if let Some(index) = blast.and_then(|cam| self.target(scene, cam)) {
-            self.undermine(scene, index);
+            self.undermine(world, scene, index);
         }
         // Cue lists are drained per published snapshot. Headless runs can
         // advance indefinitely without a consumer.
@@ -292,10 +299,10 @@ impl City {
             .advance_city(scene, self.grid, self.wave, &mut self.sounds);
         crate::sound::city::volcano(self.wave, &mut self.sounds);
         if let Some(t) = self.wave {
-            self.trees.sweep(scene.grid_mut(self.grid).unwrap(), t);
+            self.trees.sweep(world, scene, self.grid, t);
             for (i, plot) in PLOTS.into_iter().enumerate() {
                 if arrival(plot) == t {
-                    self.undermine(scene, i);
+                    self.undermine(world, scene, i);
                 }
             }
             self.wave = (t + 1 < END).then_some(t + 1);
@@ -342,6 +349,7 @@ impl City {
             .district
             .step(world, scene, &chips.materials, &[focus], loads)?;
         self.resident = status.resident_models;
+        self.resident_cells = status.resident_cells;
         self.pending = status.pending;
         for ttl in self.settling.iter_mut().chain(&mut self.shock) {
             *ttl = ttl.saturating_sub(1);
@@ -492,6 +500,7 @@ mod tests {
 
     #[test]
     fn city_front_removes_the_tree_without_carving_its_terrace() {
+        let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
         let (mut scene, _, _) = build().unwrap();
         let mut city = City::register(&scene).unwrap();
         let foot = IVec3::new(-209, 57, height(-209, 57));
@@ -499,9 +508,9 @@ mod tests {
         let next = IVec3::new(-192, 94, height(-192, 94) - 21);
         let tick = eruption::SURGE + (foot.as_dvec3() - VENT).truncate().length().round() as usize;
         city.wave = Some(tick - 1);
-        city.commands(&mut scene, None);
+        city.commands(&mut world, &mut scene, None);
         assert!(scene.grid(city.grid).unwrap().voxel_solid(crown));
-        city.commands(&mut scene, None);
+        city.commands(&mut world, &mut scene, None);
         let g = scene.grid(city.grid).unwrap();
         assert!(!g.voxel_solid(crown));
         assert!(g.voxel_solid(foot) && g.voxel_solid(next));
@@ -509,13 +518,14 @@ mod tests {
 
     #[test]
     fn city_surge_cuts_each_plot_once_then_returns_to_daylight() {
+        let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
         let mut scene = Scene::new();
         scene.add_grid(GridTransform::identity());
         let mut city = City::register(&scene).unwrap();
         city.collapse();
         for tick in 0..END {
             assert_eq!(city.wave, Some(tick));
-            city.commands(&mut scene, None);
+            city.commands(&mut world, &mut scene, None);
             for (plot, shock) in PLOTS.into_iter().zip(city.shock) {
                 assert_eq!(shock > 0, arrival(plot) == tick);
             }
@@ -692,6 +702,7 @@ mod tests {
 
     #[test]
     fn city_arena_blast_only_severs_the_aimed_quarter() {
+        let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
         let (mut scene, _, _) = build().unwrap();
         let mut city = City::register(&scene).unwrap();
         let camera = Camera::from_yaw_pitch([104., 157., 104.], std::f64::consts::FRAC_PI_2, 0.);
@@ -700,7 +711,7 @@ mod tests {
         let piers = [IVec3::new(104, 228, 119), IVec3::new(73, 228, 119)];
         let stands = |scene: &Scene| piers.map(|p| scene.grid(city.grid).unwrap().voxel_solid(p));
         assert_eq!(stands(&scene), [true, true]);
-        city.commands(&mut scene, Some(camera));
+        city.commands(&mut world, &mut scene, Some(camera));
         assert_eq!(
             piers.map(|p| scene.grid(city.grid).unwrap().voxel_solid(p)),
             [false, true]
@@ -709,6 +720,7 @@ mod tests {
 
     #[test]
     fn city_entries_fit_the_walker_and_the_blast_only_hits_the_target() {
+        let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
         let (mut scene, _, _) = build().unwrap();
         let mut city = City::register(&scene).unwrap();
         let grid = scene.grid(city.grid).unwrap();
@@ -740,7 +752,7 @@ mod tests {
         let first = PLOTS[4].at(-20, 13, 3);
         let other = PLOTS[5].at(-20, 13, 3);
         assert!(grid.voxel_solid(first) && grid.voxel_solid(other));
-        city.commands(&mut scene, Some(cam));
+        city.commands(&mut world, &mut scene, Some(cam));
         let g = scene.grid(city.grid).unwrap();
         assert!(!g.voxel_solid(first) && g.voxel_solid(other));
     }

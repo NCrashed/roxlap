@@ -234,26 +234,40 @@ impl TerrainFragments {
         materials: &TerrainMaterials,
         fallback: VoxColor,
     ) {
-        let grid = scene.grid_mut(id).unwrap();
-        let (cells, changes) = self.pages(grid, world.terrain.policy.passable.is_some());
-        grid.carve_cells_with_colfunc(&cells, |p| {
-            materials.deposited(id, p).map_or_else(
-                || materials.interior(materials.at(id, p), fallback),
-                |cell| cell.color,
-            )
-        });
-        self.rebuilt_pages = world.terrain.patch(&mut world.sim, scene, id, &changes);
-    }
-
-    fn pages(&self, grid: &Grid, color_sensitive: bool) -> (Vec<IVec3>, Changes) {
         let cells: Vec<_> = self
             .dust
             .iter()
             .chain(self.pieces.iter().flat_map(|p| &p.cells))
             .map(|v| v.at)
             .collect();
-        let changes = changed_pages(grid, &cells, color_sensitive);
-        (cells, changes)
+        self.rebuilt_pages = world.carve_cells(scene, id, &cells, |p| {
+            materials.deposited(id, p).map_or_else(
+                || materials.interior(materials.at(id, p), fallback),
+                |cell| cell.color,
+            )
+        });
+    }
+}
+
+impl PhysicsWorld {
+    /// Carve resident voxels and refresh just the affected collision pages.
+    /// Use for scripted cuts without detached pieces. As with
+    /// [`Grid::carve_cells_with_colfunc`], the caller owns the material map.
+    /// Returns the number of immediately patched pages. Missing grids are a
+    /// no-op. Unrelated prior edits still cause the normal asynchronous rebuild.
+    pub fn carve_cells(
+        &mut self,
+        scene: &mut Scene,
+        id: GridId,
+        cells: &[IVec3],
+        paint: impl FnMut(IVec3) -> VoxColor,
+    ) -> usize {
+        let Some(grid) = scene.grid_mut(id) else {
+            return 0;
+        };
+        let changes = changed_pages(grid, cells, self.terrain.policy.passable.is_some());
+        grid.carve_cells_with_colfunc(cells, paint);
+        self.terrain.patch(&mut self.sim, scene, id, &changes)
     }
 }
 
