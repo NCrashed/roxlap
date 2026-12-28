@@ -244,18 +244,21 @@ pub(super) fn gauge(model: &Masonry, i: usize) -> Option<(DVec3, &Bearing)> {
     ))
 }
 
+// A pure couple tilts cracks in opposite directions at opposite edges.
+fn fracture_slope(b: &Bearing, snap: &Snapshot) -> DVec3 {
+    if snap.zone == frame::Zone::Arcade && label(b.peak) == Member::Beam {
+        b.shear_at(b.peak).normalize_or_zero().extend(0.)
+    } else {
+        DVec3::ZERO
+    }
+}
+
 pub(super) fn failure(b: &Bearing, g: &Grid, snap: &Snapshot) -> Vec<(IVec3, FractureAction)> {
     let mut mask = Vec::new();
     if let Some((x, z)) = bracket(b.peak) {
         return shear(g, x, z, b.peak.y.signum());
     }
-    // Tilt the fracture through the beam according to the reaction at
-    // the failed edge. In pure torsion opposite edges shear opposite ways.
-    let slope = if snap.zone == frame::Zone::Arcade && label(b.peak) == Member::Beam {
-        b.shear_at(b.peak).normalize_or_zero().extend(0.)
-    } else {
-        DVec3::ZERO
-    };
+    let slope = fracture_slope(b, snap);
     for p in b.crack() {
         let depth = if deck(p) {
             1

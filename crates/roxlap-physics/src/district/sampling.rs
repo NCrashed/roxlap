@@ -67,6 +67,13 @@ pub(super) struct Scan {
 pub(super) fn versions(g: &Grid, [lo, hi]: [IVec3; 2]) -> Versions {
     let a = voxel_split(lo).0;
     let b = voxel_split(hi).0;
+    // A cut on one grid increments its global mutation counter. For small
+    // buildings only probe their own addresses, even on city-sized grids.
+    let extent = (b - a + IVec3::ONE).as_uvec3().to_array().map(u64::from);
+    let volume = extent.into_iter().fold(1, u64::saturating_mul);
+    if volume <= g.chunk_count() as u64 {
+        return local_versions(g, a, b);
+    }
     let mut keys: Vec<_> = g
         .chunk_indices()
         .copied()
@@ -75,6 +82,21 @@ pub(super) fn versions(g: &Grid, [lo, hi]: [IVec3; 2]) -> Versions {
         .collect();
     keys.sort_unstable_by_key(|(p, _)| p.to_array());
     keys
+}
+
+fn local_versions(g: &Grid, a: IVec3, b: IVec3) -> Versions {
+    let mut out = Vec::new();
+    for x in a.x..=b.x {
+        for y in a.y..=b.y {
+            for z in a.z..=b.z {
+                let key = IVec3::new(x, y, z);
+                if g.has_chunk(key) {
+                    out.push((key, g.chunk_version(key)));
+                }
+            }
+        }
+    }
+    out
 }
 
 struct Page {
@@ -116,7 +138,10 @@ impl Page {
         }
         let mut cells = Vec::new();
         let base = voxel_global(self.at, glam::UVec3::ZERO);
-        let view = GridView::from_single_vxl(&self.data.chunks[&self.at]);
+        let Some(vxl) = self.data.chunks.get(&self.at) else {
+            return Ok(Some(Sample::new(cells, self.at, config.foundation_z)));
+        };
+        let view = GridView::from_single_vxl(vxl);
         let [lo, hi] = self.limits;
         let mut full = false;
         for x in lo.x..=hi.x {

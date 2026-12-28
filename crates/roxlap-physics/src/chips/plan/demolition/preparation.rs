@@ -70,11 +70,10 @@ impl TerrainDemolition {
             return None;
         }
         let mut grid = Grid::new(self.transform);
-        for at in keys.keys() {
-            if let Some(chunk) = source.chunks.get(at) {
-                grid.chunks.insert(*at, chunk.packed_base());
-            }
-        }
+        grid.chunks.extend(
+            keys.keys()
+                .filter_map(|at| source.chunks.get(at).map(|v| (*at, v.packed_base()))),
+        );
         let paint = materials.subset(self.id, keys.keys().copied());
         Some(Direct {
             grid,

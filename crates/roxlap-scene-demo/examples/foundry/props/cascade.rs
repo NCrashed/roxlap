@@ -366,16 +366,20 @@ impl Arcade {
             if h.grid != self.grid || h.cell.z >= temple::PAVING[0].z {
                 continue;
             }
-            let heavy = works.structural_hit(h);
-            if h.normal == IVec3::NEG_Z && heavy {
-                for patch in &mut self.patches {
-                    *patch.shocks.entry(h.cell.to_array()).or_default() += h.impulse;
-                }
-            } else if h.normal.z == 0 && (heavy || works.shot == Some(h.body)) {
-                let key = (h.cell.to_array(), h.normal.to_array());
-                for patch in &mut self.patches {
-                    *patch.sides.entry(key).or_default() += h.impulse;
-                }
+            self.record_impact(works, h);
+        }
+    }
+
+    fn record_impact(&mut self, works: &Works, h: &roxlap_physics::TerrainImpact) {
+        let heavy = works.structural_hit(h);
+        if h.normal == IVec3::NEG_Z && heavy {
+            for patch in &mut self.patches {
+                *patch.shocks.entry(h.cell.to_array()).or_default() += h.impulse;
+            }
+        } else if h.normal.z == 0 && (heavy || works.shot == Some(h.body)) {
+            let key = (h.cell.to_array(), h.normal.to_array());
+            for patch in &mut self.patches {
+                *patch.sides.entry(key).or_default() += h.impulse;
             }
         }
     }

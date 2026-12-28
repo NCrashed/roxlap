@@ -251,8 +251,8 @@ impl Masonry {
         let peaks: HashMap<_, _> = peaks.iter().copied().collect();
         for b in &mut self.bearings {
             b.damage = b
-                .contacts()
-                .iter()
+                .contacts
+                .points()
                 .filter_map(|p| peaks.get(p).copied())
                 .fold(0., f64::max);
         }

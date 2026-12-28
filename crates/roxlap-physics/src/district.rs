@@ -2,6 +2,7 @@
 //! Solve adjacent chunks together and publish only against the sampled versions.
 mod release;
 mod sampling;
+mod save;
 use crate::{
     Anchor, Bearing, Masonry, MasonryMaterial, PhysicsWorld, TerrainLoad, TerrainMaterials,
     invalid, positive,
@@ -124,13 +125,13 @@ struct Site {
     damage: Vec<(IVec3, f64)>,
     forces: Vec<(IVec3, DVec3)>,
     ongoing: bool,
+    wake_all: bool,
     blocked: bool,
 }
 
 impl Site {
-    fn distance(&self, bounds: [IVec3; 2], anchors: &[Anchor]) -> f64 {
+    fn distance(t: GridTransform, bounds: [IVec3; 2], anchors: &[Anchor]) -> f64 {
         let [lo, hi] = bounds.map(IVec3::as_dvec3);
-        let t = self.transform;
         anchors
             .iter()
             .map(|a| {
@@ -172,6 +173,10 @@ impl Site {
     }
 
     fn select(&mut self, anchors: &[Anchor], retain: f64) -> bool {
+        if std::mem::take(&mut self.wake_all) {
+            self.roots = self.catalog.iter().map(|&(at, _)| at).collect();
+            self.ongoing = !self.roots.is_empty();
+        }
         if self.ongoing {
             if !self.scan.active() {
                 self.scan.keys.clone_from(&self.roots);
@@ -182,7 +187,8 @@ impl Site {
             .catalog
             .iter()
             .filter_map(|&(at, _)| {
-                let distance = self.distance(sampling::clip(at, self.bounds), anchors);
+                let distance =
+                    Self::distance(self.transform, sampling::clip(at, self.bounds), anchors);
                 let margin = if self.roots.contains(&at) { retain } else { 0. };
                 (distance <= margin).then_some(at)
             })
@@ -307,6 +313,7 @@ impl Destruction {
             damage: Vec::new(),
             forces: Vec::new(),
             ongoing: false,
+            wake_all: false,
             blocked: false,
         });
         Ok(id)
@@ -330,7 +337,7 @@ impl Destruction {
     pub fn wake(&mut self, id: StructureId) {
         if let Some(s) = self.sites.get_mut(id.0) {
             s.clear();
-            s.roots = s.catalog.iter().map(|&(at, _)| at).collect();
+            s.wake_all = true;
             s.ongoing = true;
         }
     }
@@ -372,12 +379,14 @@ impl Destruction {
         let n = self.sites.len();
         let mut order = Vec::new();
         for (i, s) in self.sites.iter_mut().enumerate() {
-            s.check(
-                scene
-                    .grid(s.grid)
-                    .ok_or_else(|| invalid("missing structure grid"))?,
-            );
-            let d = s.distance(s.bounds, anchors);
+            let g = scene
+                .grid(s.grid)
+                .ok_or_else(|| invalid("missing structure grid"))?;
+            let d = Site::distance(g.transform, s.bounds, anchors);
+            if d > self.budget.retain && !s.ongoing && !s.scan.active() {
+                continue;
+            }
+            s.check(g);
             if s.select(anchors, self.budget.retain) {
                 order.push((i, d));
             }

@@ -206,6 +206,10 @@ impl Contacts {
             .map_or(DVec2::ZERO, |f| shear.force(f, offset))
     }
 
+    pub(super) fn points(&self) -> impl Iterator<Item = &IVec3> {
+        self.faces.iter().map(|face| &face.at)
+    }
+
     pub(super) fn ranked(&self) -> &[IVec3] {
         self.order.get_or_init(|| {
             let mut ranked: Vec<_> = self

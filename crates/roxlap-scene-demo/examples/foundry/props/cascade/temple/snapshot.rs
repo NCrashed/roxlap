@@ -253,6 +253,29 @@ mod tests {
     }
 
     #[test]
+    fn reversing_a_side_blow_reverses_the_crack_inside_the_upper_beam() {
+        use super::super::{STONE, failure};
+        use glam::DVec3;
+        let (scene, _) = super::super::courtyard::build();
+        let g = scene.grids().next().unwrap().1;
+        let snap = Snapshot::capture(g, Zone::Arcade);
+        let edge = IVec3::new(-140, 73, 51);
+        // Keep only one contact to isolate the orientation of its fracture.
+        let mut joint =
+            Masonry::solve([(edge, STONE), (edge + IVec3::Z, STONE)], |p| p.z == 52).unwrap();
+        for dir in [IVec3::X, IVec3::NEG_X] {
+            joint
+                .set_forces([(edge, dir.as_dvec3() * 500. + DVec3::Z)])
+                .unwrap();
+            let b = &joint.bearings()[0];
+            assert!(b.utilization > 1.);
+            let cells = failure(b, g, &snap);
+            assert!(cells.iter().any(|(p, _)| *p == edge - IVec3::Z + dir));
+            assert!(!cells.iter().any(|(p, _)| *p == edge - IVec3::Z - dir));
+        }
+    }
+
+    #[test]
     fn a_gate_cut_leaves_the_other_models_in_the_same_chunk_current() {
         let (mut scene, _) = super::super::courtyard::build();
         let id = scene.grids().next().unwrap().0;

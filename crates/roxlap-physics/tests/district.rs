@@ -313,3 +313,147 @@ fn queued_side_blow_wakes_a_cold_structure_and_is_consumed_once() {
     let model = city.model(id).unwrap();
     assert!(model.bearings().iter().all(|b| b.shear_n.y == 0.));
 }
+
+#[test]
+fn pending_collapse_and_queued_wake_resume_without_an_anchor() {
+    use roxlap_physics::checkpoint::{Reader, Writer};
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("slot");
+    let mut scene = Scene::new();
+    let grid = scene.add_grid(GridTransform::identity());
+    let a = site(&mut scene, grid, 125);
+    let b = site(&mut scene, grid, 400);
+    scene
+        .grid_mut(grid)
+        .unwrap()
+        .set_voxel(IVec3::new(400, 0, 3), None);
+    let register = |scene: &Scene| {
+        let mut d = Destruction::new(DestructionBudget::default()).unwrap();
+        let config = StructureConfig::new(
+            MasonryMaterial {
+                compression_n: 800.,
+                tension_n: 800.,
+                ..STONE
+            },
+            4,
+        );
+        let id = d
+            .register_structure(scene, grid, a, config.clone())
+            .unwrap();
+        let away = d.register_structure(scene, grid, b, config).unwrap();
+        (d, id, away)
+    };
+    let mut world = PhysicsWorld::new(Config::default()).unwrap();
+    let paint = TerrainMaterials::default();
+    let (mut city, home, away) = register(&scene);
+    let mut damage = 0.;
+    let peak = |m: &roxlap_physics::Masonry| {
+        m.bearings()
+            .iter()
+            .map(roxlap_physics::Bearing::damage)
+            .fold(0., f64::max)
+    };
+    for _ in 0..500 {
+        city.step(&mut world, &mut scene, &paint, &[anchor(130)], &[])
+            .unwrap();
+        if let Some(model) = city.model(home) {
+            damage = peak(model);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(damage > 0. && damage < 0.5);
+    // Let the joint finish accumulating up to a queued cut.
+    world.set_destruction_commit_limit(0);
+    for _ in 0..500 {
+        city.step(&mut world, &mut scene, &paint, &[], &[]).unwrap();
+    }
+    assert_eq!(peak(city.model(home).unwrap()), 1.);
+    city.wake(away);
+    let mut out = Writer::create(&path).unwrap();
+    city.save_damage(&mut out).unwrap();
+    out.commit().unwrap();
+    let (mut after, _, _) = register(&scene);
+    let mut reader = Reader::open(&path).unwrap();
+    after.load_damage(&mut reader).unwrap();
+    reader.finish().unwrap();
+    world.set_destruction_commit_limit(2);
+    let mut seen = [false; 2];
+    for _ in 0..1000 {
+        let update = after
+            .step(&mut world, &mut scene, &paint, &[], &[])
+            .unwrap();
+        for r in update.releases {
+            seen[usize::from(r.structure == away)] = true;
+        }
+        if seen == [true, true] {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("pending sites failed to resume {seen:?}");
+}
+
+#[test]
+fn impact_in_an_unallocated_chunk_is_harmless() {
+    let mut scene = Scene::new();
+    let grid = scene.add_grid(GridTransform::identity());
+    let mut city = Destruction::new(DestructionBudget::default()).unwrap();
+    let id = city
+        .register_structure(
+            &scene,
+            grid,
+            [IVec3::ZERO, IVec3::splat(10)],
+            StructureConfig::new(STONE, 9),
+        )
+        .unwrap();
+    let mut world = PhysicsWorld::new(Config::default()).unwrap();
+    city.apply_force(id, IVec3::X, DVec3::Y).unwrap();
+    for _ in 0..200 {
+        let f = city
+            .step(
+                &mut world,
+                &mut scene,
+                &TerrainMaterials::default(),
+                &[],
+                &[],
+            )
+            .unwrap();
+        if f.pending == 0 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("an empty hit never finished");
+}
+
+#[test]
+fn explicit_wake_refreshes_a_previously_empty_distant_registration() {
+    let mut scene = Scene::new();
+    let grid = scene.add_grid(GridTransform::identity());
+    let bounds = [IVec3::new(400, 0, 0), IVec3::new(405, 0, 4)];
+    let mut city = Destruction::new(DestructionBudget::default()).unwrap();
+    let id = city
+        .register_structure(&scene, grid, bounds, StructureConfig::new(STONE, 4))
+        .unwrap();
+    site(&mut scene, grid, 400);
+    scene
+        .grid_mut(grid)
+        .unwrap()
+        .set_voxel(IVec3::new(400, 0, 3), None);
+    city.wake(id);
+    let mut world = PhysicsWorld::new(Config::default()).unwrap();
+    let paint = TerrainMaterials::default();
+    for _ in 0..300 {
+        let f = city.step(&mut world, &mut scene, &paint, &[], &[]).unwrap();
+        if let Some(r) = f.releases.first() {
+            assert_eq!(r.cells, 8);
+            return;
+        }
+        if f.pending == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("wake missed a newly created page");
+}
