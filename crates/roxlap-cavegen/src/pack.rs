@@ -17,7 +17,7 @@
 
 use roxlap_formats::VoxColor;
 use roxlap_formats::edit::{SpanOp, Vspan, set_spans_with_colfunc};
-use roxlap_formats::vxl::Vxl;
+use roxlap_formats::vxl::{Vxl, slng};
 
 /// Voxlap's `MAXZDIM` — world height, one byte per z value → 256 voxels.
 pub const MAXZDIM: i32 = 256;
@@ -123,17 +123,53 @@ pub(crate) fn pack_with(
     set_spans_with_colfunc(&mut vxl, &air, SpanOp::Carve, |x, y, z| {
         color([x as u32, y as u32, z as u32])
     });
+    shrink_pool(&mut vxl, n_cols * (8 + EDIT_BYTES_PER_COLUMN));
     vxl
 }
 
+/// Move the columns together and cut the pool to `target` bytes, or to the
+/// columns alone if they need more. Mips go behind the pool, so a huge world
+/// would have no `u32` offsets left for them.
+fn shrink_pool(vxl: &mut Vxl, target: usize) {
+    if vxl.data.len() <= target {
+        return;
+    }
+    let mut data = std::mem::take(&mut vxl.data).into_vec();
+    let n_cols = vxl.column_offset.len() - 1;
+    let mut order: Vec<u32> = (0..n_cols as u32).collect();
+    order.sort_unstable_by_key(|&column| vxl.column_offset[column as usize]);
+    let mut end = 0;
+    for column in order {
+        let offset = &mut vxl.column_offset[column as usize];
+        let start = *offset as usize;
+        let len = slng(&data[start..]);
+        // Never past `start`, because the columns come in pool order.
+        data.copy_within(start..start + len, end);
+        *offset = end as u32;
+        end += len;
+    }
+    let len = end.max(target);
+    data.truncate(len);
+    data[end..].fill(0);
+    vxl.data = data.into_boxed_slice();
+    vxl.column_offset[n_cols] = len as u32;
+    // Mark the columns' new places as used.
+    vxl.reserve_edit_capacity(0);
+}
+
+/// Cave columns average ~50-150 bytes, so this leaves room for later edits.
+const EDIT_BYTES_PER_COLUMN: usize = 512;
+
 /// Bytes to add to the seed columns for `packed` bytes of finished ones.
 ///
-/// Cave columns average ~50-150 bytes, so 512 per column leaves room for
-/// later edits. Noisier grids need more, and twice their size covers gaps
-/// in the pool. Offsets into the pool are `u32`, so huge worlds get less.
+/// Grids that need more than [`EDIT_BYTES_PER_COLUMN`] get twice their size,
+/// which covers gaps in the pool. Offsets into the pool are `u32`, so huge
+/// worlds get less.
 fn headroom(n_cols: usize, packed: usize) -> usize {
     const MAX_POOL: usize = u32::MAX as usize & !3;
-    let wanted = n_cols.saturating_mul(512).max(packed.saturating_mul(2));
+    let wanted = n_cols
+        .saturating_mul(EDIT_BYTES_PER_COLUMN)
+        .max(packed.saturating_mul(2));
     wanted.min(MAX_POOL.saturating_sub(n_cols * 8))
 }
 
@@ -396,6 +432,25 @@ mod tests {
             let room = headroom(n_cols, packed);
             assert!(room >= packed, "{vsid}");
             assert!(u32::try_from(n_cols * 8 + room.next_multiple_of(4)).is_ok());
+        }
+    }
+
+    /// Mips go behind the pool, so it must not keep the packing headroom.
+    #[test]
+    fn a_detailed_world_leaves_room_for_mips_and_edits() {
+        let solid = |_, _, z: i32| z >= 122 || z % 2 == 0;
+        let (grid, color) = build_test_grid(16, solid, |_, _, z| 0x8000_0000 | z as u32);
+        let mut vxl = pack_dense_grid_to_vxl(&grid, &color, 16);
+        assert!(vxl.data.len() <= 256 * (8 + EDIT_BYTES_PER_COLUMN));
+        let columns =
+            |vxl: &Vxl| -> Vec<Vec<u8>> { (0..256).map(|i| vxl.column_data(i).to_vec()).collect() };
+        let packed = columns(&vxl);
+        vxl.generate_mips(2);
+        assert_eq!(columns(&vxl), packed);
+        // An edit must not land on another column.
+        roxlap_formats::edit::set_cube(&mut vxl, 3, 5, 0, None);
+        for (i, (now, before)) in columns(&vxl).iter().zip(&packed).enumerate() {
+            assert_eq!(now != before, i == 5 * 16 + 3, "column {i}");
         }
     }
 
