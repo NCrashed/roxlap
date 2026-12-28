@@ -141,7 +141,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shadows.
 - `KiraAudio`: a muffled source is no longer muffled twice in the reverb, so
   sounds behind walls echo more, as `send_occlusion_frac` describes. A new
-  sound no longer starts at the loudness of the voice it replaces, a loop
+  sound no longer starts at the loudness of the voice it replaces, not even
+  when it is updated right away, and doesn't play with invalid settings. A loop
   that fails to start no longer takes up a voice for good, and NaN or
   infinite parameters are ignored instead of silencing the output for good.
 - `SourcePool` reuses the slot that was stopped longest ago, so a stopped

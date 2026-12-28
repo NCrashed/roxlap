@@ -40,7 +40,8 @@ pub trait AudioOut {
     /// occlusion parameters **instantly** at spawn (no tween) — a fresh
     /// voice has nothing to zipper against, and a one-shot's envelope is
     /// often gone before a 120 ms ramp would arrive, so it must start
-    /// already muffled; pass `None` for a fully-clear start. Returns
+    /// already muffled; pass `None` for a fully-clear start. A sound with
+    /// a non-finite position or parameter should not play. Returns
     /// `None` when every pooled track is busy with something more
     /// important (the pool steals finished/oldest one-shots first, never
     /// loops).

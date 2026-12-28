@@ -88,6 +88,14 @@ fn finite<const N: usize>(values: [f32; N]) -> bool {
     values.iter().all(|v| v.is_finite())
 }
 
+fn usable(acoustics: &SourceAcoustics) -> bool {
+    finite([
+        acoustics.gain_db,
+        acoustics.lowpass_cutoff_hz,
+        acoustics.reverb_send_db,
+    ])
+}
+
 /// Linear reverb-return amplitude (`0..=1`) → send-track volume. On an
 /// aux send the reverb runs fully wet, so the room's wetness is the
 /// send LEVEL, not a dry/wet blend: `0` ⇒ silent return (dry room),
@@ -110,6 +118,14 @@ struct PoolTrack {
 }
 
 impl PoolTrack {
+    /// How to change a parameter: smoothly, but at once while the sound
+    /// hasn't started. Fading there would begin at the level of the track's
+    /// previous sound.
+    fn tween(&self) -> Tween {
+        let waiting = self.sound.as_ref().is_some_and(|s| s.position() == 0.0);
+        tween(if waiting { Duration::ZERO } else { FAST_TWEEN })
+    }
+
     /// Set the occlusion parameters. Non-finite ones are ignored.
     fn apply(&mut self, send: SendTrackId, acoustics: &SourceAcoustics, tween: Tween) {
         let &SourceAcoustics {
@@ -118,7 +134,7 @@ impl PoolTrack {
             reverb_send_db,
             ..
         } = acoustics;
-        if !finite([gain_db, lowpass_cutoff_hz, reverb_send_db]) {
+        if !usable(acoustics) {
             return;
         }
         self.track.set_volume(Decibels(gain_db), tween);
@@ -310,7 +326,9 @@ impl KiraAudio {
         looping: bool,
         initial: Option<&SourceAcoustics>,
     ) -> Option<SourceId> {
-        if !at.as_vec3().is_finite() {
+        let clear = SourceAcoustics::clear(&AcousticsConfig::default());
+        let acoustics = initial.unwrap_or(&clear);
+        if !(at.as_vec3().is_finite() && usable(acoustics)) {
             return None;
         }
         let data = self.sounds.get(sound.0)?.start_time(START_DELAY);
@@ -331,12 +349,7 @@ impl KiraAudio {
         }
         slot.track.set_position(mint_pos(at), tween(Duration::ZERO));
         // Instant initial occlusion (or clear) — no ramp on a fresh voice.
-        let clear = SourceAcoustics::clear(&AcousticsConfig::default());
-        slot.apply(
-            self.send_id,
-            initial.unwrap_or(&clear),
-            tween(Duration::ZERO),
-        );
+        slot.apply(self.send_id, acoustics, tween(Duration::ZERO));
         slot.sound = slot.track.play(data).ok();
         if slot.sound.is_none() {
             self.pool.release(id);
@@ -396,15 +409,17 @@ impl AudioOut for KiraAudio {
             return;
         }
         if let Some(idx) = self.pool.slot_of(id) {
-            self.tracks[idx]
-                .track
-                .set_position(mint_pos(pos), tween(FAST_TWEEN));
+            let slot = &mut self.tracks[idx];
+            let tween = slot.tween();
+            slot.track.set_position(mint_pos(pos), tween);
         }
     }
 
     fn apply_source(&mut self, id: SourceId, acoustics: &SourceAcoustics) {
         if let Some(idx) = self.pool.slot_of(id) {
-            self.tracks[idx].apply(self.send_id, acoustics, tween(FAST_TWEEN));
+            let slot = &mut self.tracks[idx];
+            let tween = slot.tween();
+            slot.apply(self.send_id, acoustics, tween);
         }
     }
 
@@ -417,8 +432,10 @@ impl AudioOut for KiraAudio {
         };
         // AU2.2 — Doppler: the playback rate IS the pitch factor; the
         // fast tween keeps a flyby from zippering.
-        if let Some(sound) = self.tracks[idx].sound.as_mut() {
-            sound.set_playback_rate(f64::from(factor), tween(FAST_TWEEN));
+        let slot = &mut self.tracks[idx];
+        let tween = slot.tween();
+        if let Some(sound) = slot.sound.as_mut() {
+            sound.set_playback_rate(f64::from(factor), tween);
         }
     }
 
@@ -580,6 +597,79 @@ mod tests {
         let loud = peak(&clear());
         assert!(loud > 0.1);
         assert!(peak(&muffled) < loud * 0.02);
+    }
+
+    /// A host may update a voice in the frame that starts it.
+    #[test]
+    fn updates_before_the_first_block_are_instant() {
+        let muffled = SourceAcoustics {
+            gain_db: -40.0,
+            ..clear()
+        };
+        type Start = fn(&mut KiraAudio, SoundKey, &SourceAcoustics) -> Option<SourceId>;
+        let starts: [Start; 2] = [
+            |audio, sound, acoustics| audio.play(sound, DVec3::X, Some(acoustics)),
+            |audio, sound, acoustics| audio.play_loop(sound, DVec3::X, Some(acoustics)),
+        ];
+        for start in starts {
+            let peak = |initial: &SourceAcoustics, update: fn(&mut KiraAudio, SourceId)| {
+                let mut audio = KiraAudio::with_capacity(1).unwrap();
+                let click = audio.register(&SoundBuffer {
+                    sample_rate: RATE,
+                    samples: vec![0.5; 480],
+                });
+                let id = start(&mut audio, click, initial).unwrap();
+                update(&mut audio, id);
+                render(&mut audio, 100).into_iter().fold(0.0, f32::max)
+            };
+            let quiet = peak(&muffled, |_, _| {});
+            let again = peak(&muffled, |audio, id| {
+                let muffled = SourceAcoustics {
+                    gain_db: -40.0,
+                    ..clear()
+                };
+                audio.apply_source(id, &muffled);
+            });
+            assert!((again / quiet - 1.0).abs() < 0.01, "{again} {quiet}");
+            // Too far away to be heard.
+            let far = peak(&clear(), |audio, id| {
+                audio.set_source_position(id, DVec3::X * 200.0);
+            });
+            assert_eq!(far, 0.0);
+        }
+    }
+
+    /// Later updates still fade, or they would crackle.
+    #[test]
+    fn updates_of_a_playing_sound_fade() {
+        let mut audio = KiraAudio::with_capacity(1).unwrap();
+        let hum = audio.register(&crate::synth::hum(RATE));
+        let id = audio.play_loop(hum, DVec3::X, None).unwrap();
+        render(&mut audio, 100);
+        let silent = SourceAcoustics {
+            gain_db: -60.0,
+            ..clear()
+        };
+        audio.apply_source(id, &silent);
+        assert!(rms(&render(&mut audio, 40)) > 0.01);
+        render(&mut audio, 100);
+        assert!(rms(&render(&mut audio, 40)) < 0.001);
+    }
+
+    #[test]
+    fn a_sound_with_invalid_settings_doesn_t_play() {
+        let mut audio = KiraAudio::with_capacity(1).unwrap();
+        let hum = audio.register(&crate::synth::hum(RATE));
+        let id = audio.play(hum, DVec3::X, None).unwrap();
+        for invalid in [f32::NAN, f32::INFINITY] {
+            let acoustics = SourceAcoustics {
+                lowpass_cutoff_hz: invalid,
+                ..clear()
+            };
+            assert_eq!(audio.play(hum, DVec3::X, Some(&acoustics)), None);
+            assert_eq!(audio.play_loop(hum, DVec3::X, Some(&acoustics)), None);
+        }
+        assert!(audio.pool.slot_of(id).is_some(), "the voice is not taken");
     }
 
     #[test]
