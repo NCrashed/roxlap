@@ -81,9 +81,11 @@ posed KV6 instances. One collision grid holds the masonry. The title shows
 measured FPS, internal resolution and **Auto** or **Fixed** mode. GPU rendering
 starts at 360 pixels high on discrete GPUs and 180 on low-power GPUs.
 After two slow half-second samples, Auto reduces the scene resolution to
-fit the measured frame time. It raises detail one step at a time after at
-least 2.5 seconds of spare capacity. The automatic steps are 180, 216, 270
-and 360 pixels high. The HUD stays at window resolution and shadows stay on.
+fit the measured frame time. A sample is slow if the average exceeds 21 ms,
+or if it exceeds 18 ms and at least three frames take 40 ms or more.
+Auto raises detail one step at a time after at least 2.5 seconds of spare
+capacity. The automatic steps are 180, 216, 270 and 360 pixels high.
+The HUD stays at window resolution and shadows stay on.
 
 Use `-- --fixed-resolution` to hold the starting preset, `-- --native` for
 window resolution, or `-- --no-shadows` to skip direct sun shadows.
@@ -932,6 +934,9 @@ collapse benchmark. This gives delayed failures time to reach the lower floor.
 ```sh
 cargo run --release -p roxlap-scene-demo --example foundry -- --colonnade --bench --bench-blast --fresh
 ```
+
+Replace `--bench-blast` with `--bench-x` to trigger **X** for 20 seconds
+from the same colonnade camera. Without either flag this view tests **C**.
 
 The window benchmarks use the interactive simulation thread. The tick
 counter excludes the player's extra steps. Compare ticks/s with FPS and

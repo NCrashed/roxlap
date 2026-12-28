@@ -81,13 +81,28 @@ fn court_cut(key: KeyCode) -> Option<props::cascade::Cut> {
     }
 }
 
-fn benchmark_key(experiment: play::Experiment, blast: bool) -> KeyCode {
-    match experiment {
-        play::Experiment::Colonnade if !blast => KeyCode::KeyC,
-        play::Experiment::Gate => KeyCode::KeyG,
-        play::Experiment::Collapse => KeyCode::KeyX,
-        _ => KeyCode::KeyB,
-    }
+fn benchmark_input<'a>(
+    experiment: play::Experiment,
+    flags: impl IntoIterator<Item = &'a str>,
+) -> (KeyCode, usize) {
+    use play::Experiment;
+    let key = match experiment {
+        Experiment::Colonnade => {
+            // Keep the colonnade camera for both longer demolition replays.
+            for flag in flags {
+                match flag {
+                    "--bench-blast" => return (KeyCode::KeyB, 20),
+                    "--bench-x" => return (KeyCode::KeyX, 20),
+                    _ => {}
+                }
+            }
+            KeyCode::KeyC
+        }
+        Experiment::Gate => KeyCode::KeyG,
+        Experiment::Collapse => KeyCode::KeyX,
+        Experiment::Default => KeyCode::KeyB,
+    };
+    (key, experiment.seconds())
 }
 
 fn destination(key: KeyCode, current: play::Location) -> play::Location {
@@ -661,20 +676,18 @@ impl Viewer<Live> {
     fn bench_cascade(&mut self, experiment: play::Experiment) {
         self.warm_up_window();
         self.screen.last = Instant::now();
-        let intact = std::env::args().any(|a| a == "--intact");
-        let blast = experiment == play::Experiment::Colonnade
-            && std::env::args().any(|a| a == "--bench-blast");
+        let flags: Vec<_> = std::env::args().collect();
+        let intact = flags.iter().any(|a| a == "--intact");
+        let (key, seconds) = benchmark_input(experiment, flags.iter().map(String::as_str));
         if !intact {
-            self.press(benchmark_key(experiment, blast));
+            self.press(key);
         }
         eprintln!(
-            "Foundry cascade {:?}, shadows={}, intact={intact}, blast={blast}",
+            "Foundry cascade {:?}, shadows={}, intact={intact}, key={key:?}",
             self.screen.renderer.logical_dims(),
             self.screen.shadows
         );
         let mut frames = Vec::new();
-        // The bracket failure can take over ten seconds to reach the lower gallery.
-        let seconds = if blast { 20 } else { experiment.seconds() };
         for second in 1..=seconds {
             let start = Instant::now();
             let mut peak = 0;
@@ -862,18 +875,22 @@ fn reset_keeps_the_court_and_the_scene_keys_toggle_independently() {
 
 #[test]
 fn the_window_bench_uses_the_selected_demolition_key() {
-    use play::Experiment::{Colonnade, Default, Gate};
+    use play::Experiment::{Collapse, Colonnade, Default, Gate};
     use props::cascade::Cut;
     assert!(matches!(court_cut(KeyCode::KeyX), Some(Cut::Collapse)));
     assert!(matches!(court_cut(KeyCode::KeyG), Some(Cut::Gate)));
     assert!(matches!(court_cut(KeyCode::KeyC), Some(Cut::Column)));
     assert!(court_cut(KeyCode::KeyB).is_none());
+    assert_eq!(benchmark_input(Collapse, []), (KeyCode::KeyX, 20));
+    assert_eq!(benchmark_input(Gate, ["--bench-x"]), (KeyCode::KeyG, 10));
+    assert_eq!(benchmark_input(Default, []), (KeyCode::KeyB, 10));
+    assert_eq!(benchmark_input(Colonnade, []), (KeyCode::KeyC, 10));
     assert_eq!(
-        benchmark_key(play::Experiment::Collapse, false),
-        KeyCode::KeyX
+        benchmark_input(Colonnade, ["--bench-blast"]),
+        (KeyCode::KeyB, 20)
     );
-    assert_eq!(benchmark_key(Gate, false), KeyCode::KeyG);
-    assert_eq!(benchmark_key(Default, false), KeyCode::KeyB);
-    assert_eq!(benchmark_key(Colonnade, false), KeyCode::KeyC);
-    assert_eq!(benchmark_key(Colonnade, true), KeyCode::KeyB);
+    assert_eq!(
+        benchmark_input(Colonnade, ["--fresh", "--bench-x"]),
+        (KeyCode::KeyX, 20)
+    );
 }

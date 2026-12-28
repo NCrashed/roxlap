@@ -56,10 +56,10 @@ impl Quality {
         let Some(sampler) = &mut self.sampler else {
             return;
         };
-        let Some(ms) = sampler.frame(elapsed) else {
+        let Some((ms, long_frames)) = sampler.frame(elapsed) else {
             return;
         };
-        let next = sampler.adjust(self.level, ms);
+        let next = sampler.adjust(self.level, ms, long_frames);
         if next != self.level {
             self.level = next;
             *sampler = Sampler::new();
@@ -73,8 +73,15 @@ struct Sampler {
     warmup: u8,
     elapsed: Duration,
     frames: u32,
+    long_frames: u32,
     slow: u8,
     fast: u8,
+}
+
+// A mailbox can alternate short submissions with several 40–60 ms waits.
+// React to the waits only if throughput also falls below about 55 Hz.
+fn slow_window(ms: f64, long_frames: u32) -> bool {
+    ms > 21. || (ms > 18. && long_frames >= 3)
 }
 
 impl Sampler {
@@ -83,12 +90,13 @@ impl Sampler {
             warmup: 4,
             elapsed: Duration::ZERO,
             frames: 0,
+            long_frames: 0,
             slow: 0,
             fast: 0,
         }
     }
 
-    fn frame(&mut self, dt: Duration) -> Option<f64> {
+    fn frame(&mut self, dt: Duration) -> Option<(f64, u32)> {
         if dt >= Duration::from_secs(1) {
             *self = Self::new();
             return None;
@@ -99,19 +107,20 @@ impl Sampler {
         }
         self.elapsed += dt;
         self.frames += 1;
+        self.long_frames += u32::from(dt >= Duration::from_millis(40));
         if self.elapsed < Duration::from_millis(500) || self.frames < 8 {
             return None;
         }
         let ms = self.elapsed.as_secs_f64() * 1000. / f64::from(self.frames);
         self.frames = 0;
         self.elapsed = Duration::ZERO;
-        Some(ms)
+        Some((ms, std::mem::take(&mut self.long_frames)))
     }
 
-    fn adjust(&mut self, level: usize, ms: f64) -> usize {
+    fn adjust(&mut self, level: usize, ms: f64, long_frames: u32) -> usize {
         // Require two slow windows, even for large spikes. Estimate how
         // many pixels can fit in a 60 Hz frame without a series of resizes.
-        if ms > 21. {
+        if slow_window(ms, long_frames) {
             self.fast = 0;
             self.slow = self.slow.saturating_add(1);
             if self.slow < 2 {
@@ -125,7 +134,7 @@ impl Sampler {
         }
         self.slow = 0;
         // Only step up after 2.5 seconds with enough spare time for the
-        // larger pixel count. The 18–21 ms gap avoids bouncing back down.
+        // larger pixel count. Keep headroom for the next preset.
         if level >= DEFAULT {
             return level;
         }
@@ -215,8 +224,8 @@ mod tests {
     fn a_preset_that_fits_the_pixel_budget_exactly_is_kept() {
         let mut sampler = Sampler::new();
         let ms = 1000. / (60. * 0.75 * 0.75);
-        assert_eq!(sampler.adjust(DEFAULT, ms), DEFAULT);
-        assert_eq!(HEIGHTS[sampler.adjust(DEFAULT, ms)], 270);
+        assert_eq!(sampler.adjust(DEFAULT, ms, 0), DEFAULT);
+        assert_eq!(HEIGHTS[sampler.adjust(DEFAULT, ms, 0)], 270);
     }
 
     #[test]
@@ -232,6 +241,29 @@ mod tests {
             feed(&mut q, 1, 47);
         }
         assert_eq!(q.height(), 360);
+    }
+
+    #[test]
+    fn frequent_long_frames_matter_only_with_sustained_low_throughput() {
+        // Each row fills exactly one sampling window. Only the first has
+        // both three long waits and an average between 18 and 21 ms.
+        for (normal, stalls, wait, height) in [
+            (24, 3, 40, 270),
+            (24, 3, 39, 360),
+            (24, 2, 60, 360),
+            (25, 3, 40, 360),
+        ] {
+            let mut q = Quality::new(false, false, false);
+            feed(&mut q, 4, 16);
+            for _ in 0..2 {
+                assert_eq!(q.height(), 360);
+                for _ in 0..normal {
+                    q.observe(Duration::from_micros(384_000 / normal));
+                }
+                feed(&mut q, stalls, wait);
+            }
+            assert_eq!(q.height(), height, "{stalls} waits of {wait} ms");
+        }
     }
 
     #[test]
