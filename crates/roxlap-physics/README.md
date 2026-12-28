@@ -93,6 +93,13 @@ window resolution, or `-- --no-shadows` to skip direct sun shadows.
 Manual **−** and **+** also allow 450p, 540p and native resolution.
 Press **0** to resume Auto.
 
+For a stationary camera and an unchanged scene, Foundry can reuse the
+last GPU colour and depth while updating the HUD and simulation. The title
+shows how many presentations reused the scene in the last sample. Only the
+interactive loop limits these idle refreshes to 120 Hz. Auto
+samples only newly rendered views. Motion, edits, changing shadows or
+resolution, and moving debris require a fresh frame.
+
 ### Saving destruction
 
 Press **F5** after making a cut or during a collapse. Wait for **Saved** in
@@ -947,8 +954,12 @@ runs, fragment publication measurements and recorded tours advance
 synchronously by step count.
 Worker timing can change the order of later impacts and the number of
 fragments. The masonry seed applies only to the aqueduct.
-For two runs with identical lighting and no collapse, compare
-`--colonnade --bench --intact --fixed-resolution` with `--colonnade --bench --intact`.
+To compare GPU throughput at the same internal resolution without a collapse,
+use `--colonnade --fresh --bench --intact --bench-size=1920x1016 --bench-pan`.
+The camera sweeps continuously. Each sample should report `0 reused`.
+Omit `--bench-pan` to measure stationary presentation, including reused frames.
+The size override pins the ray grid even if the desktop limits the window.
+Omit it to compare Auto with `--fixed-resolution` at the starting preset.
 
 To compare moving loads without timing the renderer or random debris contacts,
 run the same two 600-step paths in the intact temple.

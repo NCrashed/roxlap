@@ -192,6 +192,10 @@ struct GridSync {
 }
 
 impl GridSync {
+    fn current(&self, grid: &roxlap_scene::Grid) -> bool {
+        self.complete_at == grid.mutation_counter()
+    }
+
     // Release before installing. A moving window can reuse its outgoing
     // payloads immediately, even when the frame has a zero upload budget.
     fn recycle(&mut self, grid: &roxlap_scene::Grid, mut evict: impl FnMut(IVec3)) -> usize {
@@ -1350,6 +1354,19 @@ impl GpuBackend {
         }
     }
 
+    pub(crate) fn redraw_last_scene(&mut self, scene: &Scene) -> bool {
+        // Streamed detail and predictive loads need their per-frame pump.
+        // On regular grids, let budgeted edits drain before reusing a frame.
+        self.detail.stats.capacity == 0
+            && self.resident_matches_scene(scene)
+            && self
+                .grid_ids
+                .iter()
+                .zip(&self.sync)
+                .all(|(&id, sync)| scene.grid(id).is_some_and(|grid| sync.current(grid)))
+            && self.gpu.redraw_last_scene()
+    }
+
     /// Present the frame `render` composited, with no UI overlay.
     pub(crate) fn present(&mut self) {
         self.gpu.present();
@@ -1594,7 +1611,7 @@ impl GpuBackend {
                 continue;
             };
             let mutations = grid.mutation_counter();
-            if sync.complete_at == mutations {
+            if sync.current(grid) {
                 continue;
             }
             evicted += sync.recycle(grid, |at| {

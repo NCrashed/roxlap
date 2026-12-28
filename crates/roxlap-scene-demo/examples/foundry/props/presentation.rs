@@ -15,6 +15,27 @@ pub struct Drawing {
     dust: Vec<(DynSpriteTransform, Rgb, u8)>,
 }
 
+impl Drawing {
+    fn effects_active(&self) -> bool {
+        !self.dust.is_empty() || self.shot.is_some()
+    }
+
+    // Compare both snapshots before draining page updates. A changing pair
+    // also means that interpolation can move a sprite between snapshots.
+    fn unchanged(&self, old: &Self) -> bool {
+        self.pages.is_empty()
+            && !self.effects_active()
+            && !old.effects_active()
+            && self.cables == old.cables
+            && self.bodies.len() == old.bodies.len()
+            && self.bodies.iter().all(|(id, (now, scale))| {
+                old.bodies.get(id).is_some_and(|(then, size)| {
+                    size == scale && now.position == then.position && now.rotation == then.rotation
+                })
+            })
+    }
+}
+
 pub struct Models {
     bodies: HashMap<BodyId, Instances>,
     cables: HashMap<JointId, SpriteInstanceId>,
@@ -122,7 +143,8 @@ fn shot_model() -> roxlap_render::Kv6 {
 }
 
 impl Models {
-    pub fn accept(&mut self, mut frame: Drawing, r: &mut SceneRenderer) {
+    pub fn accept(&mut self, mut frame: Drawing, r: &mut SceneRenderer) -> bool {
+        let unchanged = frame.unchanged(&self.current);
         self.bodies.retain(|id, instances| {
             if frame.bodies.contains_key(id) {
                 return true;
@@ -140,6 +162,7 @@ impl Models {
         self.pages(frame.pages.drain(..), r);
         self.dust(&frame.dust, r);
         self.previous = std::mem::replace(&mut self.current, frame);
+        unchanged
     }
 
     fn pages(&mut self, updates: impl Iterator<Item = (BodyId, Changes)>, r: &mut SceneRenderer) {
@@ -231,6 +254,42 @@ impl Models {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_unchanged_poses_and_geometry_can_reuse_a_frame() {
+        let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
+        let body = world
+            .spawn(roxlap_physics::Body::ball(DVec3::ZERO, 1., 1.))
+            .unwrap();
+        let state = world.body(body).unwrap();
+        let mut old = Drawing::default();
+        let mut new = Drawing::default();
+        assert!(new.unchanged(&old));
+        new.bodies.insert(body, (state, 1.));
+        assert!(!new.unchanged(&old));
+        old.bodies.insert(body, (state, 1.));
+        assert!(new.unchanged(&old));
+        new.bodies.get_mut(&body).unwrap().0.position.x += 0.1;
+        assert!(!new.unchanged(&old));
+        new.bodies.insert(body, (state, 2.));
+        assert!(!new.unchanged(&old));
+        new.bodies.insert(body, (state, 1.));
+        new.shot = Some((body, state));
+        assert!(!new.unchanged(&old) && !old.unchanged(&new));
+        new.shot = None;
+        new.dust.push((DynSpriteTransform::default(), Rgb(0), 255));
+        assert!(!new.unchanged(&old) && !old.unchanged(&new));
+        new.dust.clear();
+        new.pages.push((
+            body,
+            Changes {
+                replace: true,
+                fresh: std::collections::BTreeMap::new(),
+                edited: vec![],
+            },
+        ));
+        assert!(!new.unchanged(&old));
+    }
 
     #[test]
     fn interpolate_existing_bodies_and_snap_new_ones() {

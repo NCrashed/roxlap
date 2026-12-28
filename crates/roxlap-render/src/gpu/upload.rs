@@ -433,6 +433,8 @@ mod tests {
         );
         assert_eq!(sync.dirty_rect(IVec3::ZERO, None), None);
         assert_eq!(sync.pending(grid, 0), (vec![], true));
+        sync.complete_at = grid.mutation_counter();
+        assert!(sync.current(grid));
         grid.chunks.remove(&IVec3::ZERO);
         grid.set_voxel(IVec3::new(129, 10, 10), color);
         grid.set_voxel(IVec3::new(257, 10, 10), color);
@@ -444,10 +446,13 @@ mod tests {
         assert!(!complete);
         assert_eq!(first.len(), 1);
         sync.chunk_versions.extend(first);
+        assert!(!sync.current(grid), "a partial upload cannot enable reuse");
         let (second, complete) = sync.pending(grid, 1);
         assert!(complete);
         assert_eq!(second.len(), 1);
         sync.chunk_versions.extend(second);
+        sync.complete_at = grid.mutation_counter();
+        assert!(sync.current(grid));
         assert_eq!(sync.pending(grid, 1), (vec![], true));
         grid.bump_chunk_version(IVec3::X);
         assert_eq!(

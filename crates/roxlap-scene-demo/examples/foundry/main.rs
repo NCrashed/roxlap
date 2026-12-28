@@ -25,7 +25,7 @@ use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
     event::{DeviceEvent, DeviceId, MouseButton, MouseScrollDelta, WindowEvent},
-    event_loop::{ActiveEventLoop, EventLoop},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{KeyCode, PhysicalKey},
     window::{CursorGrabMode, Window, WindowId},
 };
@@ -33,8 +33,17 @@ use winit::{
 struct Meter {
     since: Instant,
     frames: u32,
+    last_reused: bool,
+    reused: u32,
 }
 impl Meter {
+    // Limit only idle presentations to 120 Hz. The event loop is still
+    // available for mouse look and other input during this interval.
+    fn idle_deadline(&self, last: Instant, now: Instant) -> Option<Instant> {
+        let deadline = last + Duration::from_secs_f64(1. / 120.);
+        (self.last_reused && now < deadline).then_some(deadline)
+    }
+
     fn update(
         &mut self,
         window: &Window,
@@ -44,14 +53,21 @@ impl Meter {
         summary: &str,
     ) {
         self.frames += 1;
+        self.reused += u32::from(self.last_reused);
         let elapsed = self.since.elapsed().as_secs_f64();
         if elapsed >= 1. {
             let (w, h) = renderer.logical_dims();
             let fps = f64::from(self.frames) / elapsed;
             let sun = if shadows { "on" } else { "off" };
             let mode = if automatic { "Auto" } else { "Fixed" };
-            window.set_title(&format!("The Sun Foundry   |   {:?}   {fps:.0} FPS   |   {w} × {h} {mode}  [− / + / 0]    Shadows {sun}  [L]{}",renderer.backend(), summary));
+            let cached = if self.reused == 0 {
+                String::new()
+            } else {
+                format!(" ({} reused)", self.reused)
+            };
+            window.set_title(&format!("The Sun Foundry   |   {:?}   {fps:.0} FPS{cached}   |   {w} × {h} {mode}  [− / + / 0]    Shadows {sun}  [L]{}",renderer.backend(), summary));
             self.frames = 0;
+            self.reused = 0;
             self.since = Instant::now();
         }
     }
@@ -79,6 +95,17 @@ fn court_cut(key: KeyCode) -> Option<props::cascade::Cut> {
         KeyCode::KeyX => Some(Cut::Collapse),
         _ => None,
     }
+}
+
+// A hidden window can be smaller than the requested client area on
+// tiling desktops. Pin the ray grid separately for comparable GPU runs.
+fn bench_size<'a>(args: impl IntoIterator<Item = &'a str>) -> Option<(u32, u32)> {
+    let value = args
+        .into_iter()
+        .find_map(|s| s.strip_prefix("--bench-size="))?;
+    let (w, h) = value.split_once('x')?;
+    let size = (w.parse().ok()?, h.parse().ok()?);
+    matches!(size, (1..=8192, 1..=8192)).then_some(size)
 }
 
 fn benchmark_input<'a>(
@@ -137,6 +164,7 @@ struct Screen {
     hud: bool,
     last: Instant,
     quality: Quality,
+    bench_size: Option<(u32, u32)>,
     shadows: bool,
     meter: Meter,
 }
@@ -205,10 +233,13 @@ impl Viewer {
                 notice: slots::Notice::new(notice),
                 models,
                 quality,
+                bench_size: None,
                 shadows: !cpu && !std::env::args().any(|a| a == "--no-shadows"),
                 meter: Meter {
                     since: Instant::now(),
                     frames: 0,
+                    last_reused: false,
+                    reused: 0,
                 },
                 window,
                 renderer,
@@ -594,7 +625,10 @@ impl Viewer<Live> {
 
     fn draw(&mut self) {
         let now = Instant::now();
-        self.screen.quality.observe(now - self.screen.last);
+        // Presenting an unchanged view says nothing about the cost of a new one.
+        if !self.screen.meter.last_reused && self.screen.bench_size.is_none() {
+            self.screen.quality.observe(now - self.screen.last);
+        }
         let elapsed = (now - self.screen.last).as_secs_f64().min(0.1);
         self.screen.last = now;
         let axis = |a, b| {
@@ -626,15 +660,14 @@ impl Viewer<Live> {
         let _ = strike;
         let size = self.screen.window.inner_size();
         let scale = (self.screen.quality.height() as f32 / size.height.max(1) as f32).min(1.);
-        self.screen
-            .renderer
-            .set_render_resolution(roxlap_render::RenderResolution::Scale(scale));
-        view::render(
+        let resolution = match self.screen.bench_size {
+            Some((w, h)) => roxlap_render::RenderResolution::Fixed { w, h },
+            None => roxlap_render::RenderResolution::Scale(scale),
+        };
+        self.screen.renderer.set_render_resolution(resolution);
+        self.screen.meter.last_reused = self.play.render(
             &mut self.screen.renderer,
             &self.screen.sky,
-            &mut self.play.scene,
-            self.play.location,
-            &self.play.hud.camera,
             self.screen.shadows,
         );
         self.screen.meter.update(
@@ -674,9 +707,11 @@ impl Viewer<Live> {
     }
 
     fn bench_cascade(&mut self, experiment: play::Experiment) {
+        let flags: Vec<_> = std::env::args().collect();
+        self.screen.bench_size = bench_size(flags.iter().map(String::as_str));
+        let pan = flags.iter().any(|a| a == "--bench-pan");
         self.warm_up_window();
         self.screen.last = Instant::now();
-        let flags: Vec<_> = std::env::args().collect();
         let intact = flags.iter().any(|a| a == "--intact");
         let (key, seconds) = benchmark_input(experiment, flags.iter().map(String::as_str));
         if !intact {
@@ -688,15 +723,24 @@ impl Viewer<Live> {
             self.screen.shadows
         );
         let mut frames = Vec::new();
+        let sweep = Instant::now();
+        let mut yaw = 0.;
         for second in 1..=seconds {
             let start = Instant::now();
             let mut peak = 0;
             let mut particles = 0;
             let first_tick = self.play.completed_steps();
+            let mut reused = 0;
             frames.clear();
             loop {
                 let t = Instant::now();
+                if pan {
+                    let next = 0.14 * (sweep.elapsed().as_secs_f64() * 1.5).sin();
+                    self.look(next - yaw, 0.);
+                    yaw = next;
+                }
                 self.draw();
+                reused += usize::from(self.screen.meter.last_reused);
                 frames.push(t.elapsed());
                 peak = peak.max(self.play.fragments);
                 particles = particles.max(self.play.particles);
@@ -721,7 +765,7 @@ impl Viewer<Live> {
                     format!(", foundation {n}%, {left} masonry cells")
                 });
             eprintln!(
-                "sample {second:2}, {fps:.1} fps, p95 {p95:?}, peak {peak} fragments, {particles} particles, {w}×{h}, {hz:.1} ticks/s{foundation}"
+                "sample {second:2}, {fps:.1} fps, p95 {p95:?}, peak {peak} fragments, {particles} particles, {w}×{h}, {hz:.1} ticks/s, {reused} reused{foundation}"
             );
         }
     }
@@ -776,6 +820,9 @@ impl ApplicationHandler for App {
             && let DeviceEvent::MouseMotion { delta: (x, y) } = event
         {
             v.look(x * 0.0025, y * 0.0025);
+            if v.screen.meter.last_reused {
+                v.screen.window.request_redraw();
+            }
         }
     }
     fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
@@ -804,13 +851,21 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } => {
                 v.keyboard(events, &event);
             }
-            WindowEvent::RedrawRequested => {
-                v.draw();
-                v.screen.window.request_redraw();
-            }
+            WindowEvent::RedrawRequested => v.draw(),
             _ => {}
         }
     }
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        let Some(v) = &self.0 else { return };
+        let screen = &v.screen;
+        if let Some(deadline) = screen.meter.idle_deadline(screen.last, Instant::now()) {
+            events.set_control_flow(ControlFlow::WaitUntil(deadline));
+        } else {
+            events.set_control_flow(ControlFlow::Wait);
+            screen.window.request_redraw();
+        }
+    }
+
     fn exiting(&mut self, _: &ActiveEventLoop) {
         if let Some(v) = &mut self.0 {
             v.screen.renderer.wait_idle();
@@ -893,4 +948,28 @@ fn the_window_bench_uses_the_selected_demolition_key() {
         benchmark_input(Colonnade, ["--fresh", "--bench-x"]),
         (KeyCode::KeyX, 20)
     );
+}
+
+#[test]
+fn benchmark_pixels_do_not_depend_on_the_desktop_size() {
+    assert_eq!(bench_size(["--bench-size=1920x1016"]), Some((1920, 1016)));
+    assert_eq!(bench_size(["--native"]), None);
+    assert_eq!(bench_size(["--bench-size=0x1016"]), None);
+    assert_eq!(bench_size(["--bench-size=1080p"]), None);
+}
+
+#[test]
+fn only_identical_frames_wait_for_the_idle_refresh() {
+    let now = Instant::now();
+    let mut meter = Meter {
+        since: now,
+        frames: 0,
+        last_reused: false,
+        reused: 0,
+    };
+    assert_eq!(meter.idle_deadline(now, now), None);
+    meter.last_reused = true;
+    let deadline = meter.idle_deadline(now, now).unwrap();
+    assert!(deadline > now && deadline - now < Duration::from_millis(10));
+    assert_eq!(meter.idle_deadline(now, deadline), None);
 }

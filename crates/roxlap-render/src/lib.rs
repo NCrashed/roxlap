@@ -2536,6 +2536,19 @@ impl SceneRenderer {
         self.state.materials_dirty = false;
     }
 
+    /// Reuse the last GPU scene before drawing fresh overlays and presenting.
+    /// Only call this when the camera, world, lighting and sprites are unchanged.
+    /// This skips animation and uploads. Grids with streamed detail and
+    /// unfinished terrain uploads still need a full render.
+    ///
+    /// If this returns false (including on CPU), call [`Self::render`] instead.
+    pub fn redraw_last_scene(&mut self, scene: &Scene) -> bool {
+        match &mut self.inner {
+            BackendImpl::Gpu(g) => g.redraw_last_scene(scene),
+            BackendImpl::Cpu(_) => false,
+        }
+    }
+
     /// Draw world-space [`Line3`] segments over the frame
     /// [`render`](Self::render) composited, using that frame's camera +
     /// projection + depth buffer. Call **after** [`render`](Self::render)

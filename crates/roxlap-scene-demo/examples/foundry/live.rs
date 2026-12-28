@@ -276,7 +276,12 @@ impl CameraTrack {
         // Never extrapolate through the floor if a heavy step runs late.
         let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
         let alpha = (elapsed / self.span).min(1.);
-        let eye = self.previous.lerp(self.eye, alpha);
+        // Interpolating identical endpoints can introduce sub-ulp jitter.
+        let eye = if self.previous == self.eye {
+            self.eye
+        } else {
+            self.previous.lerp(self.eye, alpha)
+        };
         (
             Camera::from_yaw_pitch(eye.to_array(), self.aim.yaw, self.aim.pitch),
             alpha,
@@ -284,7 +289,24 @@ impl CameraTrack {
     }
 }
 
+// Each Live owns one scene with a fixed sky and lighting rig. Terrain
+// edits also cover changes to the temple's lamps. The renderer checks sizes.
+#[derive(Default)]
+struct CachedView {
+    stable: bool,
+    last: Option<(Camera, bool)>,
+}
+
+impl CachedView {
+    fn reusable(&mut self, camera: Camera, shadows: bool) -> bool {
+        let next = self.stable.then_some((camera, shadows));
+        let previous = std::mem::replace(&mut self.last, next);
+        self.stable && previous == next
+    }
+}
+
 pub struct Live {
+    cached: CachedView,
     saving: Option<mpsc::Receiver<io::Result<()>>>,
     thread: SimulationThread<World>,
     camera: CameraTrack,
@@ -314,6 +336,7 @@ impl Live {
         let frame = world.snapshot();
         models.accept(frame.drawing, r);
         Ok(Self {
+            cached: CachedView::default(),
             thread: world.spawn()?,
             saving: None,
             camera: CameraTrack::new(frame.aim, frame.eye),
@@ -379,11 +402,33 @@ impl Live {
         self.summary = frame.summary;
         self.fragments = frame.fragments;
         self.particles = frame.particles;
+        let clean = frame.terrain.is_empty();
         for chunk in frame.terrain {
             chunk.install(&mut self.scene);
         }
-        models.accept(frame.drawing, renderer);
+        self.cached.stable = models.accept(frame.drawing, renderer) && clean;
         frame.strike
+    }
+
+    pub fn render(
+        &mut self,
+        renderer: &mut SceneRenderer,
+        sky: &roxlap_core::sky::Sky,
+        shadows: bool,
+    ) -> bool {
+        if self.cached.reusable(self.hud.camera, shadows) && renderer.redraw_last_scene(&self.scene)
+        {
+            return true;
+        }
+        crate::view::render(
+            renderer,
+            sky,
+            &mut self.scene,
+            self.location,
+            &self.hud.camera,
+            shadows,
+        );
+        false
     }
 
     pub fn draw(
@@ -431,6 +476,24 @@ mod tests {
     use super::*;
     use crate::architecture::{JADE, paint};
     use roxlap_scene::GridTransform;
+
+    #[test]
+    fn reuse_requires_two_stable_views_and_stops_immediately_on_change() {
+        let mut view = CachedView::default();
+        let mut cam = Camera::default();
+        assert!(!view.reusable(cam, true));
+        view.stable = true;
+        assert!(!view.reusable(cam, true));
+        assert!(view.reusable(cam, true));
+        cam.pos[0] += 0.001;
+        assert!(!view.reusable(cam, true));
+        assert!(!view.reusable(cam, false));
+        assert!(view.reusable(cam, false));
+        view.stable = false;
+        assert!(!view.reusable(cam, false));
+        view.stable = true;
+        assert!(!view.reusable(cam, false));
+    }
 
     #[test]
     fn camera_uses_local_look_interpolates_skipped_steps_and_snaps_on_respawn() {
