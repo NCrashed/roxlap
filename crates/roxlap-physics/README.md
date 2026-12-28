@@ -805,10 +805,11 @@ rechecks remote supports and chunk versions after each commit and advances
 a region's release queue only on success. A stale batch can retry on fresh
 geometry. By default up to two asynchronous edits can commit per tick.
 
-The colonnades release whole members in batches, starting at the bottom.
-The stairs and gate have no prescribed
-floor or column seams. Once stone loses support, the worker splits large
-releases along inclined, uneven planes until each batch holds at most
+The colonnades release unsupported stone one bay at a time, starting
+at the bottom of each bay. This keeps the roof close behind its columns.
+The stairs and gate have no prescribed floor or column seams. Once stone
+loses support, the worker splits large releases along inclined, uneven
+planes until each batch holds at most
 8,192 stone voxels. Face connectivity within each batch determines the
 individual bodies.
 

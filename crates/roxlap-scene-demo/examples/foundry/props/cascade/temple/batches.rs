@@ -1,6 +1,6 @@
 //! A wing can lose several storeys in a single solve. Publish complete
-//! members from the ground up, keeping direct mask planning off the hot path
-//! for the rest of the wing. Labels still split disconnected rigid bodies.
+//! members from the ground up within each bay. The next disconnected bay
+//! can wait while the first one falls. Labels still split disconnected bodies.
 use super::{super::CutMask, FractureAction, IVec3, LEVELS, Member, frame, label};
 use std::{
     cmp::Reverse,
@@ -56,11 +56,28 @@ fn member(p: IVec3, kind: Member) -> (Reverse<i32>, i32, i32) {
     (Reverse(top), row, bay)
 }
 
+// Follow the footing failure from the sanctuary towards the entrance.
+// A span travels with its rear column. The first span has both entrance
+// columns. Keep the two inner porticoes and their shared decks together.
+fn bay_order(p: IVec3, kind: Member) -> (Reverse<i32>, i32) {
+    if p.y.abs() < 60 {
+        return (Reverse(super::LEFT.midpoint(super::RIGHT)), 0);
+    }
+    let at = if matches!(kind, Member::Beam) {
+        frame::COLUMNS[beam(p) as usize]
+    } else {
+        column(p.x).max(frame::COLUMNS[1])
+    };
+    (Reverse(at), p.y.signum())
+}
+
 pub(super) fn spans(loose: &[IVec3]) -> VecDeque<CutMask> {
     let mut groups = BTreeMap::<_, CutMask>::new();
     for &p in loose {
         let kind = label(p);
-        let mask = groups.entry(member(p, kind)).or_default();
+        let mask = groups
+            .entry((bay_order(p, kind), member(p, kind)))
+            .or_default();
         mask.push((p, FractureAction::Detach(kind as u16)));
     }
     let mut queue = VecDeque::<CutMask>::new();

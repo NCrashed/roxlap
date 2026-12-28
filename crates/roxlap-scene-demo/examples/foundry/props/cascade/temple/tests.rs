@@ -118,10 +118,18 @@ fn colonnade_releases_whole_bays_bottom_first_and_removes_hanging_vines() {
         }
     }
     assert_eq!(seen.len(), loose.len());
+    // A disconnected bay should fall before its neighbours have all
+    // lost their ground floors. Otherwise the roof hovers for seconds.
+    for x in [-82, -46, -10, 16] {
+        let foot = seen[&IVec3::new(x, 73, 142)];
+        let cap = seen[&IVec3::new(x, 73, 18)];
+        assert!(cap >= foot && cap - foot <= 8, "bay {x}: {foot}..{cap}");
+    }
     let deck = seen[&IVec3::new(-101, 73, 126)];
     assert!(seen[&IVec3::new(-82, 73, 142)] < deck);
     assert!(deck < seen[&IVec3::new(-82, 73, 103)]);
     assert_eq!(deck, seen[&IVec3::new(-117, 87, 129)]);
+    assert_eq!(deck, seen[&IVec3::new(-83, 60, 126)]);
     assert!(
         queue[deck]
             .iter()
