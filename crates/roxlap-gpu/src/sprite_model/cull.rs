@@ -183,7 +183,10 @@ impl CullInstance {
         let mut cull = Self {
             gpu: SpriteInstanceGpu::new(instance.model_id, instance),
             radius: 0.0,
-            model_radius: registry.model(instance.model_id).bound_radius(),
+            // An upload may still contain instances of a removed model.
+            model_radius: registry
+                .model_checked(instance.model_id)
+                .map_or(0.0, super::model::SpriteModel::bound_radius),
             max_scale: 0.0,
             colmul: None,
         };

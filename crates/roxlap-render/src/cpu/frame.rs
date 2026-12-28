@@ -22,13 +22,15 @@ use roxlap_scene::render::{
     ComposedFrameParams, CpuFog, SceneRenderScratch, SceneViewCutout, render_scene_composed_frame,
 };
 
-use super::{CpuBackend, DenseCacheEntry, dense_or_decode};
+use super::{
+    CpuBackend,
+    sprites::{DenseCacheEntry, dense_or_decode},
+};
 use crate::fow_cull::FogSpriteCull;
 use crate::{AerialFog, FrameParams, SceneState, ViewCutout};
 
 /// Match the host projection to the actual ray grid. Scaling the focal
 /// length by the vertical ratio keeps the vertical field of view fixed.
-#[allow(clippy::cast_precision_loss)]
 fn projection(src: &OpticastSettings, width: u32, height: u32) -> Option<OpticastSettings> {
     if width == 0 || height == 0 {
         return None;
@@ -52,14 +54,13 @@ fn projection(src: &OpticastSettings, width: u32, height: u32) -> Option<Opticas
 
 fn view_cutout(cut: ViewCutout, cam: &CameraState, hz: f32, ssaa: u32) -> Option<SceneViewCutout> {
     let [_, _, z] = crate::camera_coords(cam, cut.focus_world);
-    if f64::from(z) < crate::CUTOUT_NEAR_Z || hz <= 0.0 {
+    if f64::from(z) < crate::frame_params::CUTOUT_NEAR_Z || hz <= 0.0 {
         return None;
     }
     // Radius and feather arrive in logical pixels, hz in render pixels.
-    #[allow(clippy::cast_precision_loss)]
     let scale = ssaa.max(1) as f32;
     let (tan_outer, tan_inner) =
-        crate::cutout_cone_tans(cut.radius_px * scale, cut.feather_px * scale, hz);
+        crate::frame_params::cutout_cone_tans(cut.radius_px * scale, cut.feather_px * scale, hz);
     Some(SceneViewCutout {
         tan_outer,
         tan_inner,
@@ -353,13 +354,15 @@ impl Target<'_> {
     }
 }
 
-impl<P> CpuBackend<P> {
+impl CpuBackend {
     fn begin_frame(&mut self, frame: &FrameParams) -> Option<OpticastSettings> {
         let (width, height) = self.render_dims();
         let settings = projection(frame.settings, width, height)?;
         self.last_dims = (width, height);
+        self.post.drawn_ssaa = self.post.ssaa;
+        self.post.flipped = false;
         self.last_hxyz = (settings.hx, settings.hy, settings.hz);
-        self.tint = frame.tint.and_then(crate::Tint::quantized);
+        self.post.tint = frame.tint.and_then(crate::Tint::quantized);
         let len = width as usize * height as usize;
         // Clearing the vectors retains their allocations after a resize.
         self.framebuffer.clear();
@@ -386,7 +389,7 @@ impl<P> CpuBackend<P> {
         let cam = camera_math::derive(camera, width, height, settings.hx, settings.hy, settings.hz);
         let cutout = frame
             .view_cutout
-            .and_then(|c| view_cutout(c, &cam, settings.hz, self.ssaa));
+            .and_then(|c| view_cutout(c, &cam, settings.hz, self.post.ssaa));
         let mut points = Vec::new();
         let (mut params, aerial) = scene_params(camera, &settings, frame, shared);
         params.lights = world_lights(frame, &mut points, &mut self.shadow_demote_warned);
@@ -445,7 +448,6 @@ impl<P> CpuBackend<P> {
             target.sprites(visible, scene, &params, shared, shadows);
         }
         if let Some(profile) = aerial {
-            #[allow(clippy::cast_precision_loss)]
             crate::aerial::composite(
                 target.pixels,
                 target.depth,

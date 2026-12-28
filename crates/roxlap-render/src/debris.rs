@@ -29,7 +29,7 @@ use roxlap_formats::material::material_for_color;
 use roxlap_scene::islands::{FracturePattern, Island};
 use roxlap_scene::{BakeMode, GridId, Rgb, Scene, Solidity, VoxColor, box_overlaps_solid};
 
-use crate::{DynSpriteTransform, SceneRenderer, SpriteInstanceId, SpriteModelId};
+use crate::{DynSpriteTransform, Kv6, SceneRenderer, SpriteInstanceId, SpriteModelId};
 
 /// One landed island, drained via [`DebrisSystem::drain_impacts`]:
 /// everything the shatter needs.
@@ -61,7 +61,6 @@ impl DebrisImpact {
     /// [`ParticleSystem::voxel_debris`](crate::ParticleSystem::voxel_debris)
     /// with `from = pos` for the colour-true shatter.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
     pub fn burst_sites(&self) -> Vec<([f32; 3], Rgb)> {
         let (lo, hi) = self.island.bbox;
         // The bbox centre in voxel units — exactly where `world_pivot`
@@ -224,7 +223,6 @@ impl DebrisSystem {
             // IS the centre).
             let vel = (pos - centre).normalize_or_zero() * self.fracture_impulse;
             let dims = (frag.bbox.1 - frag.bbox.0 + IVec3::ONE).as_dvec3();
-            #[allow(clippy::cast_possible_truncation)]
             let body = DebrisBody {
                 yaw_rate: spin_from_pos(frag.bbox.0, self.max_yaw_rate),
                 island: frag,
@@ -318,7 +316,6 @@ impl DebrisSystem {
     /// its current position and it **shatters mid-air against the
     /// wall** — the same accepted mechanism as the
     /// spawn-inside-geometry policy on [`Self::spawn_island`].
-    #[allow(clippy::cast_possible_truncation)]
     pub fn update(&mut self, scene: &Scene, dt: f64) {
         let dtf = dt as f32;
         let mut i = 0;
@@ -411,14 +408,8 @@ impl DebrisSystem {
             if let Some(inst) = b.inst {
                 self.move_scratch.push((inst, xf));
             } else {
-                // DT.5 — with a colour→material map installed, models
-                // register mapped: a crystal fragment keeps its
-                // translucent+emissive material and glows in flight.
-                let model = if self.material_map.is_empty() {
-                    facade.add_model(&b.island.to_kv6())
-                } else {
-                    facade.add_model_mapped(&b.island.to_kv6(), &self.material_map)
-                };
+                // With its materials, so a crystal keeps glowing in flight.
+                let model = facade.add_model(&b.island.to_kv6(), &self.material_map);
                 if let Some(inst) = facade.spawn(model, xf) {
                     b.model = Some(model);
                     b.inst = Some(inst);
@@ -460,12 +451,7 @@ impl DebrisSystem {
 /// binding logic is unit-testable with a mock (a real backend needs a
 /// window). The facade impl is pure forwarding.
 pub(crate) trait DebrisFacade {
-    fn add_model(&mut self, kv6: &roxlap_formats::kv6::Kv6) -> SpriteModelId;
-    fn add_model_mapped(
-        &mut self,
-        kv6: &roxlap_formats::kv6::Kv6,
-        map: &[(Rgb, u8)],
-    ) -> SpriteModelId;
+    fn add_model(&mut self, kv6: &Kv6, materials: &[(Rgb, u8)]) -> SpriteModelId;
     fn remove_model(&mut self, id: SpriteModelId);
     fn spawn(&mut self, model: SpriteModelId, xf: DynSpriteTransform) -> Option<SpriteInstanceId>;
     fn despawn(&mut self, id: SpriteInstanceId);
@@ -473,15 +459,8 @@ pub(crate) trait DebrisFacade {
 }
 
 impl DebrisFacade for SceneRenderer {
-    fn add_model(&mut self, kv6: &roxlap_formats::kv6::Kv6) -> SpriteModelId {
-        self.add_sprite_model(kv6)
-    }
-    fn add_model_mapped(
-        &mut self,
-        kv6: &roxlap_formats::kv6::Kv6,
-        map: &[(Rgb, u8)],
-    ) -> SpriteModelId {
-        self.add_sprite_model_with_materials(kv6, map)
+    fn add_model(&mut self, kv6: &Kv6, materials: &[(Rgb, u8)]) -> SpriteModelId {
+        self.add_sprite_model_with_materials(kv6, materials)
     }
     fn remove_model(&mut self, id: SpriteModelId) {
         self.remove_sprite_model(id);
@@ -512,7 +491,6 @@ fn aabb_hits_ground(scene: &Scene, b: &DebrisBody, z: f64, solidity: Solidity) -
 /// by `yaw` about the world vertical and uniformly scaled by the
 /// source grid's `voxel_world_size` (the same scaled-basis convention
 /// as the particle pass — right × up chirality preserved).
-#[allow(clippy::cast_possible_truncation)]
 fn debris_xf(pos: DVec3, yaw: f32, k: f32) -> DynSpriteTransform {
     let (c, s) = (yaw.cos() * k, yaw.sin() * k);
     DynSpriteTransform {
@@ -525,7 +503,6 @@ fn debris_xf(pos: DVec3, yaw: f32, k: f32) -> DynSpriteTransform {
 
 /// Deterministic fracture-split seed from the island's bbox-min voxel
 /// — stateless, so identical scenes fracture identically.
-#[allow(clippy::cast_sign_loss)]
 fn seed_from_pos(p: IVec3) -> u64 {
     (p.x as u64).wrapping_mul(0x9E37_79B9)
         ^ (p.y as u64).wrapping_mul(0x85EB_CA6B).rotate_left(21)
@@ -535,7 +512,6 @@ fn seed_from_pos(p: IVec3) -> u64 {
 /// Deterministic per-island spin rate in `[-max, max]`, hashed from
 /// the island's bbox-min voxel — stateless, so identical scenes
 /// crumble identically.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn spin_from_pos(p: IVec3, max: f32) -> f32 {
     let h = (p.x.wrapping_mul(73_856_093)
         ^ p.y.wrapping_mul(19_349_663)
@@ -546,7 +522,7 @@ fn spin_from_pos(p: IVec3, max: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SlotHandle;
+    use crate::handles::SlotHandle;
     use roxlap_scene::islands::detect_islands;
     use roxlap_scene::{GridTransform, VoxColor};
 
@@ -780,8 +756,8 @@ mod tests {
     struct Mock {
         next: u32,
         models_added: usize,
-        /// Map lengths of `add_model_mapped` calls (DT.5).
-        mapped_adds: Vec<usize>,
+        /// Materials passed with each added model.
+        material_counts: Vec<usize>,
         models_removed: Vec<SpriteModelId>,
         spawns: Vec<(SpriteModelId, DynSpriteTransform)>,
         despawns: Vec<SpriteInstanceId>,
@@ -789,17 +765,9 @@ mod tests {
     }
 
     impl DebrisFacade for Mock {
-        fn add_model(&mut self, _kv6: &roxlap_formats::kv6::Kv6) -> SpriteModelId {
+        fn add_model(&mut self, _kv6: &Kv6, materials: &[(Rgb, u8)]) -> SpriteModelId {
             self.models_added += 1;
-            SpriteModelId::mint(0, self.next)
-        }
-        fn add_model_mapped(
-            &mut self,
-            _kv6: &roxlap_formats::kv6::Kv6,
-            map: &[(Rgb, u8)],
-        ) -> SpriteModelId {
-            self.models_added += 1;
-            self.mapped_adds.push(map.len());
+            self.material_counts.push(materials.len());
             SpriteModelId::mint(0, self.next)
         }
         fn remove_model(&mut self, id: SpriteModelId) {
@@ -811,10 +779,7 @@ mod tests {
             xf: DynSpriteTransform,
         ) -> Option<SpriteInstanceId> {
             self.spawns.push((model, xf));
-            let id = SpriteInstanceId {
-                slot: self.next,
-                generation: 0,
-            };
+            let id = SpriteInstanceId::mint(self.next, 0);
             self.next += 1;
             Some(id)
         }
@@ -953,11 +918,14 @@ mod tests {
         let mut f = Mock::default();
         sys.sync_with(&mut f);
         assert_eq!(
-            f.mapped_adds.len(),
+            f.material_counts.len(),
             sys.bodies.len(),
             "every fragment model registers with the colour→material map"
         );
-        assert!(f.mapped_adds.iter().all(|&n| n == 1), "the map rode along");
+        assert!(
+            f.material_counts.iter().all(|&n| n == 1),
+            "the map rode along"
+        );
     }
 
     /// An upward fracture kick integrates (ballistic, collision-free)
@@ -1023,7 +991,6 @@ mod tests {
             lifetime: 100.0..100.0,
             ..crate::ParticleEmitterDef::new(SpriteModelId::mint(0, 0))
         };
-        #[allow(clippy::cast_possible_truncation)]
         let from = [hit.pos.x as f32, hit.pos.y as f32, hit.pos.z as f32];
         let n = ps.voxel_debris(&sites, from, 4.0..6.0, &def);
         assert_eq!(n, 3);
@@ -1073,7 +1040,6 @@ mod tests {
             }
             let impacts: Vec<DebrisImpact> = sys.drain_impacts().collect();
             assert_eq!(impacts.len(), 1, "cycle {cycle} lands");
-            #[allow(clippy::cast_possible_truncation)]
             let from = [
                 impacts[0].pos.x as f32,
                 impacts[0].pos.y as f32,
