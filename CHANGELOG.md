@@ -129,6 +129,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   within `max_scan_dist`. Range is measured by view depth, as the rays do.
 - `Grid::mip_levels_override` now caps the mip of `Lod::Mid` grids on the CPU
   renderer. It previously had no effect.
+- `roxlap-host`: fast flight went through walls and the ground.
+  `roxlap-host oracle` shows the large cave, which needed a rebuild before.
+- `roxlap-web`: keys no longer stay stuck after switching windows, and lifting
+  one of two joystick fingers no longer leaves the camera flying. Releasing one
+  of two keys for the same direction no longer stops it.
+- `roxlap-sdl-demo`: a stalled frame no longer throws the camera far away, and
+  the right Shift key works.
 - `Scene` iterates its grids in ascending `GridId` order. Equal-depth pixels
   and equal-distance raycast hits between grids now go to the lowest id
   instead of varying from run to run.
