@@ -724,8 +724,10 @@ quarter of the ring. Both starting points use the same `city.rxsave`. Omit
 Helios has 32 [residents](../roxlap-scene-demo/examples/foundry/props/city/people.rs).
 Four traders face four customers, four pedestrians follow street routes
 and eighteen spectators watch two gladiators take turns lunging and
-blocking. Listen for the crowd to respond just after each clash. The
-animation clock drives the poses and sounds at 60 ticks per second.
+blocking. Listen for the crowd to respond just after each clash. When
+either gladiator falls, the other stops lunging and lowers the sword.
+The clash and applause cues stop as well. The animation clock drives
+the poses and sounds at 60 ticks per second.
 The renderer interpolates the joints and reuses the same set of sculpted
 KV6 parts for each outfit.
 
@@ -735,8 +737,8 @@ Six market voices take turns in short phrases with quiet intervals.
 During the eruption, eight different calls progress from the uphill street
 to the stands. The mixer keeps cries at least a second apart, even when
 one shot catches several people. Breathy onsets, pitch changes and vowel
-resonances suggest speech without words. A fall from a shot, lost support
-or the ash front has a one-in-sixteen chance to trigger the
+resonances suggest speech without words. A fall from a shot, flying
+masonry, lost support or the ash front has a one-in-sixteen chance to trigger the
 [Wilhelm scream](../roxlap-scene-demo/examples/foundry/sound/city/wilhelm.md)
 (CC0). It shares the voice cooldown and plays at most once per scene load.
 The interactive mix follows the player and accounts for walls. The rush of
@@ -749,9 +751,26 @@ the default period if the device rejects that request.
 Outside edit mode, **right-click** to fire a ball, or hold **Shift** for a
 heavy shot. Both can chip the hillside, leaving a shallow pit and loose
 stone. A direct hit knocks a resident into a ragdoll and kicks the struck
-part in the direction of travel. The skeleton checks the path of the
-shot and respects intervening walls. The ball continues on its Rapier
-trajectory.
+part in the direction of travel. Walls block the shot. The ball slows
+on contact and can only kick each resident once per shot. Fire again
+to knock a fallen resident farther.
+
+**Hold the left mouse button** over a fallen resident to lift them by
+the selected limb. The mouse wheel changes the distance. Swing and
+release to throw. Walking residents and active fighters cannot be grabbed.
+Nearby props and walls block the grab ray. A sleeping skeleton wakes
+when grabbed, without creating an extra Rapier body.
+
+Flying masonry and volcanic rocks can knock down standing residents.
+The check sweeps the skeleton through the moving piece's local voxel
+grid, including rotation. It ignores holes, slow movement below 2 m/s
+and impacts below 3 joules. Static piles and decorative dust are safe.
+
+[Stone sounds](../roxlap-scene-demo/examples/foundry/sound/city/synth/masonry.rs)
+separate the short impact of a shot, the failure of a building and the
+later landing of a heavy block. The strongest contact in a step sets
+the impact volume. A building must settle for three seconds before it
+can start a new collapse sound.
 
 Across town, the road past the market leads to four farmhouses between
 the wheat fields and the vineyard. Walk between the rows of vines or

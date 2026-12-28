@@ -726,6 +726,8 @@ impl Playground {
         self.listen();
         let hits = self.impacts.as_slice();
         if let Some(city) = &mut self.city {
+            city.shot_sound(&self.world, &self.works, hits);
+            city.landing_sound(&self.works, self.impacts.terrain());
             city.crushing
                 .contacts(&mut self.world, &mut self.works, hits)
         } else if let Some(arcade) = &mut self.arcade {
@@ -750,7 +752,7 @@ impl Playground {
         let blast = demolish.then(|| self.camera());
         if let Some(city) = &mut self.city {
             if let Some(hit) = impact {
-                city.terrain_hit(hit, &self.works);
+                city.terrain_hit(hit);
             }
             city.bombard(
                 &mut self.world,

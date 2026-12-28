@@ -212,11 +212,46 @@ impl City {
             .position(|p| hit.grid == self.grid && p.contains(hit.voxel))
     }
 
-    pub fn terrain_hit(&mut self, hit: roxlap_physics::TerrainImpact, works: &Works) {
+    pub fn terrain_hit(&mut self, hit: roxlap_physics::TerrainImpact) {
         self.wake_hit(hit.grid, hit.cell);
-        if works.shot == Some(hit.body) {
-            use crate::sound::city::{Cue, Effect};
-            self.sounds.push(Cue::new(Effect::Stone, hit.point, 0.39));
+    }
+
+    // One audible attack for the strongest projectile contact in a step.
+    // Includes glancing blows on masonry that did not dislodge a voxel.
+    pub fn shot_sound(
+        &mut self,
+        world: &PhysicsWorld,
+        works: &Works,
+        hits: &[roxlap_physics::Impact],
+    ) {
+        use crate::sound::city::{Cue, Effect};
+        let Some(id) = works.shot else { return };
+        let hit = hits
+            .iter()
+            .filter(|h| h.body == id && h.speed >= 2.)
+            .max_by(|a, b| a.impulse.total_cmp(&b.impulse));
+        if let Some(h) = hit
+            && let Some(ball) = world.body(id)
+        {
+            let at = ball.position + ball.rotation * h.point;
+            let gain = (0.14 + 0.075 * h.impulse.sqrt()).min(0.52) as f32;
+            self.sounds.push(Cue::new(Effect::Stone, at, gain));
+        }
+    }
+
+    // Resting masonry generates many support contacts. Only a fast, heavy
+    // landing warrants its own sound, and only the strongest in a step.
+    pub fn landing_sound(&mut self, works: &Works, hits: &[roxlap_physics::TerrainImpact]) {
+        use crate::sound::city::{Cue, Effect};
+        let hit = hits
+            .iter()
+            .filter(|h| h.speed >= 3.5 && h.energy() >= 180.)
+            .max_by(|a, b| a.energy().total_cmp(&b.energy()));
+        if let Some(h) = hit
+            && works.kind(h.body) == Some(Kind::DEBRIS)
+        {
+            let gain = (0.18 + 0.004 * h.energy().sqrt()).min(0.39) as f32;
+            self.sounds.push(Cue::new(Effect::Landing, h.point, gain));
         }
     }
 
@@ -292,6 +327,16 @@ impl City {
         }
     }
 
+    fn start_settling(&mut self, i: usize) {
+        // One audible failure per building until its releases have subsided.
+        if self.settling[i] == 0 {
+            self.sounds.push(crate::sound::city::Cue::collapse(
+                PLOTS[i].centre.as_dvec3(),
+            ));
+        }
+        self.settling[i] = 180;
+    }
+
     pub fn step(
         &mut self,
         world: &mut PhysicsWorld,
@@ -316,12 +361,7 @@ impl City {
                 .iter()
                 .position(|&id| id == release.structure)
                 .unwrap();
-            if self.settling[i] < 150 {
-                self.sounds.push(crate::sound::city::Cue::collapse(
-                    PLOTS[i].centre.as_dvec3(),
-                ));
-            }
-            self.settling[i] = 180;
+            self.start_settling(i);
             if self.shock[i] > 0 {
                 for body in &release.bodies {
                     blast(

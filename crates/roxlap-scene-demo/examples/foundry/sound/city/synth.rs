@@ -1,5 +1,6 @@
 //! Offline synthesis, reused for device playback and the tour soundtrack.
 //! Short individual voices and a separate massed cheer for the arena.
+mod masonry;
 mod voices;
 use super::{Effect, RATE, SoundBuffer};
 use std::f32::consts::{PI, TAU};
@@ -114,28 +115,23 @@ fn steel(t: f32, noise: &mut Noise, scale: f32) -> f32 {
     v
 }
 
-fn rock(buf: &mut [f32], noise: &mut Noise, effect: Effect) {
+fn eruption(buf: &mut [f32], noise: &mut Noise, effect: Effect) {
+    if effect == Effect::Rush {
+        return rush(buf, noise);
+    }
     let mut bass = Formant::new(58. + noise.unit() * 29., 44.);
     let mut mid = Formant::new(286., 241.);
     let mut crack = Formant::new(1100., 700.);
-    let mut tumble = 0.;
     let mut roll = 0.;
     for (i, s) in buf.iter_mut().enumerate() {
         let t = i as f32 / HZ;
         let w = noise.white();
-        if noise.unit() < 0.00055 {
-            tumble = noise.unit();
-        }
-        tumble *= 0.999;
         roll += 0.009 * (w - roll);
         let deep = bass.feed(w) * 0.001;
         let grit = mid.feed(w) * 0.018 + crack.feed(w) * 0.052;
         *s = match effect {
             Effect::Boom => {
                 (deep + grit * 0.52 + 18. * roll) * (-1.35 * t).exp() + w * 3. * (-t * 18.).exp()
-            }
-            Effect::Stone => {
-                (deep * 0.48 + (grit + 0.6 * w) * (0.4 + tumble * 2.7)) * (-1.9 * t).exp()
             }
             _ => {
                 (deep * 0.25 + grit * 0.6 + roll * 19.)
@@ -175,6 +171,9 @@ pub(super) fn takes(effect: Effect) -> usize {
         Effect::Market => voices::TRADERS.len(),
         Effect::Cry => voices::CALLS.len(),
         Effect::Wilhelm => 1,
+        Effect::Stone => 7,
+        Effect::Collapse => 5,
+        Effect::Landing => 6,
         _ => 2,
     }
 }
@@ -183,6 +182,9 @@ fn duration(effect: Effect, variant: usize) -> f32 {
     match effect {
         Effect::Market => 1.36,
         Effect::Steel => 0.75,
+        Effect::Stone => 0.34 + 0.018 * variant as f32,
+        Effect::Landing => 0.66,
+        Effect::Collapse => 1.64 + 0.12 * variant as f32,
         Effect::Cry => voices::CALLS[variant].seconds,
         _ => 2.25,
     }
@@ -200,6 +202,15 @@ pub(super) fn clip(effect: Effect, variant: usize) -> SoundBuffer {
             sample_rate: RATE,
         };
     }
+    let mut samples = render(effect, variant);
+    finish(&mut samples);
+    SoundBuffer {
+        samples,
+        sample_rate: RATE,
+    }
+}
+
+fn render(effect: Effect, variant: usize) -> Vec<f32> {
     let mut noise = Noise(1987 + variant as u32 * 777);
     let secs = duration(effect, variant);
     let mut samples = vec![0.; (HZ * secs) as usize];
@@ -207,22 +218,26 @@ pub(super) fn clip(effect: Effect, variant: usize) -> SoundBuffer {
         Effect::Cheer => cheer(&mut samples, &mut noise),
         Effect::Market => voices::phrase(&mut samples, &mut noise, variant),
         Effect::Cry => voices::CALLS[variant].render(&mut samples, &mut noise),
-        Effect::Steel => {
-            for (i, v) in samples.iter_mut().enumerate() {
-                *v = steel(i as f32 / HZ, &mut noise, 0.92 + variant as f32 * 0.135);
-            }
-        }
-        Effect::Rush => rush(&mut samples, &mut noise),
-        _ => rock(&mut samples, &mut noise, effect),
+        Effect::Steel => clang(&mut samples, &mut noise, variant),
+        Effect::Stone => masonry::impact(&mut samples, &mut noise),
+        Effect::Landing => masonry::landing(&mut samples, &mut noise),
+        Effect::Collapse => masonry::collapse(&mut samples, &mut noise),
+        _ => eruption(&mut samples, &mut noise, effect),
     }
+    samples
+}
+
+fn clang(samples: &mut [f32], noise: &mut Noise, variant: usize) {
+    for (i, v) in samples.iter_mut().enumerate() {
+        *v = steel(i as f32 / HZ, noise, 0.92 + variant as f32 * 0.135);
+    }
+}
+
+fn finish(samples: &mut [f32]) {
     let peak = samples.iter().copied().map(f32::abs).fold(0.01, f32::max);
     let len = samples.len();
     for (i, v) in samples.iter_mut().enumerate() {
         let fade = (i as f32 / 64.).min(1.) * ((len - i - 1) as f32 / 1800.).min(1.);
         *v = (*v * 1.65 / peak).tanh() * fade;
-    }
-    SoundBuffer {
-        samples,
-        sample_rate: RATE,
     }
 }

@@ -13,6 +13,8 @@ pub(crate) enum Effect {
     Ash,
     Rush,
     Wilhelm,
+    Collapse,
+    Landing,
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cue {
@@ -25,7 +27,7 @@ impl Cue {
         Self { effect, at, gain }
     }
     pub fn collapse(at: DVec3) -> Self {
-        Self::new(Effect::Stone, at - DVec3::Z * 8., 0.46)
+        Self::new(Effect::Collapse, at - DVec3::Z * 8., 0.43)
     }
 }
 
@@ -76,7 +78,7 @@ mod synth;
 use super::{RATE, SoundBuffer};
 pub(crate) use recording::Mix;
 
-const ALL: [Effect; 9] = [
+const ALL: [Effect; 11] = [
     Effect::Market,
     Effect::Steel,
     Effect::Cheer,
@@ -86,12 +88,17 @@ const ALL: [Effect; 9] = [
     Effect::Ash,
     Effect::Rush,
     Effect::Wilhelm,
+    Effect::Collapse,
+    Effect::Landing,
 ];
 
 pub(super) struct Bank<T> {
     clips: [Vec<T>; ALL.len()],
     variant: [usize; ALL.len()],
     next_cry: Duration,
+    next_hit: Duration,
+    next_collapse: Duration,
+    next_landing: Duration,
     played_wilhelm: bool,
 }
 
@@ -106,6 +113,9 @@ impl<T> Bank<T> {
             clips,
             variant: [0; ALL.len()],
             next_cry: Duration::ZERO,
+            next_hit: Duration::ZERO,
+            next_collapse: Duration::ZERO,
+            next_landing: Duration::ZERO,
             played_wilhelm: false,
         }
     }
@@ -113,28 +123,37 @@ impl<T> Bank<T> {
     pub fn reset(&mut self) {
         self.variant.fill(0);
         self.next_cry = Duration::ZERO;
+        self.next_hit = Duration::ZERO;
+        self.next_collapse = Duration::ZERO;
+        self.next_landing = Duration::ZERO;
         self.played_wilhelm = false;
     }
 
-    // A single ball can hit several people. A late render frame can also
-    // deliver several simulation ticks together. Do not stack their voices.
+    // A single ball may hit several people. A late render frame can also
+    // deliver several simulation ticks together. Only consume audible takes.
     pub fn at(&mut self, kind: Effect, now: Duration) -> Option<&T> {
-        if matches!(kind, Effect::Cry | Effect::Wilhelm) {
-            if now < self.next_cry {
-                return None;
-            }
-            let pause = if kind == Effect::Wilhelm {
-                if self.played_wilhelm {
-                    return None;
-                }
-                self.played_wilhelm = true;
-                Duration::from_millis(1250)
-            } else {
-                Duration::from_secs(1)
-            };
-            self.next_cry = now + pause;
+        let (deadline, millis) = match kind {
+            Effect::Stone => (&mut self.next_hit, 165),
+            Effect::Collapse => (&mut self.next_collapse, 540),
+            Effect::Landing => (&mut self.next_landing, 780),
+            Effect::Cry => (&mut self.next_cry, 1000),
+            Effect::Wilhelm if self.played_wilhelm => return None,
+            Effect::Wilhelm => (&mut self.next_cry, 1250),
+            _ => return Some(self.next(kind)),
+        };
+        if now < *deadline {
+            return None;
         }
+        *deadline = now + Duration::from_millis(millis);
+        self.started(kind, now);
         Some(self.next(kind))
+    }
+
+    fn started(&mut self, kind: Effect, now: Duration) {
+        self.played_wilhelm |= kind == Effect::Wilhelm;
+        if kind == Effect::Collapse {
+            self.next_landing = now + Duration::from_millis(780);
+        }
     }
 
     fn next(&mut self, kind: Effect) -> &T {
@@ -145,16 +164,24 @@ impl<T> Bank<T> {
     }
 }
 
-impl Cue {
-    pub fn level(&self, eye: DVec3) -> f32 {
-        let radius = match self.effect {
+impl Effect {
+    fn radius(self) -> f32 {
+        match self {
             Effect::Boom => 1150.,
             Effect::Ash => 520.,
-            Effect::Stone => 280.,
+            Effect::Stone => 175.,
+            Effect::Collapse => 310.,
+            Effect::Landing => 235.,
             Effect::Cry | Effect::Wilhelm => 225.,
             Effect::Market => 105.,
             _ => 154.,
-        };
+        }
+    }
+}
+
+impl Cue {
+    pub fn level(&self, eye: DVec3) -> f32 {
+        let radius = self.effect.radius();
         let distance = eye.distance(self.at) as f32 / radius;
         let mut gain = 0.68 * self.gain / (1. + distance * distance);
         if matches!(self.effect, Effect::Cheer | Effect::Steel) {
@@ -172,6 +199,9 @@ mod tests {
     fn city_sources_have_finite_distinct_takes_and_clean_ends() {
         let mut bank = Bank::new(|clip| clip);
         for effect in ALL {
+            let cue = Cue::new(effect, DVec3::ZERO, 1.);
+            assert!(cue.level(DVec3::ZERO) > 0.6);
+            assert!(cue.level(DVec3::X * 5000.) < 0.05);
             let sound = bank.next(effect).clone();
             if effect != Effect::Wilhelm {
                 assert_ne!(sound, *bank.next(effect));
@@ -182,6 +212,35 @@ mod tests {
             assert_eq!(*sound.samples.last().unwrap(), 0.);
             assert!(sound.samples.iter().any(|v| v.abs() > 0.2));
         }
+    }
+
+    #[test]
+    fn chips_are_short_and_collapses_do_not_rattle_on_every_contact() {
+        let mut bank = Bank::new(|clip| clip);
+        let hit = bank.at(Effect::Stone, Duration::ZERO).unwrap();
+        assert!(hit.samples.len() < RATE as usize / 2);
+        assert!(bank.at(Effect::Stone, Duration::from_millis(164)).is_none());
+        assert!(bank.at(Effect::Stone, Duration::from_millis(165)).is_some());
+        let collapse = Cue::collapse(DVec3::ZERO).effect;
+        assert_ne!(collapse, Effect::Stone);
+        let start = Duration::from_millis(10);
+        let rubble = bank.at(collapse, start).unwrap();
+        assert!(rubble.samples.len() > RATE as usize);
+        assert!(bank.at(collapse, Duration::from_millis(100)).is_none());
+        assert!(bank.at(collapse, Duration::from_millis(680)).is_some());
+        assert!(bank.at(Effect::Stone, Duration::from_millis(690)).is_some());
+        assert!(
+            bank.at(Effect::Landing, Duration::from_millis(1459))
+                .is_none()
+        );
+        assert!(
+            bank.at(Effect::Landing, Duration::from_millis(1460))
+                .is_some()
+        );
+        assert!(
+            bank.at(Effect::Landing, Duration::from_millis(1550))
+                .is_none()
+        );
     }
 
     #[test]
