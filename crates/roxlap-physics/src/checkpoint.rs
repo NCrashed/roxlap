@@ -2,9 +2,11 @@
 //! first, then the scene and physics records in a fixed order. Only publish
 //! a newly constructed world after [Reader::finish] succeeds.
 //!
-//! A checkpoint is a synchronous operation on a paused simulation. It reads
-//! at most one archived group at once and never moves the gameplay anchors.
+//! Use [Journal] for a single-file incremental save with background commit.
+//! [Writer::create] retains the synchronous, portable linear format.
+mod journal;
 use bincode::Options;
+pub use journal::{Journal, SaveStats};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs::File,
@@ -26,9 +28,14 @@ fn codec() -> impl Options {
         .with_limit(MAX_RECORD as u64)
 }
 
-/// A staging file beside the destination. Dropping it aborts the save.
+enum Target {
+    Linear(NamedTempFile),
+    Incremental(Box<journal::Batch>),
+}
+
+/// A staged checkpoint. Dropping it before submission aborts the save.
 pub struct Writer {
-    file: NamedTempFile,
+    target: Target,
     path: PathBuf,
 }
 
@@ -41,7 +48,10 @@ impl Writer {
         let path = std::path::absolute(path)?;
         let mut file = NamedTempFile::new_in(path.parent().ok_or_else(damaged)?)?;
         file.write_all(MAGIC)?;
-        Ok(Self { file, path })
+        Ok(Self {
+            target: Target::Linear(file),
+            path,
+        })
     }
 
     /// Append one length-delimited record with a CRC. Keep records below 256 MiB.
@@ -50,19 +60,40 @@ impl Writer {
     /// Abort the writer on serialization, size or file errors.
     pub fn write<T: Serialize + ?Sized>(&mut self, value: &T) -> io::Result<()> {
         let bytes = codec().serialize(value).map_err(io::Error::other)?;
-        self.file.write_all(&(bytes.len() as u32).to_le_bytes())?;
-        self.file
-            .write_all(&crc32fast::hash(&bytes).to_le_bytes())?;
-        self.file.write_all(&bytes)
+        self.bytes(bytes)
     }
 
-    /// Flush data, then atomically replace the previous save.
+    fn bytes(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+        if bytes.len() > MAX_RECORD {
+            return Err(damaged());
+        }
+        match &mut self.target {
+            Target::Linear(file) => {
+                file.write_all(&(bytes.len() as u32).to_le_bytes())?;
+                file.write_all(&crc32fast::hash(&bytes).to_le_bytes())?;
+                file.write_all(&bytes)
+            }
+            Target::Incremental(batch) => {
+                batch.push(bytes);
+                Ok(())
+            }
+        }
+    }
+
+    /// Publish synchronously. For a background write use [Journal::submit].
     ///
     /// # Errors
     /// Returns the underlying sync or rename failure.
     pub fn commit(self) -> io::Result<()> {
-        self.file.as_file().sync_all()?;
-        self.file.persist(self.path).map_err(|e| e.error)?;
+        match self.target {
+            Target::Linear(file) => {
+                file.as_file().sync_all()?;
+                file.persist(self.path).map_err(|e| e.error)?;
+            }
+            Target::Incremental(batch) => {
+                batch.commit(&self.path)?;
+            }
+        }
         Ok(())
     }
 }
@@ -71,6 +102,7 @@ impl Writer {
 pub struct Reader {
     file: BufReader<File>,
     remaining: u64,
+    pages: Option<std::vec::IntoIter<journal::Block>>,
 }
 
 impl Reader {
@@ -82,11 +114,23 @@ impl Reader {
         let mut file = BufReader::new(File::open(path)?);
         let mut magic = [0; 8];
         file.read_exact(&mut magic)?;
+        if &magic == journal::MAGIC {
+            let pages = journal::pages(file.get_mut())?;
+            return Ok(Self {
+                file,
+                remaining: 0,
+                pages: Some(pages.into_iter()),
+            });
+        }
         if &magic != MAGIC {
             return Err(damaged());
         }
         let remaining = file.get_ref().metadata()?.len().saturating_sub(8);
-        Ok(Self { file, remaining })
+        Ok(Self {
+            file,
+            remaining,
+            pages: None,
+        })
     }
 
     /// Verify and decode the next record.
@@ -94,6 +138,13 @@ impl Reader {
     /// # Errors
     /// Fails on truncation, invalid lengths, damaged records or type errors.
     pub fn read<T: DeserializeOwned>(&mut self) -> io::Result<T> {
+        codec().deserialize(&self.bytes()?).map_err(|_| damaged())
+    }
+
+    fn bytes(&mut self) -> io::Result<Vec<u8>> {
+        if let Some(pages) = &mut self.pages {
+            return pages.next().ok_or_else(damaged)?.read(self.file.get_mut());
+        }
         let mut header = [0; 8];
         self.file.read_exact(&mut header)?;
         let n = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
@@ -109,7 +160,7 @@ impl Reader {
         if crc32fast::hash(&bytes).to_le_bytes() != header[4..] {
             return Err(damaged());
         }
-        codec().deserialize(&bytes).map_err(|_| damaged())
+        Ok(bytes)
     }
 
     /// Check that the host consumed the entire file.
@@ -117,7 +168,7 @@ impl Reader {
     /// # Errors
     /// Unexpected trailing records or bytes.
     pub fn finish(self) -> io::Result<()> {
-        if self.remaining == 0 {
+        if self.remaining == 0 && self.pages.is_none_or(|p| p.len() == 0) {
             Ok(())
         } else {
             Err(damaged())
