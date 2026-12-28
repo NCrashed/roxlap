@@ -43,14 +43,14 @@ use tests::Offline as Backend;
 /// Fast tween for per-frame parameters — per-source occlusion (gain,
 /// cutoff, send) and the listener pose — short so a moving listener
 /// tracks smoothly without zippering.
-const FAST_TWEEN_MS: u64 = 120;
+const FAST_TWEEN: Duration = Duration::from_millis(120);
 /// Slow tween for the reverb *environment* (feedback, damping, send
 /// level) — the room's character eases in over ~a second (the estimator
 /// already smooths, this is the final anti-zipper).
-const ENV_TWEEN_MS: u64 = 1000;
+const ENV_TWEEN: Duration = Duration::from_millis(1000);
 /// Very short fade when a playing voice is stolen, so the cut doesn't
 /// click.
-const STEAL_TWEEN_MS: u64 = 15;
+const STEAL_TWEEN: Duration = Duration::from_millis(15);
 /// How long a new sound waits. kira spreads even an instant parameter change
 /// over one block (128 frames), so without the wait a muffled sound would
 /// start at the level of the track's previous one.
@@ -62,21 +62,18 @@ const START_DELAY: Duration = Duration::from_millis(5);
 pub const DEFAULT_POOL: usize = 24;
 /// WT.3 — the listener-lowpass cutoff floor: keeps a legal (finite)
 /// but absurd host value from pushing the master filter into the
-/// subsonic. NaN/±inf are rejected before the clamp — `f32::clamp`
-/// passes NaN through, and one NaN cutoff makes the SVF integrators
-/// NaN which silences the whole mix PERMANENTLY (every later sample
-/// is NaN; no later valid call recovers it).
+/// subsonic.
 const LISTENER_LOWPASS_FLOOR_HZ: f32 = 40.0;
 
-fn tween(ms: u64) -> Tween {
+fn tween(duration: Duration) -> Tween {
     Tween {
-        duration: Duration::from_millis(ms),
+        duration,
         easing: Easing::Linear,
         ..Default::default()
     }
 }
 
-/// Grid-local world position → kira's `mint` f32 vector. **Caveat:**
+/// World position → kira's `mint` f32 vector. **Caveat:**
 /// this truncates f64 world coords to f32 — at coordinates in the
 /// thousands the spatialization position is accurate to ~centimetres,
 /// which is inaudible; very large worlds (10^6+ units) would want a
@@ -303,7 +300,7 @@ impl KiraAudio {
     /// Shared body of `play` / `play_loop`: allocate a pool slot, point
     /// its track at `at`, set its occlusion params **instantly** (from
     /// `initial`, else fully clear), and start the sound. Setting at
-    /// `tween(0)` before `play` is the fix for one-shots whose envelope
+    /// `tween(Duration::ZERO)` before `play` is the fix for one-shots whose envelope
     /// outruns a 120 ms occlusion ramp — the voice is already muffled
     /// when it sounds.
     fn start(
@@ -330,12 +327,16 @@ impl KiraAudio {
         // to avoid a click). A finished/reused voice's handle is a
         // harmless no-op.
         if let Some(mut old) = slot.sound.take() {
-            old.stop(tween(STEAL_TWEEN_MS));
+            old.stop(tween(STEAL_TWEEN));
         }
-        slot.track.set_position(mint_pos(at), tween(0));
+        slot.track.set_position(mint_pos(at), tween(Duration::ZERO));
         // Instant initial occlusion (or clear) — no ramp on a fresh voice.
         let clear = SourceAcoustics::clear(&AcousticsConfig::default());
-        slot.apply(self.send_id, initial.unwrap_or(&clear), tween(0));
+        slot.apply(
+            self.send_id,
+            initial.unwrap_or(&clear),
+            tween(Duration::ZERO),
+        );
         slot.sound = slot.track.play(data).ok();
         if slot.sound.is_none() {
             self.pool.release(id);
@@ -356,11 +357,10 @@ impl AudioOut for KiraAudio {
         if !(pos.as_vec3().is_finite() && q.is_finite()) {
             return;
         }
-        self.listener
-            .set_position(mint_pos(pos), tween(FAST_TWEEN_MS));
+        self.listener.set_position(mint_pos(pos), tween(FAST_TWEEN));
         self.listener.set_orientation(
             mint::Quaternion::from([q.x, q.y, q.z, q.w]),
-            tween(FAST_TWEEN_MS),
+            tween(FAST_TWEEN),
         );
     }
 
@@ -385,7 +385,7 @@ impl AudioOut for KiraAudio {
     fn stop(&mut self, id: SourceId) {
         if let Some(idx) = self.pool.release(id) {
             if let Some(sound) = self.tracks[idx].sound.as_mut() {
-                sound.stop(tween(FAST_TWEEN_MS));
+                sound.stop(tween(FAST_TWEEN));
             }
             self.tracks[idx].sound = None;
         }
@@ -398,13 +398,13 @@ impl AudioOut for KiraAudio {
         if let Some(idx) = self.pool.slot_of(id) {
             self.tracks[idx]
                 .track
-                .set_position(mint_pos(pos), tween(FAST_TWEEN_MS));
+                .set_position(mint_pos(pos), tween(FAST_TWEEN));
         }
     }
 
     fn apply_source(&mut self, id: SourceId, acoustics: &SourceAcoustics) {
         if let Some(idx) = self.pool.slot_of(id) {
-            self.tracks[idx].apply(self.send_id, acoustics, tween(FAST_TWEEN_MS));
+            self.tracks[idx].apply(self.send_id, acoustics, tween(FAST_TWEEN));
         }
     }
 
@@ -418,15 +418,12 @@ impl AudioOut for KiraAudio {
         // AU2.2 — Doppler: the playback rate IS the pitch factor; the
         // fast tween keeps a flyby from zippering.
         if let Some(sound) = self.tracks[idx].sound.as_mut() {
-            sound.set_playback_rate(f64::from(factor), tween(FAST_TWEEN_MS));
+            sound.set_playback_rate(f64::from(factor), tween(FAST_TWEEN));
         }
     }
 
     fn set_listener_lowpass(&mut self, cutoff_hz: f32) {
-        // NaN/±inf would pass THROUGH clamp (f32::clamp keeps NaN) and
-        // a single NaN cutoff silences the whole mix permanently (see
-        // LISTENER_LOWPASS_FLOOR_HZ). Reject, don't repair — garbage
-        // in means "hold the current muffle".
+        // `clamp` keeps NaN. Hold the current muffle instead.
         if !cutoff_hz.is_finite() {
             return;
         }
@@ -445,7 +442,7 @@ impl AudioOut for KiraAudio {
         self.listener_cutoff = cutoff;
         // The FAST tween on purpose: a head-dip is an event, and a
         // slow ramp smears it.
-        filter.set_cutoff(f64::from(cutoff), tween(FAST_TWEEN_MS));
+        filter.set_cutoff(f64::from(cutoff), tween(FAST_TWEEN));
     }
 
     fn apply_listener(&mut self, acoustics: &ListenerAcoustics) {
@@ -458,7 +455,7 @@ impl AudioOut for KiraAudio {
         if !finite([reverb_feedback, reverb_damping, reverb_mix]) {
             return;
         }
-        let t = tween(ENV_TWEEN_MS);
+        let t = tween(ENV_TWEEN);
         // Reverb CHARACTER (decay/damping) tweens on the effect; room
         // WETNESS is the aux-send level (the reverb itself stays fully
         // wet — see `KiraAudio::with_capacity`).
@@ -583,6 +580,62 @@ mod tests {
         let loud = peak(&clear());
         assert!(loud > 0.1);
         assert!(peak(&muffled) < loud * 0.02);
+    }
+
+    #[test]
+    fn loops_play_until_stopped() {
+        let mut audio = KiraAudio::with_capacity(1).unwrap();
+        let hum = audio.register(&crate::synth::hum(RATE));
+        // Past the end of the one-second buffer.
+        let id = audio.play_loop(hum, DVec3::X, None).unwrap();
+        render(&mut audio, 1100);
+        assert!(rms(&render(&mut audio, 300)) > 0.01);
+        audio.stop(id);
+        render(&mut audio, 150);
+        assert_eq!(rms(&render(&mut audio, 50)), 0.0);
+        audio.play(hum, DVec3::X, None).unwrap();
+        render(&mut audio, 1100);
+        assert_eq!(rms(&render(&mut audio, 50)), 0.0, "one-shots end");
+    }
+
+    #[test]
+    fn pitch_scales_the_playback_rate() {
+        let mut audio = KiraAudio::with_capacity(1).unwrap();
+        let hum = audio.register(&crate::synth::hum(RATE));
+        let id = audio.play_loop(hum, DVec3::X, None).unwrap();
+        audio.set_source_pitch(id, 2.0);
+        render(&mut audio, 200);
+        let left: Vec<f32> = render(&mut audio, 100).into_iter().step_by(2).collect();
+        let rises = left
+            .windows(2)
+            .filter(|w| w[0] <= 0.0 && w[1] > 0.0)
+            .count();
+        // 220 and 223 Hz, an octave up, for a tenth of a second.
+        assert!((43..=46).contains(&rises), "{rises}");
+    }
+
+    /// Setting the same target every frame must not restart the tween.
+    #[test]
+    fn the_listener_lowpass_settles_while_driven_every_frame() {
+        let mut audio = KiraAudio::with_options(1, true).unwrap();
+        let hum = audio.register(&crate::synth::hum(RATE));
+        audio.play_loop(hum, DVec3::X, None).unwrap();
+        render(&mut audio, 50);
+        let mut target = || {
+            for _ in 0..13 {
+                audio.set_listener_lowpass(40.0);
+                render(&mut audio, 10);
+            }
+            rms(&render(&mut audio, 1000))
+        };
+        let (dunked, settled) = (target(), target());
+        assert!((dunked / settled - 1.0).abs() < 0.05, "{dunked} {settled}");
+    }
+
+    #[test]
+    fn half_the_reverb_mix_is_six_decibels_less() {
+        assert!((mix_to_db(0.5).0 + 6.02).abs() < 0.01);
+        assert_eq!(mix_to_db(0.0), Decibels::SILENCE);
     }
 
     #[test]

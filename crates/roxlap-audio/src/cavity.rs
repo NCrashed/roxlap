@@ -15,8 +15,9 @@
 //! per *update*, so a faster cadence converges faster.
 
 use glam::{DVec3, FloatExt};
-use roxlap_formats::material::material_for_color;
 use roxlap_scene::{Rgb, Scene};
+
+use crate::material_value;
 
 /// Tuning knobs for the cavity probe + the reverb mapping.
 #[derive(Debug, Clone, PartialEq)]
@@ -171,7 +172,9 @@ pub fn probe_cavity(scene: &Scene, listener: DVec3, cfg: &CavityConfig) -> Cavit
                 if classify {
                     // Colour-less hits (carved faces, bedrock) fall
                     // back to the default-material damping.
-                    let d = hit.color.map_or(cfg.damping, |c| resolve_damping(cfg, c.0));
+                    let d = hit.color.map_or(cfg.damping, |c| {
+                        material_value(&cfg.material_map, &cfg.damping_override, c, cfg.damping)
+                    });
                     damp_sum += f64::from(d);
                 }
             }
@@ -197,17 +200,6 @@ pub fn probe_cavity(scene: &Scene, listener: DVec3, cfg: &CavityConfig) -> Cavit
             (damp_sum / f64::from(hits)) as f32
         },
     }
-}
-
-/// AU2.1 — the reverb damping of a wall colour: colour → material id
-/// (unmapped ⇒ `0`, the engine convention) → override entry, else the
-/// config's default damping.
-fn resolve_damping(cfg: &CavityConfig, colour: u32) -> f32 {
-    let id = material_for_color(&cfg.material_map, colour);
-    cfg.damping_override
-        .iter()
-        .find(|&&(m, _)| m == id)
-        .map_or(cfg.damping, |&(_, d)| d)
 }
 
 /// Direction `k` of an `n`-point golden-spiral sphere covering — the
@@ -454,6 +446,9 @@ mod tests {
         // "Teleport" into the small room WITHOUT reset: the estimate
         // must walk down monotonically toward the small-room value.
         let raw_small = probe_cavity(&small, sc, &cfg);
+        let one_step = est.clone().update(&small, sc).mean_free_path;
+        let expected = raw_big.mean_free_path * 0.75 + raw_small.mean_free_path * 0.25;
+        assert!((one_step - expected).abs() < 1e-4, "{one_step}");
         let mut prev = first.mean_free_path;
         for step in 0..12 {
             let a = est.update(&small, sc);
