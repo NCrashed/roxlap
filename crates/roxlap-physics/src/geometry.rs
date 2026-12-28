@@ -266,6 +266,24 @@ impl VoxelShape {
         self.count
     }
 
+    /// Full merged boxes touching a closed query region in body-local world
+    /// units, with the pivot offset applied. Even if simulation uses a debris
+    /// proxy, these bounds follow the exact solid and preserve openings.
+    pub fn local_boxes_in(&self, min: DVec3, max: DVec3) -> impl Iterator<Item = [DVec3; 2]> + '_ {
+        let overlaps = move |a: &rp::Aabb| {
+            crate::vec(a.mins).cmple(max).all() && crate::vec(a.maxs).cmpge(min).all()
+        };
+        // The compound already stores the translated AABBs of its component
+        // cuboids. Reject whole voxel pages before visiting individual boxes.
+        self.parts
+            .iter()
+            .map(|part| part.shape.as_compound().expect("voxel compound"))
+            .filter(move |page| overlaps(page.local_aabb()))
+            .flat_map(rapier3d_f64::geometry::Compound::aabbs)
+            .filter(move |a| overlaps(a))
+            .map(|a| [crate::vec(a.mins), crate::vec(a.maxs)])
+    }
+
     /// Axis-aligned extent of the solid in body-local world units, including
     /// the pivot offset. Independent of any simplified simulation collider.
     #[must_use]
@@ -333,6 +351,22 @@ mod tests {
             .bake(DVec3::splat(1.), 2.)
             .unwrap()
             .unwrap();
+        let [lo, hi] = shape.local_bounds();
+        let mut boxes = shape.local_boxes_in(lo, hi).collect::<Vec<_>>();
+        let corner = DVec3::new(-8., 2., 14.);
+        assert_eq!(shape.local_boxes_in(corner, corner).count(), 1);
+        assert_eq!(
+            shape.local_boxes_in(DVec3::ZERO, DVec3::splat(1.)).count(),
+            0
+        );
+        boxes.sort_by(|a, b| a[0].x.total_cmp(&b[0].x));
+        assert_eq!(
+            boxes,
+            [
+                [DVec3::new(-10., 0., 12.), DVec3::new(-8., 2., 14.)],
+                [DVec3::new(208., 8., 2.), DVec3::new(210., 10., 4.)],
+            ]
+        );
         assert_eq!(
             shape.local_bounds(),
             [DVec3::new(-10., 0., 2.), DVec3::new(210., 10., 14.)]

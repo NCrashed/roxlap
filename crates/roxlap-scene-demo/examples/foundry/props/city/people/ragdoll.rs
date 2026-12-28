@@ -1,7 +1,7 @@
 //! A small Verlet skeleton with a braced rib cage and free elbows/knees.
 //! It collides directly with the editable grid, even outside Rapier's
 //! active regions. No extra physics anchors or debris slots per person.
-use super::{DVec3, Grid, Pose};
+use super::{DVec3, Pose, supports::Contacts};
 use roxlap_physics::DT;
 use serde::{Deserialize, Serialize};
 
@@ -74,6 +74,8 @@ impl Pose {
     }
 }
 
+pub(super) const MAX_TRAVEL: f64 = 3.8;
+
 impl Doll {
     // Preserve the first half-second, which also times the other
     // gladiator's transition out of the bout.
@@ -117,14 +119,14 @@ impl Doll {
             .all(|p| p.is_finite() && p.abs().max_element() < 100_000.)
     }
 
-    pub fn step(&mut self, grid: &Grid) {
-        if self.age >= 240 && self.resting(grid) {
+    pub fn step(&mut self, contacts: &Contacts<'_>) {
+        if self.age >= 240 && !contacts.moving() && self.resting(contacts) {
             return;
         }
         self.age = self.age.saturating_add(1);
         let before = self.now;
         for (i, p) in self.now.0.iter_mut().enumerate() {
-            let velocity = (*p - self.prev.0[i]).clamp_length_max(3.8);
+            let velocity = (*p - self.prev.0[i]).clamp_length_max(MAX_TRAVEL);
             *p += velocity * 0.985 + DVec3::Z * (9.81 * crate::play::SCALE * DT * DT);
         }
         self.prev = before;
@@ -133,16 +135,17 @@ impl Doll {
                 constrain(&mut self.now.0, a, b, length);
             }
             for (i, p) in self.now.0.iter_mut().enumerate() {
-                collide(grid, p, &mut self.prev.0[i], radius(i));
+                contacts.resolve(i, p, &mut self.prev.0[i], radius(i));
+                collide(contacts, before.0[i], p, &mut self.prev.0[i], radius(i));
             }
         }
     }
 
-    fn resting(&self, grid: &Grid) -> bool {
+    fn resting(&self, contacts: &Contacts<'_>) -> bool {
         // Recheck the surface after later edits or a delayed stand collapse.
         [0, 1, 2].into_iter().any(|i| {
             let at = self.now.0[i] + DVec3::Z * (radius(i) + 0.4);
-            grid.voxel_solid(at.floor().as_ivec3())
+            contacts.supports(i, at)
         })
     }
 }
@@ -162,16 +165,15 @@ fn constrain(p: &mut [DVec3; 15], a: usize, b: usize, length: f64) {
     p[a] += offset;
 }
 
-fn collide(grid: &Grid, p: &mut DVec3, old: &mut DVec3, r: f64) {
-    let solid = |v: DVec3| grid.voxel_solid(v.floor().as_ivec3());
+fn collide(contacts: &Contacts<'_>, start: DVec3, p: &mut DVec3, old: &mut DVec3, r: f64) {
     // Resolve side contacts independently so the limbs slide along a wall.
-    if solid(*p) {
+    if contacts.solid(*p) {
         p.x = old.x;
         p.y = old.y;
     }
-    let bottom = *p + DVec3::Z * r;
-    if solid(bottom) {
-        p.z = bottom.z.floor() - r;
+    let foot = DVec3::Z * r;
+    if let Some(top) = contacts.floor_z(start + foot, *p + foot) {
+        p.z = top - r;
         old.z = p.z;
         *old = old.lerp(*p, 0.22);
     }

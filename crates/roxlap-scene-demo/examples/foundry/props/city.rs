@@ -298,7 +298,7 @@ impl City {
             self.sounds.clear();
         }
         self.people
-            .advance(scene.grid(self.grid).unwrap(), self.wave, &mut self.sounds);
+            .advance_city(scene, self.grid, self.wave, &mut self.sounds);
         crate::sound::city::volcano(self.wave, &mut self.sounds);
         if let Some(t) = self.wave {
             self.trees.sweep(scene.grid_mut(self.grid).unwrap(), t);

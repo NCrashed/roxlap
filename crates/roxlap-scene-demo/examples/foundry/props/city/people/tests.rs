@@ -2,6 +2,12 @@ use super::super::build;
 use super::*;
 use crate::sound::city::Effect;
 
+impl People {
+    fn advance(&mut self, ground: &Grid, wave: Option<usize>, sounds: &mut Vec<Cue>) {
+        self.advance_on(ground, None, wave, sounds);
+    }
+}
+
 #[test]
 fn the_square_the_road_and_the_arena_are_occupied() {
     let (scene, _, _) = build().unwrap();
@@ -311,4 +317,54 @@ fn a_sleeping_doll_can_be_picked_by_a_hand_but_not_through_a_wall() {
     }
     assert!(grip.point(&group).unwrap().z < start.z - 14.);
     assert!(group.checked().is_ok());
+}
+
+#[test]
+fn a_fallen_spectator_stays_on_a_detached_stand_until_it_is_removed() {
+    use crate::{
+        architecture::paint,
+        edit::PIVOT,
+        props::{Kind, Works},
+    };
+    use roxlap_physics::{Body, Config, PhysicsWorld};
+    use roxlap_scene::GridTransform;
+    let mut group = People::default();
+    let ground = Grid::new(GridTransform::identity());
+    let mut world = PhysicsWorld::new(Config::default()).unwrap();
+    let mut works = Works::default();
+    let actor = motion::actor(16, 0, false);
+    let at = actor.at + DVec3::Z * 5.;
+    let slab = works
+        .prop(
+            &mut world,
+            Body::cuboid(at, DVec3::new(26., 26., 1.), 50.),
+            Kind::DEBRIS,
+            |g| {
+                let half = glam::IVec3::new(26, 26, 1);
+                g.set_rect(PIVOT - half, PIVOT + half, Some(paint(0xca_bb_84)));
+            },
+        )
+        .unwrap();
+    let mut out = vec![];
+    group.knock(16, actor.at, DVec3::ZERO, &mut out);
+    let mut step = |group: &mut People, world: &PhysicsWorld| {
+        group.before_step(&works, world);
+        group.after_step(&works, world, &mut out);
+        group.advance(&ground, None, &mut out);
+        out.clear();
+    };
+    for _ in 0..300 {
+        step(&mut group, &world);
+    }
+    let top = at.z - 1.;
+    let hip = group.pose(16).0[0];
+    assert!(
+        (top - 5.0..top - 1.8).contains(&hip.z),
+        "seat top {top}, hip {hip}"
+    );
+    world.remove(slab);
+    for _ in 0..40 {
+        step(&mut group, &world);
+    }
+    assert!(group.pose(16).0[0].z > top + 8.);
 }

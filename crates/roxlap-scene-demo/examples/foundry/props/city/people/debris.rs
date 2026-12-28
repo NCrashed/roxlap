@@ -13,14 +13,9 @@ impl People {
     // the list on retries, before fracture processing changes that ordering.
     pub fn before_step(&mut self, works: &Works, world: &PhysicsWorld) {
         self.moving.clear();
-        if self.down.iter().all(Option::is_some) {
-            return;
-        }
         for (index, prop) in works.props.iter().enumerate() {
             if matches!(prop.kind, Kind::DEBRIS | Kind::BOMB)
                 && let Some(body) = world.body(prop.id)
-                && !body.suspended
-                && !body.sleeping
             {
                 self.moving.push((index, body));
             }
@@ -28,6 +23,8 @@ impl People {
     }
 
     pub fn after_step(&mut self, works: &Works, world: &PhysicsWorld, out: &mut Vec<Cue>) {
+        self.supports
+            .clear(works.rubble.as_ref().map(|p| p.layer.grid()));
         if self.moving.is_empty() {
             return;
         }
@@ -37,6 +34,7 @@ impl People {
             let Some(after) = world.body(prop.id) else {
                 continue;
             };
+            self.supports.add(&prop.volume.shape, before, after);
             let Some(flight) = Flight::new(&prop.volume, before, after) else {
                 continue;
             };

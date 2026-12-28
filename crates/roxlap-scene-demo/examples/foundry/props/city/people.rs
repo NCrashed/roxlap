@@ -6,6 +6,7 @@ mod grip;
 pub(crate) use grip::Grip;
 mod motion;
 mod ragdoll;
+mod supports;
 #[cfg(test)]
 mod tests;
 
@@ -37,6 +38,8 @@ pub(crate) struct People {
     hit_by_shot: [bool; N],
     #[serde(skip)]
     moving: Vec<(usize, roxlap_physics::BodyState)>,
+    #[serde(skip)]
+    supports: supports::Supports,
 }
 
 impl People {
@@ -110,12 +113,29 @@ impl People {
         out.push(fall_voice(i, self.clock, at).unwrap_or(Cue::new(Effect::Cry, at, 0.46)));
     }
 
-    pub fn advance(&mut self, ground: &Grid, wave: Option<usize>, sounds: &mut Vec<Cue>) {
+    pub(super) fn advance_city(
+        &mut self,
+        scene: &roxlap_scene::Scene,
+        base: roxlap_scene::GridId,
+        wave: Option<usize>,
+        sounds: &mut Vec<Cue>,
+    ) {
+        let rubble = self.supports.rubble.and_then(|id| scene.grid(id));
+        self.advance_on(scene.grid(base).unwrap(), rubble, wave, sounds);
+    }
+
+    fn advance_on(
+        &mut self,
+        ground: &Grid,
+        rubble: Option<&Grid>,
+        wave: Option<usize>,
+        sounds: &mut Vec<Cue>,
+    ) {
         self.clock = self.clock.wrapping_add(1);
         self.alarm = wave.is_some_and(|t| t >= 150);
         for i in 0..N {
             if let Some(doll) = &mut self.down[i] {
-                doll.step(ground);
+                doll.step(&self.supports.for_actor(&doll.now, ground, rubble));
             } else {
                 self.act(i, ground, wave, sounds);
             }

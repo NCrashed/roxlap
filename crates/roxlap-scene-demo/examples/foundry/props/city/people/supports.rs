@@ -1,0 +1,320 @@
+//! Contacts between the Verlet skeletons and the full voxel shapes.
+//! Work in each piece's moving frame. A tilted step has its own normal,
+//! and carries joints along with the local point supporting them.
+use super::{
+    DVec3, Grid, Pose,
+    ragdoll::{MAX_TRAVEL, radius},
+};
+use roxlap_physics::{BodyState, VoxelShape};
+
+#[derive(Default)]
+pub(super) struct Supports {
+    pub rubble: Option<roxlap_scene::GridId>,
+    panels: Vec<Panel>,
+    // Reuse a single set of candidate lists for all skeletons.
+    candidates: [Vec<Candidate>; 15],
+}
+
+struct Candidate {
+    panel: usize,
+    start: DVec3,
+    bounds: [DVec3; 2],
+}
+
+struct Panel {
+    before: BodyState,
+    after: BodyState,
+    shape: VoxelShape,
+    reach_squared: f64,
+}
+
+pub(super) struct Contacts<'a> {
+    base: &'a Grid,
+    rubble: Option<&'a Grid>,
+    panels: &'a [Panel],
+    candidates: &'a [Vec<Candidate>; 15],
+}
+
+fn local(body: BodyState, p: DVec3) -> DVec3 {
+    body.rotation.conjugate() * (p - body.position)
+}
+
+impl Panel {
+    // All five solver passes can reuse the same shortlist. Most boxes in a
+    // broken stand are well outside even the entire moving skeleton.
+    fn collect(&self, panel: usize, pose: &Pose, lists: &mut [Vec<Candidate>; 15]) {
+        if pose.0[0].distance_squared(self.after.position) > self.reach_squared {
+            return;
+        }
+        let mut min = DVec3::splat(f64::INFINITY);
+        let mut max = -min;
+        let sweeps: [_; 15] = std::array::from_fn(|i| {
+            let start = local(self.before, pose.0[i]);
+            let end = local(self.after, pose.0[i]);
+            // Allow extra travel for bone and gravity corrections.
+            let pad = DVec3::splat(radius(i) + MAX_TRAVEL + 2.);
+            let low = start.min(end) - pad;
+            let high = start.max(end) + pad;
+            min = min.min(low);
+            max = max.max(high);
+            (start, low, high)
+        });
+        for [lo, hi] in self.shape.local_boxes_in(min, max) {
+            for (list, &(start, low, high)) in lists.iter_mut().zip(&sweeps) {
+                if low.cmple(hi).all() && high.cmpge(lo).all() {
+                    list.push(Candidate {
+                        panel,
+                        start,
+                        bounds: [lo, hi],
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl Supports {
+    pub fn clear(&mut self, rubble: Option<roxlap_scene::GridId>) {
+        self.rubble = rubble;
+        self.panels.clear();
+    }
+
+    pub fn add(&mut self, shape: &VoxelShape, before: BodyState, after: BodyState) {
+        let [lo, hi] = shape.local_bounds();
+        let travel = before.position.distance(after.position);
+        // From hip to the most distant limb, plus a step of free flight.
+        let reach = lo.abs().max(hi.abs()).length() + 24. + travel;
+        self.panels.push(Panel {
+            // Share the baked geometry across edits and prop compaction.
+            shape: shape.clone(),
+            before,
+            after,
+            reach_squared: reach * reach,
+        });
+    }
+
+    pub fn for_actor<'a>(
+        &'a mut self,
+        pose: &Pose,
+        base: &'a Grid,
+        rubble: Option<&'a Grid>,
+    ) -> Contacts<'a> {
+        self.candidates.iter_mut().for_each(Vec::clear);
+        for (i, panel) in self.panels.iter().enumerate() {
+            panel.collect(i, pose, &mut self.candidates);
+        }
+        Contacts {
+            base,
+            rubble,
+            panels: &self.panels,
+            candidates: &self.candidates,
+        }
+    }
+}
+
+impl Contacts<'_> {
+    pub fn solid(&self, p: DVec3) -> bool {
+        let cell = p.floor().as_ivec3();
+        self.base.voxel_solid(cell) || self.rubble.is_some_and(|grid| grid.voxel_solid(cell))
+    }
+
+    // A fallen joint can cross a whole voxel layer in a single tick.
+    // Check the intervening top faces as well as the final cell.
+    pub fn floor_z(&self, from: DVec3, to: DVec3) -> Option<f64> {
+        if to.z - from.z > 1. {
+            for z in from.z.ceil() as i32..to.z.floor() as i32 {
+                let height = f64::from(z);
+                let t = (height - from.z) / (to.z - from.z);
+                if self.solid(from.lerp(to, t).with_z(height)) {
+                    return Some(height);
+                }
+            }
+        }
+        self.solid(to).then(|| to.z.floor())
+    }
+
+    pub fn moving(&self) -> bool {
+        self.candidates.iter().flatten().any(|c| {
+            let s = &self.panels[c.panel];
+            s.before.position != s.after.position || s.before.rotation != s.after.rotation
+        })
+    }
+
+    pub fn supports(&self, joint: usize, p: DVec3) -> bool {
+        self.solid(p)
+            || self.candidates[joint].iter().any(|c| {
+                let q = local(self.panels[c.panel].after, p);
+                let [lo, hi] = c.bounds;
+                q.cmpge(lo).all() && q.cmple(hi).all()
+            })
+    }
+
+    pub fn resolve(&self, joint: usize, p: &mut DVec3, prev: &mut DVec3, r: f64) {
+        for c in &self.candidates[joint] {
+            let s = &self.panels[c.panel];
+            let b = local(s.after, *p);
+            let [lo, hi] = c.bounds;
+            if let Some((normal, depth)) = contact(c.start, b, r, lo, hi) {
+                let point = b + normal * (depth - r);
+                let surface = s.after.position - s.before.position + s.after.rotation * point
+                    - s.before.rotation * point;
+                let n = s.after.rotation * normal;
+                let v = *p - *prev - surface;
+                let normal_speed = v.dot(n);
+                // Inelastic normal, friction relative to the moving seat.
+                // Position correction must not become launch velocity.
+                let slide = (v - normal_speed * n) * 0.68;
+                *p += depth * n;
+                *prev = *p - surface - slide - normal_speed.max(0.) * n;
+            }
+        }
+    }
+}
+
+fn contact(a: DVec3, b: DVec3, r: f64, lo: DVec3, hi: DVec3) -> Option<(DVec3, f64)> {
+    let pad = DVec3::splat(r);
+    if a.min(b).cmpge(hi + pad).any() || a.max(b).cmple(lo - pad).any() {
+        return None;
+    }
+    // A fast joint can cross a thin board completely. Resolve from the
+    // entry side even when the centre finished nearer the opposite face.
+    if a.distance_squared(b) > r * r
+        && let Some(hit) = entry(a, b, r, lo, hi)
+    {
+        return Some(hit);
+    }
+    let offset = b - b.clamp(lo, hi);
+    let distance = offset.length();
+    if distance >= r {
+        return None;
+    }
+    if distance > 1e-8 {
+        return Some((offset / distance, r - distance));
+    }
+    // Initial overlap, e.g. the spectator's legs are in the riser when a
+    // section separates. Use the shortest path to an exposed face.
+    let depths = (b - lo).min(hi - b);
+    let i = depths.min_position();
+    let axis = DVec3::AXES[i];
+    let n = if b[i] - lo[i] < hi[i] - b[i] {
+        -axis
+    } else {
+        axis
+    };
+    Some((n, depths[i] + r))
+}
+
+fn entry(a: DVec3, b: DVec3, r: f64, lo: DVec3, hi: DVec3) -> Option<(DVec3, f64)> {
+    let delta = b - a;
+    let mut time = -1.;
+    let mut normal = DVec3::ZERO;
+    for i in 0..3 {
+        if delta[i].abs() < 1e-9 {
+            continue;
+        }
+        let sign = delta[i].signum();
+        // Sweep the centre against the solid, then push out by the radius.
+        // An expanded box would miss a joint already grazing this face.
+        let side = if sign > 0. { lo[i] } else { hi[i] };
+        let t = (side - a[i]) / delta[i];
+        if t > time {
+            time = t;
+            normal = -sign * DVec3::AXES[i];
+        }
+    }
+    if !(0. ..=1.).contains(&time) {
+        return None;
+    }
+    let at = a + delta * time;
+    let edge = (at - at.clamp(lo, hi)).cross(normal);
+    (edge.length_squared() < 1e-8).then_some((normal, (at - b).dot(normal) + r))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::architecture::paint;
+    use glam::{DQuat, IVec3};
+    use roxlap_physics::VoxelVolume;
+    use roxlap_scene::GridTransform;
+
+    #[test]
+    fn fast_crossings_stop_on_the_entry_side_and_misses_stay_free() {
+        let lo = DVec3::new(-8., -8., 0.);
+        let hi = DVec3::new(8., 8., 1.);
+        let hit = |a, b| contact(a, b, 1., lo, hi);
+        let up = -DVec3::Z * 2.;
+        let down = DVec3::Z * 3.;
+        assert_eq!(hit(up, down), Some((-DVec3::Z, 4.)));
+        assert_eq!(hit(-DVec3::Z * 0.9, down), Some((-DVec3::Z, 4.)));
+        assert_eq!(hit(down, up), Some((DVec3::Z, 4.)));
+        assert_eq!(hit(up.with_x(10.), down.with_x(10.)), None);
+        assert_eq!(hit(up.with_x(8.9), down.with_x(8.9)), None);
+        assert_eq!(hit(up, -DVec3::Z), None);
+        let grazing = -DVec3::Z * 0.75;
+        assert_eq!(hit(grazing, grazing), Some((-DVec3::Z, 0.25)));
+        assert_eq!(hit(up, up), None);
+        let inside = DVec3::Z * 0.125;
+        assert_eq!(hit(inside, inside), Some((-DVec3::Z, 1.125)));
+        assert_eq!(hit(DVec3::ZERO, DVec3::Z * 0.75), Some((DVec3::Z, 1.25)));
+    }
+
+    #[test]
+    fn a_tilting_slab_carries_a_joint_but_leaves_the_cutout_open() {
+        let mut grid = Grid::new(GridTransform::identity());
+        for x in [-8, 8] {
+            grid.set_voxel(IVec3::new(x, 0, 0), Some(paint(0xca_bb_84)));
+        }
+        let slab = VoxelVolume::from_grid(&grid)
+            .bake(DVec3::ZERO, 1.)
+            .unwrap()
+            .unwrap();
+        let base = Grid::new(GridTransform::identity());
+        let before = BodyState {
+            position: DVec3::new(50., 70., 120.),
+            rotation: DQuat::IDENTITY,
+            velocity: DVec3::ZERO,
+            sleeping: false,
+            suspended: false,
+        };
+        let after = BodyState {
+            rotation: DQuat::from_rotation_y(0.075),
+            position: before.position + DVec3::Y * 0.25,
+            ..before
+        };
+        let mut pose = Pose([before.position + DVec3::new(0.5, 0.5, -1.); 15]);
+        pose.0[4].x += 8.;
+        let mut supports = Supports::default();
+        supports.add(&slab, before, after);
+        let contacts = supports.for_actor(&pose, &base, None);
+        assert!(contacts.moving());
+        let mut last = pose.0[4];
+        let mut p = last;
+        contacts.resolve(4, &mut p, &mut last, 1.);
+        let local_p = local(after, p);
+        assert!((local_p.z + 1.).abs() < 1e-6, "{local_p:?}");
+        assert!(p.y > last.y && p.z < last.z);
+        let mut p = pose.0[3] + DVec3::Z * 3.;
+        let mut last = pose.0[3];
+        let expected = p;
+        contacts.resolve(3, &mut p, &mut last, 1.);
+        assert_eq!(p, expected);
+    }
+
+    #[test]
+    fn baked_rubble_remains_solid_until_excavated() {
+        let base = Grid::new(GridTransform::identity());
+        let mut rubble = Grid::new(GridTransform::identity());
+        let at = DVec3::new(31.5, 61.5, 42.);
+        let mut supports = Supports::default();
+        let pose = Pose([at; 15]);
+        for solid in [true, false] {
+            rubble.set_voxel(at.as_ivec3(), solid.then(|| paint(0xca_bb_84)));
+            let c = supports.for_actor(&pose, &base, Some(&rubble));
+            assert_eq!(c.supports(0, at), solid);
+            let floor = c.floor_z(at - DVec3::Z, at + DVec3::Z * 2.5);
+            assert_eq!(floor, solid.then_some(at.z));
+            assert!(!c.moving());
+        }
+    }
+}
