@@ -186,6 +186,9 @@ impl GpuBackend {
         let Some(&chain_id) = self.sprite_model_ids.get(host_idx) else {
             return;
         };
+        if self.carve_model_id == Some(chain_id) {
+            self.carve_model_id = None;
+        }
         // 1. Resident tombstone (frees GPU colour slots, marks `dead`).
         self.gpu.remove_sprite_model(chain_id);
         // 2. CPU registry free (must follow step 1 — see method doc).

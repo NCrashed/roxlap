@@ -303,6 +303,8 @@ mod tests {
             .push(delta);
         let mut raster = super::EguiRaster::default();
         raster.update_textures(&textures);
+        // egui checks in debug builds that no upload is dropped.
+        textures.clear();
         let mut fb = [0x0080_8080; 64];
         raster.paint(&mut fb, 8, 8, &[job], 1.0);
         fb

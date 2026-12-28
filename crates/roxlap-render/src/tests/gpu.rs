@@ -52,6 +52,7 @@ const CHECKS: &[Check] = &[
     ("stale handles", stale_handles),
     ("picking", picking),
     ("static sprite", a_static_sprite_is_placed),
+    ("removed carve model", carving_a_removed_model),
 ];
 
 #[test]
@@ -113,6 +114,16 @@ fn skeletons_after_a_removed_model(r: &mut SceneRenderer) {
     r.remove_sprite_model(model);
     r.set_kfa_sprites(&mut [skeleton(RED, POS)]);
     is(r, RED);
+}
+
+fn carving_a_removed_model(r: &mut SceneRenderer) {
+    let models = r.set_sprites(&SpriteSet {
+        carve_model: Some(0),
+        ..one_model(RED)
+    });
+    assert!(r.carve_active_sprite() > 0);
+    r.remove_sprite_model(models[0]);
+    assert_eq!(r.carve_active_sprite(), 0);
 }
 
 fn limb_settings_follow_the_pose(r: &mut SceneRenderer) {
