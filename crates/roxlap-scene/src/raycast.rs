@@ -136,7 +136,10 @@ impl Scene {
                 let reach = 0.5 * vws.recip().min(1.0);
                 let origin = grid.transform.world_to_local(world);
                 let local_dir = grid.transform.world_dir_to_local(dir);
-                if let Some((voxel, t)) = first_solid_near(grid, origin, local_dir, reach, z_min)
+                // No bounds: such a short walk ends sooner than they are found.
+                let hit = Walk::new(origin, local_dir, cell_range(), reach)
+                    .and_then(|walk| walk_grid(grid, walk, z_min));
+                if let Some((voxel, t)) = hit
                     && best.is_none_or(|(nearest, ..)| t * vws < nearest)
                 {
                     best = Some((t * vws, id, voxel));
@@ -154,58 +157,73 @@ fn cell_at(at: DVec3, dir: DVec3) -> IVec3 {
     DVec3::select(dir.cmplt(DVec3::ZERO), at.ceil() - 1.0, at.floor()).as_ivec3()
 }
 
-/// Clip to the half-open populated bounds before converting to i32.
-/// The upper face can lie one past the largest representable cell.
-fn clip(origin: DVec3, dir: DVec3, (lo, hi): (DVec3, DVec3), limit: f64) -> Option<(f64, f64)> {
-    let away_below =
-        (origin.cmplt(lo) & dir.cmple(DVec3::ZERO)) | (origin.cmple(lo) & dir.cmplt(DVec3::ZERO));
-    let away_above = origin.cmpge(hi) & dir.cmpge(DVec3::ZERO);
-    if (away_below | away_above).any() {
-        return None;
-    }
-
-    let (mut enter, mut exit) = (0.0_f64, limit);
-    for axis in 0..3 {
-        if dir[axis] == 0.0 {
-            continue;
-        }
-        let a = (lo[axis] - origin[axis]) / dir[axis];
-        let b = (hi[axis] - origin[axis]) / dir[axis];
-        enter = enter.max(a.min(b));
-        exit = exit.min(a.max(b));
-    }
-    (enter <= exit).then_some((enter, exit))
-}
-
-/// Amanatides–Woo traversal. Boundary times always refer to the original
-/// ray, including after a jump across an empty chunk.
+/// Amanatides–Woo traversal. A ray that reaches several faces at once crosses
+/// X before Y before Z. Each crossing time depends only on the ray and the
+/// plane, so where a walk starts or jumps cannot change the order.
 struct Walk {
     origin: DVec3,
     dir: DVec3,
+    inverse: DVec3,
     step: IVec3,
     cell: IVec3,
     t: f64,
     end: f64,
     next: DVec3,
-    delta: DVec3,
 }
 
 impl Walk {
     fn new(origin: DVec3, dir: DVec3, bounds: (DVec3, DVec3), limit: f64) -> Option<Self> {
-        if !origin.is_finite() || !dir.is_finite() || dir == DVec3::ZERO || limit.is_nan() {
+        if !origin.is_finite() || !dir.is_finite() || limit.is_nan() {
             return None;
         }
-        let (t, end) = clip(origin, dir, bounds, limit)?;
+        // An axis too slow to ever reach a face stands still. Its inverse
+        // would be infinite.
+        let still = !dir.recip().is_finite_mask();
+        let dir = DVec3::select(still, DVec3::ZERO, dir);
+        let inverse = DVec3::select(still, DVec3::ZERO, dir.recip());
+        if still.all() {
+            return None;
+        }
+        let backward = dir.cmplt(DVec3::ZERO);
+
+        // Clip to the half-open bounds before converting to i32. The upper
+        // face can lie one past the largest cell.
+        let (lo, hi) = bounds;
+        let beside = origin.cmplt(lo) | origin.cmpge(hi);
+        let leaving = (origin.cmple(lo) & backward) | (origin.cmpge(hi) & dir.cmpgt(DVec3::ZERO));
+        if ((still & beside) | leaving).any() {
+            return None;
+        }
+        let near = (DVec3::select(backward, hi, lo) - origin) * inverse;
+        let far = (DVec3::select(backward, lo, hi) - origin) * inverse;
+        let t = near.max_element().max(0.0);
+        let end = DVec3::select(still, DVec3::INFINITY, far)
+            .min_element()
+            .min(limit);
+        if t > end {
+            return None;
+        }
+
         let mut walk = Self {
             origin,
             dir,
-            step: IVec3::select(dir.cmpeq(DVec3::ZERO), IVec3::ZERO, dir.signum().as_ivec3()),
-            cell: cell_at(origin + dir * t, dir),
+            inverse,
+            step: IVec3::select(
+                still,
+                IVec3::ZERO,
+                IVec3::select(backward, IVec3::NEG_ONE, IVec3::ONE),
+            ),
+            cell: cell_at(origin, dir),
             t,
             end,
             next: DVec3::INFINITY,
-            delta: dir.recip().abs(),
         };
+        if t > 0.0 {
+            // The last face crossed on the way into the bounds.
+            let axis = (0..3).rev().find(|&axis| near[axis] == t)?;
+            walk.cell[axis] = DVec3::select(backward, hi - 1.0, lo)[axis] as i32;
+            walk.settle(axis);
+        }
         walk.next = walk.boundaries(walk.cell);
         Some(walk)
     }
@@ -214,7 +232,7 @@ impl Walk {
         DVec3::select(
             self.step.cmpeq(IVec3::ZERO),
             DVec3::INFINITY,
-            (planes - self.origin) / self.dir,
+            (planes - self.origin) * self.inverse,
         )
     }
 
@@ -235,7 +253,8 @@ impl Walk {
         // min_position breaks ties in X, Y, Z order, one face at a time.
         let axis = self.next.min_position();
         self.cross(axis, self.next[axis])?;
-        self.next[axis] += self.delta[axis];
+        let plane = f64::from(self.cell[axis]) + f64::from(self.step[axis].max(0));
+        self.next[axis] = (plane - self.origin[axis]) * self.inverse[axis];
         Some(())
     }
 
@@ -245,10 +264,16 @@ impl Walk {
         let axis = exits.min_position();
         self.cell[axis] = last[axis];
         self.cross(axis, exits[axis])?;
+        self.settle(axis);
+        self.next = self.boundaries(self.cell);
+        Some(())
+    }
 
+    /// Move the other axes to the cell they are in when `axis` crosses at `t`.
+    fn settle(&mut self, axis: usize) {
         // Projection can round to either side of an integer. Compare the
-        // nearest plane's time with the exit to resolve that side exactly.
-        // On a tie only axes earlier than the exit axis have crossed.
+        // nearest plane's time with `t` to resolve that side exactly.
+        // On a tie only axes earlier than `axis` have crossed.
         let planes = (self.origin + self.dir * self.t).round();
         let times = self.times(planes);
         for other in 0..3 {
@@ -259,8 +284,6 @@ impl Walk {
             let below = (self.step[other] > 0) != crossed;
             self.cell[other] = (planes[other] - f64::from(below)) as i32;
         }
-        self.next = self.boundaries(self.cell);
-        Some(())
     }
 }
 
@@ -313,48 +336,4 @@ fn walk_grid(grid: &Grid, mut walk: Walk, z_clip: i32) -> Option<(IVec3, f64)> {
             local = (walk.cell - base).as_uvec3();
         }
     }
-}
-
-/// [`voxel_dda`] for a path shorter than one voxel, where each axis can
-/// cross only one face. Needs neither the grid's bounds nor a walk.
-fn first_solid_near(
-    grid: &Grid,
-    origin: DVec3,
-    dir: DVec3,
-    limit: f64,
-    z_min: i32,
-) -> Option<(IVec3, f64)> {
-    let (start, end) = clip(origin, dir, cell_range(), limit)?;
-    // The path rarely leaves its first chunk, so look that up only once.
-    let mut cell = cell_at(origin + dir * start, dir);
-    let (first, _) = voxel_split(cell);
-    let chunk = grid.chunk(first);
-    let solid = |cell: IVec3| {
-        let (index, voxel) = voxel_split(cell);
-        let chunk = if index == first {
-            chunk
-        } else {
-            grid.chunk(index)
-        };
-        cell.z >= z_min && chunk.is_some_and(|chunk| Grid::chunk_voxel_solid(chunk, voxel))
-    };
-    if solid(cell) {
-        return Some((cell, start));
-    }
-    // Ending exactly on a face counts as crossing it.
-    let last = cell_at(origin + dir * end, dir);
-    if cell == last {
-        return None;
-    }
-    let faces = (cell.max(last).as_dvec3() - origin) / dir;
-    let mut times = DVec3::select(cell.cmpeq(last), DVec3::INFINITY, faces);
-    while cell != last {
-        let axis = times.min_position();
-        cell[axis] = last[axis];
-        if solid(cell) {
-            return Some((cell, times[axis]));
-        }
-        times[axis] = f64::INFINITY;
-    }
-    None
 }

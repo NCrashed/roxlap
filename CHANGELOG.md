@@ -90,6 +90,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer resolve to a voxel at the edge or at 0.
 - `Scene::raycast` no longer hits the surface a ray starts on when the ray
   leaves it.
+- `Scene::raycast` through an exact voxel edge crosses X before Y before Z
+  everywhere. Where the grid begins, it could skip the voxel at the edge.
 - Particles bounce off the surface they hit and keep their sideways speed. Most
   flew straight back.
 - Strong particle drag no longer reverses particles in a long frame.

@@ -1,6 +1,6 @@
 use glam::{DVec3, IVec3};
 
-use super::{first_solid_near, voxel_dda};
+use super::voxel_dda;
 use crate::{GridId, GridTransform, Scene, VoxColor};
 
 fn scene_with(voxels: &[IVec3]) -> Scene {
@@ -350,50 +350,6 @@ fn resolve_voxel_prefers_the_grid_at_the_point() {
     assert_eq!(hit, Some((fine, IVec3::new(4, 4, 10))));
 }
 
-/// The short walk agrees with the full one, also on voxel borders, exact
-/// diagonals and chunk borders.
-#[test]
-fn first_solid_near_agrees_with_the_full_walk() {
-    let mut state = 1_u64;
-    let mut random = |n: u64| {
-        // Xorshift.
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state % n) as i32
-    };
-    let mut voxel = || IVec3::new(random(8), random(8), random(8)) + IVec3::new(124, -4, 252);
-    let solid: Vec<_> = (0..200).map(|_| voxel()).collect();
-    let scene = scene_with(&solid);
-    let (_, grid) = scene.grids().next().unwrap();
-    let mut hits = 0;
-    for i in 0..20_000 {
-        // Every other start lies on quarters, so on borders too.
-        let steps = if i % 2 == 0 { 32 } else { 1 << 20 };
-        let mut coordinate = || f64::from(random(steps)) * 8.0 / steps as f64;
-        let start = DVec3::new(coordinate(), coordinate(), coordinate());
-        let origin = start + DVec3::new(124.0, -4.0, 252.0);
-        let dir = IVec3::new(random(5), random(5), random(5)) - 2;
-        if dir == IVec3::ZERO {
-            continue;
-        }
-        let dir = dir.as_dvec3().normalize();
-        let limit = f64::from(random(16)) / 32.0;
-        let near = first_solid_near(grid, origin, dir, limit, i32::MIN);
-        let full = voxel_dda(grid, origin, dir, limit, i32::MIN);
-        assert_eq!(
-            near.map(|(voxel, _)| voxel),
-            full.map(|(voxel, _)| voxel),
-            "from {origin} along {dir}, limit {limit}"
-        );
-        if let (Some((_, a)), Some((_, b))) = (near, full) {
-            assert!((a - b).abs() < 1e-9);
-            hits += 1;
-        }
-    }
-    assert!(hits > 5_000, "{hits} hits");
-}
-
 #[test]
 fn resolve_voxel_starts_at_the_point_itself() {
     // The fine floor starts 0.01 below the coarse one.
@@ -520,4 +476,145 @@ fn a_walk_does_not_need_the_bounds_of_the_grid() {
         short += u32::from(super::walk_bounds(grid, dir, limit) == Some(super::cell_range()));
     }
     assert!(hits > 500 && short > 500, "{hits} hits, {short} short rays");
+}
+
+/// With and without the bounds, a ray crosses X before Y before Z when it
+/// reaches several faces at once.
+#[test]
+fn bounds_do_not_change_the_order_of_crossings() {
+    let scene = scene_with(&[IVec3::new(0, 0, 10)]);
+    for max_dist in [5.0, 6.0, 1e3, f64::INFINITY] {
+        let hit = scene.raycast(
+            DVec3::new(-0.5, 0.5, 10.5),
+            DVec3::new(1.0, 1.0, 0.0),
+            max_dist,
+        );
+        assert_eq!(
+            hit.map(|h| h.voxel),
+            Some(IVec3::new(0, 0, 10)),
+            "{max_dist}"
+        );
+    }
+
+    // Voxels around both corners of the bounds, rays through their edges.
+    let mut state = 1_u64;
+    let mut random = |n: u64| {
+        // Xorshift.
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n) as i32
+    };
+    let mut hits = 0;
+    for _ in 0..40 {
+        let far = crate::addr::CHUNK_SIZE;
+        let voxels: Vec<_> = (0..60)
+            .map(|i| {
+                let near = IVec3::new(random(4), random(4), random(4));
+                if i % 2 == 0 { near } else { far - 1 - near }
+            })
+            .collect();
+        let scene = scene_with(&voxels);
+        let (_, grid) = scene.grids().next().unwrap();
+        for i in 0..2_000 {
+            let corner = if i % 2 == 0 { IVec3::ZERO } else { far };
+            let through = corner + IVec3::new(random(9), random(9), random(9)) - 4;
+            let step = IVec3::new(random(9), random(9), random(9)) - 4;
+            if step == IVec3::ZERO {
+                continue;
+            }
+            // Halves keep the ray on many edges at once.
+            let origin = through.as_dvec3() - step.as_dvec3() * f64::from(random(9)) * 0.5;
+            let dir = step.as_dvec3().normalize();
+            let hit = |bounds| {
+                let walk = super::Walk::new(origin, dir, bounds, 200.0)?;
+                super::walk_grid(grid, walk, i32::MIN)
+            };
+            let expected = hit(super::cell_range());
+            assert_eq!(
+                hit(grid.voxel_bounds().unwrap()),
+                expected,
+                "{origin} {dir}"
+            );
+            hits += u32::from(expected.is_some());
+        }
+    }
+    assert!(hits > 5_000, "{hits} hits");
+}
+
+/// The same ray in exact integer arithmetic. Times are scaled by the product
+/// of the direction's components.
+#[test]
+fn crossings_match_exact_arithmetic() {
+    let mut state = 7_u64;
+    let mut random = |n: u64| {
+        // Xorshift.
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n) as i64
+    };
+    for _ in 0..5_000 {
+        // Powers of two, so `f64` is exact as well.
+        let mut dir = [0_i64; 3];
+        for d in &mut dir {
+            *d = [0, 1, 2, 4][random(4) as usize] * (random(2) * 2 - 1);
+        }
+        if dir == [0; 3] {
+            continue;
+        }
+        // In quarters of a voxel.
+        let start: [i64; 3] = std::array::from_fn(|_| random(1200) - 600);
+        let to_f64 = |v: [i64; 3]| DVec3::from_array(v.map(|v| v as f64));
+        let mut walk =
+            super::Walk::new(to_f64(start) / 4.0, to_f64(dir), super::cell_range(), 60.0).unwrap();
+        // On a border the ray starts on the side it goes to.
+        let mut cell: [i64; 3] = std::array::from_fn(|a| {
+            if dir[a] < 0 {
+                (start[a] - 1).div_euclid(4)
+            } else {
+                start[a].div_euclid(4)
+            }
+        });
+        for _ in 0..300 {
+            assert_eq!(
+                walk.cell.to_array().map(i64::from),
+                cell,
+                "{start:?} {dir:?}"
+            );
+            // Time to the next face in sixteenths, X before Y before Z.
+            let (time, axis) = (0..3)
+                .filter(|&a| dir[a] != 0)
+                .map(|a| {
+                    let plane = 4 * (cell[a] + i64::from(dir[a] > 0));
+                    ((plane - start[a]) * 4 / dir[a], a)
+                })
+                .min()
+                .unwrap();
+            if time > 60 * 16 {
+                assert!(walk.advance().is_none());
+                break;
+            }
+            walk.advance().unwrap();
+            assert_eq!(walk.t, time as f64 / 16.0);
+            cell[axis] += dir[axis].signum();
+        }
+    }
+}
+
+/// The inverse of such a direction is infinite.
+#[test]
+fn a_nearly_still_axis_does_not_break_the_walk() {
+    let scene = scene_with(&[IVec3::new(0, 0, 10)]);
+    for tiny in [1e-308, 1e-310, 5e-324] {
+        for x in [tiny, -tiny] {
+            // Along the border at `x = 0` and through the middle.
+            for origin in [DVec3::new(0.0, 0.5, 0.0), DVec3::new(0.5, 0.5, 0.0)] {
+                let hit = scene.raycast(origin, DVec3::new(x, 0.0, 1.0), 20.0);
+                let expected =
+                    (origin.x > 0.0 || x > 0.0 || x.recip().is_infinite()).then_some(10.0);
+                assert_eq!(hit.map(|h| h.t), expected, "{x} {origin}");
+            }
+        }
+    }
 }
