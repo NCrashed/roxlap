@@ -149,7 +149,8 @@ fn sprite_pass() -> Option<(HeadlessGpu, SpritePass)> {
         return None;
     }
     eprintln!("sprite pass test on {}", gpu.adapter_info);
-    let pass = SpritePass::new(&gpu.device, &Palette::default(), false);
+    let pipelines = SpritePass::pipelines(&gpu.device, false);
+    let pass = SpritePass::new(&gpu.device, &Palette::default(), pipelines.into());
     Some((gpu, pass))
 }
 

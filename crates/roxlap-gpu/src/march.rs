@@ -10,11 +10,6 @@ use crate::bindings::{
 };
 use crate::shader_src::scene_shader_source;
 
-struct Opaque {
-    shadowed: wgpu::ComputePipeline,
-    simple: wgpu::ComputePipeline,
-}
-
 pub(super) struct MarchPipelines {
     pub(super) bgl: wgpu::BindGroupLayout,
     pub(super) volume: OnceLock<wgpu::ComputePipeline>,
@@ -22,7 +17,8 @@ pub(super) struct MarchPipelines {
     module: wgpu::ShaderModule,
     entry: &'static str,
     specialize: bool,
-    opaque: OnceLock<Opaque>,
+    shadowed: OnceLock<wgpu::ComputePipeline>,
+    simple: OnceLock<wgpu::ComputePipeline>,
     layered: OnceLock<wgpu::ComputePipeline>,
 }
 
@@ -41,7 +37,8 @@ impl MarchPipelines {
             layout,
             entry,
             specialize,
-            opaque: OnceLock::new(),
+            shadowed: OnceLock::new(),
+            simple: OnceLock::new(),
             layered: OnceLock::new(),
             volume: OnceLock::new(),
         }
@@ -106,21 +103,21 @@ impl MarchPipelines {
     /// The sprite shader only specializes shadow reception. It never uses
     /// the terrain shader's translucent-layer traversal.
     pub(super) fn unlayered(&self, device: &wgpu::Device, shadows: bool) -> &wgpu::ComputePipeline {
-        let opaque = self.opaque.get_or_init(|| {
-            let shadowed = self.build(device, false, false);
-            // Lower-limit devices already use a stub for sprite shadows.
-            let simple = if self.specialize {
-                self.build(device, true, false)
-            } else {
-                shadowed.clone()
-            };
-            Opaque { shadowed, simple }
-        });
-        if shadows {
-            &opaque.shadowed
-        } else {
-            &opaque.simple
-        }
+        // Keep both variants ready even for callers without a loading screen.
+        let shadowed = self.opaque_variant(device, false);
+        let simple = self.opaque_variant(device, true);
+        if shadows { shadowed } else { simple }
+    }
+
+    pub(super) fn opaque_variant(
+        &self,
+        device: &wgpu::Device,
+        simple: bool,
+    ) -> &wgpu::ComputePipeline {
+        // Lower-limit devices already use a stub for sprite shadows.
+        let simple = simple && self.specialize;
+        let slot = if simple { &self.simple } else { &self.shadowed };
+        slot.get_or_init(|| self.build(device, simple, false))
     }
 }
 
@@ -204,11 +201,68 @@ mod tests {
 
         let glass = build(true);
         assert_eq!(run(&glass, false, true), 3);
-        assert!(glass.opaque.get().is_none());
+        assert!(glass.shadowed.get().is_none() && glass.simple.get().is_none());
 
         // No shadow bindings means both choices share the same stub.
         let stub = build(false);
         assert_eq!(run(&stub, false, false), 1);
         assert_eq!(run(&stub, true, false), 1);
+    }
+
+    #[test]
+    fn worker_prepares_the_same_pipelines_as_the_first_opaque_frame() {
+        use crate::{GpuRendererSettings, HeadlessGpu, ShaderLoader, ShaderStage::*};
+        let Ok(gpu) = HeadlessGpu::new_blocking(GpuRendererSettings::default()) else {
+            return;
+        };
+        let capable = gpu.device.limits().max_storage_buffers_per_shader_stage
+            >= crate::device::SPRITE_SHADOW_MIN_STORAGE_BUFFERS;
+        for shadows in [false, true].into_iter().filter(|s| !s || capable) {
+            let loader = ShaderLoader::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm, shadows);
+            let mut expected = vec![Terrain, TerrainSimple, Sprites];
+            if shadows {
+                expected.push(SpritesSimple);
+            }
+            expected.push(PostProcess);
+            assert_eq!(loader.stages(), expected);
+            let worker = loader.clone();
+            let done = std::thread::spawn(move || {
+                let mut events = Vec::new();
+                worker.prepare(|stage| {
+                    // A completion event must describe the pipeline ready *now*,
+                    // even if the remaining stages are still compiling.
+                    let pass = match stage {
+                        Terrain | TerrainSimple => Some(worker.terrain()),
+                        Sprites | SpritesSimple => Some(worker.sprites().as_ref()),
+                        PostProcess => None,
+                    };
+                    if let Some(pass) = pass {
+                        assert!(pass.shadowed.get().is_some());
+                        assert_eq!(
+                            pass.simple.get().is_some(),
+                            matches!(stage, TerrainSimple | SpritesSimple)
+                        );
+                    }
+                    events.push(stage);
+                });
+                events
+            })
+            .join()
+            .unwrap();
+            assert_eq!(done, expected);
+            for (march, specialized) in [
+                (loader.terrain(), true),
+                (loader.sprites().as_ref(), shadows),
+            ] {
+                let full = march.shadowed.get().expect("ready before the first frame");
+                assert_eq!(march.simple.get().is_some(), specialized);
+                assert_eq!(march.unlayered(&gpu.device, true), full);
+                assert_eq!(
+                    march.unlayered(&gpu.device, false),
+                    march.simple.get().unwrap_or(full)
+                );
+                assert!(march.layered.get().is_none() && march.volume.get().is_none());
+            }
+        }
     }
 }
