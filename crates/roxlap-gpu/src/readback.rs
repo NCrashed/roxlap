@@ -20,6 +20,8 @@ pub struct FrameReadback {
     device: wgpu::Device,
     staging: wgpu::Buffer,
     size: (u32, u32),
+    stride: u32,
+    bgra: bool,
 }
 
 impl FrameReadback {
@@ -29,9 +31,20 @@ impl FrameReadback {
     #[must_use]
     pub fn read(self) -> Option<(Vec<u32>, u32, u32)> {
         let mut pixels = crate::bindings::finish_read(&self.device, &self.staging)?;
+        let (w, h) = self.size;
+        if self.stride != w {
+            for y in 1..h as usize {
+                let start = y * self.stride as usize;
+                pixels.copy_within(start..start + w as usize, y * w as usize);
+            }
+            pixels.truncate(w as usize * h as usize);
+        }
         for pixel in &mut pixels {
-            // The shaders pack red into the low byte.
-            *pixel = pixel.swap_bytes() >> 8;
+            *pixel = if self.bgra {
+                *pixel & 0x00ff_ffff
+            } else {
+                pixel.swap_bytes() >> 8
+            };
         }
         Some((pixels, self.size.0, self.size.1))
     }
@@ -129,7 +142,95 @@ impl GpuRenderer {
             device: self.device.clone(),
             staging,
             size: (w, h),
+            stride: w,
+            bgra: false,
         })
+    }
+
+    /// Enqueue a logical scene capture including a batch of world-space
+    /// images. Reuse the scene depth and keep debug lines and UI out.
+    /// This does not change the cached scene or the pending surface.
+    /// On surfaces other than linear BGRA8/RGBA8, or with no valid depth,
+    /// fall back to the ordinary scene capture without the image batch.
+    #[must_use]
+    pub fn stage_frame_with_images(
+        &mut self,
+        camera: &crate::GpuLineCamera,
+        images: &[crate::GpuImageQuad],
+    ) -> Option<FrameReadback> {
+        use wgpu::TextureFormat::{Bgra8Unorm, Rgba8Unorm};
+        let format = self.surface_config.format;
+        if images.is_empty()
+            || !self.scene_depth_valid
+            || !matches!(format, Bgra8Unorm | Rgba8Unorm)
+        {
+            return self.stage_frame_pixels();
+        }
+        let targets = self.targets.as_ref()?;
+        let (width, height) = targets.logical_size;
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("roxlap-gpu world capture"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        targets.blit(
+            &self.queue,
+            &mut encoder,
+            self.shader_loader().post(),
+            &view,
+            targets.logical_size,
+            false,
+        );
+        self.queue.submit([encoder.finish()]);
+        self.capture_images(&view, camera, images);
+        Some(self.stage_texture(&texture, format == Bgra8Unorm))
+    }
+
+    fn stage_texture(&self, texture: &wgpu::Texture, bgra: bool) -> FrameReadback {
+        let size = texture.size();
+        let pitch = (size.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let staging = crate::bindings::buffer(
+            &self.device,
+            "roxlap-gpu image readback",
+            u64::from(pitch) * u64::from(size.height),
+            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        );
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    bytes_per_row: Some(pitch),
+                    ..Default::default()
+                },
+            },
+            size,
+        );
+        self.queue.submit([encoder.finish()]);
+        FrameReadback {
+            device: self.device.clone(),
+            staging,
+            size: (size.width, size.height),
+            stride: pitch / 4,
+            bgra,
+        }
     }
 
     /// World-space direction of the ray through marched pixel `(x, y)` of

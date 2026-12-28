@@ -51,6 +51,7 @@ const CHECKS: &[Check] = &[
     ("frame past the end", a_frame_past_the_end),
     ("stale handles", stale_handles),
     ("picking", picking),
+    ("world image capture", world_image_capture),
     ("static sprite", a_static_sprite_is_placed),
     ("removed carve model", carving_a_removed_model),
 ];
@@ -219,4 +220,40 @@ fn picking(r: &mut SceneRenderer) {
     }
     assert_eq!(r.pick_depth(48, 0), None);
     r.present();
+}
+
+fn world_image_capture(r: &mut SceneRenderer) {
+    let mut scene = floor();
+    r.resize(SIZE, SIZE);
+    let image = r.upload_image(&[255; 4], 1, 1).unwrap();
+    let quad = |color| ImageSprite {
+        image,
+        origin: [30., 30., 10.],
+        facing: ImageFacing::World {
+            u: [1., 0., 0.],
+            v: [0., 1., 0.],
+        },
+        size: [4., 4.],
+        tint: OverlayColor(color),
+        alpha_cutoff: 0.,
+        double_sided: true,
+        depth_test: true,
+    };
+    r.request_capture();
+    draw(r, &mut scene);
+    r.draw_scene_images(&CAMERA, &[quad(0xff_11_22_33)]);
+    r.draw_scene_images(&CAMERA, &[quad(0xff_cc_55_11)]);
+    r.draw_images(&CAMERA, &[quad(0xff_00_ff_00)]);
+    r.present();
+    let pending = r.defer_capture().unwrap();
+    assert!(r.defer_capture().is_none());
+    r.drop_image(image);
+    // The following frame must neither overwrite nor inherit the batch.
+    r.request_capture();
+    draw(r, &mut scene);
+    r.present();
+    let next = r.take_capture().unwrap().0;
+    let centre = (SIZE * (SIZE / 2) + SIZE / 2) as usize;
+    assert_ne!(next[centre], 0xcc_55_11);
+    assert_eq!(pending.read().unwrap().0[centre], 0xcc_55_11);
 }

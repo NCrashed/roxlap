@@ -503,14 +503,36 @@ impl GpuRenderer {
         else {
             return;
         };
-        let params = self.overlay_params();
+        self.paint_images(&frame.1.clone(), &projection, self.overlay_params(), quads);
+    }
+
+    pub(crate) fn capture_images(
+        &mut self,
+        view: &wgpu::TextureView,
+        cam: &GpuLineCamera,
+        quads: &[GpuImageQuad],
+    ) {
+        let mut params = self.overlay_params();
+        params.screen = self.logical_dims().into();
+        params.flip_x = 0;
+        let projection = Projection::new(cam, self.render_dims(), self.last_fov_y_rad, false);
+        self.paint_images(view, &projection, params, quads);
+    }
+
+    fn paint_images(
+        &mut self,
+        view: &wgpu::TextureView,
+        projection: &Projection<'_>,
+        params: OverlayParams,
+        quads: &[GpuImageQuad],
+    ) {
         let (device, queue) = (&self.device, &self.queue);
         let mut vertices = Vec::new();
         let mut ranges = Vec::new();
         for quad in quads {
             if let Some(Some(_)) = self.overlays.images.get(quad.image) {
                 let start = vertices.len() as u32;
-                vertices.extend(build_image_vertices(&projection, quad));
+                vertices.extend(build_image_vertices(projection, quad));
                 ranges.push((start..vertices.len() as u32, quad.image));
             }
         }
@@ -542,7 +564,7 @@ impl GpuRenderer {
                 .get(device, "roxlap-gpu images", &overlay.bgl, bindings);
             draws.push((range, group));
         }
-        overlay.paint(device, queue, &frame.1, draws);
+        overlay.paint(device, queue, view, draws);
     }
 
     /// Overlay an `egui` UI on the pending frame, then present it

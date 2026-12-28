@@ -342,13 +342,28 @@ impl SceneRenderer {
     /// the texture's straight alpha + the [`ImageSprite::tint`] composite
     /// over the scene. `camera` must be the one the last frame rendered.
     pub fn draw_images(&mut self, camera: &Camera, images: &[ImageSprite]) {
+        self.draw_image_batch(camera, images, false);
+    }
+
+    /// Draw world geometry such as smoke that also belongs in scene captures.
+    /// Use the scene camera for every batch and keep the textures alive until
+    /// the capture is taken or deferred. GPU capture includes the batch on
+    /// linear BGRA8/RGBA8 surfaces, before any UI or debug lines.
+    pub fn draw_scene_images(&mut self, camera: &Camera, images: &[ImageSprite]) {
+        self.draw_image_batch(camera, images, true);
+    }
+
+    fn draw_image_batch(&mut self, camera: &Camera, images: &[ImageSprite], in_scene: bool) {
         // A stale image handle draws nothing.
         let quads: Vec<QuadDraw> = images
             .iter()
             .filter_map(|s| resolve_quad(s, self.images.index(s.image)?, camera))
             .collect();
         if !quads.is_empty() {
-            on_backend!(&mut self.inner, b => b.draw_images(camera, &quads));
+            match &mut self.inner {
+                BackendImpl::Cpu(b) => b.draw_images(camera, &quads),
+                BackendImpl::Gpu(b) => b.draw_images(camera, &quads, in_scene),
+            }
         }
     }
 

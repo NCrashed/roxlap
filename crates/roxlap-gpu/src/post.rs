@@ -175,14 +175,6 @@ impl FrameTargets {
         grade: Grade,
         flip_x: bool,
     ) {
-        let blit = BlitParams {
-            src_size: self.logical_size.into(),
-            dst_size: self.surface_size.into(),
-            flip_x: flip_x.into(),
-            _pad: [0; 3],
-        };
-        queue.write_buffer(&self.blit_params, 0, bytemuck::bytes_of(&blit));
-
         self.resolved_last = self.march.size != self.logical_size
             || grade.posterize.is_some()
             || grade.tint.is_some();
@@ -207,6 +199,25 @@ impl FrameTargets {
                 self.logical_size,
             );
         }
+        self.blit(queue, encoder, pipelines, view, self.surface_size, flip_x);
+    }
+
+    pub(crate) fn blit(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        pipelines: &PostPipelines,
+        view: &wgpu::TextureView,
+        size: (u32, u32),
+        flip_x: bool,
+    ) {
+        let blit = BlitParams {
+            src_size: self.logical_size.into(),
+            dst_size: size.into(),
+            flip_x: flip_x.into(),
+            _pad: [0; 3],
+        };
+        queue.write_buffer(&self.blit_params, 0, bytemuck::bytes_of(&blit));
         let mut pass = screen_pass(
             encoder,
             "roxlap-gpu blit",

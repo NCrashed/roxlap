@@ -149,6 +149,7 @@ pub(crate) struct GpuBackend {
     /// QE.7a - armed by `request_capture`; `take_capture` then reads
     /// back the most recent frame (and disarms).
     capture_armed: bool,
+    capture_images: Option<(roxlap_gpu::GpuLineCamera, Vec<roxlap_gpu::GpuImageQuad>)>,
 }
 
 /// What the GPU resident has synced from one grid (QE.3b): the
@@ -252,6 +253,7 @@ impl GpuBackend {
             transforms_dirty: false,
             mip_scan_dist: opts.gpu_mip_scan_dist,
             capture_armed: false,
+            capture_images: None,
         }
     }
 
@@ -287,6 +289,7 @@ impl GpuBackend {
 
     /// QE.7a — arm the next [`Self::take_capture`].
     pub(crate) fn request_capture(&mut self) {
+        self.capture_images = None;
         self.capture_armed = true;
     }
 
@@ -295,16 +298,15 @@ impl GpuBackend {
     /// [`Self::request_capture`], before the first render, or on wasm
     /// (WebGPU's poll can't block the browser thread).
     pub(crate) fn take_capture(&mut self) -> Option<(Vec<u32>, u32, u32)> {
-        if !std::mem::take(&mut self.capture_armed) {
-            return None;
-        }
         #[cfg(target_arch = "wasm32")]
         {
+            self.capture_armed = false;
+            self.capture_images = None;
             None
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.gpu.read_frame_pixels()
+            self.defer_capture()?.read()
         }
     }
 
@@ -313,7 +315,10 @@ impl GpuBackend {
         if !std::mem::take(&mut self.capture_armed) {
             return None;
         }
-        self.gpu.stage_frame_pixels()
+        match self.capture_images.take() {
+            Some((cam, images)) => self.gpu.stage_frame_with_images(&cam, &images),
+            None => self.gpu.stage_frame_pixels(),
+        }
     }
 
     pub(crate) fn adapter_info(&self) -> &str {
@@ -592,6 +597,7 @@ impl GpuBackend {
         frame: &FrameParams,
         shared: &crate::SceneState,
     ) {
+        self.capture_images = None;
         // CPU/GPU parity: mirror the frame's flat sky + fog onto the GPU
         // (which carries its own sky texture + fog state).
         self.sync_sky_and_fog(frame);
@@ -735,6 +741,7 @@ impl GpuBackend {
     }
 
     pub(crate) fn redraw_last_scene(&mut self, scene: &Scene) -> bool {
+        self.capture_images = None;
         // Streamed detail and predictive loads need their per-frame pump.
         // On regular grids, let budgeted edits drain before reusing a frame.
         self.detail.stats.capacity == 0
@@ -877,7 +884,7 @@ impl GpuBackend {
     /// facade-resolved [`QuadDraw`]s + world `camera` to the GPU image
     /// types and runs the `roxlap-gpu` image pipeline (perspective-correct
     /// UV, manual depth test against the marched `best_t`).
-    pub(crate) fn draw_images(&mut self, camera: &Camera, quads: &[QuadDraw]) {
+    pub(crate) fn draw_images(&mut self, camera: &Camera, quads: &[QuadDraw], in_scene: bool) {
         if quads.is_empty() {
             return;
         }
@@ -905,6 +912,13 @@ impl GpuBackend {
             })
             .collect();
         self.gpu.draw_images_deferred(&cam, &gquads);
+        if in_scene && self.capture_armed {
+            if let Some((_, images)) = &mut self.capture_images {
+                images.extend(gquads);
+            } else {
+                self.capture_images = Some((cam, gquads));
+            }
+        }
     }
 
     /// Overlay egui on the pending frame, then present (`hud` feature).

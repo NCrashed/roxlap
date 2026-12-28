@@ -151,6 +151,34 @@ fn check_sun_variant(gpu: &mut GpuRenderer, scene: &GpuSceneResident) {
     gpu.set_scene_lights(original);
 }
 
+fn check_captured_images(gpu: &mut GpuRenderer, plain: &[u32]) {
+    let image = gpu.upload_image(&[253, 1, 2, 255], 1, 1).unwrap();
+    let camera = crate::GpuLineCamera {
+        pos: CAMERA.position,
+        right: CAMERA.right,
+        down: CAMERA.down,
+        forward: CAMERA.forward,
+    };
+    let quad = |z| crate::GpuImageQuad {
+        corners: [[15., 15., z], [17., 15., z], [15., 17., z], [17., 17., z]],
+        image,
+        tint: [1.; 4],
+        depth_test: true,
+        alpha_cutoff: 0.,
+    };
+    // A non-aligned row, distinct R/B, and one image behind the floor.
+    let hidden = gpu.stage_frame_with_images(&camera, &[quad(24.)]).unwrap();
+    let visible = gpu.stage_frame_with_images(&camera, &[quad(8.)]).unwrap();
+    gpu.drop_image(image);
+    let (frame, w, h) = visible.read().unwrap();
+    assert_eq!((w, h), SIZE);
+    assert_eq!(frame.len(), plain.len());
+    assert_eq!(frame[((h / 2) * w + w / 2) as usize], 0xfd_01_02);
+    assert_eq!(frame[0], plain[0]);
+    assert_eq!(hidden.read().unwrap().0, plain);
+    assert_eq!(gpu.read_frame_pixels().unwrap().0, plain);
+}
+
 fn exercise_frame(gpu: &mut GpuRenderer) {
     gpu.surface_config.usage |= wgpu::TextureUsages::COPY_SRC;
     gpu.surface.configure(&gpu.device, &gpu.surface_config);
@@ -160,6 +188,7 @@ fn exercise_frame(gpu: &mut GpuRenderer) {
     let plain = draw(gpu, &scene);
     assert!(gpu.redraw_last_scene());
     check_surface_pixel(gpu);
+    check_captured_images(gpu, &plain);
     assert_eq!(gpu.read_frame_pixels().unwrap().0, plain);
     gpu.present();
     gpu.render_clear_deferred();
