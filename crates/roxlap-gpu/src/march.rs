@@ -1,4 +1,4 @@
-//! Compile only the terrain family in use. Opaque frames prewarm both
+//! Compile only the terrain family in use. Its first frame prewarms both
 //! light settings so toggling shadows never needs a new pipeline. A
 //! uniform branch alone can retain the shadow march's register footprint.
 
@@ -10,7 +10,8 @@ use crate::bindings::{
 };
 use crate::shader_src::scene_shader_source;
 
-struct Opaque {
+/// A pass with and without its shadow rays.
+struct Lighting {
     shadowed: wgpu::ComputePipeline,
     simple: wgpu::ComputePipeline,
 }
@@ -22,8 +23,8 @@ pub(super) struct MarchPipelines {
     module: wgpu::ShaderModule,
     entry: &'static str,
     specialize: bool,
-    opaque: OnceLock<Opaque>,
-    layered: OnceLock<wgpu::ComputePipeline>,
+    opaque: OnceLock<Lighting>,
+    layered: OnceLock<Lighting>,
 }
 
 impl MarchPipelines {
@@ -97,30 +98,28 @@ impl MarchPipelines {
         shadows: bool,
         layered: bool,
     ) -> &wgpu::ComputePipeline {
-        if layered {
-            return self.layered.get_or_init(|| self.build(device, false, true));
+        let family = if layered { &self.layered } else { &self.opaque };
+        let lighting = family.get_or_init(|| {
+            let shadowed = self.build(device, false, layered);
+            // Lower-limit devices already use a stub for sprite shadows.
+            let simple = if self.specialize {
+                self.build(device, true, layered)
+            } else {
+                shadowed.clone()
+            };
+            Lighting { shadowed, simple }
+        });
+        if shadows {
+            &lighting.shadowed
+        } else {
+            &lighting.simple
         }
-        self.unlayered(device, shadows)
     }
 
     /// The sprite shader only specializes shadow reception. It never uses
     /// the terrain shader's translucent-layer traversal.
     pub(super) fn unlayered(&self, device: &wgpu::Device, shadows: bool) -> &wgpu::ComputePipeline {
-        let opaque = self.opaque.get_or_init(|| {
-            let shadowed = self.build(device, false, false);
-            // Lower-limit devices already use a stub for sprite shadows.
-            let simple = if self.specialize {
-                self.build(device, true, false)
-            } else {
-                shadowed.clone()
-            };
-            Opaque { shadowed, simple }
-        });
-        if shadows {
-            &opaque.shadowed
-        } else {
-            &opaque.simple
-        }
+        self.select(device, shadows, false)
     }
 }
 
@@ -197,13 +196,13 @@ mod tests {
         assert_eq!(run(&terrain, false, false), 2);
         assert_eq!(run(&terrain, true, false), 1);
         assert!(terrain.layered.get().is_none());
-        assert_eq!(run(&terrain, false, true), 3);
+        assert_eq!(run(&terrain, false, true), 4);
         assert_eq!(run(&terrain, true, true), 3);
         assert!(terrain.layered.get().is_some());
         assert_eq!(run(&terrain, false, false), 2);
 
         let glass = build(true);
-        assert_eq!(run(&glass, false, true), 3);
+        assert_eq!(run(&glass, false, true), 4);
         assert!(glass.opaque.get().is_none());
 
         // No shadow bindings means both choices share the same stub.

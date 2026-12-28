@@ -42,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dynamically lit CPU sprites light each visible voxel face once instead of
   once per pixel, and light bakes skip lights that can't reach a column.
 - CPU terrain renders about 1.4x faster.
+- GPU scenes with translucent terrain materials render 1.4x to 5x faster, and
+  GPU sprites are lit only where they are visible.
 - **Breaking** (`roxlap-gpu`, only for hosts that use it directly):
   - `GpuRenderer::render_scene` takes a `SceneView` and an optional
     `SpriteFog`. `SpriteRegistryResident::cull_bin_upload` takes a
@@ -125,6 +127,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   drawn.
 - GPU terrain no longer ends before the scan distance on fine-scaled grids
   and along diagonal rays. Shadow rays through such grids reach further too.
+- GPU terrain: glass and other translucent voxels stay visible in front of
+  another grid, no longer show a seam at chunk borders, and show the right
+  part of the sky on rotated grids.
+- On the GPU, an opaque voxel around the camera hides glass there in any order,
+  and volumes of several grids that are dense only together write depth.
+- On the GPU, sunlight at exactly 45 degrees no longer leaks through diagonal
+  walls, and terrain hidden by fog of war no longer shadows sprites.
+- The GPU sky no longer mixes its top and bottom colours straight up and down.
+- On the GPU, depth-tested lines and image quads are hidden by their real
+  distance at each pixel. Long lines and large, close quads could vanish.
 - The GPU renderer no longer runs out of memory on a grid whose chunks are
   spread far apart. A streaming grid that spans too many chunks, or any grid
   that needs larger buffers than the GPU allows, is not drawn until enough of
@@ -145,6 +157,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   within `max_scan_dist`. Range is measured by view depth, as the rays do.
 - `Grid::mip_levels_override` now caps the mip of `Lod::Mid` grids on the CPU
   renderer. It previously had no effect.
+- `roxlap-host`: fast flight went through walls and the ground.
+  `roxlap-host oracle` shows the large cave, which needed a rebuild before.
+- `roxlap-web`: keys no longer stay stuck after switching windows, and lifting
+  one of two joystick fingers no longer leaves the camera flying. Releasing one
+  of two keys for the same direction no longer stops it.
+- `roxlap-sdl-demo`: a stalled frame no longer throws the camera far away, and
+  the right Shift key works.
 - `Scene` iterates its grids in ascending `GridId` order. Equal-depth pixels
   and equal-distance raycast hits between grids now go to the lowest id
   instead of varying from run to run.
@@ -160,6 +179,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and fractionally placed grids. It could stop short of a surface there and
   never count as grounded. Bodies with a zero radius or a very small height
   also move and collide properly.
+- Cave demos: the browser version grows the same caves as the desktop one, and
+  no longer puts the camera too high when a walking player respawns.
+- Cave demos: bullets no longer fly through thin walls at low frame rates,
+  looking down no longer slows walking, and held `F`, `R` and `V` keys act once.
+  In the browser, releasing one of two keys for the same direction no longer
+  stops the player. A crater made right after a new cave no longer disappears again on the
+  desktop.
 - `Grid::set_columns` keeps the colour of each span when a column has several.
 - `Island::to_kv6` no longer takes time proportional to the bounding box,
   which could stall for seconds on a long thin island.

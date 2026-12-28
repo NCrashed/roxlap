@@ -17,28 +17,11 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# GW.3: rendered through the facade (WebGPU marcher + CPU/WebGL2
-# fallback). roxlap-cavegen builds the cave; roxlap-scene holds it as a
-# single-chunk grid + does collision / carving / lighting bake;
-# roxlap-formats builds the bullet sprite kv6; roxlap-core supplies
-# Camera / Engine / OpticastSettings / SpriteLighting; glam types coords.
+# The game itself, shared with roxlap-cave-demo.
+roxlap-cave-common = { path = "../roxlap-cave-common", version = "0.33" }
 roxlap-core = { path = "../roxlap-core", version = "0.33" }
-roxlap-cavegen = { path = "../roxlap-cavegen", version = "0.33" }
-roxlap-formats = { path = "../roxlap-formats", version = "0.33" }
 roxlap-render = { path = "../roxlap-render", version = "0.33" }
-roxlap-scene = { path = "../roxlap-scene", version = "0.33" }
 glam = { workspace = true }
-
-# PW.0 — voxel-aware audio in the browser, opt-in (mirrors the native
-# cave demo's `audio` feature). kira 0.12 is wasm-ready out of the
-# box: its manifest switches cpal to the `wasm-bindgen` backend under
-# wasm32. Constructed lazily on the FIRST user gesture (pointer-lock
-# click / touch) — the browser autoplay policy makes an earlier
-# AudioContext permanently silent.
-#   trunk serve --features audio
-roxlap-audio = { path = "../roxlap-audio", version = "0.33", features = [
-    "kira",
-], optional = true }
 
 # wasm-bindgen / web-sys versions pinned to the same major+minor as
 # the `wasm-bindgen-cli` shipped by nixpkgs — a schema mismatch between
@@ -78,8 +61,10 @@ features = [
 ]
 
 [features]
-# PW.0 — browser audio (see the roxlap-audio dependency note above).
-audio = ["dep:roxlap-audio"]
+# PW.0 — voxel-aware audio in the browser, opt-in (mirrors the native
+# cave demo's `audio` feature). kira switches cpal to WebAudio on wasm32.
+#   trunk serve --features audio
+audio = ["roxlap-cave-common/audio"]
 
 [lints]
 workspace = true

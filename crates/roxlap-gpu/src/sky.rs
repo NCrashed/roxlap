@@ -12,7 +12,8 @@ impl SkyPanorama {
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("roxlap-gpu sky_sampler"),
             // Voxlap stores elevation along U and wrapping azimuth along V.
-            address_mode_u: wgpu::AddressMode::Repeat,
+            // Wrapping U would mix the zenith with the nadir.
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,

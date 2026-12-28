@@ -155,7 +155,8 @@ fn headless_march_timing() {
     // Change the visible floor itself and switch back on the same renderer.
     // The unused palette entry above only verifies the two shading sites.
     renderer.set_terrain_materials(&table, &[(Rgb(0x00ff_8000), 1)]);
-    assert!(draw(&renderer) != opaque.0, "glass rendered as solid");
+    let glass = measure("sun + glass floor", &renderer);
+    assert!(glass.0 != opaque.0, "glass rendered as solid");
     renderer.set_terrain_materials(&table, &[glow]);
     assert!(
         draw(&renderer) == opaque.0,
