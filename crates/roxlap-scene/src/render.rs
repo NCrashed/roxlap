@@ -178,14 +178,21 @@ fn grid_world_bounds(grid: &crate::Grid) -> (DVec3, f64) {
 ///
 /// Fog is on iff `fog.max_scan_dist > 0`. Opaque fog ends the ray, so its
 /// distance is scaled like the scan cutoff (see [`scale_world_dist_f32`]).
-fn grid_env<'a>(grid: &crate::Grid, fog: CpuFog, sky: Option<&'a Sky>) -> DdaEnv<'a> {
+/// Without fog its colour is `sky_color`, which glass with nothing behind it
+/// is blended over.
+fn grid_env<'a>(
+    grid: &crate::Grid,
+    fog: CpuFog,
+    sky_color: u32,
+    sky: Option<&'a Sky>,
+) -> DdaEnv<'a> {
     let (fog_color, fog_max_dist) = if fog.max_scan_dist > 0 {
         #[allow(clippy::cast_precision_loss)]
         let dist = fog.max_scan_dist as f32;
         let vws = grid.transform.voxel_world_size;
         (fog.color, scale_world_dist_f32(dist, vws))
     } else {
-        (0, 0.0)
+        (sky_color, 0.0)
     };
     DdaEnv {
         sky,
@@ -544,7 +551,7 @@ pub fn render_scene(
             fb,
             zb,
             pitch_pixels,
-            &grid_env(grid, fog, sky),
+            &grid_env(grid, fog, 0, sky),
             &grid.dda_brick_cache,
             dda_mip,
         );
@@ -1029,7 +1036,7 @@ fn render_scene_composed_scissored(
             world_shadow: occluder.map(|o| world_shadow_ctx(o, &grid.transform)),
             cutout: view_cutout.map(|c| grid_local_cutout(c, &grid.transform)),
             fow: fow_styler.as_ref().map(|s| s as &dyn FowStyler),
-            ..grid_env(grid, fog, sky)
+            ..grid_env(grid, fog, sky_color, sky)
         };
         let chunk_grid = backing.chunk_grid();
         render_dda_parallel(
@@ -1886,6 +1893,44 @@ mod tests {
 
     fn pixel_count(width: u32, height: u32) -> usize {
         (width as usize) * (height as usize)
+    }
+
+    /// Without fog, glass in front of nothing shows the sky colour behind it.
+    #[test]
+    fn glass_over_a_plain_sky_is_tinted_sky() {
+        const GLASS: VoxColor = VoxColor(0x8000_0064);
+        for render_sky in [true, false] {
+            let mut scene = Scene::new();
+            let id = scene.add_grid(GridTransform::at(DVec3::ZERO));
+            let grid = scene.grid_mut(id).unwrap();
+            grid.render_sky = render_sky;
+            grid.set_rect(IVec3::splat(40), IVec3::splat(80), Some(GLASS));
+
+            let mut materials = MaterialTable::new();
+            materials.set(1, roxlap_formats::material::Material::alpha_blend(51));
+            let map = [(GLASS.rgb_part(), 1)];
+            let camera = camera_at([60.0, -40.0, 60.0]);
+            let settings = OpticastSettings::for_oracle_framebuffer(XRES, YRES);
+            let mut params = ComposedFrameParams::new(&camera, &settings);
+            params.sky_color = SKY;
+            params.materials = Some(&materials);
+            params.terrain_materials = &map;
+            let mut fb = vec![SKY; pixel_count(XRES, YRES)];
+            let mut zb = vec![f32::INFINITY; pixel_count(XRES, YRES)];
+            let _ = render_scene_composed_frame(
+                &mut fb,
+                &mut zb,
+                XRES as usize,
+                XRES,
+                YRES,
+                &mut scene,
+                &params,
+                &mut SceneRenderScratch::default(),
+            );
+            // One layer of 20% `GLASS` over `SKY`.
+            let centre = fb[(YRES / 2 * XRES + XRES / 2) as usize];
+            assert_eq!(centre, 0x80_6c_a5_d0, "render_sky {render_sky}");
+        }
     }
 
     #[test]

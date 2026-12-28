@@ -1182,7 +1182,7 @@ impl<'a> Sampler<'a> {
             // cell instead of leaking it (`GPU_ZCLIP_MIP_BUG`); the GPU
             // marcher uses the SAME formula — CA.3's parity gate depends
             // on the two staying identical. mip 0 ⇒ `+0 >> 0` = exact.
-            z_clip_mip: z_clip.map_or(i32::MIN, |z| (z + ((1i32 << mip) - 1)) >> mip),
+            z_clip_mip: z_clip.map_or(i32::MIN, |z| z.saturating_add((1 << mip) - 1) >> mip),
         }
     }
 
@@ -2936,6 +2936,25 @@ mod tests {
              leaked — depth must move past ~90 to the next mip cell; got {}",
             zb[centre]
         );
+    }
+
+    /// A clip plane below everything hides everything, at every mip.
+    #[test]
+    fn cutaway_clip_at_the_largest_z_hides_everything() {
+        let mut vxl = roxlap_formats::vxl::Vxl::from_dense(64, |_, _, z| {
+            (z >= 100).then_some(VoxColor(0x80_80_80_80))
+        });
+        vxl.generate_mips(2);
+        let env = DdaEnv {
+            z_clip: Some(i32::MAX),
+            ..DdaEnv::default()
+        };
+        let cam = cam_down([32.0, 32.0, 10.0]);
+        for mip in [0, 1] {
+            let grid = GridView::from_single_vxl(&vxl);
+            let (fb, _) = render_mip(grid, &cam, 32, 32, &env, mip);
+            assert!(fb.iter().all(|&c| c == 0), "mip {mip}");
+        }
     }
 
     /// CA.1 standing gate — a clip with nothing above the plane is

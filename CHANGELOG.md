@@ -126,6 +126,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sphere edits with a radius over 46340 no longer overflow.
 - `roxlap-cli kv62vox` reports models that don't fit a `.vox`.
 - `StreamingClip` shows the right frames after a failed seek in a damaged clip.
+- On the CPU without fog, translucent terrain in front of a plain sky was
+  blended over black instead of the sky colour.
+- A cutaway plane near `i32::MAX` panicked in debug builds, and hid nothing at
+  coarse mips in release builds.
+- `FogOfWar::gpu_mask` could leave out the last columns of a rectangle that
+  starts inside a mask cell wider than one column.
 - A cave seed gives the same cave on the web as on 64-bit platforms. Existing
   seeds look different on the web now.
 - `pack_dense_grid_to_vxl` no longer panics on very detailed grids, and huge

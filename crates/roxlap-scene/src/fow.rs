@@ -975,14 +975,15 @@ impl FogOfWar {
     #[must_use]
     pub fn gpu_mask(&self, origin_cell: IVec2, width: u32, height: u32) -> GpuFowMask {
         // The caller sizes the rectangle in grid COLUMNS (a residency
-        // hint is chunks); the buffer holds mask CELLS. Round the origin
-        // down and the extent up, so the rectangle the caller asked for
-        // is covered whatever the span.
-        let origin_cell = self.mask_of(origin_cell);
+        // hint is chunks); the buffer holds mask CELLS. Round both corners
+        // outwards, so the rectangle the caller asked for is covered
+        // whatever the span.
         let span = self.cell_span();
-        let (width, height) = (width.div_ceil(span), height.div_ceil(span));
+        let end = origin_cell + IVec2::new(width as i32, height as i32);
+        let origin_cell = self.mask_of(origin_cell);
+        let size = self.mask_of(end + (span as i32 - 1)) - origin_cell;
+        let (width, height) = (size.x as u32, size.y as u32);
         let (w, h) = (width as usize, height as usize);
-        let size = IVec2::new(width as i32, height as i32);
         let mut cells = vec![0u8; self.layers.len() * w * h];
         for (deck, layer) in self.layers.iter().enumerate() {
             let base = deck * w * h;
@@ -2080,6 +2081,18 @@ mod tests {
         // …and over the seam, where the rim really does move.
         fow.update(&g, &observer(IVec2::new(8, 0), Vec2::ZERO), 0.0);
         assert_ne!(fow.mask_version(), settled, "a step across the seam");
+    }
+
+    /// The mask covers every column asked for, also when the rectangle
+    /// starts in the middle of a mask cell.
+    #[test]
+    fn gpu_mask_covers_an_unaligned_rectangle() {
+        let mut c = cfg();
+        c.cell_span = 16;
+        let mask = FogOfWar::new(c).gpu_mask(IVec2::new(8, -8), 16, 33);
+        assert_eq!(mask.origin_cell, [0, -1]);
+        // Columns 8..24 and -8..25.
+        assert_eq!((mask.width, mask.height), (2, 3));
     }
 
     /// Retuning the span re-frames every stored cell, so the memory it
