@@ -14,9 +14,10 @@
 //! (~2 Hz per the entry doc) — NOT per frame. Smoothing strength is
 //! per *update*, so a faster cadence converges faster.
 
-use glam::DVec3;
-use roxlap_formats::material::material_for_color;
+use glam::{DVec3, FloatExt};
 use roxlap_scene::{Rgb, Scene};
+
+use crate::material_value;
 
 /// Tuning knobs for the cavity probe + the reverb mapping.
 #[derive(Debug, Clone, PartialEq)]
@@ -171,7 +172,9 @@ pub fn probe_cavity(scene: &Scene, listener: DVec3, cfg: &CavityConfig) -> Cavit
                 if classify {
                     // Colour-less hits (carved faces, bedrock) fall
                     // back to the default-material damping.
-                    let d = hit.color.map_or(cfg.damping, |c| resolve_damping(cfg, c.0));
+                    let d = hit.color.map_or(cfg.damping, |c| {
+                        material_value(&cfg.material_map, &cfg.damping_override, c, cfg.damping)
+                    });
                     damp_sum += f64::from(d);
                 }
             }
@@ -197,17 +200,6 @@ pub fn probe_cavity(scene: &Scene, listener: DVec3, cfg: &CavityConfig) -> Cavit
             (damp_sum / f64::from(hits)) as f32
         },
     }
-}
-
-/// AU2.1 — the reverb damping of a wall colour: colour → material id
-/// (unmapped ⇒ `0`, the engine convention) → override entry, else the
-/// config's default damping.
-fn resolve_damping(cfg: &CavityConfig, colour: u32) -> f32 {
-    let id = material_for_color(&cfg.material_map, colour);
-    cfg.damping_override
-        .iter()
-        .find(|&&(m, _)| m == id)
-        .map_or(cfg.damping, |&(_, d)| d)
 }
 
 /// Direction `k` of an `n`-point golden-spiral sphere covering — the
@@ -259,25 +251,31 @@ impl CavityEstimator {
     /// Probe, smooth, and map to reverb parameters.
     pub fn update(&mut self, scene: &Scene, listener: DVec3) -> ListenerAcoustics {
         let raw = probe_cavity(scene, listener, &self.cfg);
-        let s = self.cfg.smoothing.clamp(0.0, 1.0);
+        let new = 1.0 - self.cfg.smoothing.clamp(0.0, 1.0);
         let sm = match self.smoothed {
             None => raw,
-            Some(prev) => CavityProbe {
-                mean_free_path: prev.mean_free_path * s + raw.mean_free_path * (1.0 - s),
-                enclosed_free_path: prev.enclosed_free_path * s
-                    + raw.enclosed_free_path * (1.0 - s),
-                openness: prev.openness * s + raw.openness * (1.0 - s),
-                // AU2.1 — the material damping rides the same smoothing;
-                // with an empty override table the raw value IS the
-                // config constant, passed through untouched (blending a
-                // constant with itself could drift a ULP — the legacy
-                // contract is exact).
-                damping: if self.cfg.damping_override.is_empty() {
-                    raw.damping
+            Some(prev) => {
+                // The monotonic form leaves equal values exactly as they are.
+                let blend = |old: f32, raw: f32| old.lerp_monotonic(raw, new);
+                // Without a wall hit, the room size and damping are only
+                // placeholders: hold the last real ones.
+                let (enclosed_free_path, damping) = if raw.openness == 1.0 {
+                    (prev.enclosed_free_path, prev.damping)
+                } else if prev.openness == 1.0 {
+                    (raw.enclosed_free_path, raw.damping)
                 } else {
-                    prev.damping * s + raw.damping * (1.0 - s)
-                },
-            },
+                    (
+                        blend(prev.enclosed_free_path, raw.enclosed_free_path),
+                        blend(prev.damping, raw.damping),
+                    )
+                };
+                CavityProbe {
+                    mean_free_path: blend(prev.mean_free_path, raw.mean_free_path),
+                    enclosed_free_path,
+                    openness: blend(prev.openness, raw.openness),
+                    damping,
+                }
+            }
         };
         self.smoothed = Some(sm);
         self.params(sm)
@@ -448,6 +446,9 @@ mod tests {
         // "Teleport" into the small room WITHOUT reset: the estimate
         // must walk down monotonically toward the small-room value.
         let raw_small = probe_cavity(&small, sc, &cfg);
+        let one_step = est.clone().update(&small, sc).mean_free_path;
+        let expected = raw_big.mean_free_path * 0.75 + raw_small.mean_free_path * 0.25;
+        assert!((one_step - expected).abs() < 1e-4, "{one_step}");
         let mut prev = first.mean_free_path;
         for step in 0..12 {
             let a = est.update(&small, sc);
@@ -468,6 +469,31 @@ mod tests {
         est.reset();
         let after = est.update(&big, bc);
         assert!((after.mean_free_path - raw_big.mean_free_path).abs() < 1e-6);
+    }
+
+    /// A probe that hits no wall says nothing about the room's size or
+    /// material, so neither may drift towards the "no wall" placeholders.
+    #[test]
+    fn open_space_does_not_read_as_a_huge_room() {
+        let (small, centre) = boxed_room(8, IVec3::new(64, 64, 128), GLASS);
+        let space = Scene::new();
+        let mut est = CavityEstimator::new(glassy_cfg());
+        let inside = est.update(&small, centre);
+        assert!(inside.reverb_mix > 0.0);
+
+        let mut leaving = inside;
+        for _ in 0..4 {
+            leaving = est.update(&space, centre);
+            assert_eq!(leaving.reverb_feedback, inside.reverb_feedback);
+            assert_eq!(leaving.reverb_damping, inside.reverb_damping);
+        }
+        assert_eq!(leaving.reverb_mix, 0.0, "but it fades out");
+
+        let mut est = CavityEstimator::new(glassy_cfg());
+        est.update(&space, centre);
+        let entering = est.update(&small, centre);
+        assert_eq!(entering.reverb_feedback, inside.reverb_feedback);
+        assert_eq!(entering.reverb_damping, inside.reverb_damping);
     }
 
     #[test]
