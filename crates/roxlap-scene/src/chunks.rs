@@ -150,31 +150,6 @@ pub(crate) fn vxl_voxel_solid(vxl: &Vxl, x: u32, y: u32, z: u32) -> bool {
     z >= top
 }
 
-/// PF.6 — chunk-cached solid sampler for DDA marches. Consecutive steps
-/// almost always stay inside one chunk; caching the last `chunks`
-/// HashMap probe turns the per-step cost into one compare + the in-place
-/// slab walk. `chunk_at` exposes presence so callers can skip absent
-/// (all-air) chunks wholesale.
-pub(crate) struct SolidSampler<'a> {
-    grid: &'a Grid,
-    cached_idx: IVec3,
-    cached: Option<&'a Vxl>,
-    primed: bool,
-}
-
-impl<'a> SolidSampler<'a> {
-    /// The chunk holding grid-local voxel-space chunk index `chunk_idx`,
-    /// through the one-entry cache.
-    pub(crate) fn chunk_at(&mut self, chunk_idx: IVec3) -> Option<&'a Vxl> {
-        if !self.primed || chunk_idx != self.cached_idx {
-            self.cached = self.grid.chunk(chunk_idx);
-            self.cached_idx = chunk_idx;
-            self.primed = true;
-        }
-        self.cached
-    }
-}
-
 /// What [`Grid::bake`] / [`Grid::bake_bbox`] write into the per-voxel
 /// brightness byte (QE-B6 — replaces the voxlap magic-`u32` lightmode).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -288,18 +263,6 @@ impl Grid {
     #[must_use]
     pub fn chunk_voxel_solid(vxl: &Vxl, in_chunk: glam::UVec3) -> bool {
         vxl_voxel_solid(vxl, in_chunk.x, in_chunk.y, in_chunk.z)
-    }
-
-    /// PF.6 — a chunk-cached [`SolidSampler`] over this grid, for DDA
-    /// marches that issue many [`Self::voxel_solid`]-style queries with
-    /// strong chunk locality (shadow rays, `Scene::raycast`).
-    pub(crate) fn solid_sampler(&self) -> SolidSampler<'_> {
-        SolidSampler {
-            grid: self,
-            cached_idx: IVec3::ZERO,
-            cached: None,
-            primed: false,
-        }
     }
 
     /// Packed BGRA colour of the textured voxel at grid-local `voxel`,

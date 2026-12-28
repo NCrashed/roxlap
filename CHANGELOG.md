@@ -67,6 +67,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `Scene::raycast` and `raycast_clipped` report the exact chunk face
+  when crossing empty space. Hits at the distance limit and grazing
+  hits are preserved. Infinite ranges no longer overflow the step count.
 - Repeated debris bursts no longer grow the emitter table indefinitely
   or slow down subsequent particle updates.
 - APNG import now keeps every row of interlaced frames narrower than the canvas.
