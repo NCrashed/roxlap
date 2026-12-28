@@ -114,7 +114,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   within `max_scan_dist`. Range is measured by view depth, as the rays do.
 - `roxlap-cli`:
   - `png2rvc *.png` without an output name overwrote the last frame. Outputs
-    with an input's extension are now refused.
+    that are an input or have its format are now refused.
   - `kv62vox` wrote unreadable files for models over 256 voxels long.
   - `chunks` left out chunks that were never edited.
   - `info` wrapped the length of very long clips, and only knew `.vxl` files

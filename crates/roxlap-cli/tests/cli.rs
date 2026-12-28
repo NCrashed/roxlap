@@ -124,7 +124,7 @@ fn a_forgotten_output_name_keeps_the_last_frame() {
     let before = names.map(|name| std::fs::read(d.join(name)).unwrap());
     for args in ["png2rvc f0.png f1.png f2.PNG", "png2rvc f0.png f1.png"] {
         let error = fails(&cli(&d, args), 2);
-        assert!(error.contains("same extension"), "{error}");
+        assert!(error.contains("roxlap-cli: the output "), "{error}");
     }
     assert_eq!(
         names.map(|name| std::fs::read(d.join(name)).unwrap()),
@@ -136,6 +136,34 @@ fn a_forgotten_output_name_keeps_the_last_frame() {
     fails(&cli(&d, "vox2kv6 a.vox b.vox"), 2);
     fails(&cli(&d, "vox2rvc a.vox b.vox"), 2);
     fails(&cli(&d, "gif2rvc a.gif b.gif"), 2);
+}
+
+#[test]
+fn an_input_is_never_the_output() {
+    let d = dir("same-file");
+    let names = ["a.png", "b.png", "c.apng", "frame", "d.aPNG"];
+    for name in names {
+        write_png(&d.join(name), [255, 0, 0, 255]);
+    }
+    write_scene(&d.join("s"));
+    let read = || names.map(|name| std::fs::read(d.join(name)).unwrap());
+    let (before, scene) = (read(), std::fs::read(d.join("s")).unwrap());
+    for args in [
+        "png2rvc a.png b.png c.apng",
+        "png2rvc a.png c.apng",
+        "png2rvc c.apng d.aPNG",
+        "png2rvc frame frame",
+        "png2rvc frame ./frame",
+        "png2rvc a.png frame frame",
+        "png2rvc frame frame 2",
+        "extract s 0 1,0,0 s",
+    ] {
+        fails(&cli(&d, args), 2);
+    }
+    assert_eq!(read(), before);
+    assert_eq!(std::fs::read(d.join("s")).unwrap(), scene);
+    // Another file without an extension is fine.
+    ok(&cli(&d, "png2rvc frame clip"));
 }
 
 #[test]

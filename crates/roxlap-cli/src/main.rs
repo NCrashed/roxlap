@@ -143,6 +143,7 @@ fn run(args: &[&Path]) -> Result<(), Error> {
                     chunk.to_string_lossy()
                 ))
             })?;
+            check_output(&[snapshot], output)?;
             extract(snapshot, grid, index, output)?;
         }
         (
@@ -188,18 +189,27 @@ fn grid_id(arg: &Path) -> Result<u32, Error> {
     })
 }
 
-/// Refuse an output with an input's extension. `png2rvc *.png` without an
-/// output name would otherwise overwrite the last frame.
+/// Refuse an output that is an input or has the same format. `png2rvc *.png`
+/// without an output name would otherwise overwrite the last frame.
 fn check_output(inputs: &[&Path], output: &Path) -> Result<(), Error> {
-    match extension(output) {
-        Some(ext) if inputs.iter().any(|i| extension(i).as_ref() == Some(&ext)) => {
-            Err(Error::Usage(format!(
-                "the output {} has the same extension as the input",
-                output.display()
-            )))
-        }
-        _ => Ok(()),
-    }
+    let format = |path| match extension(path) {
+        Some(ext) if ext == "apng" => Some("png".to_string()),
+        ext => ext,
+    };
+    // Fails for an output that doesn't exist yet.
+    let file = |path: &Path| path.canonicalize().ok();
+    let (output_format, output_file) = (format(output), file(output));
+    let problem = if output_file.is_some() && inputs.iter().any(|i| file(i) == output_file) {
+        "is also an input"
+    } else if output_format.is_some() && inputs.iter().any(|i| format(i) == output_format) {
+        "has the same format as the input"
+    } else {
+        return Ok(());
+    };
+    Err(Error::Usage(format!(
+        "the output {} {problem}",
+        output.display()
+    )))
 }
 
 /// The lowercase file extension.
