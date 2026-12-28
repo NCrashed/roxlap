@@ -227,6 +227,7 @@ pub struct PhysicsWorld {
     demolition: worker::Worker,
     // At most one current fracture per body, without retaining its snapshot.
     fractures: std::collections::HashMap<BodyId, std::sync::Weak<()>>,
+    resting: std::collections::HashMap<rp::RigidBodyHandle, debris::rest::Rest>,
     fixed: rp::RigidBodyHandle,
 }
 
@@ -251,6 +252,7 @@ impl PhysicsWorld {
             terrain: Terrain::new(config)?,
             demolition: worker::Worker::default(),
             fractures: std::collections::HashMap::new(),
+            resting: std::collections::HashMap::new(),
         })
     }
 
@@ -358,6 +360,12 @@ impl PhysicsWorld {
             return Ok(false);
         };
         let material = *self.sim.colliders[body.colliders()[0]].material();
+        if self.simplified_debris(id) {
+            let activation = self.sim.bodies[id.0].activation_mut();
+            activation.time_until_sleep = rp::RigidBodyActivation::default_time_until_sleep();
+            activation.normalized_linear_threshold =
+                rp::RigidBodyActivation::default_normalized_linear_threshold();
+        }
         self.movable(id.0);
         self.install_parts(id, voxels, kg_per_cell, material);
         Ok(true)
@@ -407,6 +415,19 @@ impl PhysicsWorld {
         body.wake_up(true);
     }
 
+    /// Set constraint solver iterations per fixed step (default 8).
+    /// Lower counts save time at the cost of more compliant contacts and joints.
+    ///
+    /// # Errors
+    /// Zero would prevent the solver from advancing.
+    pub fn set_solver_iterations(&mut self, count: usize) -> io::Result<()> {
+        if count == 0 {
+            return Err(invalid("expected a positive solver iteration count"));
+        }
+        self.sim.integration_parameters.num_solver_iterations = count;
+        Ok(())
+    }
+
     /// Set linear and angular damping rates in inverse seconds. Zero leaves
     /// that motion undamped. Returns false for an expired body.
     ///
@@ -446,6 +467,7 @@ impl PhysicsWorld {
     /// Delete a body and its shape. Returns false for an expired handle.
     pub fn remove(&mut self, id: BodyId) -> bool {
         self.fractures.remove(&id);
+        self.resting.remove(&id.0);
         self.sim.remove_body(id.0).is_some()
     }
 
@@ -478,6 +500,7 @@ impl PhysicsWorld {
         let advanced = terrain.blocking == 0;
         if advanced {
             self.demolition.commits = 0;
+            self.wake_piles(&active);
             self.activate(&active);
         }
         Ok(Step { advanced, terrain })
@@ -491,7 +514,9 @@ impl PhysicsWorld {
             .filter_map(|(id, b)| {
                 let wake = active.contains(&id);
                 let enabled = b.is_fixed() || wake;
-                (enabled != b.is_enabled() || (wake && b.is_fixed())).then_some((id, enabled))
+                (enabled != b.is_enabled()
+                    || (wake && b.is_fixed() && !self.resting.contains_key(&id)))
+                .then_some((id, enabled))
             })
             .collect();
         for (id, enabled) in changes {
