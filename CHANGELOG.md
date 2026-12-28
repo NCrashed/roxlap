@@ -63,6 +63,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Uploading a scene to the GPU needs less memory, and decoding its chunks
   takes about half the time. Building sprite models and their mips is about
   3x faster.
+- Empty chunks are created about 5x faster, and building or updating the mips
+  of a `Vxl` takes less time.
 - The procedural `Kv6` builders call `fill` once per coordinate in file order.
   Shaded models and voxel clips reuse the direction for each distinct
   neighbourhood gradient.
@@ -85,6 +87,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `VoxelFrame::from_kv6` keeps the last of several voxels at one height
   instead of building an invalid frame.
 - Sphere edits with a radius over 46340 no longer overflow.
+- `StreamingClip` shows the right frames after a failed seek in a damaged clip.
 - `Scene::raycast` and `raycast_clipped` report the exact chunk face
   when crossing empty space. Hits at the distance limit and grazing
   hits are preserved. Infinite ranges no longer overflow the step count.
