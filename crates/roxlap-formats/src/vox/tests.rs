@@ -495,3 +495,26 @@ fn nearest_palette_slot_weights_green_and_blue_equally() {
         [252, 248, 252, 255]
     );
 }
+
+#[test]
+fn export_rejects_models_without_a_vox_form() {
+    let bad_size = |x, y, z| Some(super::ExportError::BadModelSize { x, y, z });
+    let export = |kv6: &Kv6| VoxFile::try_from_kv6(kv6).err();
+    let model = |x, y, z| Kv6::solid_box(x, y, z, VoxColor(0x8012_3456));
+    assert_eq!(export(&model(256, 1, 256)), None);
+    assert_eq!(export(&model(257, 1, 1)), bad_size(257, 1, 1));
+    assert_eq!(export(&model(1, 1, 257)), bad_size(1, 1, 257));
+    assert_eq!(export(&model(1, 0, 1)), bad_size(1, 0, 1));
+
+    let broken: [fn(&mut Kv6); 4] = [
+        |k| k.voxels[0].z = 2,
+        |k| k.voxels.truncate(1),
+        |k| k.ylen.truncate(1),
+        |k| k.ylen[0].push(0),
+    ];
+    for (i, damage) in broken.into_iter().enumerate() {
+        let mut kv6 = model(2, 2, 2);
+        damage(&mut kv6);
+        assert_eq!(export(&kv6), Some(super::ExportError::BadColumns), "{i}");
+    }
+}

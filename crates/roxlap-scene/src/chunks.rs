@@ -9,7 +9,6 @@
 //! [`Grid::chunks`]: crate::Grid::chunks
 
 use glam::IVec3;
-use roxlap_formats::edit::{Vspan, set_spans};
 use roxlap_formats::vxl::Vxl;
 
 use crate::addr::CHUNK_SIZE;
@@ -17,9 +16,8 @@ use crate::{CHUNK_SIZE_XY, Grid};
 
 /// Bytes of edit-pool headroom reserved per chunk on creation.
 /// 256 bytes/column × 128² columns ≈ 4 MiB; a generous budget for
-/// runtime edits within a single chunk before [`voxalloc`] starts
-/// returning out-of-space. Tunable later if memory becomes an
-/// issue.
+/// runtime edits within a single chunk before [`voxalloc`] has to
+/// grow the pool. Tunable later if memory becomes an issue.
 ///
 /// [`voxalloc`]: roxlap_formats::vxl::Vxl::voxalloc
 const CHUNK_EDIT_HEADROOM_PER_COLUMN: usize = 256;
@@ -36,64 +34,11 @@ pub(crate) fn prepare_edit(vxl: &mut Vxl) -> &mut Vxl {
 /// Construct a fresh all-air [`Vxl`] sized for one chunk
 /// (`vsid = CHUNK_SIZE_XY`).
 ///
-/// Strategy mirrors `roxlap_cavegen::pack_dense_grid_to_vxl`: seed
-/// each column with one solid voxel at z=0 + implicit-solid below
-/// (the voxlap "loadnul" shape), then carve the entire z range to
-/// air via [`set_spans`]. Finishes with [`Vxl::reserve_edit_capacity`]
-/// so subsequent runtime edits don't need a separate upgrade pass.
-///
 /// This is the canonical empty-chunk constructor — every code
 /// path that materialises a sparse chunk goes through it (see
 /// [`Grid::ensure_chunk`]).
 pub(crate) fn empty_chunk_vxl() -> Vxl {
-    let vsid = CHUNK_SIZE_XY;
-    let n_cols = (vsid as usize) * (vsid as usize);
-
-    // 1. Seed: every column = 4-byte slab header + 1 colour. Colour
-    //    is irrelevant — the whole column gets carved below.
-    let mut data: Vec<u8> = Vec::with_capacity(n_cols * 8);
-    let mut column_offset: Vec<u32> = Vec::with_capacity(n_cols + 1);
-    for _ in 0..n_cols {
-        column_offset.push(u32::try_from(data.len()).expect("offset fits in u32"));
-        data.extend_from_slice(&[0, 0, 0, 0]); // header
-        data.extend_from_slice(&[0, 0, 0, 0]); // 1 placeholder colour
-    }
-    column_offset.push(u32::try_from(data.len()).expect("offset fits in u32"));
-
-    let mut vxl = Vxl {
-        vsid,
-        // Per-grid placement lives on `GridTransform`; the per-chunk
-        // Vxl's intrinsic camera fields are unused at this layer.
-        ipo: [0.0; 3],
-        ist: [1.0, 0.0, 0.0],
-        ihe: [0.0, 0.0, 1.0],
-        ifo: [0.0, 1.0, 0.0],
-        data: data.into_boxed_slice(),
-        column_offset: column_offset.into_boxed_slice(),
-        mip_base_offsets: Box::new([0, n_cols + 1]),
-        vbit: Box::new([]),
-        vbiti: 0,
-    };
-    vxl.reserve_edit_capacity(n_cols * CHUNK_EDIT_HEADROOM_PER_COLUMN);
-
-    // 2. CT.2 — carve the full [0, 256) in every column: chunks seed
-    //    as empty-sentinel columns (truly all-air; the historical
-    //    z=255 bedrock placeholder is retired,
-    //    docs/porting/PORTING-CARVE.md).
-    let mut spans: Vec<Vspan> = Vec::with_capacity(n_cols);
-    for y in 0..vsid {
-        for x in 0..vsid {
-            spans.push(Vspan {
-                x,
-                y,
-                z0: 0,
-                z1: u8::MAX,
-            });
-        }
-    }
-    set_spans(&mut vxl, &spans, None);
-
-    vxl
+    Vxl::empty(CHUNK_SIZE_XY)
 }
 
 /// True if voxel `(x, y, z)` is solid within one chunk's [`Vxl`] —

@@ -41,10 +41,6 @@ pub fn run_edit_ops(data: &[u8]) {
     let vsid = FUZZ_VSID;
     let m = i32::try_from(vsid).expect("small vsid");
     let mut vxl = Vxl::empty(vsid);
-    // MAXCSIZ-bound headroom per column so a legitimate op stream can
-    // never exhaust the pool (voxalloc panics are caller errors, not
-    // format bugs).
-    vxl.reserve_edit_capacity((vsid * vsid) as usize * 1100);
 
     for op in data.as_chunks::<8>().0.iter().take(48) {
         let x0 = i32::from(op[1]) % m;

@@ -1,7 +1,6 @@
 //! GPU backend — `roxlap-gpu` compute marcher.
 //!
-//! RF.2: owns the [`GpuRenderer`] plus the `Scene`→GPU bridge that
-//! used to live in the scene-demo: the one-time scene upload, the
+//! Owns the [`GpuRenderer`] plus the `Scene`→GPU bridge: the scene upload, the
 //! per-frame dirty-chunk refresh, and the per-grid world→grid-local
 //! camera transform. The host hands a `Scene` + world `Camera`; this
 //! backend keeps GPU residency in sync and marches it.
@@ -10,39 +9,28 @@
 //! calling render); this backend only *observes* chunk versions to
 //! decide what to re-upload.
 
-// The GPU bridge crosses the f64-world → f32-GPU boundary (camera
-// transform) and prints a u64 byte count as MiB — both deliberate.
-#![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-
-use roxlap_gpu::sprite_model::SpriteLod;
-use std::collections::HashMap;
 pub(crate) mod detail;
+mod grids;
+mod sprites;
 pub(crate) mod upload;
-use upload::{PreparedScene, SceneLoader, rendered_ids};
 
-use crate::{
-    DynSpriteTransform, FrameParams, KfaSprite, Kv6, Line3, QuadDraw, RenderOptions, Rgb, Sprite,
-    SpriteSet,
-};
+use crate::{FrameParams, Line3, RenderOptions, images::QuadDraw};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{HasDisplayHandle, HasWindowHandle};
 use glam::{DVec3, IVec3};
-
-/// FW.3 — chunk XY size as `i32`, for converting a chunk-index origin to
-/// a grid-local cell origin.
-#[allow(clippy::cast_possible_wrap)]
-const CS_XY_I: i32 = roxlap_scene::CHUNK_SIZE_XY as i32;
+use grids::grid_local_camera;
 use roxlap_core::Camera;
-use roxlap_core::kfa_draw::solve_kfa_limbs;
-
-use roxlap_formats::voxel_clip::{DecodedClip, VoxelFrame};
 use roxlap_gpu::{
     GpuInitError, GpuRenderer, GpuSceneResident, SceneView, SpriteFog, SpriteInstance,
-    SpriteInstanceTransform, SpriteModelRegistry, build_sprite_model,
-    build_sprite_model_with_materials, sprite_model_from_clip_frame_with_materials,
-    sprite_model_from_voxel_frame_with_materials,
+    SpriteModelRegistry,
 };
 use roxlap_scene::{GridId, Scene};
+use sprites::ModelTemplate;
+use std::collections::HashMap;
+use upload::{PreparedScene, SceneLoader, rendered_ids};
+
+/// Chunk width for signed cell coordinates.
+const CS_XY_I: i32 = roxlap_scene::CHUNK_SIZE_XY as i32;
 
 /// Unpack a `0x00RRGGBB` packed colour (the framebuffer / `FrameParams`
 /// convention) into `[R, G, B]` bytes.
@@ -97,24 +85,13 @@ pub(crate) struct GpuBackend {
     /// until [`set_sprites`](Self::set_sprites).
     sprite_registry: Option<SpriteModelRegistry>,
     sprite_instances: Vec<SpriteInstance>,
-    /// Forward-basis [`Sprite`] per instance, parallel to
-    /// [`sprite_instances`](Self::sprite_instances) (static then KFA
-    /// limbs). Kept so [`render`](Self::render) can rebuild each
-    /// instance's `kv6colmul` lighting table from its current pose +
-    /// the frame's [`FrameParams::sprite_lighting`]. The kv6 is cloned
-    /// once at registration; per-frame KFA updates only copy the basis.
-    sprite_basis: Vec<Sprite>,
-    /// GPU.10 KFA — per registered KFA sprite, the registry model id of
-    /// each limb (in limb order). Built once by [`set_kfa_sprites`].
-    kfa_limb_models: Vec<Vec<u32>>,
+    /// GPU.10 KFA — the registry model id of each limb, in instance order.
+    kfa_limb_models: Vec<u32>,
     /// Index into [`sprite_instances`] where the KFA limb instances
     /// begin (static [`SpriteSet`] instances occupy `[0, kfa_base)`).
     kfa_base: usize,
-    /// Model templates from the last [`SpriteSet`] (`set.models`), kept so
-    /// [`Self::add_dyn_instance_posed`] can clone a model's base pose/kv6 for the
-    /// per-instance lighting basis. The CPU backend keeps the analogous
-    /// `models`.
-    sprite_models_tpl: Vec<Sprite>,
+    /// What a new instance of each host model starts with.
+    templates: Vec<ModelTemplate>,
     /// Count of dynamically added instances (see [`Self::add_dyn_instance_posed`]),
     /// which occupy the tail of [`sprite_instances`] after the static set +
     /// KFA limbs. Their base index is `sprite_instances.len() - dyn_count`.
@@ -259,10 +236,9 @@ impl GpuBackend {
             detail: detail::Cache::default(),
             sprite_registry: None,
             sprite_instances: Vec::new(),
-            sprite_basis: Vec::new(),
             kfa_limb_models: Vec::new(),
             kfa_base: 0,
-            sprite_models_tpl: Vec::new(),
+            templates: Vec::new(),
             dyn_count: 0,
             clips: Vec::new(),
             sprite_model_ids: Vec::new(),
@@ -309,542 +285,6 @@ impl GpuBackend {
         Ok(Self::from_gpu(gpu, opts))
     }
 
-    /// Build an instanced model registry from `set` and upload it.
-    /// One registry model per [`SpriteSet::models`] entry; each
-    /// instance references its model + carries its placed transform.
-    pub(crate) fn set_sprites(&mut self, set: &SpriteSet) {
-        let mut registry = SpriteModelRegistry::new();
-        let model_ids: Vec<u32> = set
-            .models
-            .iter()
-            .map(|m| registry.add_lod(build_sprite_model(&m.kv6), 4))
-            .collect();
-
-        let mut instances = Vec::with_capacity(set.instances.len());
-        let mut basis = Vec::with_capacity(set.instances.len());
-        for inst in &set.instances {
-            let Some(&model_id) = model_ids.get(inst.model) else {
-                continue;
-            };
-            // Per-instance Sprite = model template with the instance
-            // position, so the GPU transform matches the CPU draw.
-            let mut s = set.models[inst.model].clone();
-            s.p = inst.pos;
-            instances.push(SpriteInstance {
-                model_id,
-                transform: SpriteInstanceTransform::from_sprite(&s),
-                material: s.material,
-                alpha_mul: s.alpha_mul,
-                flags: s.flags,
-                tint: s.tint,
-            });
-            basis.push(s);
-        }
-        self.gpu.set_sprite_instances(&registry, &instances);
-        self.carve_model_id = set.carve_model.and_then(|i| model_ids.get(i).copied());
-        self.sprite_model_ids = model_ids;
-        self.carve_z = 0;
-        // Static instances reset the KFA region; re-register if needed.
-        self.kfa_base = instances.len();
-        self.kfa_limb_models.clear();
-        self.sprite_registry = Some(registry);
-        self.sprite_instances = instances;
-        self.sprite_basis = basis;
-        // Retain model templates for dynamic adds; a new set drops dynamics
-        // (including animated-clip instances + the clip chains, which lived
-        // in the now-replaced registry — the host re-registers clips after
-        // a `set_sprites`, like the streamed sprite models).
-        self.sprite_models_tpl.clone_from(&set.models);
-        self.dyn_count = 0;
-        self.clips.clear();
-    }
-
-    /// Append one dynamic instance of `model_index` pre-posed by `xf`;
-    /// returns its dynamic-sublist index (the new last), or `None` —
-    /// appending nothing — when the model/registry is missing, so the
-    /// facade never books a handle for an instance that was not
-    /// created (QE.3a). Uses the incremental `append_sprite_instances`
-    /// (no registry rebuild) and mirrors the instance into the parallel
-    /// `sprite_instances`/`sprite_basis` so the per-frame lighting +
-    /// transform updates keep covering it.
-    pub(crate) fn add_dyn_instance_posed(
-        &mut self,
-        model_index: usize,
-        xf: DynSpriteTransform,
-    ) -> Option<usize> {
-        let idx = self.dyn_count;
-        let (Some(&chain_id), Some(model), Some(registry)) = (
-            self.sprite_model_ids.get(model_index),
-            self.sprite_models_tpl.get(model_index),
-            self.sprite_registry.as_ref(),
-        ) else {
-            return None;
-        };
-        let mut s = model.clone();
-        xf.apply_to(&mut s);
-        let inst = SpriteInstance {
-            model_id: chain_id,
-            transform: SpriteInstanceTransform::from_sprite(&s),
-            material: s.material,
-            alpha_mul: s.alpha_mul,
-            flags: s.flags,
-            tint: s.tint,
-        };
-        self.gpu.append_sprite_instances(registry, &[inst]);
-        self.sprite_instances.push(inst);
-        self.sprite_basis.push(s);
-        self.dyn_count += 1;
-        Some(idx)
-    }
-
-    /// Update dynamic instance `idx`'s pose (position + orientation) in
-    /// the parallel CPU-side mirrors and flag the instance buffer dirty;
-    /// the new transform is flushed to the GPU once per [`Self::render`]
-    /// (so spinning a whole cluster of instances is a single device
-    /// upload, not one per instance). No-op if `idx` is out of range.
-    pub(crate) fn set_dyn_instance_transform(&mut self, idx: usize, xf: DynSpriteTransform) {
-        if idx >= self.dyn_count {
-            return;
-        }
-        let gpu_index = (self.sprite_instances.len() - self.dyn_count) + idx;
-        if let Some(b) = self.sprite_basis.get_mut(gpu_index) {
-            xf.apply_to(b);
-            let t = SpriteInstanceTransform::from_sprite(b);
-            self.sprite_instances[gpu_index].transform = t;
-            self.transforms_dirty = true;
-        }
-    }
-
-    /// Set dynamic instance `idx`'s voxel-material id (TV stage). Updates the
-    /// host-side `sprite_basis` + `sprite_instances` mirrors and flags the
-    /// instance buffer dirty; the new material rides the next [`Self::render`]
-    /// flush (coalesced with pose updates) and the per-frame cull. No-op if
-    /// out of range.
-    pub(crate) fn set_dyn_instance_material(&mut self, idx: usize, material: u8) {
-        if idx >= self.dyn_count {
-            return;
-        }
-        let gpu_index = (self.sprite_instances.len() - self.dyn_count) + idx;
-        if let Some(b) = self.sprite_basis.get_mut(gpu_index) {
-            b.material = material;
-        }
-        self.sprite_instances[gpu_index].material = material;
-        self.transforms_dirty = true;
-    }
-
-    /// Set dynamic instance `idx`'s per-instance alpha multiplier (TV stage,
-    /// `255` = unscaled). Same coalesced-flush path as
-    /// [`Self::set_dyn_instance_material`]. No-op if out of range.
-    pub(crate) fn set_dyn_instance_alpha(&mut self, idx: usize, alpha_mul: u8) {
-        if idx >= self.dyn_count {
-            return;
-        }
-        let gpu_index = (self.sprite_instances.len() - self.dyn_count) + idx;
-        if let Some(b) = self.sprite_basis.get_mut(gpu_index) {
-            b.alpha_mul = alpha_mul;
-        }
-        self.sprite_instances[gpu_index].alpha_mul = alpha_mul;
-        self.transforms_dirty = true;
-    }
-
-    /// Set dynamic instance `idx`'s per-instance RGB tint (`0x00RRGGBB`, white
-    /// = no-op). Same coalesced-flush path as the alpha/material setters.
-    pub(crate) fn set_dyn_instance_tint(&mut self, idx: usize, tint: u32) {
-        if idx >= self.dyn_count {
-            return;
-        }
-        let gpu_index = (self.sprite_instances.len() - self.dyn_count) + idx;
-        let tint = tint & 0x00FF_FFFF;
-        if let Some(b) = self.sprite_basis.get_mut(gpu_index) {
-            b.tint = tint;
-        }
-        self.sprite_instances[gpu_index].tint = tint;
-        self.transforms_dirty = true;
-    }
-
-    /// Set dynamic instance `idx`'s shadow cast/receive flags live (XS.4 /
-    /// BB.3), preserving its other flag bits. The change rides the next
-    /// [`Self::render`] flush (the per-instance `flags` are re-uploaded with
-    /// the coalesced transform write). No-op if out of range.
-    pub(crate) fn set_dyn_instance_shadow_flags(
-        &mut self,
-        idx: usize,
-        casts: bool,
-        receives: bool,
-    ) {
-        if idx >= self.dyn_count {
-            return;
-        }
-        let gpu_index = (self.sprite_instances.len() - self.dyn_count) + idx;
-        if let Some(b) = self.sprite_basis.get_mut(gpu_index) {
-            crate::apply_shadow_flags(&mut b.flags, casts, receives);
-        }
-        crate::apply_shadow_flags(&mut self.sprite_instances[gpu_index].flags, casts, receives);
-        self.transforms_dirty = true;
-    }
-
-    /// Set dynamic instance `idx`'s lighting mode live (BB.2b), preserving its
-    /// other flag bits. Rides the coalesced transform flush (the per-instance
-    /// `flags` are re-uploaded with it). No-op if out of range.
-    pub(crate) fn set_dyn_instance_lighting(&mut self, idx: usize, mode: crate::BillboardLighting) {
-        if idx >= self.dyn_count {
-            return;
-        }
-        let gpu_index = (self.sprite_instances.len() - self.dyn_count) + idx;
-        if let Some(b) = self.sprite_basis.get_mut(gpu_index) {
-            crate::apply_lighting_flags(&mut b.flags, mode);
-        }
-        crate::apply_lighting_flags(&mut self.sprite_instances[gpu_index].flags, mode);
-        self.transforms_dirty = true;
-    }
-
-    /// Register a new sprite model incrementally (its full LOD chain),
-    /// returning its positional host index (== registry chain id). Lazily
-    /// creates the registry + resident if none exists yet, so this works
-    /// before any `set_sprites`. Mirrors the new chain into the host-side
-    /// `sprite_model_ids` / `sprite_models_tpl`.
-    pub(crate) fn add_model(&mut self, kv6: &Kv6) -> usize {
-        self.add_model_chain(SpriteLod::new(build_sprite_model(kv6), 4), kv6)
-    }
-
-    /// Register a model whose voxels carry per-voxel material ids (TV.3),
-    /// classified by colour from `material_map`. The per-voxel `materials`
-    /// ride the `SpriteModel`; the device-side material buffer + shader
-    /// lookup land in TV.3b (until then the GPU renders these with the
-    /// instance's uniform material).
-    pub(crate) fn add_model_with_materials(
-        &mut self,
-        kv6: &Kv6,
-        material_map: &[(Rgb, u8)],
-    ) -> usize {
-        self.add_model_chain(crate::prepared_sprite::lod(kv6, material_map), kv6)
-    }
-
-    /// Shared body of [`Self::add_model`] / [`Self::add_model_with_materials`]:
-    /// add the model's LOD chain to the resident registry + mirror the host
-    /// template.
-    pub(crate) fn add_model_chain(&mut self, model: SpriteLod, kv6: &Kv6) -> usize {
-        self.add_model_chains(std::iter::once((model, kv6.clone())))
-            .start
-    }
-
-    /// Keep host templates in input order. The registry owns the LODs,
-    /// while the host takes ownership of the original KV6 data.
-    pub(crate) fn add_model_chains(
-        &mut self,
-        models: impl IntoIterator<Item = (SpriteLod, Kv6)>,
-    ) -> std::ops::Range<usize> {
-        let start = self.sprite_model_ids.len();
-        let registry = self.sprite_registry.get_or_insert_default();
-        for (levels, kv6) in models {
-            self.sprite_model_ids
-                .push(registry.add_prepared_lod(levels));
-            self.sprite_models_tpl
-                .push(Sprite::axis_aligned(kv6, [0.; 3]));
-        }
-        self.gpu.add_sprite_models(registry);
-        start..self.sprite_model_ids.len()
-    }
-
-    /// Remove host model `host_idx`: tombstone its chain on the GPU
-    /// resident **first** (sets the `dead` flags), then free its voxel
-    /// data in the CPU-side registry, then drop the host-side template.
-    /// Ordering matters — `gpu.remove_sprite_model` must run before
-    /// `registry.remove` so the resident's dead-aware compact only ever
-    /// reads live entries. No-op if `host_idx` is unknown.
-    pub(crate) fn remove_model(&mut self, host_idx: usize) {
-        let Some(&chain_id) = self.sprite_model_ids.get(host_idx) else {
-            return;
-        };
-        // 1. Resident tombstone (frees GPU colour slots, marks `dead`).
-        self.gpu.remove_sprite_model(chain_id);
-        // 2. CPU registry free (must follow step 1 — see method doc).
-        if let Some(reg) = self.sprite_registry.as_mut() {
-            reg.remove(chain_id);
-        }
-        // 3. Drop the host template's kv6; keep the slot (id never reused).
-        if let Some(t) = self.sprite_models_tpl.get_mut(host_idx) {
-            *t = Sprite::axis_aligned(Kv6::from_fn(1, 1, 1, |_, _, _| None), [0.0, 0.0, 0.0]);
-        }
-    }
-
-    /// Reclaim the GPU buffer holes left by [`Self::remove_model`] by
-    /// repacking the resident registry to its live models only. Ids are
-    /// preserved. No-op if no registry is resident.
-    pub(crate) fn compact_models(&mut self) {
-        if let Some(reg) = self.sprite_registry.as_ref() {
-            self.gpu.compact_sprite_models(reg);
-        }
-    }
-
-    /// Remove the dynamic instance at dynamic-sublist index `idx` by
-    /// swap-remove. Returns `Some(old_last)` (dynamic-local) if a
-    /// different instance filled the hole, else `None` — matching the CPU
-    /// backend so the facade's handle fixup is identical.
-    pub(crate) fn remove_dyn_instance(&mut self, idx: usize) -> Option<usize> {
-        if idx >= self.dyn_count {
-            return None;
-        }
-        let base = self.sprite_instances.len() - self.dyn_count;
-        let gpu_index = base + idx;
-        let moved = self.gpu.remove_sprite_instance(gpu_index);
-        // Mirror the swap-remove on the parallel arrays (swap_remove on a
-        // Vec swaps with the last element — the last dynamic instance,
-        // since dynamics are the tail — exactly as the GPU cull does).
-        self.sprite_instances.swap_remove(gpu_index);
-        self.sprite_basis.swap_remove(gpu_index);
-        self.dyn_count -= 1;
-        moved.map(|m| m - base)
-    }
-
-    /// Register an animated voxel clip (VCL.4): upload every frame as an
-    /// LOD chain (the flipbook). With a non-empty `material_map` (TV.3), each
-    /// frame's voxels are classified into per-voxel material ids by colour —
-    /// the clip analogue of [`Self::add_model_with_materials`]. An empty map
-    /// is the plain all-opaque clip. Returns its positional clip index.
-    /// Lazily creates the registry/resident if none exists yet (like
-    /// [`Self::add_model`]).
-    pub(crate) fn add_voxel_clip_with_materials(
-        &mut self,
-        clip: &DecodedClip,
-        material_map: &[(Rgb, u8)],
-    ) -> usize {
-        let mut registry = self.sprite_registry.take().unwrap_or_default();
-        let mut chains = Vec::with_capacity(clip.frames.len());
-        for frame in 0..clip.frames.len() {
-            let chain = registry.add_lod(
-                sprite_model_from_clip_frame_with_materials(clip, frame, material_map),
-                4,
-            );
-            // Establishes residency (zero-instance upload) if none yet, else
-            // appends just this chain's volume.
-            self.gpu.add_sprite_model(&registry, chain);
-            chains.push(chain);
-            // #4: keep the staging pool bounded — an N-frame flipbook stages
-            // N volumes of `write_buffer`s before the next submit; flush in
-            // batches so a big clip (or many at once) can't exhaust it.
-            if self.clip_upload_budget != u32::MAX
-                && (frame as u32 + 1).is_multiple_of(self.clip_upload_budget)
-            {
-                self.gpu.flush_writes();
-            }
-        }
-        self.sprite_registry = Some(registry);
-        let idx = self.clips.len();
-        self.clips.push(chains);
-        // Final flush of this clip's residual (< budget) batch so a later
-        // clip registered the same frame starts from a drained pool.
-        if self.clip_upload_budget != u32::MAX {
-            self.gpu.flush_writes();
-        }
-        idx
-    }
-
-    /// Tombstone clip `clip_idx`: remove each frame chain from the resident
-    /// registry (instances of it then draw nothing). Chain ids are never
-    /// reused, so other clips stay valid. No-op if out of range.
-    pub(crate) fn remove_voxel_clip(&mut self, clip_idx: usize) {
-        let Some(chains) = self.clips.get(clip_idx).cloned() else {
-            return;
-        };
-        for chain in chains {
-            // Resident tombstone first, then CPU registry free (see
-            // `remove_model`'s ordering note).
-            self.gpu.remove_sprite_model(chain);
-            if let Some(reg) = self.sprite_registry.as_mut() {
-                reg.remove(chain);
-            }
-        }
-        if let Some(c) = self.clips.get_mut(clip_idx) {
-            c.clear();
-        }
-        // The facade detaches the clip's instances in its shared
-        // bookkeeping (QE.3a); the tombstoned chains draw nothing.
-    }
-
-    /// Append a dynamic instance playing clip `clip_idx`, posed by `xf`,
-    /// starting on frame 0. Returns its dynamic-sublist index. A clip
-    /// instance is a regular dynamic instance whose `model_id` is one of
-    /// the clip's frame chains; [`Self::set_clip_frame`] swaps it.
-    pub(crate) fn add_clip_instance(
-        &mut self,
-        clip_idx: usize,
-        xf: DynSpriteTransform,
-    ) -> Option<usize> {
-        let idx = self.dyn_count;
-        let (Some(&chain0), Some(registry)) = (
-            self.clips.get(clip_idx).and_then(|c| c.first()),
-            self.sprite_registry.as_ref(),
-        ) else {
-            // Appending nothing (empty clip / no registry yet) — the
-            // facade books no handle either (QE.3a).
-            return None;
-        };
-        // Pose carrier — only `s/h/f/p` matter (the volume is the chain's).
-        let mut s = Sprite::axis_aligned(Kv6::from_fn(1, 1, 1, |_, _, _| None), [0.0, 0.0, 0.0]);
-        xf.apply_to(&mut s);
-        let inst = SpriteInstance {
-            model_id: chain0,
-            transform: SpriteInstanceTransform::from_sprite(&s),
-            material: s.material,
-            alpha_mul: s.alpha_mul,
-            flags: s.flags,
-            tint: s.tint,
-        };
-        self.gpu.append_sprite_instances(registry, &[inst]);
-        self.sprite_instances.push(inst);
-        self.sprite_basis.push(s);
-        self.dyn_count += 1;
-        Some(idx)
-    }
-
-    /// Device-side reaction to a clip-instance frame change (QE.3a —
-    /// the bookkeeping + same-frame guard live in the facade's
-    /// [`SceneState`](crate::SceneState)): repoint the instance's model
-    /// at `clips[clip_idx][frame]` (the cheap per-frame flipbook step —
-    /// no volume re-upload). No-op on an out-of-range index/frame.
-    pub(crate) fn apply_clip_frame(&mut self, idx: usize, clip_idx: usize, frame: usize) {
-        if idx >= self.dyn_count {
-            return;
-        }
-        let Some(&chain) = self.clips.get(clip_idx).and_then(|c| c.get(frame)) else {
-            return;
-        };
-        let gpu_index = (self.sprite_instances.len() - self.dyn_count) + idx;
-        self.sprite_instances[gpu_index].model_id = chain;
-        if let Some(reg) = self.sprite_registry.as_ref() {
-            self.gpu.set_sprite_instance_model(reg, gpu_index, chain);
-        }
-    }
-
-    /// Device-side reaction to a clip-instance retarget (BB.1; QE.3a —
-    /// bookkeeping in the facade): repoint the instance's model at the
-    /// new clip's frame 0. No volume re-upload — just a model-id swap,
-    /// like [`Self::apply_clip_frame`]. Returns `false` if `idx` is out
-    /// of range or the new clip has no frames (the facade then leaves
-    /// its bookkeeping unchanged).
-    pub(crate) fn apply_clip_retarget(&mut self, idx: usize, new_clip_idx: usize) -> bool {
-        if idx >= self.dyn_count {
-            return false;
-        }
-        let Some(&chain0) = self.clips.get(new_clip_idx).and_then(|c| c.first()) else {
-            return false;
-        };
-        let gpu_index = (self.sprite_instances.len() - self.dyn_count) + idx;
-        self.sprite_instances[gpu_index].model_id = chain0;
-        if let Some(reg) = self.sprite_registry.as_ref() {
-            self.gpu.set_sprite_instance_model(reg, gpu_index, chain0);
-        }
-        true
-    }
-
-    /// Re-upload **one** frame's volume of clip `clip_idx` in place (the
-    /// editor's single-voxel paint), without touching the other frames. The
-    /// frame's LOD chain is rebuilt + re-uploaded — O(1 frame), not the
-    /// whole flipbook. No-op if out of range.
-    pub(crate) fn update_clip_frame(
-        &mut self,
-        clip_idx: usize,
-        frame: usize,
-        vf: &VoxelFrame,
-        dims: [u32; 3],
-        pivot: [f32; 3],
-        voxel_world_size: f32,
-        material_map: &[(Rgb, u8)],
-    ) -> bool {
-        let Some(&chain_id) = self.clips.get(clip_idx).and_then(|c| c.get(frame)) else {
-            return false;
-        };
-        let Some(reg) = self.sprite_registry.as_mut() else {
-            return false;
-        };
-        // Recompute dirs so the edited frame's model is byte-identical to the
-        // register path (`sprite_model_from_clip_frame`), not flat zeros —
-        // matters only if per-instance shading is ever applied to a clip.
-        // `material_map` re-classifies the edited frame's voxels (TV.3) so an
-        // in-place edit keeps the clip's per-voxel materials.
-        let dirs = vf.dirs(dims);
-        *reg.model_mut(chain_id) = sprite_model_from_voxel_frame_with_materials(
-            vf,
-            &dirs,
-            dims,
-            pivot,
-            voxel_world_size,
-            material_map,
-        );
-        reg.rebuild_lod(chain_id);
-        self.gpu.update_sprite_model(reg, chain_id);
-        true
-    }
-
-    /// Register KFA sprites: append each limb's kv6 as an instanced
-    /// model (with an LOD chain, like static sprites) and seed one
-    /// instance per limb at its current pose. Volumes upload once here;
-    /// [`update_kfa_poses`](Self::update_kfa_poses) only moves them.
-    pub(crate) fn set_kfa_sprites(&mut self, kfas: &mut [KfaSprite]) {
-        // Build on top of whatever static sprites already exist so the
-        // single GPU sprite pass draws both. `set_sprites` left
-        // `kfa_base` at the static instance count.
-        let mut registry = self.sprite_registry.take().unwrap_or_default();
-        let mut instances = std::mem::take(&mut self.sprite_instances);
-        // Truncate any prior KFA basis; static basis stays in [0, kfa_base).
-        self.sprite_basis.truncate(self.kfa_base);
-        self.kfa_base = instances.len();
-        self.kfa_limb_models.clear();
-
-        for kfa in kfas.iter_mut() {
-            // Pose the limbs so the seed instances are correct frame 0.
-            solve_kfa_limbs(kfa);
-            let mut limb_models = Vec::with_capacity(kfa.limbs.len());
-            for limb in &kfa.limbs {
-                let id = registry.add_lod(build_sprite_model(&limb.kv6), 4);
-                limb_models.push(id);
-                instances.push(SpriteInstance {
-                    model_id: id,
-                    transform: SpriteInstanceTransform::from_sprite(limb),
-                    material: limb.material,
-                    alpha_mul: limb.alpha_mul,
-                    flags: limb.flags,
-                    tint: limb.tint,
-                });
-                self.sprite_basis.push(limb.clone());
-            }
-            self.kfa_limb_models.push(limb_models);
-        }
-
-        self.gpu.set_sprite_instances(&registry, &instances);
-        self.sprite_registry = Some(registry);
-        self.sprite_instances = instances;
-    }
-
-    /// Re-pose registered KFA limbs and push the new transforms to the
-    /// GPU without re-uploading any model volume (GPU.10 cheap path).
-    pub(crate) fn update_kfa_poses(&mut self, kfas: &mut [KfaSprite]) {
-        if self.kfa_limb_models.is_empty() {
-            return;
-        }
-        let mut idx = self.kfa_base;
-        for kfa in kfas.iter_mut() {
-            solve_kfa_limbs(kfa);
-            for limb in &kfa.limbs {
-                if let Some(inst) = self.sprite_instances.get_mut(idx) {
-                    inst.transform = SpriteInstanceTransform::from_sprite(limb);
-                }
-                // Copy only the posed basis (no kv6 re-clone) so the
-                // next `render` rebuilds this limb's lighting table.
-                if let Some(b) = self.sprite_basis.get_mut(idx) {
-                    b.p = limb.p;
-                    b.s = limb.s;
-                    b.h = limb.h;
-                    b.f = limb.f;
-                }
-                idx += 1;
-            }
-        }
-        self.gpu
-            .update_sprite_instance_transforms(&self.sprite_instances);
-    }
-
     /// QE.7a — arm the next [`Self::take_capture`].
     pub(crate) fn request_capture(&mut self) {
         self.capture_armed = true;
@@ -869,69 +309,6 @@ impl GpuBackend {
         }
     }
 
-    /// Carve the next z-layer off the carve model, rebuild its LOD
-    /// chain, and re-upload — GPU.12 copy-on-modify. Returns voxels
-    /// removed (`0` when nothing to carve / no carve model).
-    pub(crate) fn carve_active_sprite(&mut self) -> u32 {
-        let Some(id) = self.carve_model_id else {
-            return 0;
-        };
-        let Some(reg) = self.sprite_registry.as_mut() else {
-            return 0;
-        };
-        let dims = reg.model(id).dims;
-        let z = self.carve_z;
-        if z >= dims[2] {
-            return 0;
-        }
-        let m = reg.model_mut(id);
-        let mut removed = 0u32;
-        for y in 0..dims[1] {
-            for x in 0..dims[0] {
-                if m.set_voxel(x, y, z, None) {
-                    removed += 1;
-                }
-            }
-        }
-        reg.rebuild_lod(id);
-        self.carve_z = z + 1;
-        // GPU.12 incremental: re-upload only this model's chain, not the
-        // whole registry (instances/cull/bounds are unchanged by a carve).
-        self.gpu.update_sprite_model(reg, id);
-        removed
-    }
-
-    /// GPU.12 incremental — re-register host model `model_index`'s
-    /// geometry from the (already-edited) `kv6`, refreshing only that LOD
-    /// chain's GPU data. The instance set is untouched. No-op if no
-    /// registry is resident or `model_index` is unknown.
-    pub(crate) fn update_sprite_model(&mut self, model_index: usize, kv6: &Kv6) {
-        self.update_sprite_model_with_materials(model_index, kv6, &[]);
-    }
-
-    /// Like [`Self::update_sprite_model`] but classifies the rebuilt voxels
-    /// into per-voxel material ids by colour (TV.3) via `material_map` — the
-    /// material-aware refresh behind the streaming-clip path. An empty map is
-    /// identical to [`Self::update_sprite_model`].
-    pub(crate) fn update_sprite_model_with_materials(
-        &mut self,
-        model_index: usize,
-        kv6: &Kv6,
-        material_map: &[(Rgb, u8)],
-    ) {
-        let Some(&chain_id) = self.sprite_model_ids.get(model_index) else {
-            return;
-        };
-        let Some(reg) = self.sprite_registry.as_mut() else {
-            return;
-        };
-        // Rebuild mip-0 from the edited kv6, then refresh the coarse mips
-        // so every LOD level matches before the single-chain re-upload.
-        *reg.model_mut(chain_id) = build_sprite_model_with_materials(kv6, material_map);
-        reg.rebuild_lod(chain_id);
-        self.gpu.update_sprite_model(reg, chain_id);
-    }
-
     pub(crate) fn adapter_info(&self) -> &str {
         self.gpu.adapter_info()
     }
@@ -946,7 +323,11 @@ impl GpuBackend {
     pub(crate) fn pick_depth(&self, x: u32, y: u32) -> Option<f32> {
         // RP.0 — map the window pixel to the render-target (logical) grid the
         // depth buffer is stored at.
-        let (rx, ry) = self.window_to_render_u(x, y);
+        let (rx, ry) = crate::picking::window_to_render(
+            (x, y),
+            self.gpu.surface_dims(),
+            self.gpu.render_dims(),
+        )?;
         self.gpu.read_depth_pixel(rx, ry)
     }
 
@@ -958,7 +339,11 @@ impl GpuBackend {
     /// call it again next frame. The CPU fallback picks synchronously.
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn pick_depth(&self, x: u32, y: u32) -> Option<f32> {
-        let (rx, ry) = self.window_to_render_u(x, y);
+        let (rx, ry) = crate::picking::window_to_render(
+            (x, y),
+            self.gpu.surface_dims(),
+            self.gpu.render_dims(),
+        )?;
         self.gpu.read_depth_pixel_async(rx, ry)
     }
 
@@ -973,19 +358,11 @@ impl GpuBackend {
     /// Map a window (native) pixel to the render-target (logical) grid.
     /// Identity under `RenderResolution::Native`.
     fn window_to_render_f(&self, x: f64, y: f64) -> (f64, f64) {
-        crate::rescale_pixel(x, y, self.gpu.surface_dims(), self.gpu.render_dims())
+        crate::picking::rescale_pixel(x, y, self.gpu.surface_dims(), self.gpu.render_dims())
     }
 
-    fn window_to_render_u(&self, x: u32, y: u32) -> (u32, u32) {
-        let (rw, rh) = self.gpu.render_dims();
-        let (nw, nh) = self.gpu.surface_dims();
-        if nw == 0 || nh == 0 || (rw, rh) == (nw, nh) {
-            return (x, y);
-        }
-        (
-            (x * rw / nw).min(rw.saturating_sub(1)),
-            (y * rh / nh).min(rh.saturating_sub(1)),
-        )
+    pub(crate) fn window_dims(&self) -> (u32, u32) {
+        self.gpu.surface_dims()
     }
 
     pub(crate) fn resize(&mut self, width: u32, height: u32) {
@@ -1154,7 +531,6 @@ impl GpuBackend {
         // ramp from t=0 to that distance toward `fog_color`. Off ⇒ a huge
         // far ≈ no fog. The host (e.g. the scene demo) drives the fog
         // colour/distance via `FrameParams`.
-        #[allow(clippy::cast_precision_loss)]
         let far = if frame.fog_max_scan_dist > 0 {
             frame.fog_max_scan_dist as f32
         } else {
@@ -1171,6 +547,35 @@ impl GpuBackend {
         self.gpu.set_fog(color, 0.0, far);
         self.gpu
             .set_aerial_fog(frame.aerial_fog.filter(|_| frame.fog_max_scan_dist > 0));
+    }
+
+    /// The view cutout as a cone around the focus, or `None` if the focus is
+    /// behind the near plane. An angle doesn't depend on the supersampling.
+    fn cutout_cone(
+        &self,
+        camera: &Camera,
+        frame: &FrameParams,
+    ) -> Option<roxlap_gpu::GpuViewCutout> {
+        let cutout = frame.view_cutout?;
+        let (width, height) = self.gpu.logical_dims();
+        let fov_y = frame.fov_y_rad();
+        if width == 0 || height == 0 || fov_y <= 0.0 {
+            return None;
+        }
+        let focus = DVec3::from_array(cutout.focus_world.map(f64::from));
+        let depth = DVec3::from_array(camera.forward).dot(focus - DVec3::from_array(camera.pos));
+        // In logical pixels, like the radius.
+        let focal = (f64::from(height) * 0.5 / f64::from((fov_y * 0.5).tan())) as f32;
+        if depth < crate::frame_params::CUTOUT_NEAR_Z || focal <= 0.0 {
+            return None;
+        }
+        let (tan_outer, tan_inner) =
+            crate::frame_params::cutout_cone_tans(cutout.radius_px, cutout.feather_px, focal);
+        Some(roxlap_gpu::GpuViewCutout {
+            tan_outer,
+            tan_inner,
+            margin: cutout.margin.max(0.0),
+        })
     }
 
     pub(crate) fn render(
@@ -1193,39 +598,7 @@ impl GpuBackend {
         self.gpu
             .set_tint(frame.tint.and_then(crate::Tint::quantized));
 
-        // OC.0 — derive + forward this frame's view cutout (keyhole):
-        // the logical-pixel radius becomes a view-cone half-angle
-        // under the kernel's own vertical-FOV pinhole (hazard 1 —
-        // `radius / focal` with the focal at the logical resolution;
-        // angles are resolution-invariant, so SSAA needs nothing); a
-        // focus at/behind the near plane folds to off, like the CPU
-        // backend.
-        let cutout_fov_y = frame.fov_y_rad();
-        self.gpu.set_view_cutout(frame.view_cutout.and_then(|c| {
-            let (lw, lh) = self.gpu.logical_dims();
-            if lw == 0 || lh == 0 || cutout_fov_y <= 0.0 {
-                return None;
-            }
-            let d = DVec3::from_array(c.focus_world.map(f64::from)) - DVec3::from_array(camera.pos);
-            let cz = DVec3::from_array(camera.forward).dot(d);
-            if cz < crate::CUTOUT_NEAR_Z {
-                return None;
-            }
-            // Logical-resolution focal length in pixels, into the
-            // shared radius→angle helper (angles are resolution-
-            // invariant, so SSAA needs nothing here).
-            #[allow(clippy::cast_possible_truncation)]
-            let focal = (f64::from(lh) * 0.5 / f64::from((cutout_fov_y * 0.5).tan())) as f32;
-            if focal <= 0.0 {
-                return None;
-            }
-            let (tan_outer, tan_inner) = crate::cutout_cone_tans(c.radius_px, c.feather_px, focal);
-            Some(roxlap_gpu::GpuViewCutout {
-                tan_outer,
-                tan_inner,
-                margin: c.margin.max(0.0),
-            })
-        }));
+        self.gpu.set_view_cutout(self.cutout_cone(camera, frame));
 
         // Drop a resident built for a different scene (a scene switch swaps
         // the whole grid set). Without this the previous scene's grids —
@@ -1483,13 +856,12 @@ impl GpuBackend {
     /// blitted to. The inverse of [`Self::window_to_render_f`]; identity
     /// under `RenderResolution::Native`.
     fn render_to_window_f(&self, x: f32, y: f32) -> (f32, f32) {
-        let (wx, wy) = crate::rescale_pixel(
+        let (wx, wy) = crate::picking::rescale_pixel(
             f64::from(x),
             f64::from(y),
             self.gpu.render_dims(),
             self.gpu.surface_dims(),
         );
-        #[allow(clippy::cast_possible_truncation)]
         (wx as f32, wy as f32)
     }
 
@@ -1644,379 +1016,5 @@ impl GpuBackend {
             log::debug!("refreshed {uploaded} chunks, evicted {evicted}");
         }
         true
-    }
-
-    /// DL — translate the per-frame world-space [`LightRig`] into each
-    /// grid's local frame (sun direction as a vector, point positions as
-    /// points — mirroring [`grid_local_camera`]) and upload it. `None`
-    /// clears all lights (the pre-DL render). Iterates `self.grid_ids` in
-    /// the same order as [`Self::grid_cameras`], so per-grid light rows
-    /// line up with the per-grid cameras `render_scene` marches with.
-    fn sync_lights(&mut self, scene: &Scene, frame: &FrameParams) {
-        let Some(rig) = frame.lights.as_ref() else {
-            self.gpu
-                .set_scene_lights(roxlap_gpu::SceneLights::default());
-            return;
-        };
-        let mut lights = roxlap_gpu::SceneLights {
-            caustics: frame
-                .caustics
-                .map_or([[0.0; 4]; 2], roxlap_core::Caustics::uniforms),
-            // A rig is present ⇒ take the lit path (so `ambient` applies even
-            // with no sun/points). `None` keeps the default `enabled: false`.
-            enabled: true,
-            sun_color: rig.sun.map_or([0.0; 3], |s| s.color),
-            sun_intensity: rig.sun.map_or(0.0, |s| s.intensity),
-            sun_casts_shadow: rig.sun.is_some_and(|s| s.casts_shadow),
-            ambient: rig.ambient,
-            shadow_strength: rig.shadow_strength,
-            shadow_bias: rig.shadow_bias_voxels,
-            shadow_max_dist: rig.shadow_max_dist,
-            // Shadow-ray voxel-step budget (consumed in DL.3). SC.4 — a
-            // shadow ray crossing a *fine* grid's chunk marches many tiny
-            // voxels of empty space (the shadow inner loop has no empty-skip),
-            // so a fine occluder (a mini ship over a coarse planet) can need
-            // more than the pre-scale 256; 768 matches the primary ray's
-            // `MAX_INNER_STEPS` and is still bounded by `shadow_max_dist`. The
-            // CPU occluder uses 4096 + a three-tier skip.
-            shadow_max_steps: 768,
-            // DL.6 — stylized lighting (cel banding + gradient-map ramp).
-            style_bands: rig.bands,
-            shadow_tint: rig.shadow_tint,
-            ..Default::default()
-        };
-        for gid in &self.grid_ids {
-            let (rotation, origin) = scene
-                .grid(*gid)
-                .map_or((glam::DQuat::IDENTITY, DVec3::ZERO), |g| {
-                    (g.transform.rotation, g.transform.origin)
-                });
-            if let Some(sun) = rig.sun {
-                lights
-                    .grid_sun_dirs
-                    .push(grid_local_sun_dir(rotation, sun.direction));
-            }
-            let mut pts = Vec::with_capacity(rig.points.len() + rig.spots.len());
-            for p in rig.points {
-                pts.push(roxlap_gpu::GpuLight {
-                    position: grid_local_point(rotation, origin, p.position),
-                    radius: p.radius,
-                    color: p.color,
-                    intensity: p.intensity,
-                    casts_shadow: p.casts_shadow,
-                    // `cos_outer = -1.0` marks "not a spot" ⇒ the shader skips
-                    // the cone mask (an omnidirectional point light).
-                    spot_dir: [0.0, 0.0, 1.0],
-                    cos_inner: -1.0,
-                    cos_outer: -1.0,
-                });
-            }
-            // SL.2 — spots fold into the same per-grid array (so they share the
-            // point-count + shadow-caster budgets). The cone axis is a vector:
-            // inverse-rotated only (no origin), NOT negated (travel direction).
-            for s in rig.spots {
-                pts.push(roxlap_gpu::GpuLight {
-                    position: grid_local_point(rotation, origin, s.position),
-                    radius: s.radius,
-                    color: s.color,
-                    intensity: s.intensity,
-                    casts_shadow: s.casts_shadow,
-                    spot_dir: grid_local_dir(rotation, s.direction),
-                    cos_inner: s.cos_inner(),
-                    cos_outer: s.cos_outer(),
-                });
-            }
-            lights.grid_point_lights.push(pts);
-        }
-        // DL.4 — world-space copies for the sprite pass (sprites render in
-        // world space, not grid-local). Sun dir = normalized −travel.
-        if let Some(sun) = rig.sun {
-            let to_sun = (-DVec3::from_array(sun.direction.map(f64::from))).normalize_or_zero();
-            lights.world_sun_dir = to_sun.as_vec3().to_array();
-        }
-        // World-space copies keep the axis in world space (sprites shade in
-        // world space); spots chain after points, mirroring the per-grid order.
-        lights.world_points = rig
-            .points
-            .iter()
-            .map(|p| roxlap_gpu::GpuLight {
-                position: p.position,
-                radius: p.radius,
-                color: p.color,
-                intensity: p.intensity,
-                casts_shadow: p.casts_shadow,
-                spot_dir: [0.0, 0.0, 1.0],
-                cos_inner: -1.0,
-                cos_outer: -1.0,
-            })
-            .chain(rig.spots.iter().map(|s| roxlap_gpu::GpuLight {
-                position: s.position,
-                radius: s.radius,
-                color: s.color,
-                intensity: s.intensity,
-                casts_shadow: s.casts_shadow,
-                spot_dir: s.axis(),
-                cos_inner: s.cos_inner(),
-                cos_outer: s.cos_outer(),
-            }))
-            .collect();
-        self.gpu.set_scene_lights(lights);
-    }
-
-    /// One per-grid [`roxlap_gpu::Camera`]: the world camera
-    /// transformed into each grid's local frame via the inverse
-    /// `GridTransform`. Moved from the scene-demo's `redraw_gpu`.
-    fn grid_cameras(&self, scene: &Scene, camera: &Camera) -> Vec<roxlap_gpu::Camera> {
-        let mut cameras = Vec::with_capacity(self.grid_ids.len());
-        for gid in &self.grid_ids {
-            let Some(grid) = scene.grid(*gid) else {
-                cameras.push(roxlap_gpu::Camera::default());
-                continue;
-            };
-            cameras.push(grid_local_camera(
-                grid.transform.rotation,
-                grid.transform.origin,
-                camera,
-            ));
-        }
-        cameras
-    }
-
-    /// XS.3 — per-grid world transforms (parallel to [`Self::grid_cameras`]):
-    /// world origin + the local→world rotation columns, for cross-grid shadows.
-    #[allow(clippy::cast_possible_truncation)]
-    fn grid_world_transforms(
-        &self,
-        scene: &Scene,
-        view_cutout: Option<&crate::ViewCutout>,
-    ) -> Vec<roxlap_gpu::GridWorldTransform> {
-        let mut out = Vec::with_capacity(self.grid_ids.len());
-        for gid in &self.grid_ids {
-            let Some(grid) = scene.grid(*gid) else {
-                out.push(roxlap_gpu::GridWorldTransform::default());
-                continue;
-            };
-            let o = grid.transform.origin;
-            let r = grid.transform.rotation;
-            let col = |v: DVec3| {
-                let w = r * v;
-                w.as_vec3().to_array()
-            };
-            // OC — the cutout's focus + focus plane in this grid's
-            // frame via the SHARED `roxlap-scene` conversion the CPU
-            // path also calls (one formula, one crate — a hand-copy
-            // drifting by a voxel would cut the floor out from under
-            // the character on one backend only). The kernel marches
-            // in world-scale grid units, so the voxel-space focus
-            // scales back by `vws`.
-            let cutout = view_cutout.map(|c| {
-                let (local, plane) = roxlap_scene::render::cutout_grid_local(
-                    DVec3::from_array(c.focus_world.map(f64::from)),
-                    f64::from(c.z_bias),
-                    &grid.transform,
-                );
-                let vws = grid.transform.voxel_world_size;
-                ((local * vws).as_vec3().to_array(), plane)
-            });
-            out.push(roxlap_gpu::GridWorldTransform {
-                origin: o.as_vec3().to_array(),
-                rot_cols: [col(DVec3::X), col(DVec3::Y), col(DVec3::Z)],
-                // SC.4 — the shader marcher scales chunk/voxel dims by this.
-                voxel_world_size: grid.transform.voxel_world_size as f32,
-                // CA — per-grid cutaway clip for the marcher/shadow
-                // paths, plus the SCENE-side materialised-chunk XY
-                // footprint for the sprite cull (the same set the CPU
-                // footprint rule tests — never the GPU-resident slot
-                // subset, which drifts on streaming grids).
-                z_clip: grid.z_clip,
-                cutaway_footprint: grid.cutaway_volume().map(|v| {
-                    let (lo, hi) = v.footprint_xy();
-                    let narrow = |v| glam::DVec2::from_array(v).as_vec2().to_array();
-                    (narrow(lo), narrow(hi))
-                }),
-                // `i32::MIN` = no cutout (the kernel's first-gate
-                // sentinel).
-                cutout_focus_z: cutout.map_or(i32::MIN, |(_, plane)| plane),
-                cutout_focus_local: cutout.map_or([0.0; 3], |(local, _)| local),
-            });
-        }
-        out
-    }
-}
-
-/// Transform a world [`Camera`] into a grid's local frame: apply the
-/// inverse grid rotation to the basis + the origin-relative position.
-/// Rigid transforms preserve handedness, so `right × down == forward`
-/// carries through — important, since a flipped basis silently culls
-/// the whole grid (see the voxlap-basis-chirality note).
-pub(crate) fn grid_local_camera(
-    rotation: glam::DQuat,
-    origin: DVec3,
-    camera: &Camera,
-) -> roxlap_gpu::Camera {
-    let inv_rot = rotation.inverse();
-    let local_pos = inv_rot * (DVec3::from_array(camera.pos) - origin);
-    let local_right = inv_rot * DVec3::from_array(camera.right);
-    let local_down = inv_rot * DVec3::from_array(camera.down);
-    let local_forward = inv_rot * DVec3::from_array(camera.forward);
-    roxlap_gpu::Camera {
-        position: local_pos.as_vec3().to_array(),
-        right: local_right.as_vec3().to_array(),
-        down: local_down.as_vec3().to_array(),
-        forward: local_forward.as_vec3().to_array(),
-        // fov is passed to render_scene separately; the per-grid
-        // Camera's fov field is unused by the marcher.
-        fov_y_rad: 60_f32.to_radians(),
-    }
-}
-
-/// DL — a world-space sun **travel** direction → the unit direction **to**
-/// the sun in a grid's local frame. A direction is a vector, so only the
-/// inverse rotation applies (no translation); the negation flips travel →
-/// toward-light for the shader's N·L. Handedness is preserved (rigid
-/// rotation), so the sign convention stays consistent under rotation — the
-/// chirality footgun the per-grid cameras also have to respect.
-pub(crate) fn grid_local_sun_dir(rotation: glam::DQuat, travel_world: [f32; 3]) -> [f32; 3] {
-    let to_sun = (rotation.inverse() * (-DVec3::from_array(travel_world.map(f64::from))))
-        .normalize_or_zero();
-    to_sun.as_vec3().to_array()
-}
-
-/// DL — a world-space point-light position → its position in a grid's
-/// local frame (inverse rotation + origin-relative translation, exactly
-/// like [`grid_local_camera`]'s position).
-pub(crate) fn grid_local_point(
-    rotation: glam::DQuat,
-    origin: DVec3,
-    pos_world: [f32; 3],
-) -> [f32; 3] {
-    let local = rotation.inverse() * (DVec3::from_array(pos_world.map(f64::from)) - origin);
-    local.as_vec3().to_array()
-}
-
-/// SL — a world-space spot cone axis (travel direction) → its grid-local
-/// frame. Like [`grid_local_sun_dir`] but WITHOUT the negation: the shader's
-/// `spot_cone` wants the travel direction, not the toward-light vector.
-pub(crate) fn grid_local_dir(rotation: glam::DQuat, dir_world: [f32; 3]) -> [f32; 3] {
-    let d = (rotation.inverse() * DVec3::from_array(dir_world.map(f64::from))).normalize_or_zero();
-    d.as_vec3().to_array()
-}
-
-#[cfg(test)]
-#[allow(clippy::float_cmp)] // exact pass-through values are intended
-mod tests {
-    use super::*;
-
-    fn world_cam() -> Camera {
-        Camera {
-            pos: [10.0, 20.0, 30.0],
-            right: [1.0, 0.0, 0.0],
-            down: [0.0, 0.0, 1.0],
-            forward: [0.0, 1.0, 0.0],
-        }
-    }
-
-    /// Sign of the basis triple product `(right × down) · forward` —
-    /// the handedness a flipped transform would silently invert
-    /// (→ whole-grid cull, per the voxlap-basis-chirality note).
-    fn handedness(r: [f32; 3], d: [f32; 3], f: [f32; 3]) -> f32 {
-        glam::Vec3::from_array(r)
-            .cross(glam::Vec3::from_array(d))
-            .dot(glam::Vec3::from_array(f))
-            .signum()
-    }
-
-    #[test]
-    fn identity_transform_is_pass_through() {
-        let c = grid_local_camera(glam::DQuat::IDENTITY, DVec3::ZERO, &world_cam());
-        assert_eq!(c.position, [10.0, 20.0, 30.0]);
-        assert_eq!(c.right, [1.0, 0.0, 0.0]);
-        assert_eq!(c.down, [0.0, 0.0, 1.0]);
-        assert_eq!(c.forward, [0.0, 1.0, 0.0]);
-    }
-
-    #[test]
-    fn origin_offset_shifts_position_only() {
-        let c = grid_local_camera(
-            glam::DQuat::IDENTITY,
-            DVec3::new(10.0, 20.0, 30.0),
-            &world_cam(),
-        );
-        assert_eq!(c.position, [0.0, 0.0, 0.0]);
-        assert_eq!(c.forward, [0.0, 1.0, 0.0], "basis unaffected by origin");
-    }
-
-    #[test]
-    fn rotation_preserves_basis_handedness() {
-        // A proper rotation must NOT flip handedness — a flipped local
-        // basis silently culls the whole grid in the marcher.
-        let cam = world_cam();
-        let world_h = handedness(
-            [
-                cam.right[0] as f32,
-                cam.right[1] as f32,
-                cam.right[2] as f32,
-            ],
-            [cam.down[0] as f32, cam.down[1] as f32, cam.down[2] as f32],
-            [
-                cam.forward[0] as f32,
-                cam.forward[1] as f32,
-                cam.forward[2] as f32,
-            ],
-        );
-        let rot = glam::DQuat::from_euler(glam::EulerRot::XYZ, 0.5, -0.8, 0.3);
-        let c = grid_local_camera(rot, DVec3::new(1.0, 2.0, 3.0), &cam);
-        assert_eq!(
-            handedness(c.right, c.down, c.forward),
-            world_h,
-            "grid-local transform flipped the basis handedness",
-        );
-    }
-
-    // ───────────────────────── DL — light transforms ─────────────────────────
-
-    fn approx(a: [f32; 3], b: [f32; 3]) {
-        for i in 0..3 {
-            assert!((a[i] - b[i]).abs() < 1e-5, "{a:?} != {b:?}");
-        }
-    }
-
-    #[test]
-    fn sun_dir_negates_travel_and_normalizes() {
-        // Identity grid: a sun travelling +z (straight down, voxlap z-down)
-        // → direction TO the sun is -z (straight up), unit length.
-        let d = grid_local_sun_dir(glam::DQuat::IDENTITY, [0.0, 0.0, 5.0]);
-        approx(d, [0.0, 0.0, -1.0]);
-    }
-
-    #[test]
-    fn sun_dir_follows_inverse_grid_rotation() {
-        // Grid yawed +90° about z: a world sun travelling +x maps to a
-        // to-sun direction of -x in world, then into grid-local via the
-        // inverse rotation. Cross-check against the raw quat math.
-        let rot = glam::DQuat::from_rotation_z(std::f64::consts::FRAC_PI_2);
-        let got = grid_local_sun_dir(rot, [3.0, 0.0, 0.0]);
-        let want = rot.inverse() * DVec3::new(-1.0, 0.0, 0.0); // -travel, normalized
-        approx(got, want.as_vec3().to_array());
-        // Still unit length after the rotation.
-        let len = (got[0] * got[0] + got[1] * got[1] + got[2] * got[2]).sqrt();
-        assert!((len - 1.0).abs() < 1e-5, "sun dir not unit: {len}");
-    }
-
-    #[test]
-    fn point_pos_is_translation_plus_inverse_rotation() {
-        // Identity rotation: only the origin-relative shift applies.
-        let p = grid_local_point(
-            glam::DQuat::IDENTITY,
-            DVec3::new(10.0, 20.0, 30.0),
-            [12.0, 24.0, 33.0],
-        );
-        approx(p, [2.0, 4.0, 3.0]);
-        // A light sitting on the grid origin maps to the local origin
-        // regardless of rotation.
-        let rot = glam::DQuat::from_euler(glam::EulerRot::XYZ, 0.4, -0.7, 0.2);
-        let origin = DVec3::new(5.0, -6.0, 7.0);
-        let at_origin = grid_local_point(rot, origin, [5.0, -6.0, 7.0]);
-        approx(at_origin, [0.0, 0.0, 0.0]);
     }
 }

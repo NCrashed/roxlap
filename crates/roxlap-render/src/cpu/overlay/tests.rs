@@ -1,6 +1,6 @@
 //! Exercise the world-space overlays on a real in-memory CPU frame.
-use super::{ClipVert, CpuBackend, NEAR_Z, clip_near, clip_segment};
-use crate::{FrameParams, Line3, OverlayColor, QuadDraw, RenderOptions, SceneState};
+use super::{ClipVert, CpuBackend, NEAR_Z, blend_rgb, clip_near, clip_segment};
+use crate::{FrameParams, Line3, OverlayColor, RenderOptions, SceneState, images::QuadDraw};
 use glam::{Vec2, Vec3};
 use roxlap_core::{Camera, opticast::OpticastSettings};
 use roxlap_scene::Scene;
@@ -19,11 +19,15 @@ const CORNERS: [u8; 16] = [
 const BG: u32 = 0x0010_2030;
 const RED: u32 = 0x00ff_0000;
 
-fn backend() -> CpuBackend<()> {
-    CpuBackend::assemble((), (16, 12), &RenderOptions::default())
+fn backend() -> CpuBackend {
+    CpuBackend::assemble(
+        Box::new(crate::cpu::Shown::default()),
+        (16, 12),
+        &RenderOptions::default(),
+    )
 }
 
-fn frame() -> CpuBackend<()> {
+fn frame() -> CpuBackend {
     let mut cpu = backend();
     let mut settings = OpticastSettings::for_oracle_framebuffer(16, 12);
     settings.hz = 8.;
@@ -57,7 +61,7 @@ fn quad(image: usize) -> QuadDraw {
     }
 }
 
-fn changed(cpu: &CpuBackend<()>) -> Vec<(usize, usize)> {
+fn changed(cpu: &CpuBackend) -> Vec<(usize, usize)> {
     cpu.framebuffer
         .iter()
         .enumerate()
@@ -374,29 +378,56 @@ fn first_pixel(vertices: [(Vec2, f32); 3]) -> u32 {
 }
 
 #[test]
-fn tiny_triangles_at_the_area_threshold_cover_their_corner() {
-    let draw = |width| {
+fn slivers_above_the_area_threshold_are_drawn() {
+    let draw = |h: f32| {
         first_pixel([
-            (Vec2::ZERO, 1.),
-            (Vec2::X * width, 1.),
-            (Vec2::splat(0.5), 1.),
+            (Vec2::new(0., 0.5 - h), 1.),
+            (Vec2::new(1., 0.5 - h), 1.),
+            (Vec2::new(0.5, 0.5 + h), 1.),
         ])
     };
-    assert_eq!(draw(2e-6), 0xff_ffff);
-    assert_eq!(draw(1e-6), BG);
+    assert_eq!(draw(1e-6), 0xff_ffff);
+    assert_eq!(draw(4e-7), BG);
 }
 
 #[test]
-fn shared_edges_allow_roundoff_but_still_require_positive_reciprocal_depth() {
-    // At pixel centre (0.5, 0.5) the first weight is exactly -1/10000.
-    // The edge tolerance keeps this sample unless its depth is invalid.
-    let draw = |ratio: f32| {
+fn a_pixel_without_a_positive_depth_is_skipped() {
+    let draw = |inv_z| {
         first_pixel([
-            (Vec2::new(2500.75, 0.5), ratio / 1024.),
-            (Vec2::new(0.75, 1.5), 1. / 1024.),
-            (Vec2::new(0.75, 0.5), 1. / 1024.),
+            (Vec2::new(-1., -1.), inv_z),
+            (Vec2::new(4., -1.), 1.),
+            (Vec2::new(-1., 4.), 1.),
         ])
     };
     assert_eq!(draw(1.), 0xff_ffff);
-    assert_eq!(draw(10001.), BG);
+    assert_eq!(draw(-10.), BG);
+}
+
+#[test]
+fn opaque_replaces_destination() {
+    // alpha = 255 → source colour, ignoring the destination.
+    assert_eq!(blend_rgb(0x00_12_34_56, 0xAA_BB_CC, 255), 0x00_AA_BB_CC);
+}
+
+#[test]
+fn zero_alpha_keeps_destination() {
+    // alpha = 0 → 100% destination (the caller skips alpha==0, but
+    // the blend itself must still be a no-op).
+    assert_eq!(blend_rgb(0x00_12_34_56, 0xAA_BB_CC, 0), 0x00_12_34_56);
+}
+
+#[test]
+fn half_alpha_is_midpoint() {
+    // white over black at ~50% → mid grey, per channel (255*128/255).
+    let out = blend_rgb(0x00_00_00_00, 0x00_FF_FF_FF, 128);
+    assert_eq!(out, 0x00_80_80_80);
+}
+
+#[test]
+fn result_has_no_high_byte() {
+    // Output must stay 0x00RRGGBB to match the framebuffer packing.
+    assert_eq!(
+        blend_rgb(0x00_FF_FF_FF, 0xFF_FF_FF_FF, 200) & 0xFF00_0000,
+        0
+    );
 }

@@ -7,6 +7,8 @@
 //! purpose. Real assets can replace them at the playback layer (the
 //! kira backend also accepts encoded files via its own loaders).
 
+use std::f32::consts::TAU;
+
 /// A mono PCM buffer in `-1..=1` floats — the backend-agnostic sound
 /// asset the [`crate::AudioOut`] trait registers.
 #[derive(Debug, Clone, PartialEq)]
@@ -20,12 +22,9 @@ pub struct SoundBuffer {
 impl SoundBuffer {
     /// Buffer duration in seconds.
     #[must_use]
+    #[allow(clippy::cast_precision_loss)]
     pub fn duration(&self) -> f32 {
-        #[allow(clippy::cast_precision_loss)]
-        let n = self.samples.len() as f32;
-        #[allow(clippy::cast_precision_loss)]
-        let sr = self.sample_rate as f32;
-        n / sr
+        self.samples.len() as f32 / self.sample_rate as f32
     }
 }
 
@@ -46,56 +45,49 @@ impl Lcg {
     }
 }
 
+/// `ms` milliseconds of `sample(t)`, with `t` in seconds.
+#[allow(clippy::cast_precision_loss)]
+fn render(sample_rate: u32, ms: usize, mut sample: impl FnMut(f32) -> f32) -> SoundBuffer {
+    let len = sample_rate as usize * ms / 1000;
+    SoundBuffer {
+        sample_rate,
+        samples: (0..len)
+            .map(|i| sample(i as f32 / sample_rate as f32))
+            .collect(),
+    }
+}
+
 /// A plasma-shot transient: a sharp noise burst with a fast downward
 /// pitch sweep, ~120 ms.
 #[must_use]
+#[allow(clippy::cast_precision_loss)]
 pub fn shot(sample_rate: u32) -> SoundBuffer {
-    let n = (sample_rate as usize * 120) / 1000;
     let mut rng = Lcg(0x5EED_0001);
-    let mut samples = Vec::with_capacity(n);
-    #[allow(clippy::cast_precision_loss)]
-    let sr = sample_rate as f32;
     let mut phase = 0.0f32;
-    for i in 0..n {
-        #[allow(clippy::cast_precision_loss)]
-        let t = i as f32 / sr;
+    render(sample_rate, 120, |t| {
         // 1400 Hz → 300 Hz sweep under an exponential decay, plus a
         // noise tail for the "crack".
         let f = 1400.0 * (-t * 18.0).exp() + 300.0;
-        phase += std::f32::consts::TAU * f / sr;
+        phase += TAU * f / sample_rate as f32;
         let env = (-t * 30.0).exp();
-        let s = (phase.sin() * 0.7 + rng.next() * 0.3) * env;
-        samples.push(s.clamp(-1.0, 1.0));
-    }
-    SoundBuffer {
-        sample_rate,
-        samples,
-    }
+        ((phase.sin() * 0.7 + rng.next() * 0.3) * env).clamp(-1.0, 1.0)
+    })
 }
 
 /// An impact boom: a low sine thump plus a noise tail, ~500 ms —
 /// the carve explosion.
 #[must_use]
+#[allow(clippy::cast_precision_loss)]
 pub fn impact(sample_rate: u32) -> SoundBuffer {
-    let n = (sample_rate as usize * 500) / 1000;
     let mut rng = Lcg(0x5EED_0002);
-    let mut samples = Vec::with_capacity(n);
-    #[allow(clippy::cast_precision_loss)]
-    let sr = sample_rate as f32;
     let mut phase = 0.0f32;
-    for i in 0..n {
-        #[allow(clippy::cast_precision_loss)]
-        let t = i as f32 / sr;
+    render(sample_rate, 500, |t| {
         let f = 120.0 * (-t * 6.0).exp() + 45.0;
-        phase += std::f32::consts::TAU * f / sr;
+        phase += TAU * f / sample_rate as f32;
         let thump = phase.sin() * (-t * 7.0).exp();
         let rumble = rng.next() * (-t * 4.0).exp() * 0.35;
-        samples.push((thump * 0.8 + rumble).clamp(-1.0, 1.0));
-    }
-    SoundBuffer {
-        sample_rate,
-        samples,
-    }
+        (thump * 0.8 + rumble).clamp(-1.0, 1.0)
+    })
 }
 
 /// A bronze bell struck once. Slightly split resonances beat against one
@@ -115,24 +107,14 @@ pub fn bell(sample_rate: u32) -> SoundBuffer {
         (1542.0, 0.05, 6.4),
     ];
     let mut noise = Lcg(0xBE11);
-    let samples = (0..sample_rate as usize * 4)
-        .map(|i| {
-            #[allow(clippy::cast_precision_loss)]
-            let t = i as f32 / sample_rate as f32;
-            let ring: f32 = MODES
-                .iter()
-                .map(|&(hz, gain, decay)| {
-                    gain * (std::f32::consts::TAU * hz * t).sin() * (-decay * t).exp()
-                })
-                .sum();
-            let strike = noise.next() * 0.15 * (-190. * t).exp();
-            (ring + strike) * (1. - (-1100. * t).exp()) * ((4. - t) * 20.).min(1.)
-        })
-        .collect();
-    SoundBuffer {
-        sample_rate,
-        samples,
-    }
+    render(sample_rate, 4000, |t| {
+        let ring: f32 = MODES
+            .iter()
+            .map(|&(hz, gain, decay)| gain * (TAU * hz * t).sin() * (-decay * t).exp())
+            .sum();
+        let strike = noise.next() * 0.15 * (-190. * t).exp();
+        (ring + strike) * (1. - (-1100. * t).exp()) * ((4. - t) * 20.).min(1.)
+    })
 }
 
 /// A crystal hum: a softly beating detuned sine pair, seamlessly
@@ -141,21 +123,9 @@ pub fn bell(sample_rate: u32) -> SoundBuffer {
 pub fn hum(sample_rate: u32) -> SoundBuffer {
     // Loop length 1 s ⇒ integer frequencies loop seamlessly. 220 Hz +
     // 223 Hz beats at 3 Hz — a slow shimmer.
-    let n = sample_rate as usize;
-    let mut samples = Vec::with_capacity(n);
-    #[allow(clippy::cast_precision_loss)]
-    let sr = sample_rate as f32;
-    for i in 0..n {
-        #[allow(clippy::cast_precision_loss)]
-        let t = i as f32 / sr;
-        let a = (std::f32::consts::TAU * 220.0 * t).sin();
-        let b = (std::f32::consts::TAU * 223.0 * t).sin();
-        samples.push((a + b) * 0.25);
-    }
-    SoundBuffer {
-        sample_rate,
-        samples,
-    }
+    render(sample_rate, 1000, |t| {
+        ((TAU * 220.0 * t).sin() + (TAU * 223.0 * t).sin()) * 0.25
+    })
 }
 
 #[cfg(test)]

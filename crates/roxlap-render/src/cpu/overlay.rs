@@ -7,14 +7,18 @@ mod tests;
 use glam::{DVec3, Vec2, Vec3};
 use roxlap_core::{Camera, camera_math};
 
-use super::{CpuBackend, CpuImage, blend_rgb};
-use crate::{Line3, QuadDraw, camera_coords};
+use super::{
+    CpuBackend,
+    raster::{Triangle, draw_in_bands},
+};
+use crate::{Line3, camera_coords, images::QuadDraw};
 
 /// Clip before the pinhole divide, in camera-forward voxel units.
 const NEAR_Z: f32 = 0.0625;
 /// Let strokes and images rest on the terrain without z-fighting.
 const DEPTH_BIAS: f32 = 0.5;
 
+#[derive(Clone, Copy)]
 struct Projection {
     camera: camera_math::CameraState,
     centre: Vec2,
@@ -33,16 +37,108 @@ impl Projection {
     }
 }
 
+/// Alpha-blend `rgb` (`0x__RRGGBB`) over `dst` (`0x00RRGGBB`) by `alpha`
+/// (`0..=255`). Returns `0x00RRGGBB`, matching the framebuffer packing.
+fn blend_rgb(dst: u32, rgb: u32, alpha: u32) -> u32 {
+    if alpha >= 255 {
+        return rgb & 0x00ff_ffff;
+    }
+    let ia = 255 - alpha;
+    let r = (((rgb >> 16) & 0xff) * alpha + ((dst >> 16) & 0xff) * ia) / 255;
+    let g = (((rgb >> 8) & 0xff) * alpha + ((dst >> 8) & 0xff) * ia) / 255;
+    let b = ((rgb & 0xff) * alpha + (dst & 0xff) * ia) / 255;
+    (r << 16) | (g << 8) | b
+}
+
+/// A retained RGBA8 image-sprite texture (straight alpha, row-major).
+/// Sampled nearest-neighbour by [`CpuBackend::draw_images`].
+pub(super) struct CpuImage {
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+
+impl CpuImage {
+    /// Nearest-neighbour fetch at normalised `(u, v)` (clamped to the
+    /// edge) → `(r, g, b, a)` bytes.
+    fn sample(&self, u: f32, v: f32) -> (u32, u32, u32, u32) {
+        let w = self.width.max(1);
+        let h = self.height.max(1);
+        // `as i32` truncates toward zero; clamp keeps us in-bounds for
+        // UVs that drift just outside [0, 1] at a quad edge.
+        let tx = ((u * w as f32) as i32).clamp(0, w as i32 - 1) as u32;
+        let ty = ((v * h as f32) as i32).clamp(0, h as i32 - 1) as u32;
+        let idx = ((ty * w + tx) * 4) as usize;
+        (
+            u32::from(self.rgba[idx]),
+            u32::from(self.rgba[idx + 1]),
+            u32::from(self.rgba[idx + 2]),
+            u32::from(self.rgba[idx + 3]),
+        )
+    }
+}
+
+impl CpuBackend {
+    /// Upload (or replace) an RGBA8 image; reuses a freed slot when one
+    /// exists, else appends. See [`SceneRenderer::upload_image`].
+    /// Returns the SLOT the image landed in (append or reuse); the
+    /// facade owns the generational handle. Input is facade-validated.
+    pub(crate) fn upload_image(&mut self, rgba: &[u8], width: u32, height: u32) -> usize {
+        debug_assert!(
+            width > 0 && height > 0 && rgba.len() == (width as usize) * (height as usize) * 4
+        );
+        let img = CpuImage {
+            rgba: rgba.to_vec(),
+            width,
+            height,
+        };
+        if let Some(slot) = self.images.iter().position(Option::is_none) {
+            self.images[slot] = Some(img);
+            slot
+        } else {
+            self.images.push(Some(img));
+            self.images.len() - 1
+        }
+    }
+
+    /// Release a previously uploaded image (the slot becomes reusable).
+    pub(crate) fn drop_image(&mut self, slot: usize) {
+        if let Some(s) = self.images.get_mut(slot) {
+            *s = None;
+        }
+    }
+
+    /// Source `(width, height)` of an uploaded image, for `pick_image`.
+    pub(crate) fn image_dims(&self, slot: usize) -> Option<(u32, u32)> {
+        let image = self.images.get(slot)?.as_ref()?;
+        Some((image.width, image.height))
+    }
+
+    /// Alpha byte of texel `(tx, ty)`; `0` for an unknown id / out-of-range.
+    pub(crate) fn image_alpha_at(&self, slot: usize, tx: u32, ty: u32) -> u8 {
+        let Some(Some(img)) = self.images.get(slot) else {
+            return 0;
+        };
+        if tx >= img.width || ty >= img.height {
+            return 0;
+        }
+        let idx = ((ty * img.width + tx) * 4 + 3) as usize;
+        img.rgba.get(idx).copied().unwrap_or(0)
+    }
+}
+
 struct Overlay<'a> {
     view: Projection,
     width: u32,
     height: u32,
+    /// The first row of `pixels` and `depth`, which may be only a band.
+    top: i32,
     pixels: &'a mut [u32],
     depth: &'a [f32],
     images: &'a [Option<CpuImage>],
 }
 
-impl<P> CpuBackend<P> {
+impl CpuBackend {
     fn overlay_projection(&self, camera: &Camera) -> Option<Projection> {
         let (w, h) = self.last_dims;
         let (hx, hy, hz) = self.last_hxyz;
@@ -64,6 +160,7 @@ impl<P> CpuBackend<P> {
             view,
             width,
             height,
+            top: 0,
             pixels: self.framebuffer.get_mut(..len)?,
             depth: self.zbuffer.get(..len)?,
             images: &self.images,
@@ -92,14 +189,24 @@ impl<P> CpuBackend<P> {
     }
 
     pub(crate) fn draw_images(&mut self, camera: &Camera, quads: &[QuadDraw]) {
-        let Some(mut target) = self.overlay(camera) else {
+        let Some(target) = self.overlay(camera) else {
             return;
         };
-        for quad in quads {
-            if let Some(Some(image)) = target.images.get(quad.image) {
-                target.quad(quad, image);
+        let width = target.width as usize;
+        draw_in_bands(target.pixels, width, |rows, pixels| {
+            let start = rows.start as usize * width;
+            let mut band = Overlay {
+                top: rows.start,
+                depth: &target.depth[start..start + pixels.len()],
+                pixels,
+                ..target
+            };
+            for quad in quads {
+                if let Some(Some(image)) = band.images.get(quad.image) {
+                    band.quad(quad, image);
+                }
             }
-        }
+        });
     }
 }
 
@@ -144,7 +251,10 @@ impl Overlay<'_> {
         let steps = delta.abs().max_element().ceil().max(1.);
         let perp = delta.perp() / delta.length().max(1e-6);
         let half = ((line.width_px - 1.).max(0.) * 0.5).round() as i32;
-        for i in 0..=steps as i32 {
+        let Some(visible) = self.visible_steps(start, delta, steps, half) else {
+            return;
+        };
+        for i in visible {
             let t = i as f32 / steps;
             let depth = (inv_a + (inv_b - inv_a) * t).recip();
             let centre = start + delta * t;
@@ -157,6 +267,38 @@ impl Overlay<'_> {
                 }
             }
         }
+    }
+
+    /// The steps of a line that may touch the screen. Close to the camera its
+    /// ends project billions of pixels away.
+    fn visible_steps(
+        &self,
+        start: Vec2,
+        delta: Vec2,
+        steps: f32,
+        half: i32,
+    ) -> Option<std::ops::RangeInclusive<i64>> {
+        let margin = half as f32 + 2.;
+        let size = Vec2::new(self.width as f32, self.height as f32);
+        let (mut from, mut to) = (0f32, 1f32);
+        for axis in 0..2 {
+            let (lo, hi) = (-margin - start[axis], size[axis] + margin - start[axis]);
+            if delta[axis] == 0. {
+                if lo > 0. || hi < 0. {
+                    return None;
+                }
+                continue;
+            }
+            let (a, b) = (lo / delta[axis], hi / delta[axis]);
+            from = from.max(a.min(b));
+            to = to.min(a.max(b));
+        }
+        // Rounding may cost a step on either side.
+        (steps.is_finite() && from <= to).then(|| {
+            let first = (from * steps).floor() as i64 - 1;
+            let last = (to * steps).ceil() as i64 + 1;
+            first.max(0)..=last.min(steps as i64)
+        })
     }
 
     fn index(&self, x: i32, y: i32) -> Option<usize> {
@@ -244,40 +386,25 @@ impl Overlay<'_> {
     }
 
     fn triangle(&mut self, [a, b, c]: [ScreenVert; 3], quad: &QuadDraw, image: &CpuImage) {
-        let det = (b.pos - a.pos).perp_dot(c.pos - a.pos);
-        if det.abs() < 1e-6 {
+        let Some(tri) = Triangle::new([a.pos, b.pos, c.pos], 1e-6) else {
             return;
-        }
-        let inv_det = det.recip();
-        let lo = a
-            .pos
-            .min(b.pos)
-            .min(c.pos)
-            .floor()
-            .max(Vec2::ZERO)
-            .as_ivec2();
-        let last = Vec2::new(self.width as f32, self.height as f32) - Vec2::ONE;
-        let hi = a.pos.max(b.pos).max(c.pos).ceil().min(last).as_ivec2();
+        };
+        let rows = (self.pixels.len() / self.width as usize) as i32;
+        let lo = a.pos.min(b.pos).min(c.pos).floor().as_ivec2();
+        let hi = a.pos.max(b.pos).max(c.pos).ceil().as_ivec2();
+        let columns = lo.x.max(0)..hi.x.min(self.width as i32);
         let cutoff = (quad.alpha_cutoff.clamp(0., 1.) * 255.) as u32;
         let tint = quad.tint.0.to_be_bytes().map(u32::from);
-        for y in lo.y..=hi.y {
-            for x in lo.x..=hi.x {
-                let p = Vec2::new(x as f32, y as f32) + 0.5 - c.pos;
-                // Signed areas handle either winding. The small tolerance
-                // keeps shared triangle edges covered.
-                let u = p.perp_dot(b.pos - c.pos) * inv_det;
-                let v = (a.pos - c.pos).perp_dot(p) * inv_det;
-                let w = 1. - u - v;
-                if u.min(v).min(w) < -1e-4 {
-                    continue;
-                }
+        for y in lo.y.max(self.top)..hi.y.min(self.top + rows) {
+            let row = (y - self.top) as usize * self.width as usize;
+            for x in tri.row(y, columns.clone()) {
+                let [u, v, w] = tri.weights(Vec2::new(x as f32, y as f32) + 0.5);
                 let inv_z = u * a.inv_z + v * b.inv_z + w * c.inv_z;
                 if inv_z <= 0. {
                     continue;
                 }
                 let depth = inv_z.recip();
-                let index = y as usize * self.width as usize + x as usize;
-                let Some(pixel) = self.pixel(index, depth, quad.depth_test) else {
+                let Some(pixel) = self.pixel(row + x as usize, depth, quad.depth_test) else {
                     continue;
                 };
                 let uv = (u * a.uv_over_z + v * b.uv_over_z + w * c.uv_over_z) * depth;

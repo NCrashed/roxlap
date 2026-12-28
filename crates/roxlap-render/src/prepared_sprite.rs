@@ -55,17 +55,17 @@ impl SceneRenderer {
             BackendImpl::Cpu(cpu) => models
                 .into_iter()
                 .map(|m| {
-                    let idx = cpu.add_model_with_materials(&m.kv6, &m.materials);
-                    self.model_map.alloc(idx as u32)
+                    let idx = cpu.add_model(&m.kv6, &m.materials);
+                    self.models.insert_at(idx, ())
                 })
                 .collect(),
             BackendImpl::Gpu(gpu) => {
                 let chains = models.into_iter().map(|m| {
                     let levels = m.levels.unwrap_or_else(|| lod(&m.kv6, &m.materials));
-                    (levels, m.kv6)
+                    (levels, m.materials)
                 });
                 gpu.add_model_chains(chains)
-                    .map(|idx| self.model_map.alloc(idx as u32))
+                    .map(|idx| self.models.insert_at(idx, ()))
                     .collect()
             }
         }

@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use crate::bytes::Cursor;
+use crate::bytes::{Cursor, put_u32_len};
 
 use super::{
     ColumnDelta, EncodedFrame, LoopMode, ParseError, VoxelClip, VoxelFrame, occ_words_per_col,
@@ -25,8 +25,8 @@ const TAG_TIME: [u8; 4] = *b"TIME";
 /// Chunk `flags` bit: the payload is raw-deflated (`raw_len(u32) | data`).
 const CHUNK_FLAG_DEFLATED: u8 = 0x01;
 /// Cap on a deflated chunk's claimed uncompressed size (decompression-bomb
-/// guard). A real `.rvc` chunk never approaches this; a larger claim is
-/// rejected before it can drive a giant allocation.
+/// guard). A larger claim is rejected before it can drive a giant
+/// allocation, so the writer stores larger chunks raw.
 const MAX_CHUNK_INFLATE: usize = 64 << 20; // 64 MiB
 
 /// QE.6b - per-axis clip dimension cap. Keeps `cols * owpc` far from usize
@@ -60,8 +60,7 @@ impl VoxelClip {
             b.extend_from_slice(&self.voxel_world_size.to_le_bytes());
             b.push(self.loop_mode.to_u8());
             b.extend_from_slice(&self.default_frame_ms.to_le_bytes());
-            let fc = u32::try_from(self.frames.len()).expect("frame count fits u32");
-            b.extend_from_slice(&fc.to_le_bytes());
+            put_u32_len(b, self.frames.len());
         });
 
         write_chunk(&mut out, TAG_FRMS, |b| {
@@ -246,8 +245,7 @@ fn write_frame(b: &mut Vec<u8>, ef: &EncodedFrame) {
         }
         EncodedFrame::Delta(changed) => {
             b.push(FRAME_KIND_DELTA);
-            let n = u32::try_from(changed.len()).expect("changed count fits u32");
-            b.extend_from_slice(&n.to_le_bytes());
+            put_u32_len(b, changed.len());
             for d in changed {
                 b.extend_from_slice(&d.col.to_le_bytes());
                 // occ is a fixed occ_words_per_col count → no length prefix.
@@ -267,19 +265,19 @@ fn write_chunk(out: &mut Vec<u8>, tag: [u8; 4], body: impl FnOnce(&mut Vec<u8>))
     body(&mut raw);
     out.extend_from_slice(&tag);
 
-    let deflated = miniz_oxide::deflate::compress_to_vec(&raw, DEFLATE_LEVEL);
-    // `+4` accounts for the raw-length prefix a deflated payload carries.
-    if deflated.len() + 4 < raw.len() {
+    // The parser refuses to inflate anything larger.
+    let deflated = (raw.len() <= MAX_CHUNK_INFLATE)
+        .then(|| miniz_oxide::deflate::compress_to_vec(&raw, DEFLATE_LEVEL))
+        // `+4` accounts for the raw-length prefix a deflated payload carries.
+        .filter(|deflated| deflated.len() + 4 < raw.len());
+    if let Some(deflated) = deflated {
         out.push(CHUNK_FLAG_DEFLATED);
-        let len = u32::try_from(deflated.len() + 4).expect("chunk length fits u32");
-        out.extend_from_slice(&len.to_le_bytes());
-        let raw_len = u32::try_from(raw.len()).expect("raw length fits u32");
-        out.extend_from_slice(&raw_len.to_le_bytes());
+        put_u32_len(out, deflated.len() + 4);
+        put_u32_len(out, raw.len());
         out.extend_from_slice(&deflated);
     } else {
         out.push(0);
-        let len = u32::try_from(raw.len()).expect("chunk length fits u32");
-        out.extend_from_slice(&len.to_le_bytes());
+        put_u32_len(out, raw.len());
         out.extend_from_slice(&raw);
     }
 }
@@ -309,8 +307,7 @@ fn inflate_chunk(payload: &[u8]) -> Result<Vec<u8>, ParseError> {
 
 /// Length-prefixed (`u32`) array of `u32`s.
 fn write_u32_vec(out: &mut Vec<u8>, v: &[u32]) {
-    let n = u32::try_from(v.len()).expect("u32 array length fits u32");
-    out.extend_from_slice(&n.to_le_bytes());
+    put_u32_len(out, v.len());
     write_words(out, v);
 }
 
