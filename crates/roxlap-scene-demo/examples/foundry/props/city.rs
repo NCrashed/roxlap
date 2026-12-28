@@ -1,0 +1,452 @@
+//! An island town. Buildings share one editable grid, never a global support graph.
+mod buildings;
+mod coast;
+mod plan;
+mod sky;
+pub(crate) use sky::panorama;
+
+use super::{
+    Kind, Works,
+    cascade::Crushing,
+    stonework::{GRANITE, SANDSTONE},
+};
+use crate::{
+    architecture::paint,
+    edit::{DEBRIS_KG_PER_CELL, PIVOT, Volume},
+};
+use glam::IVec3;
+use plan::{Design, Mason, PLOTS};
+use roxlap_core::Camera;
+use roxlap_physics::{
+    Anchor, Destruction, DestructionBudget, Fallen, MasonryMaterial, PhysicsWorld, StructureConfig,
+    StructureId, TerrainChipping, TerrainLoad,
+    checkpoint::{Reader, Writer},
+};
+use roxlap_scene::{GridId, GridTransform, Scene};
+use std::{fmt::Write, io};
+
+// From the overlook the waterfront is still visible after its temporary
+// physics anchor expires. Keep that sightline warm without simulating it.
+pub(crate) const STREAM: roxlap_physics::DebrisConfig = roxlap_physics::DebrisConfig {
+    prefetch: 13. * crate::play::SCALE,
+    retain: 16. * crate::play::SCALE,
+    ..crate::play::DEBRIS_STREAM
+};
+
+pub(crate) fn build() -> io::Result<(Scene, TerrainChipping, Works)> {
+    let mut scene = Scene::new();
+    let grid = scene.add_grid(GridTransform::identity());
+    let mut cols = coast::landscape();
+    let mut chips = TerrainChipping::default();
+    chips.limits.loose = 0;
+    chips.materials.set_interior(SANDSTONE, paint(0xdf_b5_7e));
+    chips.materials.set_interior(GRANITE, paint(0xda_c6_a5));
+    for plot in PLOTS {
+        Mason {
+            plot,
+            cols: &mut cols,
+        }
+        .build();
+        let [lo, hi] = plot.bounds();
+        chips.materials.paint(grid, lo, hi, SANDSTONE);
+        if matches!(plot.design, Design::Temple | Design::Shrine) {
+            chips
+                .materials
+                .paint(grid, lo.with_z(hi.z - 6), hi, GRANITE);
+        }
+    }
+    // set_columns assigns the first colour at each occupied cell.
+    cols.reverse();
+    scene.grid_mut(grid).unwrap().set_columns(&cols);
+    let mut works = Works {
+        secondary: Some(0),
+        ..Works::default()
+    };
+    if !std::env::args().any(|arg| arg == "--no-rubble") {
+        let [a, b] = [IVec3::new(-287, -212, 0), IVec3::new(230, 212, 228)]
+            .map(|p| roxlap_scene::voxel_split(p).0);
+        works.enable_rubble_in(
+            &mut scene,
+            grid,
+            (a.to_array(), (b - a + IVec3::ONE).as_uvec3().to_array()),
+            coast::ground,
+            STREAM,
+        )?;
+    }
+    Ok((scene, chips, works))
+}
+
+// Uphill houses first, then the square, then the waterfront.
+const WAVE: [usize; PLOTS.len()] = [4, 5, 6, 7, 8, 9, 14, 1, 3, 10, 11, 2, 13, 12, 0];
+const INTERVAL: usize = 54;
+
+// Two slanted families of joints. The small offsets change alignment at
+// different heights. Disconnected walls with one label still fall separately.
+fn seam(p: IVec3) -> u16 {
+    let a = (p.x + p.y / 4 - p.z / 7).div_euclid(28);
+    let b = (p.y - p.x / 5 + p.z / 6).div_euclid(31);
+    ((a & 31) | ((b & 31) << 5)) as u16
+}
+
+// Only scripted charges give the masonry an impulse. Ordinary brush cuts
+// and lost bearings are gravity-driven. Use the actual release pivot as a lever.
+fn blast(world: &mut PhysicsWorld, plot: plan::Plot, body: &Fallen) -> io::Result<()> {
+    let at = world.body(body.body).unwrap().position;
+    let offset = at - plot.centre.as_dvec3();
+    let horizontal = offset.truncate().normalize_or_zero();
+    let impulse = horizontal.extend(-0.2) * crate::play::SCALE * 2.2;
+    let mass = body.kg_per_cell * f64::from(body.shape.count());
+    world.apply_impulse_at(body.body, impulse * mass, at)?;
+    Ok(())
+}
+
+pub(crate) struct City {
+    grid: GridId,
+    district: Destruction,
+    buildings: Vec<StructureId>,
+    pub crushing: Crushing,
+    wave: Option<usize>,
+    settling: [u8; PLOTS.len()],
+    shock: [u8; PLOTS.len()],
+    resident: usize,
+    pending: usize,
+}
+
+impl City {
+    pub fn register(scene: &Scene) -> io::Result<Self> {
+        let grid = scene.grids().next().unwrap().0;
+        let mut district = Destruction::new_with_pivot(
+            DestructionBudget {
+                max_commits: 1,
+                max_cut_cells: 24_576,
+                max_resident_cells: 2_500_000,
+                ..Default::default()
+            },
+            PIVOT,
+        )?
+        .with_fragment_groups(seam);
+        let mut buildings = Vec::new();
+        for plot in PLOTS {
+            let stone = MasonryMaterial {
+                mass_kg: DEBRIS_KG_PER_CELL,
+                compression_n: 500.,
+                tension_n: 450.,
+            };
+            buildings.push(district.register_structure(
+                scene,
+                grid,
+                plot.bounds(),
+                StructureConfig::new(stone, plot.centre.z),
+            )?);
+        }
+        Ok(Self {
+            grid,
+            district,
+            buildings,
+            crushing: Crushing::default(),
+            wave: None,
+            settling: [0; PLOTS.len()],
+            shock: [0; PLOTS.len()],
+            resident: 0,
+            pending: 0,
+        })
+    }
+
+    pub fn title(&self) -> String {
+        let mut s = format!(
+            "Helios    {}/{} structures loaded    {} pending",
+            self.resident,
+            PLOTS.len(),
+            self.pending
+        );
+        if let Some(t) = self.wave {
+            let _ = write!(s, "    Wave {}/{}", t / INTERVAL + 1, WAVE.len());
+        }
+        s
+    }
+
+    pub fn collapse(&mut self) {
+        self.wave.get_or_insert(0);
+    }
+
+    fn target(&self, scene: &Scene, camera: Camera) -> Option<usize> {
+        let hit = scene.raycast(camera.pos.into(), camera.forward.into(), 620.)?;
+        PLOTS
+            .iter()
+            .position(|p| hit.grid == self.grid && p.contains(hit.voxel))
+    }
+
+    pub fn wake_hit(&mut self, grid: GridId, cell: IVec3) {
+        if grid == self.grid
+            && let Some(i) = PLOTS.iter().position(|p| p.contains(cell))
+        {
+            self.district.wake(self.buildings[i]);
+        }
+    }
+
+    // Headless benchmark only. Count terrain above the charge, excluding the rubble layer.
+    pub fn remaining(&self, scene: &Scene) -> usize {
+        let grid = scene.grid(self.grid).unwrap();
+        let mut remaining = 0;
+        for plot in PLOTS {
+            let [lo, hi] = plot.bounds();
+            for x in lo.x..=hi.x {
+                for y in lo.y..=hi.y {
+                    for z in lo.z..plot.cut_level() {
+                        remaining += usize::from(grid.voxel_solid(IVec3::new(x, y, z)));
+                    }
+                }
+            }
+        }
+        remaining
+    }
+
+    fn undermine(&mut self, scene: &mut Scene, index: usize) {
+        let plot = PLOTS[index];
+        let [lo, hi] = plot.bounds().map(|p| p.with_z(plot.cut_level()));
+        scene.grid_mut(self.grid).unwrap().set_rect(lo, hi, None);
+        self.shock[index] = 120;
+        self.district.wake(self.buildings[index]);
+    }
+
+    pub fn commands(&mut self, scene: &mut Scene, blast: Option<Camera>) {
+        if let Some(index) = blast.and_then(|cam| self.target(scene, cam)) {
+            self.undermine(scene, index);
+        }
+        if let Some(t) = self.wave {
+            if t % INTERVAL == 0 {
+                self.undermine(scene, WAVE[t / INTERVAL]);
+            }
+            self.wave = (t + 1 < INTERVAL * WAVE.len()).then_some(t + 1);
+        }
+    }
+
+    // Structural work can continue beyond the player. Keep the corresponding
+    // rigid bodies and collider pages active for three seconds after a release.
+    pub fn anchors(&self, anchors: &mut Vec<Anchor>) {
+        anchors.truncate(1);
+        for (plot, ttl) in PLOTS.into_iter().zip(self.settling) {
+            if ttl == 0 {
+                continue;
+            }
+            let [lo, hi] = plot.bounds().map(IVec3::as_dvec3);
+            anchors.push(Anchor {
+                center: (lo + hi) * 0.5,
+                radius: lo.distance(hi) * 0.5 + 12.,
+            });
+        }
+    }
+
+    pub fn step(
+        &mut self,
+        world: &mut PhysicsWorld,
+        scene: &mut Scene,
+        works: &mut Works,
+        chips: &TerrainChipping,
+        mut focus: Anchor,
+        loads: &[TerrainLoad],
+    ) -> io::Result<()> {
+        focus.radius = focus.radius.min(112.);
+        let status = self
+            .district
+            .step(world, scene, &chips.materials, &[focus], loads)?;
+        self.resident = status.resident_models;
+        self.pending = status.pending;
+        for ttl in self.settling.iter_mut().chain(&mut self.shock) {
+            *ttl = ttl.saturating_sub(1);
+        }
+        for release in status.releases {
+            let i = self
+                .buildings
+                .iter()
+                .position(|&id| id == release.structure)
+                .unwrap();
+            self.settling[i] = 180;
+            if self.shock[i] > 0 {
+                for body in &release.bodies {
+                    blast(world, PLOTS[i], body)?;
+                }
+            }
+            if let (Some(dust), Some(v)) = (&mut works.dust, release.dust.first()) {
+                dust.emit(
+                    &release.dust,
+                    v.at.as_dvec3(),
+                    GridTransform::identity(),
+                    false,
+                );
+            }
+            works.add_shards(
+                world,
+                Kind::DEBRIS,
+                release.bodies.into_iter().map(|body| {
+                    (
+                        body.body,
+                        Volume::fragment(body.volume, body.shape, 1., body.kg_per_cell),
+                    )
+                }),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn save(&self, out: &mut Writer) -> io::Result<()> {
+        out.write(&self.wave)?;
+        out.write(&self.settling)?;
+        out.write(&self.shock)?;
+        self.district.save_damage(out)
+    }
+
+    pub fn load(scene: &Scene, input: &mut Reader) -> io::Result<Self> {
+        let mut city = Self::register(scene)?;
+        city.wave = input.read()?;
+        city.settling = input.read()?;
+        city.shock = input.read()?;
+        if city.wave.is_some_and(|t| t >= INTERVAL * WAVE.len()) {
+            return Err(io::Error::other("invalid city wave"));
+        }
+        city.district.load_damage(input)?;
+        Ok(city)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::DVec3;
+    use roxlap_physics::Config;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn city_wakes_only_the_hit_plot_and_releases_idle_anchors() {
+        let (mut scene, chips, mut works) = build().unwrap();
+        let mut city = City::register(&scene).unwrap();
+        let player = Anchor {
+            center: DVec3::splat(900.),
+            radius: 1.,
+        };
+        let mut anchors = vec![player];
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let hit = PLOTS[0].at(-39, 34, 11);
+        city.wake_hit(city.grid, hit);
+        city.step(&mut world, &mut scene, &mut works, &chips, player, &[])
+            .unwrap();
+        assert_eq!(city.pending, 1);
+        city.settling[0] = 1;
+        city.anchors(&mut anchors);
+        assert_eq!(anchors.len(), 2);
+        city.step(&mut world, &mut scene, &mut works, &chips, player, &[])
+            .unwrap();
+        city.anchors(&mut anchors);
+        assert_eq!(anchors.len(), 1);
+        assert_eq!(anchors[0].center, player.center);
+        assert!(city.remaining(&scene) > 100_000);
+    }
+
+    #[test]
+    fn plots_fit_and_the_wave_visits_every_foundation_once() {
+        let mut order = WAVE;
+        order.sort_unstable();
+        assert_eq!(order, std::array::from_fn(|i| i));
+        for plot in PLOTS {
+            let [lo, hi] = plot.bounds();
+            let mut cols = Vec::new();
+            Mason {
+                plot,
+                cols: &mut cols,
+            }
+            .build();
+            for c in cols {
+                for z in [c.z0, c.z1] {
+                    let p = IVec3::new(c.x, c.y, z);
+                    assert!(
+                        p.cmpge(lo).all() && p.cmple(hi).all(),
+                        "{p:?} outside {lo:?} .. {hi:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn city_has_no_loose_or_overloaded_courses_before_the_first_cut() {
+        let (mut scene, chips, _) = build().unwrap();
+        let mut city = City::register(&scene).unwrap();
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let anchors = [Anchor {
+            center: DVec3::ZERO,
+            radius: 500.,
+        }];
+        let start = Instant::now();
+        loop {
+            let step = city
+                .district
+                .step(&mut world, &mut scene, &chips.materials, &anchors, &[])
+                .unwrap();
+            assert!(step.releases.is_empty());
+            for (i, &id) in city.buildings.iter().enumerate() {
+                if let Some(model) = city.district.model(id) {
+                    assert!(
+                        model.loose().is_empty(),
+                        "plot {i} has loose cells {:?}",
+                        model.loose().first()
+                    );
+                    let peak = model
+                        .bearings()
+                        .iter()
+                        .map(|b| b.utilization)
+                        .fold(0., f64::max);
+                    assert!(peak <= 1., "plot {i} overloaded at {peak}");
+                }
+            }
+            if step.resident_models == PLOTS.len() {
+                assert_eq!(step.pending, 0);
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(12),
+                "{} resident, {} blocked",
+                step.resident_models,
+                step.blocked
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn city_entries_fit_the_walker_and_the_blast_only_hits_the_target() {
+        let (mut scene, _, _) = build().unwrap();
+        let mut city = City::register(&scene).unwrap();
+        let grid = scene.grid(city.grid).unwrap();
+        for p in PLOTS {
+            if matches!(p.design, Design::Stoa | Design::Fountain) {
+                continue;
+            }
+            let podium = if matches!(p.design, Design::House(_)) {
+                0
+            } else {
+                6
+            };
+            for x in -45..=0 {
+                for y in -5..=5 {
+                    for z in 1..=28 {
+                        let at = p.at(x, y, z + podium);
+                        if at.cmpge(p.bounds()[0]).all() && at.cmple(p.bounds()[1]).all() {
+                            assert!(
+                                !grid.voxel_solid(at),
+                                "blocked entrance at {at:?} for {:?}",
+                                p.centre
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let cam = Camera::from_yaw_pitch([-156., -34., 94.], -std::f64::consts::FRAC_PI_2, 0.);
+        let first = PLOTS[4].at(-20, 13, 3);
+        let other = PLOTS[5].at(-20, 13, 3);
+        assert!(grid.voxel_solid(first) && grid.voxel_solid(other));
+        city.commands(&mut scene, Some(cam));
+        let g = scene.grid(city.grid).unwrap();
+        assert!(!g.voxel_solid(first) && g.voxel_solid(other));
+    }
+}

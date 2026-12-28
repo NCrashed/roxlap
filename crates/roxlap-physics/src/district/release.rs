@@ -9,7 +9,7 @@ use roxlap_scene::GridTransform;
 pub struct Fallen {
     /// Handle in the world supplied to the step.
     pub body: BodyId,
-    /// Original colours and material IDs, relative to a zero bake pivot.
+    /// Original colours and material IDs, relative to the configured bake pivot.
     pub volume: VoxelVolume,
     /// Collision geometry in world units.
     pub shape: VoxelShape,
@@ -37,10 +37,15 @@ pub(super) struct Prepared {
 }
 
 impl Prepared {
-    fn bake(piece: &TerrainPiece, t: GridTransform, config: &StructureConfig) -> io::Result<Self> {
-        let (origin, volume) = piece.to_volume(IVec3::ZERO);
+    fn bake(
+        piece: &TerrainPiece,
+        t: GridTransform,
+        config: &StructureConfig,
+        pivot: IVec3,
+    ) -> io::Result<Self> {
+        let (origin, volume) = piece.to_volume(pivot);
         let shape = volume
-            .bake(DVec3::ZERO, t.voxel_world_size)?
+            .bake(pivot.as_dvec3(), t.voxel_world_size)?
             .ok_or_else(|| invalid("empty structural piece"))?;
         let mass = piece
             .cells
@@ -67,14 +72,14 @@ impl Prepared {
 pub(super) type Cut = AsyncDemolition<Vec<Prepared>>;
 
 impl Site {
-    fn mask(&self, limit: usize) -> Vec<(IVec3, FractureAction)> {
+    fn mask(&self, limit: usize, group: fn(IVec3) -> u16) -> Vec<(IVec3, FractureAction)> {
         let model = self.model.as_ref().unwrap();
         if !model.loose().is_empty() {
             return model
                 .loose()
                 .iter()
                 .take(limit)
-                .map(|&p| (p, FractureAction::Detach(1)))
+                .map(|&p| (p, FractureAction::Detach(group(p))))
                 .collect();
         }
         let worst = model
@@ -103,12 +108,13 @@ impl Site {
         self.forces.clear();
         model.step(self.config.failure_seconds)?;
         self.ongoing = model.bearings().iter().any(|b| b.utilization > 1.);
-        let mask = self.mask(cx.budget.max_cut_cells);
+        let mask = self.mask(cx.budget.max_cut_cells, cx.fragment_group);
         if mask.is_empty() {
             return Ok(());
         }
         self.ongoing = true;
         let config = self.config.clone();
+        let pivot = cx.pivot;
         let limits = ChipLimits {
             cells: mask.len(),
             loose: 0,
@@ -118,7 +124,7 @@ impl Site {
         self.cut = Some(plan.prepare_async(move |cut, t| {
             cut.pieces
                 .iter()
-                .map(|p| Prepared::bake(p, t, &config))
+                .map(|p| Prepared::bake(p, t, &config, pivot))
                 .collect()
         }));
         Ok(())

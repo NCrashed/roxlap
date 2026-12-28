@@ -379,12 +379,12 @@ impl Works {
         chips: &mut TerrainChipping,
         hits: &[TerrainImpact],
         walker: BodyId,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<TerrainImpact>> {
         if let Some(dust) = &mut self.dust {
             dust.pool.update_with_scene(DT, scene);
         }
         if hits.is_empty() && chips.pending() == 0 {
-            return Ok(());
+            return Ok(None);
         }
         // A dropped chip cannot start an unbounded landslide. Player steps are harmless.
         let sources: Vec<_> = hits
@@ -393,6 +393,7 @@ impl Works {
             .filter(|h| h.body != walker && self.damaging_hit(h))
             .collect();
         if let Some(cut) = chips.apply(world, scene, &sources, rule)? {
+            let impact = cut.hit;
             self.record_secondary_hit(cut.hit.body);
             let g = scene.grid(cut.hit.grid).unwrap();
             let rubble = self.is_rubble(cut.hit.grid);
@@ -400,8 +401,9 @@ impl Works {
             if !rubble {
                 self.release_mounts(world, g);
             }
+            return Ok(Some(impact));
         }
-        Ok(())
+        Ok(None)
     }
 
     fn spawn_chips(

@@ -234,6 +234,8 @@ struct Tick<'a> {
     paint: &'a TerrainMaterials,
     loads: &'a [TerrainLoad],
     budget: DestructionBudget,
+    pivot: IVec3,
+    fragment_group: fn(IVec3) -> u16,
     out: &'a mut Vec<Release>,
 }
 
@@ -244,6 +246,8 @@ pub struct Destruction {
     scene: Option<SceneInstance>,
     sites: Vec<Site>,
     budget: DestructionBudget,
+    pivot: IVec3,
+    fragment_group: fn(IVec3) -> u16,
     cursor: usize,
     out: Vec<Release>,
 }
@@ -254,6 +258,24 @@ impl Destruction {
     /// # Errors
     /// Invalid retention distance or empty cell limits.
     pub fn new(budget: DestructionBudget) -> io::Result<Self> {
+        Self::new_with_pivot(budget, IVec3::ZERO)
+    }
+
+    /// Use the host's local voxel origin for every released shape and volume.
+    /// This keeps the original world pose and avoids rebaking on the main thread.
+    ///
+    /// # Errors
+    /// Invalid budget or insufficient coordinate space for a connected cut.
+    pub fn new_with_pivot(budget: DestructionBudget, pivot: IVec3) -> io::Result<Self> {
+        let reach = budget.max_cut_cells.saturating_sub(1);
+        if pivot != IVec3::ZERO
+            && i64::try_from(reach).unwrap_or(i64::MAX)
+                > i64::from(i32::MAX) - pivot.as_i64vec3().abs().max_element()
+        {
+            return Err(invalid(
+                "structural piece pivot too close to coordinate limit",
+            ));
+        }
         if !budget.retain.is_finite()
             || budget.retain < 0.
             || budget.max_cut_cells == 0
@@ -265,9 +287,20 @@ impl Destruction {
             scene: None,
             sites: Vec::new(),
             budget,
+            pivot,
+            fragment_group: |_| 1,
             cursor: 0,
             out: Vec::new(),
         })
+    }
+
+    /// Partition unsupported cells along host-defined seams in grid space.
+    /// Each face-connected component with the same label becomes one body.
+    /// Labels only affect future releases, never load paths or crushed contacts.
+    #[must_use]
+    pub fn with_fragment_groups(mut self, group: fn(IVec3) -> u16) -> Self {
+        self.fragment_group = group;
+        self
     }
 
     /// Register a building without reading any voxel pages. Include the
@@ -427,6 +460,8 @@ impl Destruction {
             paint,
             loads,
             budget: self.budget,
+            pivot: self.pivot,
+            fragment_group: self.fragment_group,
             out: &mut self.out,
         };
         status.deferred = Self::advance(

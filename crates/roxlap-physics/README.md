@@ -15,8 +15,9 @@ use [paged terrain](#chipping-static-terrain). Empty results are cached too.
 cargo run --release -p roxlap-scene-demo --example foundry
 ```
 
-Press **F2** for the [Solar Aqueduct](#cascading-failure-at-the-solar-aqueduct)
-or **F3** for the [Court of the Sun](#secondary-impacts-in-the-court-of-the-sun).
+Press **F2** for the [Solar Aqueduct](#cascading-failure-at-the-solar-aqueduct),
+**F3** for the [Court of the Sun](#secondary-impacts-in-the-court-of-the-sun)
+or **F4** for [Helios](#helios-on-the-coast).
 Press the same key again to return to the Foundry. Switching opens the
 destination's own save, or its original scene if you have never saved there.
 **F5** saves your work. **F9** reloads it. **R** restarts the current scene
@@ -54,7 +55,7 @@ comes from the same collision world, including the 72 kg walker.
 | E, Q | Push or pull once at the point under the reticle |
 | V | Switch between handling props and cutting terrain or editing props |
 | Left / right mouse in edit mode | Carve / build one layer. Building applies to props only. Hold to repeat |
-| Wheel in edit mode | Select a 1×1, 3×3 or 5×5 brush. The aqueduct also offers 7×7 |
+| Wheel in edit mode | Select a 1×1, 3×3 or 5×5 brush. The aqueduct, temple and city also offer 7×7 |
 | B | Blast the Foundry supports or notch the centre pier of the aqueduct |
 | F | Release the weight in the rear courtyard |
 | F5, F9 | Save the current scene, load its last save |
@@ -109,8 +110,9 @@ the slot for the scene you are in. Closing the window or switching scenes
 does not save unsaved changes. Closing just after **F5** waits for the write.
 
 Each location has one file. Use `--foundry` for `workshop.rxsave`, `--cascade`
-for `aqueduct.rxsave`, or `--temple` for `temple.rxsave`. The `--colonnade`,
-`--gate` and `--collapse` starting views share the temple file. Automatic resume
+for `aqueduct.rxsave`, `--temple` for `temple.rxsave` or `--city` for `city.rxsave`.
+The `--colonnade`, `--gate` and `--collapse` starting views share the temple file.
+Automatic resume
 keeps the saved temple preset. A scene flag selects the respawn preset
 while the camera resumes at the saved position. Add `--fresh`
 to skip automatic loading at launch. **F9** still works. Benchmarks, captures
@@ -680,6 +682,63 @@ fragment's velocity and colours, bounce off terrain and fade over 1.1–1.7 s.
 They share a pool of 384 particles with impact dust. Overflow is discarded.
 Particles cannot be grabbed, carry weight or enter the debris archive.
 
+## Helios on the coast
+
+![Terracotta roofs and cypresses framing the downhill walk to the forum](../../docs/gallery/city.png)
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --city --fresh
+```
+
+Walk between the houses to the mosaic around the fountain. The market
+portico is on the left. Turn right for the smaller sanctuary or cross the
+square to the seafront temple. Use the same editing tools, projectiles
+and grabs as in the workshop. **B** cuts one course out of the building
+under the reticle. **X** triggers successive charges from the upper
+street to the waterfront. Each charge removes a single layer and kicks
+the released stone sideways. The solver finds the unsupported masonry.
+**F5** and **F9** preserve the player, holes, debris, pending structural
+work, wave position and temporary simulation regions. **F4** returns to
+the workshop. **R** restores the intact town in memory.
+
+![The pediment breaks over the forum as the wave reaches the last temple](../../docs/gallery/city-collapse.png)
+
+The [town plan](../roxlap-scene-demo/examples/foundry/props/city/plan.rs)
+defines 15 independent load domains on one editable grid. They include
+eleven houses, two temples, the portico and the fountain. The HUD counts
+loaded structural models, so a low count can mean that the player is
+far away. The model radius is the smaller of 112 voxels and the physics
+radius. Hits and charges wake distant structures. A local physics anchor
+keeps falling pieces active for three seconds after the latest release.
+The city prefetches debris and rubble 208 voxels beyond active physics
+and retains them for 256. Ruins remain visible from the overlook after
+their physics anchor expires. The wave leaves foundations, streets and
+trees in place. The sea, islands and sails belong to the panorama.
+
+To time rendering during the wave, append
+`--bench --bench-x --bench-pan --fixed-resolution` to the launch command. Use
+`--bench-demolition --settle` for 2,400 headless ticks. The final audit
+counts original voxels above every cut in the source grid and fails if
+any remain. It excludes the separate layer of settled rubble. Use
+`--tour helios-frames` with a new directory for the 30-second walking tour.
+
+### Scaling beyond this district
+
+The demo builds the entire headland at startup. The structural models,
+collision pages and debris stream independently. These are the next
+checks for a larger city.
+
+1. Bound the slowest simulation ticks when several roofs fall together.
+   Track frame times, completed ticks, peak live bodies and the structural
+   cell budget separately. A fast renderer can hide a slow physics step.
+2. Load terrain from indexed pages. Cross a district boundary during a
+   collapse and check that the far buildings finish settling.
+3. Save during the crossing, restart and repeat the same audit. Compare
+   the source grid and the separate rubble layer with the uninterrupted run.
+
+A shared bridge, roof or party wall needs a single load domain spanning
+its supports. Independent registrations exchange loads through impacts.
+
 ### Streaming structures across chunk boundaries
 
 Run the [headless district example](examples/district.rs).
@@ -709,7 +768,11 @@ batches. The example checks that all 159 loose voxels became rigid bodies.
   Stable areas outside the retention distance release their models.
 - Consume each release once. Keep the body handles, editable volumes
   and collision shapes for rendering and later edits. The host owns the
-  bodies and can pass them to its debris system. Dust is a list of
+  bodies and can pass them to its debris system. Use
+  `Destruction::new_with_pivot` if editable sprites expect a particular
+  voxel origin. Call `with_fragment_groups` to label loose cells before
+  the worker builds the shapes. Adjacent cells with different labels
+  split along that seam. Dust is a list of
   crushed terrain voxels. `model(id)` can be empty during a rebuild.
   Check `pending` before declaring a collapse finished.
 

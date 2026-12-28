@@ -114,30 +114,30 @@ fn benchmark_input<'a>(
 ) -> (KeyCode, usize) {
     use play::Experiment;
     let key = match experiment {
-        Experiment::Colonnade => {
-            // Keep the colonnade camera for both longer demolition replays.
-            for flag in flags {
-                match flag {
-                    "--bench-blast" => return (KeyCode::KeyB, 20),
-                    "--bench-x" => return (KeyCode::KeyX, 20),
-                    _ => {}
-                }
-            }
-            KeyCode::KeyC
-        }
-        Experiment::Gate => KeyCode::KeyG,
-        Experiment::Collapse => KeyCode::KeyX,
+        Experiment::Gate => return (KeyCode::KeyG, experiment.seconds()),
+        Experiment::Collapse => return (KeyCode::KeyX, experiment.seconds()),
+        Experiment::Colonnade => KeyCode::KeyC,
         Experiment::Default => KeyCode::KeyB,
     };
+    for flag in flags {
+        match flag {
+            "--bench-blast" => return (KeyCode::KeyB, 20),
+            "--bench-x" => return (KeyCode::KeyX, 20),
+            _ => {}
+        }
+    }
     (key, experiment.seconds())
 }
 
 fn destination(key: KeyCode, current: play::Location) -> play::Location {
     use play::Location;
     match (key, current) {
-        (KeyCode::F2, Location::Aqueduct) | (KeyCode::F3, Location::Temple) => Location::Foundry,
+        (KeyCode::F2, Location::Aqueduct)
+        | (KeyCode::F3, Location::Temple)
+        | (KeyCode::F4, Location::City) => Location::Foundry,
         (KeyCode::F2, _) => Location::Aqueduct,
         (KeyCode::F3, _) => Location::Temple,
+        (KeyCode::F4, _) => Location::City,
         _ => current,
     }
 }
@@ -216,9 +216,9 @@ impl Viewer {
             renderer.backend(),
             renderer.adapter_info()
         );
-        let sky = view::setup(&mut renderer);
         let slots = slots::Slots::new();
         let (mut play, notice) = or_exit(slots.start(interactive));
+        let sky = view::setup(&mut renderer, play.location);
         let models = play.works.register(&mut renderer);
         let cpu = renderer.backend() == roxlap_render::Backend::Cpu;
         let quality = Quality::new(
@@ -339,7 +339,7 @@ impl Viewer {
 
     fn bench(mut self) {
         self.advance(180);
-        if self.play.arcade.is_some() {
+        if self.play.arcade.is_some() || self.play.city.is_some() {
             let experiment = self.play.experiment;
             self.start().bench_cascade(experiment);
             return;
@@ -413,10 +413,36 @@ impl Viewer {
     fn tour(&mut self, dir: &std::path::Path) {
         std::fs::create_dir(dir).expect("choose a new directory for the tour");
         self.advance(180);
-        if self.play.arcade.is_some() {
+        if self.play.city.is_some() {
+            self.city_tour(dir);
+        } else if self.play.arcade.is_some() {
             self.cascade_tour(dir);
         } else {
             self.foundry_tour(dir);
+        }
+    }
+
+    // Descend to the square, look along the stalls, then watch the wave
+    // reach the shrine and the main temple from just above the fountain.
+    fn city_tour(&mut self, dir: &std::path::Path) {
+        use props::cascade::Cut;
+        for i in 0..900 {
+            let time = f64::from(i) / 30.;
+            let ease = |start: f64, duration: f64| {
+                let t = ((time - start) / duration).clamp(0., 1.);
+                t * t * (3. - 2. * t)
+            };
+            let x = self.play.camera().pos[0];
+            self.screen.controls.forward = if time >= 1. && x < -56. { 0.72 } else { 0. };
+            self.play.pitch = 0.285 - 0.42 * ease(3., 2.8);
+            self.play.yaw = -1.02 * (ease(5.4, 1.8) - ease(13., 3.8))
+                + 1.02 * (ease(13., 3.8) - ease(19., 2.8))
+                - 0.11 * ease(19., 2.8);
+            if i == 240 {
+                self.play.cut(Cut::Collapse);
+            }
+            self.advance(2);
+            self.capture(&dir.join(format!("{i:04}.png")));
         }
     }
 
@@ -543,7 +569,9 @@ impl Viewer<Live> {
             KeyCode::F5 => self.save(),
             KeyCode::F9 => self.restore(self.play.location, true),
             KeyCode::KeyR => self.replace_playground(or_exit(Playground::open(self.play.location))),
-            KeyCode::F2 | KeyCode::F3 => self.restore(destination(key, self.play.location), false),
+            KeyCode::F2 | KeyCode::F3 | KeyCode::F4 => {
+                self.restore(destination(key, self.play.location), false);
+            }
             _ => self.view_key(key),
         }
     }
@@ -552,6 +580,9 @@ impl Viewer<Live> {
         self.screen.painting = None;
         self.screen.notice = slots::Notice::new("");
         self.screen.renderer.clear_sprites();
+        if next.location != self.play.location {
+            self.screen.sky = view::setup(&mut self.screen.renderer, next.location);
+        }
         self.screen.models = next.works.register(&mut self.screen.renderer);
         self.play = or_exit(Live::start(
             next,
@@ -939,6 +970,7 @@ fn the_window_bench_uses_the_selected_demolition_key() {
     assert_eq!(benchmark_input(Collapse, []), (KeyCode::KeyX, 20));
     assert_eq!(benchmark_input(Gate, ["--bench-x"]), (KeyCode::KeyG, 10));
     assert_eq!(benchmark_input(Default, []), (KeyCode::KeyB, 10));
+    assert_eq!(benchmark_input(Default, ["--bench-x"]), (KeyCode::KeyX, 20));
     assert_eq!(benchmark_input(Colonnade, []), (KeyCode::KeyC, 10));
     assert_eq!(
         benchmark_input(Colonnade, ["--bench-blast"]),
@@ -972,4 +1004,13 @@ fn only_identical_frames_wait_for_the_idle_refresh() {
     let deadline = meter.idle_deadline(now, now).unwrap();
     assert!(deadline > now && deadline - now < Duration::from_millis(10));
     assert_eq!(meter.idle_deadline(now, deadline), None);
+}
+
+#[test]
+fn the_city_is_reachable_from_every_starting_scene() {
+    use play::Location::{Aqueduct, City, Foundry, Temple};
+    for from in [Aqueduct, Foundry, Temple] {
+        assert_eq!(destination(KeyCode::F4, from), City);
+    }
+    assert_eq!(destination(KeyCode::F4, City), Foundry);
 }
