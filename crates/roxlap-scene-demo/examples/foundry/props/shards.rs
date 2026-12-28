@@ -17,6 +17,25 @@ pub(super) fn is_grit(kind: Kind, volume: &Volume, min: u32) -> bool {
             .all(|(p, _)| matches!(volume.grid.material(p), Some(SANDSTONE | GRANITE)))
 }
 
+// A thin shaft or lintel can have less volume than a compact chip.
+// Measure actual occupied cells, independent of the model's bake pivot.
+pub(super) fn small_chip(points: impl Iterator<Item = glam::IVec3>) -> bool {
+    let (mut lo, mut hi) = (glam::IVec3::MAX, glam::IVec3::MIN);
+    for p in points {
+        lo = lo.min(p);
+        hi = hi.max(p);
+        if (hi - lo).max_element() >= 12 {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn particle(kind: Kind, volume: &Volume, min: u32) -> bool {
+    is_grit(kind, volume, min)
+        && (volume.shape.count() < 32 || small_chip(volume.grid.cells().map(|(p, _)| p)))
+}
+
 pub(super) struct Spray {
     pub sites: Vec<([f32; 3], Rgb)>,
     pub center: [f32; 3],
@@ -93,7 +112,7 @@ impl Works {
 
     pub(super) fn crumble(&mut self, world: &mut PhysicsWorld, index: usize, limit: u32) -> bool {
         let p = &self.props[index];
-        if !p.fragment || !is_grit(p.kind, &p.volume, limit) {
+        if !p.fragment || !particle(p.kind, &p.volume, limit) {
             return false;
         }
         let Some(pose) = world.remove_if_unattached(p.id) else {
@@ -116,7 +135,7 @@ impl Works {
         for (id, volume) in pieces {
             // Rapier has just rebound the joints. Never discard an endpoint,
             // even if the player picked up the stone while the worker ran.
-            if is_grit(kind, &volume, limit)
+            if particle(kind, &volume, limit)
                 && let Some(body) = world.remove_if_unattached(id)
             {
                 if let Some(dust) = &mut self.dust {
@@ -147,6 +166,82 @@ mod tests {
         }
         grid.fill_material(material);
         Volume::debris(grid, scale).unwrap()
+    }
+
+    fn block(size: IVec3) -> Volume {
+        let mut grid = VoxelVolume::default();
+        for x in 0..size.x {
+            for y in 0..size.y {
+                for z in 0..size.z {
+                    grid.set_voxel(
+                        PIVOT + IVec3::new(x, y, z),
+                        Some(VoxColor::rgb(202, 137, 83)),
+                    );
+                }
+            }
+        }
+        grid.fill_material(SANDSTONE);
+        Volume::debris(grid, 1.).unwrap()
+    }
+
+    #[test]
+    fn falling_column_keeps_its_solid_shaft_on_the_paving_under_pressure() {
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let mut works = Works {
+            secondary: Some(0),
+            ..Works::default()
+        };
+        for _ in 0..24 {
+            works.observe_destruction_time(std::time::Duration::from_millis(32));
+        }
+        for i in 0..37 {
+            let v = if i == 0 {
+                block(IVec3::new(7, 7, 25))
+            } else {
+                bar(0..32, SANDSTONE, 1.)
+            };
+            works
+                .detach(
+                    &mut world,
+                    GridTransform::identity(),
+                    IVec3::Y * i * 12,
+                    v,
+                    DVec3::ZERO,
+                )
+                .unwrap();
+        }
+        assert!(!works.limit_secondary_splits());
+        for i in 37..48 {
+            works
+                .detach(
+                    &mut world,
+                    GridTransform::identity(),
+                    IVec3::Y * i * 12,
+                    bar(0..32, SANDSTONE, 1.),
+                    DVec3::ZERO,
+                )
+                .unwrap();
+        }
+        assert!(works.limit_secondary_splits());
+        let shaft = works.props[0].id;
+        works.settle_stone(&mut world, [shaft].into_iter());
+        assert!(
+            world.body(shaft).is_some(),
+            "an entire shaft vanished on landing"
+        );
+        assert_eq!(works.count(shaft), 1225);
+        assert!(!works.crumble(&mut world, 0, works.remnant_limit()));
+        works.set_min_shard_cells(0);
+        assert!(!works.limit_secondary_splits());
+        for size in [
+            IVec3::new(5, 5, 13),
+            IVec3::new(5, 5, 14),
+            IVec3::new(1, 21, 5),
+            IVec3::new(12, 4, 10),
+        ] {
+            let v = block(size);
+            assert_eq!(particle(Kind::DEBRIS, &v, 512), size.max_element() <= 12);
+        }
     }
 
     #[test]
@@ -190,7 +285,7 @@ mod tests {
         assert_eq!(works.shard_limit(), 32);
         works.secondary = Some(0);
         for i in 0..16 {
-            assert_eq!(works.shard_limit(), 512);
+            assert_eq!(works.shard_limit(), 192);
             works
                 .detach(
                     &mut world,
@@ -201,7 +296,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert_eq!(works.shard_limit(), 1024);
+        assert_eq!(works.shard_limit(), 256);
         works.set_min_shard_cells(0);
         assert_eq!(works.shard_limit(), 0);
     }
@@ -218,24 +313,24 @@ mod tests {
         }
         for i in 0..37 {
             if i == 15 {
-                assert_eq!(works.shard_limit(), 512);
+                assert_eq!(works.shard_limit(), 192);
             }
             let count = match i {
-                0 => 2048,
-                1 => 2047,
-                _ => 32,
+                0 => IVec3::new(4, 6, 8),
+                1 => IVec3::new(4, 6, 7),
+                _ => IVec3::new(4, 4, 2),
             };
             works
                 .detach(
                     &mut world,
                     GridTransform::identity(),
                     IVec3::Y * i * 4,
-                    bar(0..count, SANDSTONE, 1.),
+                    block(count),
                     DVec3::ZERO,
                 )
                 .unwrap();
         }
-        assert_eq!(works.shard_limit(), 3072);
+        assert_eq!(works.shard_limit(), 512);
         let ids = works.bodies(Kind::DEBRIS);
         works.settle_stone(&mut world, [ids[0]].into_iter());
         assert_eq!(works.fragments(), 37);
@@ -257,13 +352,17 @@ mod tests {
         };
         let mut ids = Vec::new();
         for i in 0..82 {
-            let count = if i == 2 { 1024 } else { 32 + i };
+            let count = if i == 2 {
+                IVec3::new(4, 6, 4)
+            } else {
+                IVec3::new(3, 3, 3 + i % 5)
+            };
             works
                 .detach(
                     &mut world,
                     GridTransform::identity(),
                     IVec3::Y * i * 4,
-                    bar(0..count, SANDSTONE, 1.),
+                    block(count),
                     DVec3::ZERO,
                 )
                 .unwrap();
@@ -282,7 +381,7 @@ mod tests {
         works.settle_stone(&mut world, grounded.into_iter());
         assert_eq!(works.fragments(), 82);
         works.budget.min_shard_cells = None;
-        assert_eq!(works.shard_limit(), 2048);
+        assert_eq!(works.shard_limit(), 384);
         works.settle_stone(&mut world, grounded.into_iter());
         assert_eq!(works.fragments(), 81);
         assert!(world.body(ids[3]).is_none());
@@ -293,7 +392,7 @@ mod tests {
         assert_eq!(works.fragments(), 80);
         works.settle_stone(&mut world, [ids[1]].into_iter());
         assert_eq!(works.fragments(), 80);
-        assert_eq!(works.shard_limit(), 1024);
+        assert_eq!(works.shard_limit(), 256);
     }
 
     #[test]
@@ -313,7 +412,7 @@ mod tests {
                         &mut world,
                         GridTransform::identity(),
                         origin,
-                        bar(-66..32, SANDSTONE, 1.),
+                        block(IVec3::new(7, 7, 2)),
                         DVec3::ZERO,
                     )
                     .unwrap();
@@ -363,7 +462,7 @@ mod tests {
                         &mut world,
                         GridTransform::identity(),
                         IVec3::ZERO,
-                        bar(-66..32, SANDSTONE, 1.),
+                        bar(-86..12, SANDSTONE, 1.),
                         DVec3::ZERO,
                     )
                     .unwrap();
@@ -379,7 +478,7 @@ mod tests {
                 works.fractures(&mut world, &[hit]).unwrap();
                 assert_eq!(works.fracture_load(), (1, usize::from(limit == 1)));
                 works.drain_fractures(&mut world);
-                assert_eq!(works.count(body), 66);
+                assert_eq!(works.count(body), 86);
                 assert_eq!(works.fragments() == 1, threshold == 32);
             }
         }

@@ -5,8 +5,9 @@ mod dispatch;
 mod masonry;
 mod sandstone;
 mod temple;
-pub(super) use temple::PAVING;
+mod wave;
 pub(crate) use temple::{BRAZIERS, Cut};
+pub(super) use temple::{on_ground, rubble_region};
 
 use super::{
     Works,
@@ -193,6 +194,7 @@ pub(crate) struct Arcade {
     patches: Vec<Patch>,
     ornaments: temple::Ornaments,
     requests: Vec<temple::Cut>,
+    wave: Option<wave::Wave>,
     next_patch: usize,
     grid: GridId,
     pub crushing: Crushing,
@@ -233,6 +235,7 @@ impl Arcade {
             patches,
             ornaments: temple::Ornaments::default(),
             requests: Vec::new(),
+            wave: None,
             next_patch: 0,
             grid,
             crushing: Crushing::default(),
@@ -269,6 +272,7 @@ impl Arcade {
 
     pub fn save_damage(&self, out: &mut roxlap_physics::checkpoint::Writer) -> io::Result<()> {
         out.write(&self.requests)?;
+        out.write(&self.wave)?;
         for patch in &self.patches {
             patch.model.save_damage(out)?;
         }
@@ -278,8 +282,12 @@ impl Arcade {
     pub fn load_damage(
         &mut self,
         input: &mut roxlap_physics::checkpoint::Reader,
+        version: u32,
     ) -> io::Result<()> {
         self.requests = input.read()?;
+        if version >= 2 {
+            self.read_wave(input)?;
+        }
         for patch in &mut self.patches {
             patch.model.load_damage(input)?;
         }
@@ -331,6 +339,7 @@ impl Arcade {
     pub fn pending(&self) -> bool {
         !self.jobs.is_empty()
             || !self.requests.is_empty()
+            || self.collapse_progress().is_some_and(|p| p < 100)
             || self
                 .patches
                 .iter()
@@ -420,13 +429,18 @@ impl Arcade {
         if self.is_temple() {
             let grounded = loads
                 .iter()
-                .filter(|l| {
-                    l.grid == self.grid
-                        && l.cell.cmpge(temple::PAVING[0]).all()
-                        && l.cell.cmple(temple::PAVING[1]).all()
-                })
+                .filter(|l| l.grid == self.grid && temple::on_ground(l.cell))
                 .map(|l| l.body);
             works.settle_stone(world, grounded);
+            if works.limit_secondary_splits() && !works.exact_debris {
+                for p in &works.props {
+                    if world.simplified_debris(p.id) {
+                        world.rest_debris(p.id, |grid, at| {
+                            grid == self.grid && at.z >= temple::PAVING[0].z
+                        });
+                    }
+                }
+            }
         }
     }
 

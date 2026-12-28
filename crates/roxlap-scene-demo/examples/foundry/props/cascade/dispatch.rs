@@ -10,6 +10,7 @@ use super::{
 #[derive(Clone, Copy)]
 enum Source {
     Commands(usize),
+    Paving,
     Region(usize),
 }
 
@@ -65,7 +66,7 @@ impl Job {
     fn current(&self, scene: &Scene, patches: &[Patch]) -> bool {
         // A missing support may be in a different chunk from the cut.
         let valid = match self.source {
-            Source::Commands(_) => true,
+            Source::Commands(_) | Source::Paving => true,
             Source::Region(i) => patches[i].analysis.is_none(),
         };
         valid && self.work.is_current(scene)
@@ -148,15 +149,27 @@ impl Arcade {
             .flat_map(|&cut| temple::notch(grid, cut))
             .collect();
         if mask.is_empty() {
-            self.requests.clear();
+            self.finish_commands(self.requests.len());
             return Ok(());
         }
         self.enqueue(scene, works, Source::Commands(self.requests.len()), mask)
     }
 
+    fn paving(&mut self, scene: &Scene, works: &Works) -> io::Result<()> {
+        let Some(wave) = &mut self.wave else {
+            return Ok(());
+        };
+        if !wave.ready() || self.jobs.iter().any(|j| matches!(j.source, Source::Paving)) {
+            return Ok(());
+        }
+        let mask = wave.mask();
+        self.enqueue(scene, works, Source::Paving, mask)
+    }
+
     fn schedule(&mut self, scene: &Scene, works: &Works, width: usize) -> io::Result<()> {
         self.jobs.retain(|j| j.current(scene, &self.patches));
         self.commands(scene, works)?;
+        self.paving(scene, works)?;
         // Building each direct mask also costs simulation time. Admit at
         // most two new regional masks per tick, even on a wide worker pool.
         let limit = width.min(self.jobs.len() + 2);
@@ -204,17 +217,30 @@ impl Arcade {
                 continue;
             };
             let grid = scene.grid_mut(self.grid).unwrap();
+            let first = works.props.len();
             Self::publish(world, works, grid, cut, prepared)?;
+            if self.wave.is_some() && matches!(job.source, Source::Region(_)) {
+                super::wave::shake(world, &works.props[first..])?;
+            }
             self.committed(job.source, grid);
         }
         Ok(())
     }
 
+    fn finish_commands(&mut self, count: usize) {
+        if self
+            .requests
+            .drain(..count)
+            .any(|c| c == temple::Cut::Collapse)
+        {
+            self.start_wave();
+        }
+    }
+
     fn committed(&mut self, source: Source, grid: &mut Grid) {
         match source {
-            Source::Commands(count) => {
-                self.requests.drain(..count);
-            }
+            Source::Commands(count) => self.finish_commands(count),
+            Source::Paving => self.wave.as_mut().unwrap().advance(),
             Source::Region(i) => {
                 let patch = &mut self.patches[i];
                 if let Site::Temple(snap) = &mut patch.site

@@ -698,8 +698,17 @@ impl Viewer<Live> {
             let (w, h) = self.screen.renderer.logical_dims();
             frames.sort_unstable();
             let p95 = frames[(frames.len() * 95).div_ceil(100) - 1];
+            let foundation = self
+                .play
+                .hud
+                .foundation
+                .map_or_else(String::new, |(id, n)| {
+                    let grid = self.play.scene.grid(id).unwrap();
+                    let left = props::cascade::Arcade::remaining_masonry(grid);
+                    format!(", foundation {n}%, {left} masonry cells")
+                });
             eprintln!(
-                "sample {second:2}, {fps:.1} fps, p95 {p95:?}, peak {peak} fragments, {particles} particles, {w}×{h}, {hz:.1} ticks/s"
+                "sample {second:2}, {fps:.1} fps, p95 {p95:?}, peak {peak} fragments, {particles} particles, {w}×{h}, {hz:.1} ticks/s{foundation}"
             );
         }
     }

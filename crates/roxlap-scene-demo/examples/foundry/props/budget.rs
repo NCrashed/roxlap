@@ -93,15 +93,22 @@ impl Works {
         }
         // Keep the first impacts of a falling slab even on a slow machine.
         match self.fragments() {
-            0..16 => 512,
-            16..=80 => [1024, 1536, 2048, 3072][level],
-            _ => [2048, 2048, 2048, 3072][level],
+            0..16 => 192,
+            16..=80 => [256, 320, 384, 512][level],
+            _ => [384, 384, 448, 512][level],
         }
     }
 
+    // Stop creating new pairs of loose stones when the solver is saturated.
+    // The limit never culls existing bodies or changes structural damage.
+    pub(super) fn limit_secondary_splits(&self) -> bool {
+        self.secondary.is_some()
+            && self.budget.min_shard_cells.is_none()
+            && self.fragments() >= [96, 80, 64, 48][self.debris_pressure()]
+    }
+
     pub(super) fn landing_limit(&self) -> Option<u32> {
-        let (crowded, cells) =
-            [(80, 1024), (64, 1280), (48, 1536), (36, 2048)][self.debris_pressure()];
+        let (crowded, cells) = [(80, 96), (64, 128), (48, 160), (36, 192)][self.debris_pressure()];
         (self.budget.min_shard_cells.is_none() && self.fragments() > crowded).then_some(cells)
     }
 
@@ -116,7 +123,7 @@ impl Works {
         if self.fragments() < 16 {
             return STRUCTURAL_CELLS as usize;
         }
-        [STRUCTURAL_CELLS as usize, 192, 384, 768][self.debris_pressure()]
+        [STRUCTURAL_CELLS as usize, 128, 192, 256][self.debris_pressure()]
     }
 }
 

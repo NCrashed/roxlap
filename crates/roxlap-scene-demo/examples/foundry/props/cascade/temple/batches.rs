@@ -8,6 +8,8 @@ use std::{
 };
 
 const TARGET: usize = 4800;
+// Keep a monolithic slab intact up to the rubble layer's merge limit.
+const SOLID_LIMIT: usize = crate::props::rubble::MAX_STONE_CELLS as usize;
 
 fn column(x: i32) -> i32 {
     frame::COLUMNS
@@ -90,7 +92,7 @@ pub(super) fn stone(loose: &[IVec3]) -> VecDeque<CutMask> {
 // rough inclined plane fitted to this release, independent of storey lines.
 // Each mask is flooded by TerrainDemolition, so gaps still separate bodies.
 fn rubble(mut cells: CutMask, queue: &mut VecDeque<CutMask>) {
-    if cells.len() <= TARGET {
+    if cells.len() <= SOLID_LIMIT {
         queue.push_back(cells);
         return;
     }

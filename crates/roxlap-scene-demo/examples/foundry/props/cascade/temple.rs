@@ -21,6 +21,21 @@ use std::io;
 
 pub(in super::super) const PAVING: [IVec3; 2] =
     [IVec3::new(-203, -119, 160), IVec3::new(54, 119, 167)];
+const SUBSOIL: [IVec3; 2] = [IVec3::new(-255, -199, 176), IVec3::new(135, 199, 191)];
+
+// Reserve the finite court only. Without a hint each new deposit can
+// change the empty layer's addressing and force a full GPU scene repack.
+pub(in super::super) fn rubble_region() -> ([i32; 3], [u32; 3]) {
+    let [lo, hi] = SUBSOIL.map(|at| roxlap_scene::voxel_split(at).0);
+    (lo.to_array(), (hi - lo + IVec3::ONE).as_uvec3().to_array())
+}
+
+pub(in super::super) fn on_ground(p: IVec3) -> bool {
+    [PAVING, SUBSOIL]
+        .iter()
+        .any(|&[a, b]| p.cmpge(a).all() && p.cmple(b).all())
+}
+
 pub(crate) const BRAZIERS: [IVec3; 4] = [
     IVec3::new(-101, -42, 143),
     IVec3::new(-101, 42, 143),
@@ -342,7 +357,16 @@ impl Arcade {
         (PAVING[0].with_z(0) + PAVING[1]).as_dvec3() * 0.5
     }
 
+    pub fn repair_legacy_ground(&self, scene: &mut Scene) {
+        if self.is_temple() {
+            courtyard::subsoil(scene.grid_mut(self.grid).unwrap());
+        }
+    }
+
     pub fn request_cut(&mut self, cut: Cut) {
+        if cut == Cut::Collapse && self.wave.is_some() {
+            return;
+        }
         if self.is_temple() && !self.requests.contains(&cut) {
             self.requests.push(cut);
         }
@@ -358,6 +382,7 @@ impl Arcade {
         chips.materials.set_interior(GRANITE, paint(0x84_b1_ad));
         chips.materials.set_interior(SANDSTONE, paint(0xd2_81_47));
         chips.materials.paint(grid, PAVING[0], PAVING[1], SANDSTONE);
+        chips.materials.paint(grid, SUBSOIL[0], SUBSOIL[1], GRANITE);
         frame::parts(|lo, hi, id, _| chips.materials.paint(grid, lo, hi, id));
         let patches = temple_patches(g)?;
         let mut arcade = Self::new(grid, g, patches);
