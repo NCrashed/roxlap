@@ -302,7 +302,7 @@ fn march_instance(inst_idx: u32, ray_dir: vec3<f32>, limit: f32, layers: bool) -
             if (res.trans >= 1.0 / 256.0 && (mm.mode == 3u || !prev_solid || mat_id != prev_mat)) {
                 var a = clamp(mm.alpha * inst.alpha_mul, 0.0, 1.0);
                 // A surface at the same distance hides the layer.
-                res.layer_end = r.t * 1.000001;
+                res.layer_end = r.t * 1.000001 + 1e-30; // above 0 at 0
                 if (mm.mode == 3u) {
                     // Volumetric (Beer-Lambert): opacity grows with the ray's
                     // path through the voxel, in voxels.

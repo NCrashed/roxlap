@@ -462,6 +462,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn dense_volumes_of_several_grids_count_as_a_surface() {
+        let Some(pixel) = Pixel::new(Material::volumetric(240)) else {
+            return;
+        };
+        // Neither pane is dense enough alone.
+        let (near, far) = ((10, GLASS), (14, GLASS));
+        let one = pixel.along_x(vec![planes(&[near, far])]);
+        assert!(one.1 < 1e3, "{}", one.1);
+        for panes in [[near, far], [far, near]] {
+            let (color, depth) = pixel.along_x(panes.map(|p| planes(&[p])).into());
+            assert_close(color, one.0, "two grids");
+            assert_eq!(depth, one.1);
+        }
+        assert!(pixel.along_x(vec![planes(&[near])]).1 > 1e28);
+    }
+
+    #[test]
+    fn an_opaque_voxel_around_the_camera_hides_glass_there() {
+        for glass in [Material::alpha_blend(100), Material::volumetric(100)] {
+            let Some(pixel) = Pixel::new(glass) else {
+                return;
+            };
+            let inside = Camera {
+                position: [12.5, ALONG_X.position[1], ALONG_X.position[2]],
+                ..ALONG_X
+            };
+            let draw = |colors: [VoxColor; 2]| {
+                let grids = colors.map(|c| planes(&[(12, c)])).into();
+                pixel.draw(grids, &[inside, inside])
+            };
+            assert_eq!(draw([GLASS, WALL]), draw([WALL, GLASS]), "{glass:?}");
+        }
+    }
+
+    #[test]
     fn a_pane_across_a_chunk_border_is_one_layer() {
         let Some(pixel) = Pixel::new(Material::alpha_blend(100)) else {
             return;

@@ -94,6 +94,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - GPU terrain: glass and other translucent voxels stay visible in front of
   another grid, no longer show a seam at chunk borders, and show the right
   part of the sky on rotated grids.
+- On the GPU, an opaque voxel around the camera hides glass there in any order,
+  and volumes of several grids that are dense only together write depth.
 - On the GPU, sunlight at exactly 45 degrees no longer leaks through diagonal
   walls, and terrain hidden by fog of war no longer shadows sprites.
 - The GPU sky no longer mixes its top and bottom colours straight up and down.

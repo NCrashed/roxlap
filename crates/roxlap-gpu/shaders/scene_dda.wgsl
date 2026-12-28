@@ -548,6 +548,8 @@ struct GridHit {
     // Where the layers start, T_INF without any, and end.
     layer_t: f32,
     layer_end: f32,
+    // The start of the last layer that dims what is behind it.
+    dim_t: f32,
     // Colour of the layers, and how much light still gets through them.
     rgb: vec3<f32>,
     trans: f32,
@@ -894,7 +896,7 @@ fn march_grid(
                     if (mm.mode == 3u || !prev_solid || mat_id != prev_mat) {
                         var a = mm.alpha;
                         // A surface at the same distance hides the layer.
-                        out.layer_end = t_hit * 1.000001;
+                        out.layer_end = t_hit * 1.000001 + 1e-30; // above 0 at 0
                         if (mm.mode == 3u) {
                             let t_exit = min(t_max_voxel.x, min(t_max_voxel.y, t_max_voxel.z));
                             out.layer_end = t_exit;
@@ -903,7 +905,10 @@ fn march_grid(
                         }
                         let lit = surface_color(g, ray_origin, ray_dir, world_dir, t_hit, surface, packed, mm);
                         out.rgb += out.trans * a * lit;
-                        if (mm.mode != 2u) { out.trans *= 1.0 - a; } // a glow hides nothing
+                        if (mm.mode != 2u) { // a glow hides nothing
+                            out.trans *= 1.0 - a;
+                            out.dim_t = t_hit;
+                        }
                         prev_mat = mat_id;
                         if (out.trans < (1.0 / 256.0)) {
                             out.t = t_hit;
@@ -992,7 +997,7 @@ fn march_grid(
     return out;
 }
 
-struct Layer { t: f32, rgb: vec3<f32>, trans: f32 };
+struct Layer { t: f32, rgb: vec3<f32>, trans: f32, dim_t: f32 };
 
 // The layers of all grids on one ray, and the nearest opaque cell behind them.
 struct Layers {
@@ -1003,8 +1008,9 @@ struct Layers {
     solid_t: f32, // where the layers get too dense to see through
 };
 
-// Grids are ordered by their nearest layer, so the layers of overlapping grids
-// don't interleave.
+// Grids are ordered by their nearest layer, and each grid's layers blend as
+// one. So the layers of two grids don't interleave: panes A, B, A blend as
+// A, A, B.
 fn march_layers(ray: vec2<f32>, world_dir: vec3<f32>) -> Layers {
     var out: Layers;
     out.best.t = T_INF;
@@ -1023,7 +1029,7 @@ fn march_layers(ray: vec2<f32>, world_dir: vec3<f32>) -> Layers {
             if (hit.layer_t >= T_INF) { continue; }
             layer_end = max(layer_end, hit.layer_end);
             if (!hit.hit) { out.solid_t = min(out.solid_t, hit.t); }
-            var layer = Layer(hit.layer_t, hit.rgb, hit.trans);
+            var layer = Layer(hit.layer_t, hit.rgb, hit.trans, hit.dim_t);
             for (var i: u32 = 0u; i < out.count; i = i + 1u) {
                 if (layer.t < out.near[i].t) {
                     let farther = out.near[i];
@@ -1038,10 +1044,23 @@ fn march_layers(ray: vec2<f32>, world_dir: vec3<f32>) -> Layers {
                 // Out of room: put the farthest one behind the last.
                 let last = out.near[out.count - 1u];
                 out.near[out.count - 1u] =
-                    Layer(last.t, last.rgb + last.trans * layer.rgb, last.trans * layer.trans);
+                    Layer(last.t, last.rgb + last.trans * layer.rgb, last.trans * layer.trans,
+                          max(last.dim_t, layer.dim_t));
             }
         }
         if (layer_end <= out.best.t) { break; }
+    }
+    // Layers of several grids can be too dense only together. They are at the
+    // latest where the last of them starts.
+    var trans = 1.0;
+    var dim_t = 0.0;
+    for (var i: u32 = 0u; i < out.count; i = i + 1u) {
+        trans *= out.near[i].trans;
+        dim_t = max(dim_t, out.near[i].dim_t);
+        if (trans < 1.0 / 256.0) {
+            out.solid_t = min(out.solid_t, dim_t);
+            break;
+        }
     }
     return out;
 }

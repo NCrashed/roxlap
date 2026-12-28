@@ -228,6 +228,12 @@ fn material_mapped_sprites_obey_opaque_depth() {
     // Glass drawn before the opaque sprite that hides it leaves no trace.
     assert_eq!(draw(&[&behind, &pane, &ram]), filtered);
 
+    // The same with the camera inside both.
+    let (pane_here, ram_here) = (cube(GLASS, 0.5), cube(RED, 0.5));
+    let inside = draw(&[&ram_here, &pane_here]);
+    assert_eq!(inside[..3], [255, 0, 0]);
+    assert_eq!(draw(&[&pane_here, &ram_here]), inside);
+
     // Glass and the opaque backing share one model. Stopping at the first
     // solid cell would miss that backing and show the more distant chip.
     let mixed = mapped(
