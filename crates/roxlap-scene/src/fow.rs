@@ -32,7 +32,7 @@
 //! consume it in FW.2/FW.3; the known-twin sync (FW.1) walks
 //! [`FogOfWar::for_each_live_cell`].
 
-use glam::{DVec3, IVec2, Vec2};
+use glam::{DVec3, I64Vec2, IVec2, Vec2};
 
 use crate::GridTransform;
 use crate::addr::{voxel_global, world_to_grid_local};
@@ -452,12 +452,20 @@ impl FogOfWar {
         // The caller sizes the rectangle in grid COLUMNS (a residency
         // hint is chunks); the buffer holds mask CELLS. Round both corners
         // outwards, so the rectangle the caller asked for is covered
-        // whatever the span.
-        let span = self.cell_span();
-        let end = origin_cell + IVec2::new(width as i32, height as i32);
+        // whatever the span. An empty side stays empty, and the far corner
+        // can lie past `i32::MAX`.
+        let cells_across = |from: i32, columns: u32| {
+            let last = i64::from(from) + i64::from(columns) - 1;
+            let first = i64::from(from >> self.span_shift);
+            match columns {
+                0 => 0,
+                _ => ((last >> self.span_shift) - first + 1) as u32,
+            }
+        };
+        let width = cells_across(origin_cell.x, width);
+        let height = cells_across(origin_cell.y, height);
         let origin_cell = self.mask_of(origin_cell);
-        let size = self.mask_of(end + (span as i32 - 1)) - origin_cell;
-        let (width, height) = (size.x as u32, size.y as u32);
+        let size = I64Vec2::new(width.into(), height.into());
         let (w, h) = (width as usize, height as usize);
         let mut cells = vec![0u8; self.layers.len() * w * h];
         for (deck, layer) in self.layers.iter().enumerate() {
@@ -465,15 +473,16 @@ impl FogOfWar {
             for (&at, tile) in &layer.mask {
                 // The tile's corner in the buffer, and the part of the
                 // tile that lands inside it.
-                let corner = at * TILE - origin_cell;
-                let lo = (-corner).max(IVec2::ZERO);
-                let hi = (size - corner).min(IVec2::splat(TILE));
+                let tile_size = i64::from(TILE);
+                let corner = at.as_i64vec2() * tile_size - origin_cell.as_i64vec2();
+                let lo = (-corner).max(I64Vec2::ZERO);
+                let hi = (size - corner).min(I64Vec2::splat(tile_size));
                 if lo.cmpge(hi).any() {
                     continue;
                 }
                 let len = (hi.x - lo.x) as usize;
                 for y in lo.y..hi.y {
-                    let src = (y * TILE + lo.x) as usize;
+                    let src = (y * tile_size + lo.x) as usize;
                     let dst = base + (corner.y + y) as usize * w + (corner.x + lo.x) as usize;
                     cells[dst..dst + len].copy_from_slice(&tile.bytes[src..src + len]);
                 }
@@ -483,7 +492,7 @@ impl FogOfWar {
             origin_cell: [origin_cell.x, origin_cell.y],
             width,
             height,
-            cell_span: span,
+            cell_span: self.cell_span(),
             decks: self
                 .config
                 .decks

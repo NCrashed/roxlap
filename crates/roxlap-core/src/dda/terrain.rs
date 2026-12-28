@@ -38,6 +38,8 @@ pub(super) struct TerrainPass<'a> {
     max_steps: i32,
     max_dist: f32,
     keyhole: Option<Keyhole>,
+    // See `FowStyler::accepts_air`.
+    fog_first: bool,
     shadows: Shadows<'a>,
 }
 
@@ -87,6 +89,7 @@ impl<'a> TerrainPass<'a> {
             max_steps: (hi_c - lo_c).element_sum(),
             max_dist: settings.max_scan_dist.max(1) as f32,
             keyhole: env.cutout.map(|c| Keyhole::new(c, camera.pos, mip)),
+            fog_first: env.fow.is_some_and(FowStyler::accepts_air),
             shadows,
         }
     }
@@ -236,12 +239,11 @@ impl Worker<'_> {
     #[inline]
     fn surface(&mut self, walk: &GridWalk, depth: f32) -> Option<(u32, Material, u8)> {
         let p = self.pass;
-        // Ask the fog first: finding the colour takes longer, and a ray may
-        // pass many hidden voxels.
-        let verdict = match p.env.fow {
-            Some(styler) => fog_verdict(styler, walk.cell, p.sampler.mip)?,
-            None => (true, 1.0, 0.0),
+        let verdict = || match p.env.fow {
+            Some(styler) => fog_verdict(styler, walk.cell, p.sampler.mip),
+            None => Some((true, 1.0, 0.0)),
         };
+        let early = if p.fog_first { Some(verdict()?) } else { None };
         let color = self.cursor.hit(walk.cell)?;
         // The keyhole only hides primary hits.
         if p.keyhole
@@ -250,7 +252,7 @@ impl Worker<'_> {
         {
             return None;
         }
-        let (dynamic, dim, desaturate) = verdict;
+        let (dynamic, dim, desaturate) = early.or_else(verdict)?;
         let (material, id) = p.material(color);
         let shaded = self.shade(walk, color, material.emissive, dynamic);
         let styled = fow_style(shaded, dim, desaturate);

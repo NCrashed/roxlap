@@ -42,13 +42,21 @@ impl FowVerdict {
 /// Implemented in `roxlap-scene` over a `FogOfWar` mask + the render
 /// styling; kept as a trait here so `roxlap-core` needs no dependency
 /// on the scene graph (mirrors how [`CpuLights`] borrows scene-built
-/// data). Called once per resolved hit (mip-0 grid-local voxel coords).
+/// data). [`Self::verdict`] is called once per resolved hit, unless
+/// [`Self::accepts_air`] says otherwise.
 ///
 /// `Send + Sync`: the per-tile DDA render fans out over rayon, so the
 /// borrowed styler is shared across worker threads (read-only).
 pub trait FowStyler: Send + Sync {
     /// Verdict for a hit at grid-local **mip-0** voxel `(x, y, z)`.
     fn verdict(&self, x: i32, y: i32, z: i32) -> FowVerdict;
+
+    /// Whether primary rays may ask for the verdict of a cell before they
+    /// know that it holds a voxel. That saves looking up the colours of
+    /// hidden voxels, but calls [`Self::verdict`] for air too.
+    fn accepts_air(&self) -> bool {
+        false
+    }
 }
 
 /// FW.2 — apply a [`FowVerdict::Show`]'s dim + desaturate to a shaded

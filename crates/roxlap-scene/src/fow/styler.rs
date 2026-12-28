@@ -43,6 +43,12 @@ impl<'a> FowRender<'a> {
 }
 
 impl FowStyler for FowRender<'_> {
+    /// A mask lookup costs less than finding a voxel's colour, and under fog
+    /// of war a ray may pass many hidden voxels.
+    fn accepts_air(&self) -> bool {
+        true
+    }
+
     fn verdict(&self, x: i32, y: i32, z: i32) -> FowVerdict {
         let cfg = self.fow.config();
         let active = self.fow.visible_deck();

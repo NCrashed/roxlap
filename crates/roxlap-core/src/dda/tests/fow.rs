@@ -1,5 +1,7 @@
 //! Fog of war styling.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use super::*;
 
 #[test]
@@ -269,4 +271,51 @@ fn fow_live_changes_nothing() {
     };
     let (live, _) = render_brickmap_env(grid, &cam, w, h, &env);
     assert_eq!(live, base, "a fully-visible cell must be bit-identical");
+}
+
+/// Shows everything and counts how often it is asked.
+struct CountingStyler {
+    accepts_air: bool,
+    calls: AtomicU32,
+}
+
+impl FowStyler for CountingStyler {
+    fn verdict(&self, _x: i32, _y: i32, _z: i32) -> FowVerdict {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        FowVerdict::LIVE
+    }
+
+    fn accepts_air(&self) -> bool {
+        self.accepts_air
+    }
+}
+
+/// A styler hears about air only if it asked for that, and the picture is
+/// the same either way.
+#[test]
+fn fow_verdict_is_asked_once_per_hit() {
+    let vxl = roxlap_formats::vxl::Vxl::from_dense(32, |_, _, z| {
+        (z >= 20).then_some(VoxColor(0x80_80_80_80))
+    });
+    let grid = GridView::from_single_vxl(&vxl);
+    let cam = cam_down([16.0, 16.0, 4.0]);
+    let draw = |accepts_air| {
+        let styler = CountingStyler {
+            accepts_air,
+            calls: AtomicU32::new(0),
+        };
+        let env = DdaEnv {
+            fow: Some(&styler),
+            ..DdaEnv::default()
+        };
+        let frame = render_brickmap_env(grid, &cam, 48, 48, &env);
+        (frame, styler.calls.into_inner())
+    };
+    let (frame, calls) = draw(false);
+    let hits = frame.1.iter().filter(|z| z.is_finite()).count();
+    assert!(hits > 0, "the floor must show");
+    assert_eq!(calls as usize, hits);
+    let (early, early_calls) = draw(true);
+    assert_eq!(early, frame);
+    assert!(early_calls > calls);
 }

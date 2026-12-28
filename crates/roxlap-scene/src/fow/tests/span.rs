@@ -67,6 +67,47 @@ fn gpu_mask_covers_an_unaligned_rectangle() {
     assert_eq!((mask.width, mask.height), (2, 3));
 }
 
+/// The far corner may lie past the largest column number, and a rectangle
+/// without columns gives a mask without cells.
+#[test]
+fn gpu_mask_handles_the_edge_of_the_world_and_empty_sides() {
+    let mask = |span, x, y, w, h| {
+        let mut c = cfg();
+        c.cell_span = span;
+        let mask = FogOfWar::new(c).gpu_mask(IVec2::new(x, y), w, h);
+        let layers = mask.decks.len();
+        assert_eq!(
+            mask.cells.len(),
+            layers * (mask.width * mask.height) as usize
+        );
+        (mask.origin_cell, mask.width, mask.height)
+    };
+    let last = i32::MAX >> 4;
+    assert_eq!(mask(16, i32::MAX - 1, 0, 1, 1), ([last, 0], 1, 1));
+    assert_eq!(mask(16, i32::MAX, i32::MAX, 1, 2), ([last, last], 1, 2));
+    assert_eq!(
+        mask(1, i32::MAX, i32::MIN, 1, 3),
+        ([i32::MAX, i32::MIN], 1, 3)
+    );
+    for span in [1, 16] {
+        assert_eq!(mask(span, 1, 0, 0, 16).1, 0);
+        assert_eq!(mask(span, 1, 0, 0, 16).2, 16 / span);
+        assert_eq!(mask(span, 0, -5, 16, 0).2, 0);
+        assert_eq!(mask(span, i32::MAX, i32::MIN, 0, 0).1, 0);
+    }
+}
+
+/// A tile far from the rectangle is left out without overflowing.
+#[test]
+fn gpu_mask_skips_tiles_far_from_the_rectangle() {
+    let mut fow = FogOfWar::new(cfg());
+    fow.update(&open_room(), &observer(IVec2::ZERO, Vec2::ZERO), SETTLE);
+    for corner in [IVec2::MIN, IVec2::MAX] {
+        let mask = fow.gpu_mask(corner, 4, 4);
+        assert!(mask.cells.iter().all(|&c| c == 0));
+    }
+}
+
 /// Retuning the span re-frames every stored cell, so the memory it
 /// was written at no longer means what it says: the mask starts
 /// again rather than keeping blocks of the old grain.

@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `roxlap_audio::listener_orientation`.
 - The numbers inside `roxlap_audio::SoundKey` and `SourceId` are public. An
   `AudioOut` written outside the crate had no way to make a `SoundKey`.
+- `FowStyler::accepts_air`: a fog of war styler can let rays ask about a cell
+  before they know that it holds a voxel, which is faster for hidden terrain.
 - `VoxFile::try_from_kv6` returns an `ExportError` for models that don't fit
   the `.vox` format.
 
