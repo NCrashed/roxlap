@@ -192,9 +192,9 @@ you fly past (AU2 Doppler, driven by the camera's velocity). The crystal hums sh
 budget at work: only the nearest handful loop at once (with hysteresis
 so a crystal at the edge of earshot doesn't flicker), started and
 stopped as you move, so a crystal-rich cave never drowns out the shots.
-The wiring — one small `DemoAudio` struct driving the core and the kira
+The wiring — one small `CaveAudio` struct driving the core and the kira
 backend from the demo's fire / carve / per-frame hooks — lives in
-[`crates/roxlap-cave-demo/src/audio.rs`](https://github.com/NCrashed/roxlap/blob/master/crates/roxlap-cave-demo/src/audio.rs).
+[`crates/roxlap-cave-common/src/audio.rs`](https://github.com/NCrashed/roxlap/blob/master/crates/roxlap-cave-common/src/audio.rs).
 
 The scene gallery ([chapter 15](demo-tour.md)) also has an **Audio**
 tab: a walkable stone room / open field / glass cavern with every
