@@ -2,7 +2,7 @@
 //! transmits loads. A diagonal or corner touch never joins two pieces.
 use super::{Block, VoxelShape, VoxelVolume, runs};
 use crate::{BodyId, PhysicsWorld, invalid, positive, rp};
-use glam::{DVec3, IVec2};
+use glam::{DVec3, IVec2, IVec3};
 use roxlap_core::GridView;
 use roxlap_formats::{
     edit::{SpanOp, Vspan, set_spans_with_colfunc},
@@ -127,7 +127,48 @@ fn owner(parts: &[VoxelPiece], point: rp::Vector) -> Option<rp::RigidBodyHandle>
         .map(|(id, _)| id)
 }
 
+/// Result of applying a synchronous body split to the edited volume.
+/// The source keeps its original coordinate frame and untouched collision pages.
+pub struct VolumeSplit {
+    /// Largest piece, with the original body handle and updated shape.
+    pub retained: VoxelPiece,
+    /// Other live bodies paired with their own local solids, in rebuild order.
+    pub fragments: Vec<(VoxelPiece, VoxelVolume)>,
+}
+
+impl VolumeSplit {
+    /// Cells that left the source with a fragment. Combine these with the
+    /// original brush or fracture edits when invalidating the source mesh.
+    pub fn detached_cells(&self) -> impl Iterator<Item = IVec3> + '_ {
+        self.fragments
+            .iter()
+            .flat_map(|(_, volume)| volume.cells().map(|(p, _)| p))
+    }
+}
+
 impl VoxelVolume {
+    /// Apply the complete, ordered result of [`PhysicsWorld::rebuild_volume`]
+    /// or [`PhysicsWorld::fracture_volume`] to the volume used for that call.
+    /// Apply once, before making further edits. Only smaller pieces are copied.
+    /// Empty input leaves this volume unchanged and returns `None`.
+    #[must_use]
+    pub fn apply_split(&mut self, pieces: Vec<VoxelPiece>) -> Option<VolumeSplit> {
+        let mut pieces = pieces.into_iter();
+        let retained = pieces.next()?;
+        let mut fragments = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            let volume = piece.to_volume(self);
+            for (p, _) in volume.cells() {
+                self.set_voxel(p, None);
+            }
+            fragments.push((piece, volume));
+        }
+        Some(VolumeSplit {
+            retained,
+            fragments,
+        })
+    }
+
     pub(crate) fn pieces(&self, id: BodyId, shape: &VoxelShape) -> Vec<VoxelPiece> {
         pieces(id, self.shapes(shape.pivot, shape.scale))
     }
@@ -159,9 +200,9 @@ impl PhysicsWorld {
     }
 
     /// Rebuild a growing prop with a fixed local pivot, including cells outside
-    /// the original chunk. The largest piece keeps `id`. If this returns more
-    /// than one piece, use [`VoxelPiece::to_volume`] on each before replacing
-    /// the source. Joints and velocities follow [`Self::rebuild_voxels`].
+    /// the original chunk. The largest piece keeps `id`. Pass the result to
+    /// [`VoxelVolume::apply_split`] to keep its cells and extract the rest.
+    /// Joints and velocities follow [`Self::rebuild_voxels`].
     ///
     /// Reuse the volume between strokes. At a fixed pivot and scale only
     /// changed 16³ pages need new collision geometry. Solids reconnect
@@ -265,4 +306,48 @@ impl PhysicsWorld {
             }
         }
     }
+}
+
+#[test]
+fn applying_a_split_preserves_local_coordinates_materials_and_the_source_snapshot() {
+    use crate::{Body, Config};
+    let mut world = PhysicsWorld::new(Config::default()).unwrap();
+    let body = world.spawn(Body::ball(DVec3::ZERO, 1., 1.)).unwrap();
+    let mut grid = VoxelVolume::default();
+    let paint = VoxColor::rgb(19, 31, 44);
+    for x in [-18, -17, -4, -3, -2, 32] {
+        grid.set_voxel(IVec3::X * x, Some(paint));
+    }
+    grid.set_material(IVec3::X * -17, 7);
+    let snapshot = grid.clone();
+    assert!(grid.apply_split(vec![]).is_none());
+    assert!(grid.same_snapshot(&snapshot));
+    let rebuild = |world: &mut PhysicsWorld, grid: &VoxelVolume| {
+        world
+            .rebuild_volume(body, grid, DVec3::ZERO, 1., 0.25)
+            .unwrap()
+    };
+    let split = grid.apply_split(rebuild(&mut world, &grid)).unwrap();
+    assert_eq!(split.retained.body, body);
+    assert_eq!(split.retained.shape.count(), 3);
+    assert_eq!(grid.cells().len(), 3);
+    assert_eq!(split.fragments.len(), 2);
+    let detached = split.detached_cells().collect::<Vec<_>>();
+    assert_eq!(detached, [-18, -17, 32].map(|x| IVec3::X * x));
+    assert_eq!(split.fragments[0].1.material(IVec3::X * -17), Some(7));
+    for (piece, cells) in split.fragments {
+        assert_ne!(piece.body, body);
+        assert!(world.body(piece.body).is_some());
+        assert_eq!(piece.shape.count() as usize, cells.cells().len());
+        for (p, color) in cells.cells() {
+            assert_eq!(color, paint);
+            assert!(snapshot.voxel_solid(p));
+            assert!(!grid.voxel_solid(p));
+        }
+    }
+    let intact = grid.clone();
+    let one = grid.apply_split(rebuild(&mut world, &grid)).unwrap();
+    assert!(one.fragments.is_empty());
+    assert!(one.detached_cells().next().is_none());
+    assert!(grid.same_snapshot(&intact));
 }

@@ -357,12 +357,62 @@ The renderer reuses available model slots within the batch and releases
 the rest. See [editing a moving model](../roxlap-scene-demo/README.md#editing-a-moving-model)
 for the worker and render calls.
 
+### Detaching terrain with a brush
+
+Use [`TerrainBrush`](src/chips/plan/brush.rs) for small synchronous edits.
+The brush uses the source grid's coordinates for colours and material IDs,
+including buried cells. A cut returns only the solid cells it removed.
+You can hand the cut to a structural solver or check the surviving neighbours.
+
+```rust
+use roxlap_physics::TerrainBrush;
+
+let brush = TerrainBrush::new(id, &materials);
+let removed = brush.cut(grid, hit, radius);
+let supported = |p: glam::IVec3| p.z >= foundation_z;
+for piece in brush.detach_neighbors(grid, &removed, 12_288, supported) {
+    let (origin, volume) = piece.to_volume(pivot);
+    // Place the body's local pivot at origin using grid.transform.
+}
+```
+
+For a single known point after an external edit, use
+`brush.detach(grid, seed, limit, supported)`. A tree can use a different
+support depth for each root ball. The predicate sees only solid cells.
+The inclusive limit applies separately to each face-connected island.
+Zero disables detachment. A search that hits a support or exceeds the
+limit leaves the whole component in place. All released islands from one
+call share a single grid edit.
+
+This path reads grid occupancy directly, including the last layer of each
+chunk. Archive reads can block and collision follows the usual terrain
+refresh. Use [`TerrainDemolition`](src/chips/plan/demolition.rs) for staged
+reads, a shared visit budget and immediate collision updates.
+
 ### Updating the physics world
 
 Call `PhysicsWorld::rebuild_volume(body, &volume, pivot, scale, kg_per_cell)`
 once per stroke. Use the original mass divided by the original occupied
 cell count for constant density. Keep the volume between strokes so its
 collision cache survives.
+
+Apply the returned pieces to the same edited volume once, before the next
+edit. The retained body keeps its local coordinates. Only separated volumes
+are copied. Include their former cells when refreshing the source model.
+
+```rust
+let pieces = world.rebuild_volume(body, &volume, pivot, scale, kg_per_cell)?;
+let split = volume.apply_split(pieces).expect("successful rebuild has a body");
+tiles.changed(edited.iter().copied().chain(split.detached_cells()));
+shape = split.retained.shape;
+for (piece, cells) in split.fragments {
+    // Register the new cells and piece.shape under the live piece.body.
+}
+```
+
+For a synchronous impact use `volume.apply_split(cut.pieces)` and
+`cut.removed` in place of `edited`. With `fracture_async` the worker
+already prepares each piece separately.
 
 When a tile disappears, its GPU voxel slot becomes available immediately.
 Foundry lets individual buffers reclaim holes when they run out of room.
@@ -392,9 +442,7 @@ cargo test --release -p roxlap-physics --test growth -- --ignored --nocapture
 
 * The first `VoxelPiece` is the largest by cell count and keeps `body`.
   Ties follow the first occupied cell in (y, x, z) order.
-* When there is one piece, keep the source volume. Otherwise call
-  `piece.to_volume(&volume)` for every part before replacing the original.
-  Each part has its own body, colliders, mass and inertia. The pivot stays
+* Each part has its own body, colliders, mass and inertia. The pivot stays
   in the original coordinates and each centre of mass inherits the
   velocity it had on the spinning object.
 * A joint stays with the piece nearest its local anchor. It breaks when

@@ -1,10 +1,10 @@
-//! Material-aware, bounded terrain cuts. Read a complete plan before making
-//! any edits. Cold archive pages are loaded off the simulation thread.
+//! Material-aware terrain cuts. Impacts and demolition plan before committing
+//! and load cold pages off-thread. The interactive brush edits synchronously.
 pub(crate) mod plan;
 mod rubble;
 use crate::{PhysicsWorld, TerrainImpact, geometry::PAGE, positive};
 use glam::IVec3;
-pub use plan::{AsyncDemolition, TerrainDemolition};
+pub use plan::{AsyncDemolition, TerrainBrush, TerrainDemolition};
 use roxlap_scene::{Grid, GridId, Scene, Texture3D, VoxColor, archive::ArchivedChunk, voxel_split};
 pub use rubble::{RubbleBudget, RubbleLayer, RubbleOutcome, RubblePolicy};
 use std::{
@@ -518,3 +518,6 @@ impl TerrainChipping {
         Ok(None)
     }
 }
+
+#[cfg(test)]
+mod brush_tests;

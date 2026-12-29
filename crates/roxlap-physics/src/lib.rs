@@ -13,6 +13,7 @@
 //! [`checkpoint::Journal`] saves changed terrain and host records in the background.
 //! Read [`PhysicsWorld::voxel_pressures`] for contact loads on loose bodies.
 //! Use [`LoadGraph`] for sustained overload and redistribution between supports.
+//! Use [`TerrainBrush`] to carve terrain and detach unsupported islands by hand.
 //! Use [`TerrainDemolition`] for scripted cuts through several supports at once.
 //! Pass free fragments to [`DebrisStream`] for reversible sleep and disk paging.
 //! [`RubbleLayer`] merges sleeping stones into editable terrain on resident ground.
@@ -34,13 +35,13 @@ pub use simulation::{Simulation, SimulationFrame, SimulationThread};
 pub use walker::WalkerDrive;
 pub use worker::DestructionStats;
 mod geometry;
-pub use geometry::{VoxelPiece, VoxelShape, VoxelVolume};
+pub use geometry::{VolumeSplit, VoxelPiece, VoxelShape, VoxelVolume};
 pub use roxlap_scene::VoxelHit;
 mod chips;
 pub use chips::{
     AsyncDemolition, ChipLimits, ChipMaterial, FractureAction, RubbleBudget, RubbleLayer,
-    RubbleOutcome, RubblePolicy, TerrainChipping, TerrainCut, TerrainDemolition, TerrainFragments,
-    TerrainMaterials, TerrainPiece, TerrainVoxel,
+    RubbleOutcome, RubblePolicy, TerrainBrush, TerrainChipping, TerrainCut, TerrainDemolition,
+    TerrainFragments, TerrainMaterials, TerrainPiece, TerrainVoxel,
 };
 mod district;
 pub use district::{

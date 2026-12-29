@@ -47,8 +47,8 @@ pub struct Fracture<T = VoxelPiece> {
     pub crack: Crack,
     /// Removed cells in source coordinates, useful for rendering and particles.
     pub removed: Vec<IVec3>,
-    /// Live bodies in descending size. For synchronous splits extract each
-    /// piece with [`VoxelPiece::to_volume`] if more than one survived.
+    /// Live bodies in descending size. For synchronous splits pass
+    /// these to [`VoxelVolume::apply_split`] on the edited volume.
     /// Async splits return the live handle and prepared data for each piece.
     pub pieces: Vec<T>,
 }
@@ -143,7 +143,7 @@ impl PhysicsWorld {
     /// the struck material are cut. No matching hit, an empty mask or a
     /// mask erasing the entire body leaves the volume and collider alone.
     /// Use the current baked shape and the same density as [`Self::rebuild_volume`].
-    /// The input volume retains all surviving cells so each piece can copy its share.
+    /// Apply the returned pieces to the edited volume with [`VoxelVolume::apply_split`].
     ///
     /// # Errors
     /// An expired body or invalid density is rejected before editing.

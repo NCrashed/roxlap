@@ -4,7 +4,7 @@ mod pages;
 mod proxy;
 use std::sync::Arc;
 mod volume;
-pub use fracture::VoxelPiece;
+pub use fracture::{VolumeSplit, VoxelPiece};
 pub use volume::VoxelVolume;
 
 use crate::rp;

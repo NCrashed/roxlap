@@ -1,10 +1,12 @@
-//! Speculative cut in grid coordinates. No writes or synchronous page faults.
+//! Face connectivity shared by speculative cut plans and the synchronous brush.
+mod brush;
 mod demolition;
 use super::{
     ChipLimits, ChipMaterial, FractureAction, Pending, Reads, TerrainFragments, TerrainMaterials,
     TerrainPiece, TerrainVoxel,
 };
 use crate::{TerrainImpact, damage::face_offset};
+pub use brush::TerrainBrush;
 pub use demolition::{AsyncDemolition, TerrainDemolition};
 use glam::IVec3;
 use roxlap_scene::{
@@ -139,6 +141,58 @@ struct Flood {
     seen: HashSet<IVec3>,
 }
 
+enum Expansion {
+    Growing,
+    Fixed,
+    Loose,
+}
+
+impl Flood {
+    fn start(&mut self, seed: IVec3) {
+        self.seen.insert(seed);
+        self.queue.push(seed);
+    }
+
+    fn reset(&mut self) {
+        self.queue.clear();
+        self.cursor = 0;
+        self.seen.clear();
+    }
+
+    // Only mark a neighbour after a successful read. A staged cut can
+    // suspend mid-face and resume the same cell after a page arrives.
+    fn expand<E>(
+        &mut self,
+        support: impl Fn(IVec3) -> bool,
+        mut solid: impl FnMut(IVec3) -> Result<bool, E>,
+        mut admit: impl FnMut(IVec3, usize) -> bool,
+    ) -> Result<Expansion, E> {
+        let p = self.queue[self.cursor];
+        if support(p) {
+            return Ok(Expansion::Fixed);
+        }
+        for q in neighbors(p) {
+            if self.seen.contains(&q) {
+                continue;
+            }
+            let occupied = solid(q)?;
+            self.seen.insert(q);
+            if occupied {
+                if !admit(q, self.queue.len()) {
+                    return Ok(Expansion::Fixed);
+                }
+                self.queue.push(q);
+            }
+        }
+        self.cursor += 1;
+        Ok(if self.cursor == self.queue.len() {
+            Expansion::Loose
+        } else {
+            Expansion::Growing
+        })
+    }
+}
+
 struct Plan {
     fragments: TerrainFragments,
     links: HashMap<IVec3, Vec<IVec3>>,
@@ -159,8 +213,7 @@ impl Plan {
             return false;
         };
         let p = IVec3::from_array(at);
-        self.flood.seen.insert(p);
-        self.flood.queue.push(p);
+        self.flood.start(p);
         self.budget -= 1;
         true
     }
@@ -185,41 +238,33 @@ impl Plan {
                 .pieces
                 .push(TerrainPiece { cells, loose: true });
         }
-        self.visited.extend(queue.drain(..));
-        self.flood.cursor = 0;
-        self.flood.seen.clear();
-    }
-
-    fn blocked(&self, q: IVec3) -> bool {
-        self.visited.contains(&q) || self.flood.queue.len() == self.max || self.budget == 0
+        self.visited.extend(queue.iter().copied());
+        self.flood.reset();
     }
 
     fn expand(&mut self, probe: &mut Probe<'_>) -> Read<()> {
-        let p = self.flood.queue[self.flood.cursor];
-        if (probe.support)(p) {
-            self.finish(probe, false);
-            return Ok(());
-        }
-        for q in neighbors(p) {
-            if self.removed.contains(&q) || self.flood.seen.contains(&q) {
-                continue;
-            }
-            let solid = probe.solid(q)?;
-            self.flood.seen.insert(q);
-            if !solid {
-                continue;
-            }
-            if self.blocked(q) {
-                self.finish(probe, false);
-                return Ok(());
-            }
-            self.rim.remove(&q.to_array());
-            self.budget -= 1;
-            self.flood.queue.push(q);
-        }
-        self.flood.cursor += 1;
-        if self.flood.cursor == self.flood.queue.len() {
-            self.finish(probe, true);
+        let state = self.flood.expand(
+            probe.support,
+            |q| {
+                if self.removed.contains(&q) {
+                    Ok(false)
+                } else {
+                    probe.solid(q)
+                }
+            },
+            |q, count| {
+                if self.visited.contains(&q) || count == self.max || self.budget == 0 {
+                    return false;
+                }
+                self.rim.remove(&q.to_array());
+                self.budget -= 1;
+                true
+            },
+        )?;
+        match state {
+            Expansion::Growing => {}
+            Expansion::Fixed => self.finish(probe, false),
+            Expansion::Loose => self.finish(probe, true),
         }
         Ok(())
     }
