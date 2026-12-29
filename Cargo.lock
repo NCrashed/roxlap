@@ -2926,6 +2926,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "roxlap-launcher"
+version = "0.33.0"
+dependencies = [
+ "roxlap-render",
+ "windows-sys 0.61.2",
+ "winit",
+]
+
+[[package]]
 name = "roxlap-physics"
 version = "0.33.0"
 dependencies = [
