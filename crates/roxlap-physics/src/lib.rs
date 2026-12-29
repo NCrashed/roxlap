@@ -22,6 +22,8 @@ mod budget;
 pub use budget::SimulationBudget;
 pub mod checkpoint;
 mod debris;
+mod supports;
+pub use supports::{JointContacts, MovingSupports};
 mod simulation;
 mod walker;
 mod worker;

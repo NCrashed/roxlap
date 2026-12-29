@@ -23,8 +23,8 @@ impl People {
     }
 
     pub fn after_step(&mut self, works: &Works, world: &PhysicsWorld, out: &mut Vec<Cue>) {
-        self.supports
-            .clear(works.rubble.as_ref().map(|p| p.layer.grid()));
+        self.supports.clear();
+        self.rubble = works.rubble.as_ref().map(|p| p.layer.grid());
         if self.moving.is_empty() {
             return;
         }

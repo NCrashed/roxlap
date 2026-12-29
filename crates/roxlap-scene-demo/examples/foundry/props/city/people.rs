@@ -6,7 +6,6 @@ mod grip;
 pub(crate) use grip::Grip;
 mod motion;
 mod ragdoll;
-mod supports;
 #[cfg(test)]
 mod tests;
 
@@ -39,7 +38,9 @@ pub(crate) struct People {
     #[serde(skip)]
     moving: Vec<(usize, roxlap_physics::BodyState)>,
     #[serde(skip)]
-    supports: supports::Supports,
+    supports: roxlap_physics::MovingSupports<15>,
+    #[serde(skip)]
+    rubble: Option<roxlap_scene::GridId>,
 }
 
 impl People {
@@ -121,7 +122,7 @@ impl People {
         front: Option<&super::pressure::Front>,
         sounds: &mut Vec<Cue>,
     ) {
-        let rubble = self.supports.rubble.and_then(|id| scene.grid(id));
+        let rubble = self.rubble.and_then(|id| scene.grid(id));
         self.advance_on(scene.grid(base).unwrap(), rubble, wave, front, sounds);
     }
 
@@ -137,7 +138,14 @@ impl People {
         self.alarm = wave.is_some_and(|t| t >= 150);
         for i in 0..N {
             if let Some(doll) = &mut self.down[i] {
-                doll.step(&self.supports.for_actor(&doll.now, ground, rubble));
+                let contacts = self.supports.contacts(
+                    &doll.now.0,
+                    std::array::from_fn(ragdoll::radius),
+                    ragdoll::MAX_TRAVEL + 2.,
+                    ground,
+                    rubble,
+                );
+                doll.step(&contacts);
             } else {
                 self.act(i, ground, wave, front, sounds);
             }

@@ -1,7 +1,8 @@
 //! A small Verlet skeleton with a braced rib cage and free elbows/knees.
 //! It collides directly with the editable grid, even outside Rapier's
 //! active regions. No extra physics anchors or debris slots per person.
-use super::{DVec3, Pose, supports::Contacts};
+use super::{DVec3, Pose};
+type Contacts<'a> = roxlap_physics::JointContacts<'a, 15>;
 use roxlap_physics::DT;
 use serde::{Deserialize, Serialize};
 
@@ -135,7 +136,7 @@ impl Doll {
                 constrain(&mut self.now.0, a, b, length);
             }
             for (i, p) in self.now.0.iter_mut().enumerate() {
-                contacts.resolve(i, p, &mut self.prev.0[i], radius(i));
+                contacts.resolve(i, p, &mut self.prev.0[i], 0.68);
                 collide(contacts, before.0[i], p, &mut self.prev.0[i], radius(i));
             }
         }
