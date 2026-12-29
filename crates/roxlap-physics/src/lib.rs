@@ -18,6 +18,8 @@
 //! [`RubbleLayer`] merges sleeping stones into editable terrain on resident ground.
 //! See the `foundry`, `physics_lab` and `newtons_cradle` examples.
 
+mod budget;
+pub use budget::SimulationBudget;
 pub mod checkpoint;
 mod debris;
 mod simulation;

@@ -7,64 +7,20 @@ use std::time::Duration;
 pub(super) struct Budget {
     max_debris: Option<usize>,
     pub(super) min_shard_cells: Option<u32>,
-    fixed: bool,
-    pressure: usize,
-    cool_windows: u8,
-    window: Window,
-}
-
-#[derive(Clone, Copy, Default)]
-struct Window {
-    ticks: u8,
-    late: u8,
-    fast: u8,
-}
-
-impl Budget {
-    fn observe(&mut self, elapsed: Duration) {
-        if self.fixed {
-            return;
-        }
-        let target = Duration::from_secs_f64(roxlap_physics::DT);
-        self.window.ticks += 1;
-        self.window.late += u8::from(elapsed > target);
-        self.window.fast += u8::from(elapsed < target.mul_f64(0.7));
-        if self.window.ticks == 8 {
-            let window = std::mem::take(&mut self.window);
-            self.adjust(window);
-        }
-    }
-
-    fn adjust(&mut self, window: Window) {
-        // Ignore isolated spikes. Restore detail only after three windows
-        // with spare time, so a busy pile doesn't oscillate between limits.
-        if window.late >= 6 {
-            self.pressure = (self.pressure + 1).min(3);
-        }
-        if window.fast >= 6 {
-            self.cool_windows += 1;
-            if self.cool_windows == 3 {
-                self.pressure = self.pressure.saturating_sub(1);
-                self.cool_windows = 0;
-            }
-        } else {
-            self.cool_windows = 0;
-        }
-    }
+    load: roxlap_physics::SimulationBudget,
 }
 
 impl Works {
     pub fn observe_destruction_time(&mut self, elapsed: Duration) {
-        self.budget.observe(elapsed);
+        self.budget.load.observe(elapsed);
     }
 
     pub fn debris_pressure(&self) -> usize {
-        self.budget.pressure
+        self.budget.load.pressure()
     }
 
     pub fn fix_debris_budget(&mut self) {
-        self.budget.fixed = true;
-        self.budget.pressure = 0;
+        self.budget.load = roxlap_physics::SimulationBudget::new(Duration::ZERO, 0);
     }
 
     pub fn set_debris_budget(&mut self, max: usize) {
