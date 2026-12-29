@@ -14,9 +14,9 @@
 //! To depend on roxlap from your own game, add to `Cargo.toml`:
 //!
 //! ```toml
-//! roxlap-render = "0.33"   # SceneRenderer facade (this crate)
-//! roxlap-scene  = "0.33"   # Scene / Grid / edits / streaming
-//! roxlap-core   = "0.33"   # Camera + OpticastSettings
+//! roxlap-render = "0.34"   # SceneRenderer facade (this crate)
+//! roxlap-scene  = "0.34"   # Scene / Grid / edits / streaming
+//! roxlap-core   = "0.34"   # Camera + OpticastSettings
 //! ```
 //!
 //! The `// ANCHOR:` comments mark sections included verbatim by the

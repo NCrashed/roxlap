@@ -20,12 +20,12 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-roxlap-core = { path = "../roxlap-core", version = "0.33" }
-roxlap-scene = { path = "../roxlap-scene", version = "0.33" }
+roxlap-core = { path = "../roxlap-core", version = "0.34" }
+roxlap-scene = { path = "../roxlap-scene", version = "0.34" }
 glam = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-roxlap-render = { path = "../roxlap-render", version = "0.33" }
+roxlap-render = { path = "../roxlap-render", version = "0.34" }
 # Pinned to the version of the `wasm-bindgen-cli` in nixpkgs: the macro and
 # the tool must match. Change both together.
 wasm-bindgen = "=0.2.130"

@@ -18,9 +18,9 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # The game itself, shared with roxlap-cave-demo.
-roxlap-cave-common = { path = "../roxlap-cave-common", version = "0.33" }
-roxlap-core = { path = "../roxlap-core", version = "0.33" }
-roxlap-render = { path = "../roxlap-render", version = "0.33" }
+roxlap-cave-common = { path = "../roxlap-cave-common", version = "0.34" }
+roxlap-core = { path = "../roxlap-core", version = "0.34" }
+roxlap-render = { path = "../roxlap-render", version = "0.34" }
 glam = { workspace = true }
 
 # wasm-bindgen / web-sys versions pinned to the same major+minor as

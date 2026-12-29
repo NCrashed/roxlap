@@ -194,14 +194,14 @@ dependencies = [
 
 [[package]]
 name = "roxlap-cavegen"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "roxlap-formats",
 ]
 
 [[package]]
 name = "roxlap-core"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "glam",
  "rayon",
@@ -210,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "roxlap-formats"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "glam",
  "miniz_oxide",
@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "roxlap-scene"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "bincode",
  "crossbeam-channel",

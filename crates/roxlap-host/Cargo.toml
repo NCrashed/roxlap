@@ -24,8 +24,8 @@ name = "roxlap-host"
 path = "src/main.rs"
 
 [dependencies]
-roxlap-core = { path = "../roxlap-core", version = "0.33" }
-roxlap-formats = { path = "../roxlap-formats", version = "0.33" }
+roxlap-core = { path = "../roxlap-core", version = "0.34" }
+roxlap-formats = { path = "../roxlap-formats", version = "0.34" }
 glam = { workspace = true }
 # winit + softbuffer is a pure-Rust windowing + framebuffer-blit pair
 # that compiles on Linux / Windows / macOS today and on wasm32 once

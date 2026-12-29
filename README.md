@@ -113,16 +113,17 @@ unified `roxlap-render` facade picks CPU or GPU and falls back automatically.
 
 ## Use it in your game
 
-Depend on the facade + the scene graph (the other crates come in
-transitively):
+Roxlap 0.34 requires Rust 1.95 or newer. For a winit game, add these
+dependencies to `Cargo.toml`.
 
 <!-- ANCHOR: deps -->
 ```toml
 [dependencies]
-roxlap-render = "0.33"   # SceneRenderer — one renderer over CPU + GPU
-roxlap-scene  = "0.33"   # Scene / Grid / edits / streaming
-roxlap-core   = "0.33"   # Camera + per-frame render settings
-glam          = "0.30"
+roxlap-render = "0.34"   # SceneRenderer — one renderer over CPU + GPU
+roxlap-scene  = "0.34"   # Scene / Grid / edits / streaming
+roxlap-core   = "0.34"   # Camera + per-frame render settings
+glam          = "0.34"
+winit         = "0.30"   # Window type used in the example below
 ```
 <!-- ANCHOR_END: deps -->
 
@@ -273,9 +274,10 @@ Building something on roxlap? Open a PR to add it here.
 | [`roxlap-formats`](https://github.com/NCrashed/roxlap/tree/master/crates/roxlap-formats) | On-disk file format parsers (`.vxl`, `.kv6`, `.kvx`, `.kfa`) **plus the voxel-edit module** — `delslab` / `insslab` / `ScumCtx` plus high-level `set_spans` / `set_cube` / `set_sphere` / `set_rect` (with bit-exact byte equivalence to voxlap C's `setspans` validated against captured fixtures). No renderer dependency; useful standalone for level editors, asset converters, and procedural-world tools. |
 | [`roxlap-cavegen`](https://github.com/NCrashed/roxlap/tree/master/crates/roxlap-cavegen) | Procedural cave generation. Worley-distance shape classification + Perlin overlay, two visual presets (`BlueCaveGenerator`, `MagCaveGenerator`) matching Ken + Tom Dobrowolski's 2003 *Justfly* demo screenshots, and a `pack_dense_grid_to_vxl` helper that folds a dense voxel mask + colour grid into voxlap's slab format. Pure-Rust (no `cmake` / C++ build deps). |
 | [`roxlap-scene`](https://github.com/NCrashed/roxlap/tree/master/crates/roxlap-scene) | The scene-graph layer above the per-chunk renderer: many independently-placed chunked voxel grids in one f64 world (`GridTransform` = position + quaternion), cross-chunk raycast composition, runtime edits, serde snapshots, far-LOD billboards, chunk streaming + procedural generation (`ChunkGenerator`), and world queries — `Scene::raycast`, `resolve_voxel`, `Grid::voxel_solid` / `voxel_color`. |
+| [`roxlap-audio`](https://github.com/NCrashed/roxlap/tree/master/crates/roxlap-audio) | Scene acoustics, procedural material impacts, optional Kira playback and stereo capture. |
 | [`roxlap-physics`](https://github.com/NCrashed/roxlap/tree/master/crates/roxlap-physics) | Optional native 60 Hz rigid bodies with hinges, chains and tethers. Terrain colliders stream asynchronously around multiple anchors. See the [interactive and headless examples](https://github.com/NCrashed/roxlap/blob/master/crates/roxlap-physics/README.md) with a collapsing floor and Newton’s cradle. |
 | [`roxlap-gpu`](https://github.com/NCrashed/roxlap/tree/master/crates/roxlap-gpu) | Optional GPU renderer — a WGPU/WGSL compute-shader voxel marcher (two-level chunk + voxel DDA, per-chunk decompress/upload, multi-grid composition, sky + fog, edit/stream invalidation, KV6 sprite model-DDA, scene-grid mip LOD, chunk-AABB empty-space skip). Sibling to the CPU opticast, not a replacement; same retro look, much higher frame rates. |
-| [`roxlap-launcher`](crates/roxlap-launcher/README.md) | Native winit display options, Windows settings and progress dialogs, startup logs and background shader preparation. |
+| [`roxlap-launcher`](https://github.com/NCrashed/roxlap/tree/master/crates/roxlap-launcher) | Native winit display options, Windows settings and progress dialogs, startup logs and background shader preparation. |
 | [`roxlap-capture`](https://github.com/NCrashed/roxlap/tree/master/crates/roxlap-capture) | Native gameplay recording from either renderer to H.264 MP4 through FFmpeg. Enable `audio` to include the game's stereo mix. |
 | [`roxlap-render`](https://github.com/NCrashed/roxlap/tree/master/crates/roxlap-render) | Unified renderer facade — one `SceneRenderer` over the CPU opticast and the GPU marcher with **automatic CPU fallback**. Owns presentation, the Scene→GPU bridge, sprites + animated voxel clips, **Doom-style GIF billboard sprites** (`gif` feature: `gif_import` + `add_billboard_instance` / `BillboardActor` — camera-facing animated cutouts that cast + receive shadows), screen→world picking (`pick` / `pixel_ray` / `view_ray` / `pick_depth`), depth-tested overlay lines (`draw_lines` — editor gizmos occluded by the scene), and a **fixed-resolution post pipeline** (`set_render_resolution` renders into a fixed logical grid nearest-upscaled to the window so FPS stops tracking window size; `set_ssaa` supersamples; `set_posterize` reduced-palette + dither for the retro look). Hosts stay thin: build a `Scene`, advance it, call `render`. |
 | [`roxlap-cli`](https://github.com/NCrashed/roxlap/tree/master/crates/roxlap-cli) | Command-line asset tool: `info` identifies + summarises any roxlap-readable file (`.vox`/`.kv6`/`.kvx`/`.vxl`/`.kfa`/`.rvc`/`.rkc`/scene snapshots), `vox2kv6` and `vox2rvc` convert MagicaVoxel models into sprite models / animated voxel clips. |
@@ -334,8 +336,10 @@ underneath.
 
 ## Status
 
-Published on crates.io (`roxlap-core`, `-formats`, `-cavegen`, `-scene`,
-`-gpu`, `-render`). The CPU renderer is feature-complete: voxel terrain
+The 0.34 release on crates.io includes `roxlap-core`, `roxlap-formats`,
+`roxlap-cavegen`, `roxlap-scene`, `roxlap-gpu`, `roxlap-render`,
+`roxlap-physics`, `roxlap-audio`, `roxlap-capture`, `roxlap-launcher`
+and `roxlap-cli`. The CPU renderer is feature-complete: voxel terrain
 (`opticast` + `grouscan`), animated kv6 sprites, world-voxel lighting,
 textured panoramic sky, per-arch SIMD (SSE2 / NEON / wasm simd128), and
 rayon multicore. On top, the **scene graph** (S1–S7: multi-grid f64 world,

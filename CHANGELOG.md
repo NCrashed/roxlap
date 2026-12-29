@@ -7,7 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.0] — 2026-12-30
+
+**Destructible worlds, streamed terrain and gameplay capture.** Cut the
+supports of a suspension bridge, break a temple column or watch an eruption
+reach the streets of Helios. Foundry uses the same public APIs that games
+can use to simulate, render, save and record the results.
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --city --fresh
+```
+
+Press **X** to start the eruption. **F10** starts and stops recording
+when FFmpeg with libx264 is on PATH. The [Foundry guide](crates/roxlap-physics/README.md)
+covers the controls, other scenes and engine integration.
+
 ### Added
+
+- **New crate `roxlap-physics`.** Fixed-step Rapier simulation with
+  asynchronous terrain colliders around active anchors, joints, dragging
+  and a dedicated simulation thread. Edit moving bodies, detach unsupported
+  terrain and fracture solids with material-specific impact patterns.
+  Masonry transfers loads between supports and can fail in stages.
+- Stream detached bodies, merge settled rubble into terrain and save
+  changed chunks and game records with the incremental checkpoint journal.
+  `TerrainBrush` and `VoxelVolume::apply_split` preserve colours and material
+  IDs when geometry separates. `Texture3D` supplies newly exposed interiors.
+- **New crate `roxlap-capture`.** Record the scene from either native
+  renderer to H.264 MP4 through FFmpeg. The optional `audio` feature
+  includes the stereo game mix. Readback and encoding run on a worker.
+- **New crate `roxlap-launcher`.** Native winit display settings, Windows
+  settings and loading dialogs, startup logs and shader warmup.
+  `SceneRenderer` also reports software adapters and GPU fallback reasons.
+- Mount indexed VXL terrain archives, stream fine detail into a bounded
+  GPU cache and request a future camera position with `Scene::preload_detail`.
+  Requests expire and the current view takes priority. `SceneLoader` can
+  prepare uploads off the window thread.
+- Shadowed light shafts on the GPU, animated underwater caustics and
+  world-space solar shadows. Run the `volumetric_light` example in
+  `roxlap-render` to see the temple at sunset and in moonlight.
+- `DynamicResolution` adjusts the render size from frame timings.
+  `VoxelTiles` and `TiledSprites` update edited regions of a moving model.
+- `roxlap-audio` adds a procedural impact bank for pairs of materials,
+  an optional physics integration, a stereo capture tap and recovery
+  after audio device loss.
+- The Sun Foundry, Solar Aqueduct, Court of the Sun and Helios examples
+  share one executable. **F5** saves and **F9** loads the current scene.
+  The physics lab and Newton's cradle demonstrate smaller setups.
 
 - Optional `FrameParams::aerial_fog` on CPU and GPU. `AerialFog` varies the
   haze with world height, viewing direction and light direction. Use
@@ -25,6 +71,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking.** The workspace uses Rust 2024 and requires Rust 1.95
+  (previously 1.92). Update direct dependencies that share types with
+  Roxlap to `glam` 0.34, `wgpu` 30 and `egui` 0.38. The SDL example
+  now links SDL3. Use `FrameParams::new` to initialise the new optional
+  rendering fields.
 - **Breaking:** `roxlap_formats::xform::Quat` is now `glam::Quat`.
   `rotate(v)` becomes `q * v`, `nlerp` becomes `lerp`, `from_basis`
   becomes `from_mat3`, and the Euler functions take `EulerRot::ZYX`
@@ -83,6 +134,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Overlapping translucent sprites and voxel clips now composite by depth
+  on CPU and GPU. The nearest surfaces keep their place when animated
+  models cross each other or pass in front of translucent terrain.
 - `Scene::resolve_voxel` and `SceneRenderer::pick` find the voxel on finely
   scaled grids and at a slant. They looked half a world unit further in, which
   could be past a thin or finely scaled surface, and took the first grid
@@ -4048,7 +4102,8 @@ Initial public release of the roxlap workspace.
 [0.1.1]: https://github.com/NCrashed/roxlap/releases/tag/v0.1.1
 [0.1.0]: https://github.com/NCrashed/roxlap/releases/tag/v0.1.0
 
-[Unreleased]: https://github.com/NCrashed/roxlap/compare/v0.33.0...HEAD
+[Unreleased]: https://github.com/NCrashed/roxlap/compare/v0.34.0...HEAD
+[0.34.0]: https://github.com/NCrashed/roxlap/compare/792c1dbe79e40a4df147ad7ec07d105b73bd00b2...v0.34.0
 [0.33.0]: https://github.com/NCrashed/roxlap/compare/v0.32.0...v0.33.0
 [0.32.0]: https://github.com/NCrashed/roxlap/compare/v0.31.1...v0.32.0
 [0.31.1]: https://github.com/NCrashed/roxlap/compare/v0.31.0...v0.31.1

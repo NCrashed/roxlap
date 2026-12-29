@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
-readme.workspace = true
+readme = "README.md"
 description = "Fixed-step rigid bodies and asynchronous local terrain collision for Roxlap voxel scenes."
 keywords = ["voxels", "physics", "rapier", "streaming"]
 categories = ["game-development", "simulation"]
@@ -19,9 +19,9 @@ glam.workspace = true
 rapier3d-f64 = "0.36.1"
 rstar = "0.13.1"
 tempfile = { version = "3.27", default-features = false }
-roxlap-core = { path = "../roxlap-core", version = "0.33" }
-roxlap-formats = { path = "../roxlap-formats", version = "0.33" }
-roxlap-scene = { path = "../roxlap-scene", version = "0.33" }
+roxlap-core = { path = "../roxlap-core", version = "0.34" }
+roxlap-formats = { path = "../roxlap-formats", version = "0.34" }
+roxlap-scene = { path = "../roxlap-scene", version = "0.34" }
 
 [dev-dependencies]
 gif.workspace = true

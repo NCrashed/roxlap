@@ -2794,7 +2794,7 @@ checksum = "4e27ee8bb91ca0adcf0ecb116293afa12d393f9c2b9b9cd54d33e8078fe19839"
 
 [[package]]
 name = "roxlap-audio"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "glam 0.34.4",
  "kira",
@@ -2807,7 +2807,7 @@ dependencies = [
 
 [[package]]
 name = "roxlap-capture"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "crossbeam-channel",
  "roxlap-audio",
@@ -2817,7 +2817,7 @@ dependencies = [
 
 [[package]]
 name = "roxlap-cave-common"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "glam 0.34.4",
  "roxlap-audio",
@@ -2830,7 +2830,7 @@ dependencies = [
 
 [[package]]
 name = "roxlap-cave-demo"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "env_logger",
  "roxlap-cave-common",
@@ -2841,7 +2841,7 @@ dependencies = [
 
 [[package]]
 name = "roxlap-cave-web"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "console_error_panic_hook",
  "glam 0.34.4",
@@ -2856,14 +2856,14 @@ dependencies = [
 
 [[package]]
 name = "roxlap-cavegen"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "roxlap-formats",
 ]
 
 [[package]]
 name = "roxlap-cli"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "gif",
  "glam 0.34.4",
@@ -2875,7 +2875,7 @@ dependencies = [
 
 [[package]]
 name = "roxlap-core"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "flate2",
  "glam 0.34.4",
@@ -2885,7 +2885,7 @@ dependencies = [
 
 [[package]]
 name = "roxlap-formats"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "flate2",
  "gif",
@@ -2896,7 +2896,7 @@ dependencies = [
 
 [[package]]
 name = "roxlap-gpu"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "bytemuck",
  "egui",
@@ -2914,7 +2914,7 @@ dependencies = [
 
 [[package]]
 name = "roxlap-host"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "flate2",
  "glam 0.34.4",
@@ -2927,7 +2927,7 @@ dependencies = [
 
 [[package]]
 name = "roxlap-launcher"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "roxlap-render",
  "windows-sys 0.61.2",
@@ -2936,7 +2936,7 @@ dependencies = [
 
 [[package]]
 name = "roxlap-physics"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "bincode",
  "crc32fast",
@@ -2953,7 +2953,7 @@ dependencies = [
 
 [[package]]
 name = "roxlap-render"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "bytemuck",
  "egui",
@@ -2974,7 +2974,7 @@ dependencies = [
 
 [[package]]
 name = "roxlap-scene"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "bincode",
  "crossbeam-channel",
@@ -2990,7 +2990,7 @@ dependencies = [
 
 [[package]]
 name = "roxlap-scene-demo"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "egui",
  "egui-winit",
@@ -3012,7 +3012,7 @@ dependencies = [
 
 [[package]]
 name = "roxlap-sdl-demo"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "env_logger",
  "glam 0.34.4",
@@ -3025,7 +3025,7 @@ dependencies = [
 
 [[package]]
 name = "roxlap-web"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "console_error_panic_hook",
  "glam 0.34.4",

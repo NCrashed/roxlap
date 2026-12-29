@@ -13,7 +13,7 @@ readme = "README.md"
 workspace = true
 
 [dependencies]
-roxlap-render = { path = "../roxlap-render", version = "0.33" }
+roxlap-render = { path = "../roxlap-render", version = "0.34" }
 winit = "0.30"
 
 [target.'cfg(windows)'.dependencies]
