@@ -1,43 +1,26 @@
 use super::*;
 use crate::architecture::paint;
 use crate::edit::Volume;
-use crate::sound::city::Effect;
 use glam::{DQuat, IVec3};
-use roxlap_physics::{Anchor, Config};
+use roxlap_audio::impact::{Cue, Effect, Pair, Size};
+use roxlap_physics::{Anchor, BodyId, Config};
 use roxlap_scene::{GridTransform, Scene};
 use std::time::{Duration, Instant};
 
 #[test]
-fn the_weaker_surface_sets_the_response_in_either_order() {
-    for (a, b, expect) in [
-        (GRANITE, GRANITE, Some(Pair::Granite)),
-        (SANDSTONE, SANDSTONE, Some(Pair::Sandstone)),
-        (SANDSTONE, GRANITE, Some(Pair::Sandstone)),
-        (SOIL, GRANITE, Some(Pair::Soil)),
-        (SANDSTONE, SOIL, Some(Pair::Soil)),
-        (TIMBER, GRANITE, Some(Pair::WoodStone)),
-        (TIMBER, SANDSTONE, Some(Pair::WoodStone)),
-        (TIMBER, SOIL, Some(Pair::WoodSoil)),
-        (TIMBER, TIMBER, Some(Pair::WoodWood)),
-        (CERAMIC, GRANITE, Some(Pair::CeramicStone)),
-        (CERAMIC, SANDSTONE, Some(Pair::CeramicStone)),
-        (GLASS, GRANITE, Some(Pair::GlassStone)),
-        (CERAMIC, SOIL, Some(Pair::CeramicSoil)),
-        (CERAMIC, TIMBER, Some(Pair::CeramicWood)),
-        (CERAMIC, CERAMIC, Some(Pair::CeramicCeramic)),
-        (GLASS, SANDSTONE, Some(Pair::GlassStone)),
-        (GLASS, SOIL, Some(Pair::GlassSoil)),
-        (GLASS, TIMBER, Some(Pair::GlassWood)),
-        (GLASS, CERAMIC, Some(Pair::GlassCeramic)),
-        (GLASS, GLASS, Some(Pair::GlassGlass)),
-        (GLASS, 0, None),
-        (CERAMIC, 0, None),
-        (TIMBER, 255, None),
-        (SOIL, SOIL, None),
+fn configured_material_ids_are_distinct_and_unknown_ids_are_silent() {
+    for (id, m) in [
+        (GRANITE, Surface::Granite),
+        (SANDSTONE, Surface::Sandstone),
+        (SOIL, Surface::Soil),
+        (TIMBER, Surface::Wood),
+        (CERAMIC, Surface::Ceramic),
+        (GLASS, Surface::Glass),
     ] {
-        assert_eq!(response(a, b), expect);
-        assert_eq!(response(b, a), expect);
+        assert_eq!(surface(id), Some(m));
     }
+    assert_eq!(surface(0), None);
+    assert_eq!(surface(255), None);
 }
 
 fn stone(
@@ -110,7 +93,7 @@ fn drop_on(moving: u8, target: u8, fixed: bool, kg: f64, speed: f64) -> Cue {
             assert!(start.elapsed() < Duration::from_secs(8));
             std::thread::sleep(Duration::from_millis(1));
         }
-        if let Some(cue) = loudest(grid, &world, &works, &chips, &impacts) {
+        if let Some(cue) = cues(grid, &world, &works, &chips, &impacts).landing {
             let face = target_body.map_or(8., |id| world.body(id).unwrap().position.z - 2.);
             assert!((cue.at.z - face).abs() < 1.0, "{cue:?} vs {face}");
             return cue;
@@ -153,32 +136,6 @@ fn the_crust_is_hard_only_at_intact_paving() {
     }
     assert_eq!(floor(SOIL, sand), SOIL);
     assert_eq!(floor(SOIL, field), SOIL);
-}
-
-#[test]
-fn low_speed_or_unrelated_impacts_cannot_mask_an_audible_contact() {
-    let mut best = Strongest::default();
-    best.consider(1.8, 1000., || panic!("slow"));
-    best.consider(8., 0.15, || panic!("too light"));
-    best.consider(8., 1., || Some((Pair::Granite, 2., DVec3::Y)));
-    assert!(best.cue.is_none());
-    best.consider(10., 500., || None);
-    best.consider(8., 17., || Some((Pair::Sandstone, 36., DVec3::X)));
-    best.consider(8., 17., || panic!("mirror"));
-    best.consider(9., 10., || panic!("weaker"));
-    assert_eq!(best.cue.unwrap().at, DVec3::X);
-}
-
-#[test]
-fn energy_thresholds_include_the_first_audible_contact() {
-    for (pair, threshold) in [(Pair::Granite, 18.), (Pair::CeramicStone, 1.)] {
-        let mut best = Strongest::default();
-        let collision = || Some((pair, 1., DVec3::ZERO));
-        best.consider(2., threshold - 0.01, collision);
-        assert!(best.cue.is_none());
-        best.consider(2., threshold, collision);
-        assert_eq!(best.cue.unwrap().effect, Effect::Contact(pair, Size::Chip));
-    }
 }
 
 #[test]

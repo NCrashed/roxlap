@@ -22,6 +22,7 @@ covers controls, saves, destruction and profiling.
 | Editing an object without replacing its whole model | [`VoxelSource`](../roxlap-scene/src/voxel_source.rs), [`VoxelTiles`](../roxlap-render/src/tiles.rs) and [`TiledSprites`](../roxlap-render/src/tiles/instances.rs) | [Strokes](examples/foundry/edit.rs) and [render updates](examples/foundry/props/presentation.rs) |
 | Pulling a body by a picked corner | [`PhysicsWorld::pin_at`, `move_pin` and `joint_points`](../roxlap-physics/src/joint.rs) | [Grab and release](examples/foundry/play.rs) |
 | Automatic internal resolution | [`DynamicResolution`](../roxlap-render/src/resolution.rs) | [Presets](examples/foundry/quality.rs) and [frame timing](examples/foundry/main.rs) |
+| Material sounds from solver contacts | [`impact::Thresholds` and `impact::Bank`](../roxlap-audio/src/impact.rs) | [Surface mapping](examples/foundry/props/city/contacts.rs) and [playback](examples/foundry/sound/city.rs) |
 | Native MP4 clips with optional game audio | [`roxlap_capture::Recorder`](../roxlap-capture/src/lib.rs) | [F10 notifications and paths](examples/foundry/recorder.rs) and [frame loop](examples/foundry/main.rs) |
 | Settled fragments that become editable terrain | [`RubbleLayer` and `RubblePolicy`](../roxlap-physics/src/chips/rubble.rs) | [Placement rules](examples/foundry/props/rubble.rs) |
 

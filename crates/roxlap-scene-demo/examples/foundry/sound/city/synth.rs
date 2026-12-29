@@ -1,35 +1,10 @@
 //! Offline synthesis, reused for device playback and the tour soundtrack.
 //! Short individual voices and a separate massed cheer for the arena.
-mod masonry;
 mod voices;
-use super::{Effect, RATE, Size, SoundBuffer};
-use roxlap_audio::synth::{Noise, contact};
+use super::{Effect, RATE, SoundBuffer};
+use roxlap_audio::synth::{Formant, Noise, finish_one_shot};
 use std::f32::consts::{PI, TAU};
 const HZ: f32 = RATE as f32;
-
-struct Formant {
-    a: f32,
-    b: f32,
-    x: f32,
-    y: f32,
-}
-impl Formant {
-    fn new(freq: f32, bw: f32) -> Self {
-        let r = (-PI * bw / HZ).exp();
-        Self {
-            a: 2. * r * (TAU * freq / HZ).cos(),
-            b: r * r,
-            x: 0.,
-            y: 0.,
-        }
-    }
-    fn feed(&mut self, input: f32) -> f32 {
-        let v = input + self.a * self.x - self.b * self.y;
-        self.y = self.x;
-        self.x = v;
-        v
-    }
-}
 
 fn syllable(
     samples: &mut [f32],
@@ -161,9 +136,6 @@ pub(super) fn takes(effect: Effect) -> usize {
         Effect::Market => voices::TRADERS.len(),
         Effect::Cry => voices::CALLS.len(),
         Effect::Wilhelm => 1,
-        Effect::Ball => 7,
-        Effect::Collapse => 5,
-        Effect::Contact(..) => 4,
         _ => 2,
     }
 }
@@ -172,21 +144,12 @@ fn duration(effect: Effect, variant: usize) -> f32 {
     match effect {
         Effect::Market => 1.36,
         Effect::Steel => 0.75,
-        Effect::Ball => 0.46 + 0.006 * variant as f32,
-        Effect::Collapse => 2.42 + 0.12 * variant as f32,
         Effect::Cry => voices::CALLS[variant].seconds,
         _ => 2.25,
     }
 }
 
 pub(super) fn clip(effect: Effect, variant: usize) -> SoundBuffer {
-    if let Effect::Contact(pair, size) = effect {
-        let scale = match size {
-            Size::Chip => 0.55,
-            Size::Block => 1.,
-        };
-        return contact::spatial(pair, scale, variant as u32 + 1);
-    }
     if effect == Effect::Wilhelm {
         // Sunset Editorial / USC, CC0. Source and conversion in wilhelm.md.
         let samples = include_bytes!("wilhelm.s16le")
@@ -199,7 +162,7 @@ pub(super) fn clip(effect: Effect, variant: usize) -> SoundBuffer {
         };
     }
     let mut samples = render(effect, variant);
-    finish(&mut samples);
+    finish_one_shot(&mut samples);
     SoundBuffer {
         samples,
         sample_rate: RATE,
@@ -215,8 +178,6 @@ fn render(effect: Effect, variant: usize) -> Vec<f32> {
         Effect::Market => voices::phrase(&mut samples, &mut noise, variant),
         Effect::Cry => voices::CALLS[variant].render(&mut samples, &mut noise),
         Effect::Steel => clang(&mut samples, &mut noise, variant),
-        Effect::Ball => masonry::shot(&mut samples, &mut noise),
-        Effect::Collapse => masonry::collapse(&mut samples, &mut noise, variant),
         _ => eruption(&mut samples, &mut noise, effect),
     }
     samples
@@ -225,14 +186,5 @@ fn render(effect: Effect, variant: usize) -> Vec<f32> {
 fn clang(samples: &mut [f32], noise: &mut Noise, variant: usize) {
     for (i, v) in samples.iter_mut().enumerate() {
         *v = steel(i as f32 / HZ, noise, 0.92 + variant as f32 * 0.135);
-    }
-}
-
-fn finish(samples: &mut [f32]) {
-    let peak = samples.iter().copied().map(f32::abs).fold(0.01, f32::max);
-    let len = samples.len();
-    for (i, v) in samples.iter_mut().enumerate() {
-        let fade = (i as f32 / 64.).min(1.) * ((len - i - 1) as f32 / 1800.).min(1.);
-        *v = (*v * 1.65 / peak).tanh() * fade;
     }
 }

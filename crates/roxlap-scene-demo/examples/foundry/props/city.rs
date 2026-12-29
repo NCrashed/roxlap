@@ -288,11 +288,11 @@ impl City {
         chips: &TerrainChipping,
         hits: &roxlap_physics::Impacts,
     ) {
-        self.sounds
-            .extend(contacts::shot(world, works, chips, hits));
-        if let Some(cue) = contacts::loudest(self.grid, world, works, chips, hits) {
-            self.sounds.push(cue);
-        }
+        self.sounds.extend(
+            contacts::cues(self.grid, world, works, chips, hits)
+                .into_iter()
+                .map(crate::sound::city::Cue::from),
+        );
     }
 
     fn wake_hit(&mut self, grid: GridId, cell: IVec3) {

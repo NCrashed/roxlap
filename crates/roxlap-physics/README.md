@@ -808,9 +808,16 @@ per 320 ms. When several steps arrive together, the louder contact at
 the listener wins. A structural failure plays its own layered rumble.
 A building must settle for three seconds before it can start another.
 
-The audio worker prepares the [procedural contact bank](../roxlap-audio/src/synth/contact.rs)
-when it opens the device. Both the live game and the recorded tours
-position the mono source in space. To generate a sound in another project,
+The audio worker prepares the [procedural contact bank](../roxlap-audio/src/impact.rs)
+when it opens the device. Enable `roxlap-audio/physics` to use
+`Thresholds::cues` with `Impacts`. Map game material IDs to `Surface`
+before editing the struck voxel. For a rotating body use
+`volume.contact_material(pivot + local / scale)`. The callback receives the
+local contact relative to the pivot in world units. See the [audio chapter](../../docs/book/src/audio.md#collisions-and-breaking-masonry)
+and [listening example](../roxlap-audio/examples/material_impacts.rs).
+
+Both live playback and recorded tours position the mono source in space.
+To generate a sound in another project,
 call `roxlap_audio::synth::contact::spatial(pair, size, seed)` for a 48 kHz
 `SoundBuffer`, or `render` in the same module for stereo frames. Size 1.0
 gives a block and 0.55 gives a chip. Reuse prepared buffers during play.

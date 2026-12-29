@@ -24,21 +24,23 @@ impl Mix {
         let eye = DVec3::from_array(camera.pos);
         let rush = self.passage.hear(wave, eye);
         let events = cues.into_iter().chain(rush.into_iter().flatten());
-        for (cue, gain) in super::audible(eye, events) {
-            let pan = (cue.at - eye).normalize_or_zero().dot(camera.right.into()) as f32;
-            let weights = [
-                (1. - pan * 0.86).sqrt() * gain,
-                (1. + pan * 0.86).sqrt() * gain,
-            ];
-            let now = std::time::Duration::from_secs_f64(self.cursor as f64 / f64::from(RATE));
-            let Some(clip) = self.bank.at(cue.effect, now) else {
-                continue;
-            };
-            for (out, &v) in self.samples[self.cursor..].iter_mut().zip(&clip.samples) {
-                out[0] += v * weights[0];
-                out[1] += v * weights[1];
-            }
-        }
+        let now = std::time::Duration::from_secs_f64(self.cursor as f64 / f64::from(RATE));
+        self.bank.play(
+            eye,
+            now,
+            events,
+            |roxlap_audio::impact::Voice { at, gain, sound }| {
+                let pan = (at - eye).normalize_or_zero().dot(camera.right.into()) as f32;
+                let weights = [
+                    (1. - pan * 0.86).sqrt() * gain,
+                    (1. + pan * 0.86).sqrt() * gain,
+                ];
+                for (out, &v) in self.samples[self.cursor..].iter_mut().zip(&sound.samples) {
+                    out[0] += v * weights[0];
+                    out[1] += v * weights[1];
+                }
+            },
+        );
         self.cursor += (RATE / 30) as usize;
     }
     pub fn save(self, dir: &Path) -> io::Result<()> {

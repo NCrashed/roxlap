@@ -56,7 +56,7 @@ fn city_shots_excite_the_surface_before_chipping_it() {
         run(&mut p, &mut c, 24);
         let cues = p.take_sounds();
         assert!(
-            cues.iter().any(|cue| cue.effect == Effect::Strike(pair)),
+            cues.iter().any(|cue| cue.effect == Effect::Impact(roxlap_audio::impact::Effect::Strike(pair))),
             "{pair:?} {cues:?}"
         );
     }
@@ -77,11 +77,8 @@ fn city_shots_chip_the_unmarked_hillside() {
         let g = p.scene.grid(id).unwrap();
         assert!(!g.voxel_solid(at), "shot did not cut {at:?}");
         assert!(g.voxel_solid(at + glam::IVec3::Z * 9));
-        assert!(
-            p.take_sounds()
-                .iter()
-                .any(|cue| cue.effect == crate::sound::city::Effect::Ball)
-        );
+        assert!(p.take_sounds().iter().any(|cue| cue.effect
+            == crate::sound::city::Effect::Impact(roxlap_audio::impact::Effect::Projectile)));
     }
     assert!(p.works.fragments() > 0);
 }

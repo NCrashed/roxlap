@@ -138,19 +138,21 @@ impl Device {
         listener: glam::DVec3,
         events: impl Iterator<Item = city::Cue>,
     ) {
-        for (cue, gain) in city::audible(listener, events) {
-            let Some(&key) = self.city.at(cue.effect, self.started.elapsed()) else {
-                continue;
-            };
-            let params = response(scene, listener, Strike { at: cue.at, gain });
-            if let Some(id) = self.audio.play(key, metres(cue.at), Some(&params)) {
-                // Keep only the latest pool of short-lived sources for R/F9.
-                if self.voices.len() >= roxlap_audio::DEFAULT_POOL {
-                    self.voices.pop_front();
+        self.city.play(
+            listener,
+            self.started.elapsed(),
+            events,
+            |roxlap_audio::impact::Voice { at, gain, sound }| {
+                let params = response(scene, listener, Strike { at, gain });
+                if let Some(id) = self.audio.play(*sound, metres(at), Some(&params)) {
+                    // Keep only the latest pool of short-lived sources for R/F9.
+                    if self.voices.len() >= roxlap_audio::DEFAULT_POOL {
+                        self.voices.pop_front();
+                    }
+                    self.voices.push_back(id);
                 }
-                self.voices.push_back(id);
-            }
-        }
+            },
+        );
     }
 }
 
@@ -212,6 +214,55 @@ mod tests {
         let heard = response(&roxlap_scene::Scene::new(), glam::DVec3::ZERO, strike);
         assert!((heard.gain_db + 6.02).abs() < 0.01);
     }
+    #[cfg(feature = "foundry-audio")]
+    #[test]
+    #[ignore = "requires a running audio device"]
+    fn material_landing_reaches_the_live_mix_and_reset_releases_the_voice() {
+        use glam::DVec3;
+        use roxlap_audio::impact::{Contact, Strongest, Surface};
+        use std::{
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let mut playback = Playback::open().unwrap();
+        let limit = Instant::now() + Duration::from_secs(30);
+        let mut mix = loop {
+            if let Some(tap) = playback.capture_mix() {
+                break tap;
+            }
+            assert!(Instant::now() < limit, "audio device not ready");
+            thread::sleep(Duration::from_millis(10));
+        };
+        let mut tick = Strongest::default();
+        tick.consider(6., 12., || {
+            Contact::fixed((Surface::Glass, 2.), Surface::Wood, DVec3::X * 16.)
+        });
+        let cue = city::Cue::from(tick.cue().unwrap());
+        let scene = roxlap_scene::Scene::new();
+        let camera = roxlap_core::Camera::from_yaw_pitch([0.; 3], 0., 0.);
+        playback.update(&scene, &camera, None, None, &[cue, cue]);
+        assert_eq!(playback.output.get().unwrap().voices.len(), 1);
+        let limit = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(block) = mix.pop() {
+                if block
+                    .stereo()
+                    .as_flattened()
+                    .iter()
+                    .any(|v| v.abs() > 0.001)
+                {
+                    break;
+                }
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(Instant::now() < limit, "no impact in the stereo master");
+        }
+        playback.reset();
+        assert!(playback.output.get().unwrap().voices.is_empty());
+    }
+
     #[test]
     fn recording_tracks_physics_ticks_and_overlapping_impacts() {
         let mut out = Recording::new(3);
