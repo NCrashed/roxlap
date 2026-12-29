@@ -71,3 +71,37 @@ fn flywheel_angle_follows_the_signed_motion() {
     b.step();
     assert!((b.angle - 0.5 * b.speed * STEP).abs() < 1e-12);
 }
+
+#[test]
+fn meter_uses_the_cold_sample_and_motor_including_drag_and_leaks() {
+    let mut b = Bench {
+        mode: Mode::Cool,
+        ..Bench::default()
+    };
+    assert_eq!(b.cooling.cop(), None);
+    let mut ticks = 0;
+    while b.sample.frozen() < 1. && ticks < 4800 {
+        b.step();
+        ticks += 1;
+    }
+    assert_eq!(ticks, 3558);
+    assert!((b.cooling.motor - 397.549_256_197).abs() < 1e-8);
+    assert!((b.cooling.net - 446.351_866_745).abs() < 1e-8);
+    assert!((b.cooling.cop().unwrap() - 1.122_758_651).abs() < 1e-8);
+    b.mode = Mode::Heat;
+    run(&mut b, 60);
+    assert_eq!(b.cooling.cop(), None);
+    let c = b.cycle();
+    assert!((c.work_j() / c.hot_j() - 0.307_915_543).abs() < 1e-7);
+    b.mode = Mode::Cool;
+    b.step();
+    assert_eq!(b.cooling.cop(), None);
+    assert_eq!(b.cooling.motor, 0.);
+}
+
+#[test]
+fn no_cooling_ratio_without_both_input_and_useful_cooling() {
+    for (motor, net) in [(0., 1.), (1., 0.), (1., -0.1)] {
+        assert_eq!(Cooling { net, motor }.cop(), None);
+    }
+}

@@ -5,7 +5,7 @@ use std::f64::consts::TAU;
 #[cfg(test)]
 mod tests;
 
-pub const STEP: f64 = 1. / 120.;
+pub const STEP: f64 = roxlap_fluids::Newcomen::STEP;
 pub const MELT: f64 = 273.15;
 const ROOM: f64 = 300.;
 const CAPACITY: f64 = 7.; // hot plate, J/K
@@ -31,7 +31,25 @@ pub enum Mode {
     Cool,
 }
 
+/// Net change in the sample and positive drive work since engaging the cooler.
+#[derive(Default)]
+pub struct Cooling {
+    net: f64,
+    motor: f64,
+}
+
+impl Cooling {
+    pub fn cop(&self) -> Option<f64> {
+        if self.motor > 0. && self.net > 0. {
+            Some(self.net / self.motor)
+        } else {
+            None
+        }
+    }
+}
+
 pub struct Bench {
+    pub cooling: Cooling,
     machine: Stirling,
     pub mode: Mode,
     pub brake: bool,
@@ -44,6 +62,7 @@ pub struct Bench {
 impl Default for Bench {
     fn default() -> Self {
         Self {
+            cooling: Cooling::default(),
             machine: Stirling::new(1e-4, 5e-4, 1e-4, 70. / ROOM).unwrap(),
             mode: Mode::Heat,
             brake: false,
@@ -79,7 +98,14 @@ impl Bench {
         let heat = (source - self.hot) * 4. * STEP;
         let leak = (ROOM - self.sample.kelvin()) * conductance * STEP;
         self.hot += (heat - c.hot_j() * turn / TAU) / CAPACITY;
-        self.sample.0 += leak + c.cold_j() * turn / TAU;
+        let into_sample = leak + c.cold_j() * turn / TAU;
+        self.sample.0 += into_sample;
+        if self.mode == Mode::Cool {
+            self.cooling.motor += (motor * turn).max(0.);
+            self.cooling.net -= into_sample;
+        } else {
+            self.cooling = Cooling::default();
+        }
         heat + leak + (motor - drag * mid) * turn
     }
 }

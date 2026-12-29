@@ -1,7 +1,7 @@
 //! Keep the moving linkages visible between the two readouts.
 use super::{
-    DemoScene, Thermae,
-    plant::{MELT, Mode},
+    DemoScene, Phase, Steam, Thermae,
+    plant::{Bench, MELT, Mode},
 };
 use egui::{Align2, Color32 as Color, FontId, Id, LayerId, Order, Rect, pos2, vec2};
 use std::f64::consts::TAU;
@@ -11,55 +11,11 @@ const AQUA: Color = Color::from_rgb(108, 235, 236);
 const LIGHT: Color = Color::from_rgb(245, 242, 219);
 const MUTED: Color = Color::from_rgb(171, 195, 196);
 
-pub fn paint(ctx: &egui::Context, scene: &Thermae, fps: f64) {
-    let area = ctx.content_rect();
-    let p = ctx.layer_painter(LayerId::new(Order::Background, Id::unique("thermae")));
-    let scale = (area.width() / 760.).clamp(0.65, 1.35);
-    let dark = Color::from_rgba_unmultiplied(11, 26, 34, 236);
-    let text = |x, y, size, color, s: &str| {
-        p.text(
-            pos2(x, y),
-            Align2::LEFT_CENTER,
-            s,
-            FontId::monospace(size * scale),
-            color,
-        );
-    };
-    let b = &scene.bench;
+type Meters = [(&'static str, Color, String); 6];
+
+fn stirling(b: &Bench) -> Meters {
     let c = b.cycle();
-    let (mode, tint) = match b.mode {
-        Mode::Heat => ("ENGINE", BRASS),
-        Mode::Coast => ("COAST", LIGHT),
-        Mode::Cool => ("COOLER", AQUA),
-    };
-    let state = if scene.paused {
-        "PAUSED"
-    } else if b.brake {
-        "BRAKE"
-    } else {
-        mode
-    };
-    let width = area.width();
-    let header = Rect::from_min_size(area.min + vec2(9., 9.), vec2(312., 31.) * scale);
-    p.rect_filled(header, 5., dark);
-    let x = header.left() + 11. * scale;
-    let y = header.center().y;
-    text(x, y, 15., LIGHT, "THERMAE");
-    text(x + 82. * scale, y, 14., tint, state);
-    text(
-        x + 160. * scale,
-        y,
-        12.,
-        MUTED,
-        &format!("{fps:.0} fps  TAB Menu"),
-    );
-    let top = area.bottom() - 80. * scale;
-    p.rect_filled(
-        Rect::from_min_max(pos2(area.left(), top), area.max),
-        0.,
-        dark,
-    );
-    let metrics = [
+    [
         ("HOT PLATE", BRASS, format!("{:.1} °C", b.hot - MELT)),
         (
             "GAS",
@@ -78,7 +34,116 @@ pub fn paint(ctx: &egui::Context, scene: &Thermae, fps: f64) {
             format!("{:.1} °C", b.sample.kelvin() - MELT),
         ),
         ("ICE", AQUA, format!("{:.0}%", 100. * b.sample.frozen())),
-    ];
+    ]
+}
+
+fn performance(b: &Bench) -> String {
+    let c = b.cycle();
+    match b.mode {
+        Mode::Cool => b
+            .cooling
+            .cop()
+            .map_or_else(|| "COP --".into(), |v| format!("COP {v:.2}")),
+        Mode::Heat if b.speed > 0. && c.work_j() > 0. => {
+            format!("Cycle {:.2}%", 100. * c.work_j() / c.hot_j())
+        }
+        _ => String::new(),
+    }
+}
+
+fn steam(s: &Steam) -> Meters {
+    let p = &s.pump;
+    let last = |f: fn(roxlap_fluids::Stroke) -> String| s.last.map_or_else(|| "--".into(), f);
+    [
+        (
+            "BOILER",
+            BRASS,
+            format!("{:.1} °C", p.boiler_kelvin() - MELT),
+        ),
+        (
+            "CYLINDER",
+            LIGHT,
+            format!("{:.1} kPa", p.pressure_pa() / 1000.),
+        ),
+        ("LOAD", AQUA, format!("{} kPa", p.load_pa / 1000)),
+        ("LAST HEAT", BRASS, last(|r| format!("{:.0} J", r.heat_j))),
+        ("LAST WORK", AQUA, last(|r| format!("{:.1} J", r.useful_j))),
+        (
+            "LAST EFF.",
+            LIGHT,
+            last(|r| format!("{:.2}%", 100. * r.efficiency())),
+        ),
+    ]
+}
+
+fn pump_state(s: &Steam) -> (&'static str, Color, String) {
+    let p = &s.pump;
+    let valve = |on| if on { "on" } else { "off" };
+    let status = format!("H {}  I {}", valve(p.firing), valve(p.spraying));
+    let state = match p.phase() {
+        Phase::Boiler => "BOILER",
+        Phase::Return => "RETURN",
+        Phase::Inject => "INJECT",
+        Phase::Power if s.stalled => "STALL",
+        Phase::Power => "PUMP",
+    };
+    (if p.held { "LOCKED" } else { state }, AQUA, status)
+}
+
+fn header(scene: &Thermae) -> (&'static str, Color, String) {
+    if let Some(s) = &scene.steam {
+        return pump_state(s);
+    }
+    let b = &scene.bench;
+    let (mode, tint) = match b.mode {
+        Mode::Heat => ("ENGINE", BRASS),
+        Mode::Coast => ("COAST", LIGHT),
+        Mode::Cool => ("COOLER", AQUA),
+    };
+    (if b.brake { "BRAKE" } else { mode }, tint, performance(b))
+}
+
+pub fn paint(ctx: &egui::Context, scene: &Thermae, fps: f64) {
+    let area = ctx.content_rect();
+    let p = ctx.layer_painter(LayerId::new(Order::Background, Id::unique("thermae")));
+    let scale = (area.width() / 760.).clamp(0.65, 1.35);
+    let dark = Color::from_rgba_unmultiplied(11, 26, 34, 236);
+    let text = |x, y, size, color, s: &str| {
+        p.text(
+            pos2(x, y),
+            Align2::LEFT_CENTER,
+            s,
+            FontId::monospace(size * scale),
+            color,
+        );
+    };
+    let (mode, tint, performance) = header(scene);
+    let state = if scene.paused { "PAUSED" } else { mode };
+    let width = area.width();
+    let header = Rect::from_min_size(area.min + vec2(9., 9.), vec2(421., 31.) * scale);
+    p.rect_filled(header, 5., dark);
+    let x = header.left() + 11. * scale;
+    let y = header.center().y;
+    text(x, y, 15., LIGHT, "THERMAE");
+    text(x + 82. * scale, y, 14., tint, state);
+    text(
+        x + 160. * scale,
+        y,
+        12.,
+        MUTED,
+        &format!("{fps:.0} fps  TAB Menu"),
+    );
+    text(x + 298. * scale, y, 13., tint, &performance);
+    let top = area.bottom() - 80. * scale;
+    p.rect_filled(
+        Rect::from_min_max(pos2(area.left(), top), area.max),
+        0.,
+        dark,
+    );
+    let metrics = scene
+        .steam
+        .as_ref()
+        .map_or_else(|| stirling(&scene.bench), steam);
     for (i, (label, color, value)) in metrics.iter().enumerate() {
         let x = area.left() + width * i as f32 / 6. + 12. * scale;
         text(x, top + 14. * scale, 11., MUTED, label);

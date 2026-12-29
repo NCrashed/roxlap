@@ -15,7 +15,7 @@ const WHITE: u32 = 0xff_eb_bc;
 pub fn paint(rgb: u32) -> VoxColor {
     VoxColor(0x8000_0000 | rgb)
 }
-fn block(g: &mut Grid, [x, y, h]: [i32; 3], [a, b, c]: [i32; 3], rgb: u32) {
+pub(super) fn block(g: &mut Grid, [x, y, h]: [i32; 3], [a, b, c]: [i32; 3], rgb: u32) {
     g.set_rect(
         IVec3::new(x, y, FLOOR - c),
         IVec3::new(a, b, FLOOR - h),
@@ -23,7 +23,7 @@ fn block(g: &mut Grid, [x, y, h]: [i32; 3], [a, b, c]: [i32; 3], rgb: u32) {
     );
 }
 
-fn drum(g: &mut Grid, (x, y): (i32, i32), r: i32, h: i32, top: i32, rgb: u32) {
+pub(super) fn drum(g: &mut Grid, (x, y): (i32, i32), r: i32, h: i32, top: i32, rgb: u32) {
     for dy in -r..=r {
         let w = ((r * r - dy * dy) as u32).isqrt() as i32;
         block(g, [x - w, y + dy, h], [x + w, y + dy, top], rgb);
@@ -159,7 +159,6 @@ fn pedestal(g: &mut Grid) {
         (85, 28, 4, 6, WHITE),
         (83, 26, 7, 10, IRON),
         (82, 25, 11, 12, BRASS),
-        (81, 24, 13, 13, TEAL),
     ] {
         block(g, [-w, 10 - d, h], [w, 10 + d, top], tint);
     }
@@ -171,7 +170,6 @@ fn pedestal(g: &mut Grid) {
 pub const CYLINDERS: [(i32, i32); 2] = [(-38, 20), (38, 6)];
 
 fn engine(g: &mut Grid) {
-    pedestal(g);
     // The tubes turn into the regenerator behind the gauge.
     for (x, y) in CYLINDERS {
         let color = if x < 0 { COPPER } else { TEAL };
@@ -236,6 +234,49 @@ pub fn build() -> Scene {
     );
     landscape(g);
     arcade(g);
-    engine(g);
+    pedestal(g);
     scene
+}
+
+/// Refit just the volume above the plinth. The arcade and sea stay resident.
+pub fn install(scene: &mut Scene, steam: bool) {
+    let id = scene.grids().next().unwrap().0;
+    let g = scene.grid_mut(id).unwrap();
+    g.set_rect(
+        IVec3::new(-87, -20, FLOOR - 120),
+        IVec3::new(87, 40, FLOOR - 13),
+        None,
+    );
+    // Covered top voxels lose their surface paint. Restore the whole inlay
+    // before stamping the new equipment onto it.
+    block(g, [-81, -14, 13], [81, 34, 13], TEAL);
+    if steam {
+        super::beam::build(g);
+    } else {
+        engine(g);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn swapping_machines_restores_the_exposed_mosaic() {
+        let mut scene = Scene::new();
+        let id = scene.add_grid(GridTransform::identity());
+        pedestal(scene.grid_mut(id).unwrap());
+        install(&mut scene, false);
+        let top = |scene: &Scene| {
+            let g = scene.grid(id).unwrap();
+            (-81..=81)
+                .flat_map(|x| (-14..=34).map(move |y| g.voxel_color(IVec3::new(x, y, FLOOR - 13))))
+                .collect::<Vec<_>>()
+        };
+        let before = top(&scene);
+        install(&mut scene, true);
+        install(&mut scene, false);
+        let after = top(&scene);
+        let changed = before.iter().zip(after).filter(|(a, b)| **a != *b).count();
+        assert_eq!(changed, 0);
+    }
 }

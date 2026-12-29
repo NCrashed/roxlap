@@ -1,14 +1,15 @@
 //! Two slotted yokes share a crankshaft. The artwork uses the actual shaft phase.
 use super::{
+    Steam, beam,
     hall::{BRASS, COPPER, CYLINDERS, FLOOR, GOLD, IRON, TEAL, paint},
-    plant::{Bench, Mode},
+    plant::Bench,
 };
 use roxlap_render::{
     DynSpriteTransform as Pose, Kv6, SceneRenderer, SpriteInstanceId as Part, SpriteModelId,
 };
 use std::f32::consts::FRAC_PI_2;
 
-fn pose(x: f32, y: f32, h: f32, angle: f32) -> Pose {
+pub(super) fn pose(x: f32, y: f32, h: f32, angle: f32) -> Pose {
     let (s, c) = angle.sin_cos();
     Pose {
         pos: [x, y, FLOOR as f32 - h],
@@ -18,7 +19,7 @@ fn pose(x: f32, y: f32, h: f32, angle: f32) -> Pose {
     }
 }
 
-fn model([w, d, h]: [u32; 3], f: impl Fn(i32, i32, i32) -> Option<u32>) -> Kv6 {
+pub(super) fn model([w, d, h]: [u32; 3], f: impl Fn(i32, i32, i32) -> Option<u32>) -> Kv6 {
     Kv6::from_fn(w, d, h, |x, y, z| {
         f(
             x as i32 - (w / 2) as i32,
@@ -29,7 +30,7 @@ fn model([w, d, h]: [u32; 3], f: impl Fn(i32, i32, i32) -> Option<u32>) -> Kv6 {
     })
 }
 
-fn spawn(r: &mut SceneRenderer, kv: &Kv6, xf: Pose) -> Part {
+pub(super) fn spawn(r: &mut SceneRenderer, kv: &Kv6, xf: Pose) -> Part {
     let id = r.add_sprite_model(kv);
     r.add_sprite_instance_posed(id, xf).unwrap()
 }
@@ -131,19 +132,19 @@ impl Piston {
 
 // Keep meshes resident, but release instances when a phase disappears.
 // This also removes the hidden parts from shadow and opaque passes.
-struct Layer {
+pub(super) struct Layer {
     model: SpriteModelId,
     instance: Option<Part>,
 }
 
 impl Layer {
-    fn new(model: SpriteModelId) -> Self {
+    pub(super) fn new(model: SpriteModelId) -> Self {
         Self {
             model,
             instance: None,
         }
     }
-    fn place(&mut self, r: &mut SceneRenderer, mut xf: Pose, scale: f32) {
+    pub(super) fn place(&mut self, r: &mut SceneRenderer, mut xf: Pose, scale: f32) {
         if scale <= 0. {
             if let Some(id) = self.instance.take() {
                 r.remove_sprite_instance(id);
@@ -159,27 +160,88 @@ impl Layer {
 }
 
 pub struct Parts {
-    wheel: Part,
-    pistons: [Piston; 2],
+    motion: Motion,
     dial: Part,
     flames: [Layer; 7],
+}
+
+enum Motion {
+    Stirling(StirlingParts),
+    Steam(beam::Beam),
+}
+
+struct StirlingParts {
+    wheel: Part,
+    pistons: [Piston; 2],
     water: Layer,
     ice: Layer,
 }
 
 impl Parts {
-    pub fn install(r: &mut SceneRenderer) -> Self {
+    pub fn install(r: &mut SceneRenderer, steam: bool) -> Self {
         let needle = model([3, 1, 19], |x, _, h| match h {
             -1..=1 => Some(IRON),
             2.. if x == 0 => Some(0xad_24_20),
             _ => None,
         });
-        spawn(r, &gauge(), pose(0., 14., 79., 0.));
+        let h = if steam { 58. } else { 79. };
+        spawn(r, &gauge(), pose(0., 14., h, 0.));
         let flame = model([5, 5, 13], |x, y, h| {
             let width = (7 - h) / 5;
             (x * x + y * y <= width * width).then_some(if h < 1 { 0xff_dd_52 } else { 0xff_68_18 })
         });
         let burner = r.add_sprite_model(&flame);
+        let motion = if steam {
+            Motion::Steam(beam::Beam::install(r))
+        } else {
+            Motion::Stirling(StirlingParts::install(r))
+        };
+        Self {
+            motion,
+            dial: spawn(r, &needle, pose(0., 17., h, 0.)),
+            flames: std::array::from_fn(|_| Layer::new(burner)),
+        }
+    }
+
+    pub(super) fn update(
+        &mut self,
+        r: &mut SceneRenderer,
+        b: &Bench,
+        steam: Option<&Steam>,
+        firing: bool,
+        time: f32,
+    ) {
+        let (height, tilt) = match &mut self.motion {
+            Motion::Steam(beam) => {
+                let s = steam.unwrap();
+                beam.update(r, s);
+                (58., (65_000. - s.pump.pressure_pa() as f32) / 29_000.)
+            }
+            Motion::Stirling(parts) => {
+                parts.update(r, b);
+                (
+                    79.,
+                    (130_000. - b.cycle().pressure_pa(b.angle) as f32) / 44_000.,
+                )
+            }
+        };
+        r.set_sprite_instance_transform(self.dial, pose(0., 17., height, tilt.clamp(-2.2, 2.2)));
+        for (i, flame) in self.flames.iter_mut().enumerate() {
+            let t = i as f32;
+            let height = 0.82 + 0.29 * (time * 11. + t * 13.7).sin();
+            let xf = pose(
+                -75. + 2. * t,
+                13. + (t * 4.).sin() * 3.,
+                24. + height * 6.,
+                0.,
+            );
+            flame.place(r, xf, if firing { height } else { 0. });
+        }
+    }
+}
+
+impl StirlingParts {
+    fn install(r: &mut SceneRenderer) -> Self {
         let sample = model([19, 19, 17], |x, y, h| {
             (x * x + y * y < 81).then_some(if h == 8 { 0x62_da_e1 } else { 0x23_a4_d1 })
         });
@@ -193,32 +255,16 @@ impl Parts {
         Self {
             wheel: spawn(r, &wheel(), pose(0., 13., 41., 0.)),
             pistons: CYLINDERS.map(|(x, y)| Piston::new(r, x, y)),
-            dial: spawn(r, &needle, pose(0., 17., 79., 0.)),
-            flames: std::array::from_fn(|_| Layer::new(burner)),
             water: Layer::new(r.add_sprite_model(&sample)),
             ice: Layer::new(r.add_sprite_model(&ice)),
         }
     }
 
-    pub fn update(&mut self, r: &mut SceneRenderer, b: &Bench, time: f32) {
+    fn update(&mut self, r: &mut SceneRenderer, b: &Bench) {
         let a = b.angle as f32;
         r.set_sprite_instance_transform(self.wheel, pose(0., 13., 41., a));
         self.pistons[0].set(r, a);
         self.pistons[1].set(r, a - FRAC_PI_2);
-        let pressure = b.cycle().pressure_pa(b.angle) as f32;
-        let tilt = ((130_000. - pressure) / 44_000.).clamp(-2.2, 2.2);
-        r.set_sprite_instance_transform(self.dial, pose(0., 17., 79., tilt));
-        for (i, flame) in self.flames.iter_mut().enumerate() {
-            let t = i as f32;
-            let height = 0.82 + 0.29 * (time * 11. + t * 13.7).sin();
-            let xf = pose(
-                -75. + 2. * t,
-                13. + (t * 4.).sin() * 3.,
-                24. + height * 6.,
-                0.,
-            );
-            flame.place(r, xf, if b.mode == Mode::Heat { height } else { 0. });
-        }
         let fraction = b.sample.frozen() as f32;
         // The ice grows down from the top. The two layers never overlap.
         let depth = 16. / 17.;
