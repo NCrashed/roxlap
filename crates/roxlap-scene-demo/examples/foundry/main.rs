@@ -111,6 +111,14 @@ fn bench_size<'a>(args: impl IntoIterator<Item = &'a str>) -> Option<(u32, u32)>
     matches!(size, (1..=8192, 1..=8192)).then_some(size)
 }
 
+fn bench_seconds<'a>(args: impl IntoIterator<Item = &'a str>, default: usize) -> usize {
+    args.into_iter()
+        .find_map(|s| s.strip_prefix("--bench-seconds="))
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default)
+}
+
 fn benchmark_input<'a>(
     experiment: play::Experiment,
     flags: impl IntoIterator<Item = &'a str>,
@@ -845,7 +853,7 @@ impl Viewer<Live> {
         let mut frames = Vec::new();
         let sweep = Instant::now();
         let mut yaw = 0.;
-        for second in 1..=seconds {
+        for second in 1..=bench_seconds(flags.iter().map(String::as_str), seconds) {
             let start = Instant::now();
             let mut peak = 0;
             let mut particles = 0;
@@ -875,6 +883,8 @@ impl Viewer<Live> {
             let (w, h) = self.screen.renderer.logical_dims();
             frames.sort_unstable();
             let p95 = frames[(frames.len() * 95).div_ceil(100) - 1];
+            let worst = frames[frames.len() - 1];
+            let hitches = frames.len() - frames.partition_point(|&d| d < Duration::from_millis(40));
             let foundation = self
                 .play
                 .hud
@@ -885,7 +895,7 @@ impl Viewer<Live> {
                     format!(", foundation {n}%, {left} masonry cells")
                 });
             eprintln!(
-                "sample {second:2}, {fps:.1} fps, p95 {p95:?}, peak {peak} fragments, {particles} particles, {w}×{h}, {hz:.1} ticks/s, {reused} reused{foundation}"
+                "sample {second:2}, {fps:.1} fps, p95 {p95:?}, peak {peak} fragments, {particles} particles, {w}×{h}, {hz:.1} ticks/s, {reused} reused{foundation}, max {worst:?}, {hitches} frames >=40ms"
             );
         }
     }
@@ -999,6 +1009,18 @@ fn or_exit<T>(result: std::io::Result<T>) -> T {
         eprintln!("Foundry — {error}");
         std::process::exit(1)
     })
+}
+
+#[test]
+fn benchmark_duration_can_include_settling_after_the_eruption() {
+    assert_eq!(bench_seconds(["--bench-x", "--bench-seconds=55"], 20), 55);
+    for flag in [
+        "--bench-size=640x360",
+        "--bench-seconds=0",
+        "--bench-seconds=-1",
+    ] {
+        assert_eq!(bench_seconds([flag], 10), 10);
+    }
 }
 
 fn main() {

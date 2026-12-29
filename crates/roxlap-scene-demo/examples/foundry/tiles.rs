@@ -180,16 +180,14 @@ pub struct Instances {
 }
 
 impl Instances {
-    pub fn release(self, r: &mut SceneRenderer) -> usize {
+    pub fn release(self, r: &mut SceneRenderer) {
         if let Some(id) = self.original {
             r.remove_sprite_instance(id);
         }
-        let count = self.live.len();
         for (model, instance) in self.live.into_values() {
             r.remove_sprite_instance(instance);
             r.remove_sprite_model(model);
         }
-        count
     }
 
     // All unedited crates can still share the compact original model.

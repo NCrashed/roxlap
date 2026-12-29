@@ -669,20 +669,11 @@ impl SpriteRegistryResident {
     /// Give the per-voxel buffers fresh room for every entry, which moves
     /// them all. The caller writes [`Self::model_meta`].
     fn repack_voxels(&mut self, device: &wgpu::Device, registry: &SpriteModelRegistry) {
-        let entries = || registry.entries.iter().zip(&self.dead);
-        let live_len = |(m, &dead): (&SpriteModel, &bool)| if dead { 0 } else { m.colors.len() };
-        let lens: Vec<u32> = entries().map(|e| live_len(e) as u32).collect();
-        self.colors_alloc.repack(&lens);
+        self.layout_voxels(registry);
         let mut packed = PackedVoxels::new(self.colors_alloc.cap_total());
-        for (e, (model, &dead)) in entries().enumerate() {
-            let offset = if dead {
-                0
-            } else {
-                self.colors_alloc.slot(e).off
-            };
-            self.meta[e].colors_offset = offset;
-            if !dead {
-                packed.put(offset, model);
+        for (slot, model) in self.colors_alloc.slots.iter().zip(&registry.entries) {
+            if slot.len != 0 {
+                packed.put(slot.off, model);
             }
         }
         [self.colors, self.dirs, self.materials_vox] = packed.buffers(device);
@@ -690,6 +681,54 @@ impl SpriteRegistryResident {
             "sprite voxel buffers repacked to {} words",
             packed.colors.len()
         );
+    }
+
+    fn layout_voxels(&mut self, registry: &SpriteModelRegistry) {
+        let lens: Vec<_> = registry
+            .entries
+            .iter()
+            .zip(&self.dead)
+            .map(|(model, &dead)| if dead { 0 } else { model.colors.len() as u32 })
+            .collect();
+        self.colors_alloc.repack(&lens);
+        for (meta, slot) in self.meta.iter_mut().zip(&self.colors_alloc.slots) {
+            meta.colors_offset = if slot.len == 0 { 0 } else { slot.off };
+        }
+    }
+
+    // Only the appended suffix needs a CPU upload. Move the unchanged,
+    // already resident prefix directly between GPU buffers. Queue submission
+    // also orders any outstanding writes to the source before the copies.
+    fn grow_voxels(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        registry: &SpriteModelRegistry,
+        first: usize,
+    ) {
+        let old = std::mem::take(&mut self.colors_alloc);
+        self.layout_voxels(registry);
+        let copies = self.colors_alloc.relocations(&old, first);
+        let size = u64::from(self.colors_alloc.cap_total()) * 4;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        for (buffer, label) in [
+            (&mut self.colors, "roxlap-gpu sprites.colors"),
+            (&mut self.dirs, "roxlap-gpu sprites.dirs"),
+            (&mut self.materials_vox, "roxlap-gpu sprites.materials_vox"),
+        ] {
+            let grown = crate::bindings::buffer(device, label, size, buffer.usage());
+            for &(src, dst, words) in &copies {
+                encoder.copy_buffer_to_buffer(
+                    buffer,
+                    u64::from(src) * 4,
+                    &grown,
+                    u64::from(dst) * 4,
+                    u64::from(words) * 4,
+                );
+            }
+            *buffer = grown;
+        }
+        queue.submit([encoder.finish()]);
     }
 
     fn write_voxels(&self, queue: &wgpu::Queue, offset: u32, voxels: &PackedVoxels) {
@@ -774,10 +813,9 @@ impl SpriteRegistryResident {
             moved = true;
         }
         if repack {
-            self.repack_voxels(device, registry);
-        } else {
-            self.write_new_voxels(queue, registry, first);
+            self.grow_voxels(device, queue, registry, first);
         }
+        self.write_new_voxels(queue, registry, first);
         self.write_meta(device, queue, if moved { 0 } else { first });
     }
 

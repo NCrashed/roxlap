@@ -661,6 +661,26 @@ fn batch_upload_groups_neighbours_without_copying_oversized_holes() {
 }
 
 #[test]
+fn relocation_groups_adjacent_slots_and_skips_holes_and_new_data() {
+    let mut old = allocator(&[8, 8, 35, 7, 80]);
+    old.free(2);
+    old.free(4);
+    // Appended out of address order and with slack from the larger hole.
+    old.push(3).unwrap();
+    let new = allocator(&[8, 8, 0, 7, 0, 3, 300]);
+    let runs = new.relocations(&old, 6);
+    let at = |i| new.slot(i).off;
+    assert_eq!(
+        runs,
+        [
+            (0, 0, at(1) + 8),
+            (old.slot(3).off, at(3), 7),
+            (old.slot(5).off, at(5), 3),
+        ]
+    );
+}
+
+#[test]
 fn batch_upload_preserves_live_models_across_reuse_and_growth() {
     let Some(h) = headless() else { return };
     let (mut reg, a) = one_model_registry();

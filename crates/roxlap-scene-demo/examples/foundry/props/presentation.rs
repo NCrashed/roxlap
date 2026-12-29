@@ -46,7 +46,6 @@ pub struct Models {
     dust: Vec<SpriteInstanceId>,
     emitter: ParticleEmitterDef,
     spare: Vec<SpriteModelId>,
-    removed: usize,
     previous: Drawing,
     current: Drawing,
 }
@@ -93,7 +92,6 @@ impl Works {
             shot: None,
             dust: Vec::new(),
             spare: Vec::new(),
-            removed: 0,
             previous: Drawing::default(),
             current: Drawing::default(),
         }
@@ -153,7 +151,7 @@ impl Models {
             if frame.bodies.contains_key(id) {
                 return true;
             }
-            self.removed += std::mem::take(instances).release(r);
+            std::mem::take(instances).release(r);
             false
         });
         self.cables.retain(|id, instance| {
@@ -175,7 +173,7 @@ impl Models {
         for (id, changes) in updates {
             let tiles = self.bodies.entry(id).or_default();
             if changes.replace {
-                self.removed += std::mem::take(tiles).release(r);
+                std::mem::take(tiles).release(r);
             }
             for (key, kv6) in changes.edited {
                 tiles.upload(key, &kv6, r, &mut self.spare);
@@ -189,11 +187,9 @@ impl Models {
                 }
             }
         }
-        // Keep the batched registry update for mass destruction.
-        if self.removed >= 32 {
-            r.compact_sprite_models();
-            self.removed = 0;
-        }
+        // Removal returns voxel slots immediately. Each GPU buffer reclaims
+        // holes on overflow. A full repack here stalls presentation for every
+        // batch of settling rubble, even on frames with no new geometry.
         for ((body, key), model) in sites.into_iter().zip(r.add_prepared_sprite_models(models)) {
             self.bodies
                 .get_mut(&body)

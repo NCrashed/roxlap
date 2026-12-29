@@ -43,6 +43,7 @@ pub(super) fn with_headroom(used: u32) -> u32 {
 }
 
 impl ColorsAllocator {
+    #[cfg(test)]
     pub(super) fn slot(&self, entry: usize) -> ColorSlot {
         self.slots[entry]
     }
@@ -52,6 +53,30 @@ impl ColorsAllocator {
     // End the write there rather than staging its old capacity as padding.
     pub(super) fn upload_runs(&self, first: usize) -> impl Iterator<Item = &[ColorSlot]> {
         self.slots[first..].chunk_by(|a, b| a.off + a.cap == b.off && a.cap <= slot_cap(a.len))
+    }
+
+    /// (source, destination, words) to move the unchanged prefix on the GPU.
+    /// Merge neighbours only when their displacement also matches, so slack
+    /// in a recycled block cannot move the following entry to the wrong offset.
+    pub(super) fn relocations(&self, old: &Self, prefix: usize) -> Vec<(u32, u32, u32)> {
+        let mut runs = Vec::new();
+        let mut next = None;
+        for (src, dst) in old.slots[..prefix].iter().zip(&self.slots) {
+            if dst.len == 0 {
+                continue;
+            }
+            debug_assert_eq!(src.len, dst.len);
+            if let Some((source, start, words)) = runs.last_mut()
+                && next == Some(src.off)
+                && src.off - *source == dst.off - *start
+            {
+                *words = dst.off - *start + dst.len;
+            } else {
+                runs.push((src.off, dst.off, dst.len));
+            }
+            next = Some(src.off + src.cap);
+        }
+        runs
     }
 
     pub(super) fn cap_total(&self) -> u32 {

@@ -359,6 +359,12 @@ once per stroke. Use the original mass divided by the original occupied
 cell count for constant density. Keep the volume between strokes so its
 collision cache survives.
 
+When a tile disappears, its GPU voxel slot becomes available immediately.
+Foundry lets individual buffers reclaim holes when they run out of room.
+Growing the three voxel buffers moves existing models on the GPU and
+uploads just the new models. This keeps settling debris from triggering
+repeated full uploads on the render thread.
+
 Physics uses 16³ pages independently of the 32³ render tiles. Each page
 keeps one compound collider per face-connected solid. A cut or addition
 invalidates only the pages whose occupancy changed. A colour change keeps
@@ -883,6 +889,10 @@ the cliffs and the volcanic cone at world Z 206. Fine tiles along the
 shore blend into larger swells offshore, then fade into the panorama.
 Six sailing boats sit at the waterline. The painted waves, foam and boats
 are scenery and add no colliders or save data.
+
+To catch isolated stalls while rubble settles, add `--bench-seconds=55`
+to a window benchmark. Each sample includes the slowest draw and the
+number of draws lasting at least 40 ms, alongside throughput and p95.
 
 To time rendering during the wave, append
 `--bench --bench-x --bench-pan --fixed-resolution` to the launch command.
