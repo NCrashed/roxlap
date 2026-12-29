@@ -130,6 +130,27 @@ impl VoxelVolume {
         self.data.cells.get(&(p.y, p.x, p.z)).map(|c| c.material)
     }
 
+    /// Material under a contact in local voxel coordinates. A solver may
+    /// place an anchor just outside a face. In air, search one cell in each
+    /// direction and choose the nearest occupied centre. Larger gaps in
+    /// simplified colliders have no local material.
+    #[must_use]
+    pub fn contact_material(&self, point: DVec3) -> Option<u8> {
+        if !point.is_finite() {
+            return None;
+        }
+        let cell = point.floor().as_ivec3();
+        self.material(cell).or_else(|| {
+            let distance = |p: IVec3| (p.as_dvec3() + DVec3::splat(0.5)).distance_squared(point);
+            let lo = cell.saturating_sub(IVec3::ONE);
+            let hi = cell.saturating_add(IVec3::ONE);
+            let (p, _) = self
+                .cells_in_box(lo, hi)
+                .min_by(|(a, _), (b, _)| distance(*a).total_cmp(&distance(*b)))?;
+            self.material(p)
+        })
+    }
+
     /// Assign a material to an occupied cell. False for air or an unchanged ID.
     pub fn set_material(&mut self, p: IVec3, material: u8) -> bool {
         if self.shared() && self.material(p).is_none_or(|id| id == material) {
@@ -252,5 +273,26 @@ impl VoxelVolume {
             return Err(invalid("invalid voxel pivot or scale"));
         }
         Ok(self.data.pages.rigid(pivot, scale))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn contact_material_prefers_the_cell_then_the_nearest_neighbour() {
+        let mut v = VoxelVolume::default();
+        for (x, id) in [(-1, 3), (1, 4)] {
+            let at = IVec3::X * x;
+            v.set_voxel(at, Some(VoxColor::rgb(9, 8, 7)));
+            v.set_material(at, id);
+        }
+        let at = |x| v.contact_material(DVec3::new(x, 0.5, 0.5));
+        assert_eq!(at(-0.2), Some(3));
+        assert_eq!(at(0.1), Some(3));
+        assert_eq!(at(0.9), Some(4));
+        assert_eq!(at(3.), None);
+        assert_eq!(at(f64::NAN), None);
+        assert_eq!(at(f64::from(i32::MAX)), None);
     }
 }
