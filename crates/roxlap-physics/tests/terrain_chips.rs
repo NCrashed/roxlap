@@ -462,3 +462,61 @@ fn a_solid_bottom_layer_allows_a_cut_across_stacked_chunks() {
     }
     assert!(g.voxel_solid(IVec3::new(7, 7, 257)));
 }
+
+#[test]
+fn texture_follows_material_on_both_sides_of_a_cut_and_into_props() {
+    use roxlap_physics::VoxelVolume;
+    use roxlap_scene::Texture3D;
+    let (mut scene, id) = wall();
+    let (mut w, hit) = shoot(&scene, id, DVec3::new(5.5, 7.5, 10.));
+    let mut chips = TerrainChipping::default();
+    let grain = Texture3D::from_fn(|p| VoxColor::rgb(p.x as u8, p.y as u8, p.z as u8));
+    chips.materials.set_default(id, SAND);
+    chips.materials.set_interior(SAND, grain.clone());
+    let g = scene.grid(id).unwrap();
+    let prop = VoxelVolume::from_grid_with_interior(g, &grain);
+    assert_eq!(prop.voxel_color(hit.cell), Some(ROCK));
+    let inside = IVec3::new(-4, 7, 12);
+    assert_eq!(g.voxel_color(inside), None);
+    assert_eq!(VoxelVolume::from_grid(g).voxel_color(inside), Some(ROCK));
+    assert_eq!(prop.voxel_color(inside), Some(grain.sample(inside)));
+    let cut = chips
+        .apply(&mut w, &mut scene, &[hit], rules)
+        .unwrap()
+        .unwrap();
+    let g = scene.grid(id).unwrap();
+    let fresh = hit.cell + IVec3::Z * 3;
+    assert_eq!(g.voxel_color(fresh), Some(grain.sample(fresh)));
+    let mut hidden = 0;
+    for cell in &cut.pieces[0].cells {
+        let p = cell.at;
+        assert_eq!(Some(cell.color), prop.voxel_color(p));
+        if cell.color == grain.sample(p) {
+            hidden += 1;
+        }
+    }
+    assert!(hidden > 0);
+}
+
+#[test]
+fn texture_origin_and_paint_precedence_span_chunks() {
+    use roxlap_scene::Texture3D;
+    let (_, id) = wall();
+    let mut m = roxlap_physics::TerrainMaterials::default();
+    let lo = IVec3::splat(-7);
+    let hi = IVec3::splat(7);
+    m.set_interior(SAND, Texture3D::from_fn(|p| VoxColor(p.x as u32)));
+    m.paint_textured(
+        id,
+        hi,
+        lo,
+        SAND,
+        Texture3D::from_fn(|p| VoxColor(p.z as u32)),
+    );
+    for p in [lo, IVec3::ZERO, hi] {
+        assert_eq!(m.interior_at(id, p, ROCK), VoxColor((p.z + 7) as u32));
+    }
+    m.paint(id, hi, hi, SAND);
+    assert_eq!(m.interior_at(id, hi, ROCK), VoxColor(7));
+    assert_eq!(m.interior_at(id, hi + IVec3::Z, ROCK), ROCK);
+}

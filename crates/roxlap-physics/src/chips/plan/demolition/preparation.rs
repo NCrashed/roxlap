@@ -251,7 +251,13 @@ mod tests {
         mask.extend([(lo, Crush), (lo, Keep), (lo + IVec3::Z, Crush)]);
         let mut m = TerrainMaterials::default();
         m.set_default(id, 1);
-        m.paint(id, lo, hi.with_x(-1), 2);
+        m.paint_textured(
+            id,
+            lo,
+            hi.with_x(-1),
+            2,
+            roxlap_scene::Texture3D::from_fn(|p| VoxColor(p.x as u32)),
+        );
         let mut w = PhysicsWorld::new(Config::default()).unwrap();
         let mut job = TerrainDemolition::new(
             &scene,
@@ -270,6 +276,9 @@ mod tests {
         let cut = direct.partition();
         assert_eq!(cut.dust[0].at, lo + IVec3::Z);
         assert_eq!(cut.pieces.len(), 2);
+        let buried = lo + IVec3::splat(2);
+        let sample = cut.pieces[0].cells.iter().find(|c| c.at == buried).unwrap();
+        assert_eq!(sample.color, VoxColor(2));
         assert_eq!(cut.pieces[0].cells.len(), 510);
         assert_eq!(cut.pieces[1].cells.len(), 511);
         assert!(cut.pieces[0].cells.iter().all(|v| v.material == 2));

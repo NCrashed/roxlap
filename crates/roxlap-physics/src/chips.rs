@@ -5,7 +5,7 @@ mod rubble;
 use crate::{PhysicsWorld, TerrainImpact, geometry::PAGE, positive};
 use glam::IVec3;
 pub use plan::{AsyncDemolition, TerrainDemolition};
-use roxlap_scene::{Grid, GridId, Scene, VoxColor, archive::ArchivedChunk, voxel_split};
+use roxlap_scene::{Grid, GridId, Scene, Texture3D, VoxColor, archive::ArchivedChunk, voxel_split};
 pub use rubble::RubbleLayer;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
@@ -51,8 +51,9 @@ impl ChipMaterial<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Region {
+    texture: Option<Texture3D>,
     lo: IVec3,
     hi: IVec3,
     id: u8,
@@ -62,7 +63,7 @@ struct Region {
 /// one entry. Boxes apply to buried cells and future edits at those positions.
 #[derive(Default)]
 pub struct TerrainMaterials {
-    interiors: HashMap<u8, VoxColor>,
+    interiors: HashMap<u8, Texture3D>,
     // Only opt-in rubble grids pay for individual, removable overrides.
     rubble: HashMap<GridId, rubble::Paint>,
     defaults: HashMap<GridId, u8>,
@@ -85,14 +86,50 @@ impl TerrainMaterials {
         paint
     }
 
-    /// Colour untextured cells inside a material. By default they inherit
-    /// the struck face's colour. Existing surface detail is preserved.
-    pub fn set_interior(&mut self, id: u8, color: VoxColor) {
-        self.interiors.insert(id, color);
+    /// Assign a constant colour or a volume sampled in signed grid-local
+    /// coordinates. The pattern continues across chunks and painted boxes.
+    /// Without an assignment, impacts use the colour of the struck face.
+    pub fn set_interior(&mut self, id: u8, texture: impl Into<Texture3D>) {
+        self.interiors.insert(id, texture.into());
     }
 
-    fn interior(&self, id: u8, fallback: VoxColor) -> VoxColor {
-        self.interiors.get(&id).copied().unwrap_or(fallback)
+    /// Colour for a newly exposed cell. Deposited rubble retains its original
+    /// colour. A box override takes precedence over the material texture.
+    #[must_use]
+    pub fn interior_at(&self, grid: GridId, p: IVec3, fallback: VoxColor) -> VoxColor {
+        self.resolve(grid, p, None, || fallback).color
+    }
+
+    fn resolve(
+        &self,
+        grid: GridId,
+        at: IVec3,
+        surface: Option<VoxColor>,
+        fallback: impl FnOnce() -> VoxColor,
+    ) -> TerrainVoxel {
+        if let Some(cell) = self.deposited(grid, at) {
+            return cell;
+        }
+        let region = self.region(grid, at);
+        let material = self.material(grid, region);
+        let color = surface.unwrap_or_else(|| {
+            if let Some(Region {
+                lo,
+                texture: Some(texture),
+                ..
+            }) = region
+            {
+                return texture.sample(at.wrapping_sub(*lo));
+            }
+            self.interiors
+                .get(&material)
+                .map_or_else(fallback, |t| t.sample(at))
+        });
+        TerrainVoxel {
+            at,
+            color,
+            material,
+        }
     }
 
     /// Set the fallback for a grid. The initial default is zero.
@@ -102,10 +139,21 @@ impl TerrainMaterials {
 
     /// Paint an inclusive grid-local region. Overlaps favour the most recent box.
     pub fn paint(&mut self, grid: GridId, a: IVec3, b: IVec3, id: u8) {
+        self.add_region(grid, a, b, id, None);
+    }
+
+    /// As [`Self::paint`], but sample this texture relative to the minimum
+    /// corner of the entire box. Useful for separate trunks of the same wood.
+    pub fn paint_textured(&mut self, grid: GridId, a: IVec3, b: IVec3, id: u8, texture: Texture3D) {
+        self.add_region(grid, a, b, id, Some(texture));
+    }
+
+    fn add_region(&mut self, grid: GridId, a: IVec3, b: IVec3, id: u8, texture: Option<Texture3D>) {
         let region = Region {
             lo: a.min(b),
             hi: a.max(b),
             id,
+            texture,
         };
         let lo = voxel_split(region.lo).0;
         let hi = voxel_split(region.hi).0;
@@ -115,7 +163,7 @@ impl TerrainMaterials {
                     self.regions
                         .entry((grid, IVec3::new(x, y, z)))
                         .or_default()
-                        .push(region);
+                        .push(region.clone());
                 }
             }
         }
@@ -131,14 +179,19 @@ impl TerrainMaterials {
         if let Some(cell) = self.deposited(grid, p) {
             return cell.material;
         }
-        self.regions
-            .get(&(grid, voxel_split(p).0))
-            .and_then(|v| {
-                v.iter()
-                    .rev()
-                    .find(|r| p.cmpge(r.lo).all() && p.cmple(r.hi).all())
-            })
-            .map_or_else(|| self.defaults.get(&grid).copied().unwrap_or(0), |r| r.id)
+        self.material(grid, self.region(grid, p))
+    }
+
+    fn material(&self, grid: GridId, region: Option<&Region>) -> u8 {
+        region.map_or_else(|| self.defaults.get(&grid).copied().unwrap_or(0), |r| r.id)
+    }
+
+    fn region(&self, grid: GridId, p: IVec3) -> Option<&Region> {
+        self.regions.get(&(grid, voxel_split(p).0)).and_then(|v| {
+            v.iter()
+                .rev()
+                .find(|r| p.cmpge(r.lo).all() && p.cmple(r.hi).all())
+        })
     }
 }
 
@@ -241,10 +294,7 @@ impl TerrainFragments {
             .map(|v| v.at)
             .collect();
         self.rebuilt_pages = world.carve_cells(scene, id, &cells, |p| {
-            materials.deposited(id, p).map_or_else(
-                || materials.interior(materials.at(id, p), fallback),
-                |cell| cell.color,
-            )
+            materials.interior_at(id, p, fallback)
         });
     }
 }

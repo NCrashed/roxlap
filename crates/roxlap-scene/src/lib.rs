@@ -53,6 +53,8 @@ pub mod edit;
 /// see `docs/porting/PORTING-FOW.md`.
 pub mod fow;
 mod grid;
+mod texture;
+pub use texture::Texture3D;
 pub mod islands;
 pub mod lod;
 pub mod occluder;

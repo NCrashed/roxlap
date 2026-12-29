@@ -60,22 +60,12 @@ impl Probe<'_> {
     }
 
     fn voxel(&self, at: IVec3) -> TerrainVoxel {
-        if let Some(v) = self.materials.deposited(self.id, at) {
-            return v;
-        }
-        let material = self.materials.at(self.id, at);
-        let color = self.grid.voxel_color(at).unwrap_or_else(|| {
-            let face = self
-                .face
-                .and_then(|p| self.grid.voxel_color(p))
-                .unwrap_or(VoxColor::BEDROCK_FALLBACK);
-            self.materials.interior(material, face)
-        });
-        TerrainVoxel {
-            at,
-            color,
-            material,
-        }
+        self.materials
+            .resolve(self.id, at, self.grid.voxel_color(at), || {
+                self.face
+                    .and_then(|p| self.grid.voxel_color(p))
+                    .unwrap_or(VoxColor::BEDROCK_FALLBACK)
+            })
     }
 
     fn mask(

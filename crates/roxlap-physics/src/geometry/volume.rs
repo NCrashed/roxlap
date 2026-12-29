@@ -4,7 +4,7 @@ use super::{VoxelShape, runs};
 use crate::{invalid, positive};
 use glam::{DVec3, IVec3, UVec3};
 use roxlap_core::GridView;
-use roxlap_scene::{Grid, Solidity, VoxColor, voxel_global};
+use roxlap_scene::{Grid, Solidity, Texture3D, VoxColor, voxel_global};
 use std::{collections::BTreeMap, io, sync::Arc};
 
 #[derive(Clone, Copy, Debug)]
@@ -34,6 +34,18 @@ impl VoxelVolume {
     /// This visits all chunks, so use a prop grid, not a streamed level.
     #[must_use]
     pub fn from_grid(grid: &Grid) -> Self {
+        Self::import(grid, None)
+    }
+
+    /// Import a prop as in [`Self::from_grid`], preserving its authored surfaces.
+    /// Bake buried colours in prop-local coordinates once. Cells keep those
+    /// colours through motion, later cuts, splitting and persistence.
+    #[must_use]
+    pub fn from_grid_with_interior(grid: &Grid, texture: &Texture3D) -> Self {
+        Self::import(grid, Some(texture))
+    }
+
+    fn import(grid: &Grid, interior: Option<&Texture3D>) -> Self {
         let mut volume = Self::default();
         for &key in grid.chunk_indices() {
             if let Some(chunk) = grid.chunk(key) {
@@ -45,9 +57,17 @@ impl VoxelVolume {
                 };
                 for b in runs(chunk, policy) {
                     for p in b.cells() {
-                        let color = view
-                            .surface_color(p.x as u32, p.y as u32, p.z as u32)
-                            .unwrap_or(VoxColor::BEDROCK_FALLBACK);
+                        let [x, y, z] = p.as_uvec3().to_array();
+                        // The renderer's surface_color also fills unpainted solids
+                        // from the top of the run. Only use that for legacy imports.
+                        let color = match interior {
+                            Some(t) => view
+                                .voxel_color(x, y, z)
+                                .unwrap_or_else(|| t.sample(origin + p)),
+                            None => view
+                                .surface_color(x, y, z)
+                                .unwrap_or(VoxColor::BEDROCK_FALLBACK),
+                        };
                         volume.set_voxel(origin + p, Some(color));
                     }
                 }
