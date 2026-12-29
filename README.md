@@ -84,6 +84,16 @@ to follow the eruption from the market to the arena.
 
 ![Surf around the town and the volcanic island](docs/gallery/city-sea.png)
 
+### Thermae
+
+Run a Stirling engine in the [seaside baths](crates/roxlap-fluids/README.md).
+Press **3** to drive the shaft backwards and freeze the water sample.
+Press **1** to relight the burner or **B** to apply a brake.
+
+```sh
+ROXLAP_GPU=1 ROXLAP_SCENE=Thermae cargo run --release -p roxlap-scene-demo
+```
+
 ## What is Voxlap?
 
 Voxlap is the voxel rendering engine [Ken Silverman](http://advsys.net/ken/)
@@ -275,6 +285,7 @@ Building something on roxlap? Open a PR to add it here.
 | [`roxlap-cavegen`](https://github.com/NCrashed/roxlap/tree/master/crates/roxlap-cavegen) | Procedural cave generation. Worley-distance shape classification + Perlin overlay, two visual presets (`BlueCaveGenerator`, `MagCaveGenerator`) matching Ken + Tom Dobrowolski's 2003 *Justfly* demo screenshots, and a `pack_dense_grid_to_vxl` helper that folds a dense voxel mask + colour grid into voxlap's slab format. Pure-Rust (no `cmake` / C++ build deps). |
 | [`roxlap-scene`](https://github.com/NCrashed/roxlap/tree/master/crates/roxlap-scene) | The scene-graph layer above the per-chunk renderer: many independently-placed chunked voxel grids in one f64 world (`GridTransform` = position + quaternion), cross-chunk raycast composition, runtime edits, serde snapshots, far-LOD billboards, chunk streaming + procedural generation (`ChunkGenerator`), and world queries — `Scene::raycast`, `resolve_voxel`, `Grid::voxel_solid` / `voxel_color`. |
 | [`roxlap-audio`](https://github.com/NCrashed/roxlap/tree/master/crates/roxlap-audio) | Scene acoustics, procedural material impacts, optional Kira playback and stereo capture. |
+| [`roxlap-fluids`](crates/roxlap-fluids/README.md) | Experimental thermal models. A sealed Stirling cycle supplies pressure, heat transfer and shaft work for Thermae. |
 | [`roxlap-physics`](https://github.com/NCrashed/roxlap/tree/master/crates/roxlap-physics) | Optional native 60 Hz rigid bodies with hinges, chains and tethers. Terrain colliders stream asynchronously around multiple anchors. See the [interactive and headless examples](https://github.com/NCrashed/roxlap/blob/master/crates/roxlap-physics/README.md) with a collapsing floor and Newton’s cradle. |
 | [`roxlap-gpu`](https://github.com/NCrashed/roxlap/tree/master/crates/roxlap-gpu) | Optional GPU renderer — a WGPU/WGSL compute-shader voxel marcher (two-level chunk + voxel DDA, per-chunk decompress/upload, multi-grid composition, sky + fog, edit/stream invalidation, KV6 sprite model-DDA, scene-grid mip LOD, chunk-AABB empty-space skip). Sibling to the CPU opticast, not a replacement; same retro look, much higher frame rates. |
 | [`roxlap-launcher`](https://github.com/NCrashed/roxlap/tree/master/crates/roxlap-launcher) | Native winit display options, Windows settings and progress dialogs, startup logs and background shader preparation. |

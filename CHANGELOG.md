@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- [Thermae](crates/roxlap-fluids/README.md) in the scene demo. Run an
+  ideal Stirling engine under load or drive it backwards to freeze water.
+  The experimental workspace crate `roxlap-fluids` supplies the cycle model.
+
 ## [0.34.0] — 2026-12-30
 
 **Destructible worlds, streamed terrain and gameplay capture.** Cut the

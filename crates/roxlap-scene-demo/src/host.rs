@@ -242,6 +242,7 @@ impl Host {
             Box::new(BoardingScene::new()),
             Box::new(PickingScene::new()),
             Box::new(PrimitivesScene::new()),
+            Box::new(crate::scenes::thermae::Thermae::default()),
             Box::new(EmptyScene::new()),
         ];
         // PS.4 — optional initial scene by menu name (case-insensitive),
@@ -538,12 +539,6 @@ impl Host {
             Backend::Gpu => "GPU",
             Backend::Cpu => "CPU",
         };
-        // Snapshot the scene-derived strings before the egui closures so the
-        // `scenes` borrow doesn't overlap the `pending_switch` write.
-        let (sname, sctrl, slines) = {
-            let s = &self.scenes[self.active];
-            (s.name(), s.controls(), s.hud_lines())
-        };
         let names: Vec<&'static str> = self.scenes.iter().map(|s| s.name()).collect();
 
         let window = self.window.as_ref().expect("hud_ready");
@@ -551,16 +546,19 @@ impl Host {
         let raw = state.take_egui_input(window);
         self.egui_ctx.begin_pass(raw);
 
-        hud_panel(
-            &self.egui_ctx,
-            backend,
-            self.last_fps,
-            self.cam,
-            self.scan_dist,
-            sname,
-            sctrl,
-            &slines,
-        );
+        let active = &self.scenes[self.active];
+        if !active.draw_hud(&self.egui_ctx, self.last_fps) {
+            hud_panel(
+                &self.egui_ctx,
+                backend,
+                self.last_fps,
+                self.cam,
+                self.scan_dist,
+                active.name(),
+                active.controls(),
+                &active.hud_lines(),
+            );
+        }
         // RP.3 — live render-pipeline controls. Edit a local copy, then push
         // any change to the renderer after the pass (keeps the `renderer`
         // borrow disjoint from `self.pipe`).

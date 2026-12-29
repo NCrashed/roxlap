@@ -1,0 +1,13 @@
+[package]
+name = "roxlap-fluids"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Experimental thermal and fluid models for Roxlap."
+publish = false
+
+[lints]
+workspace = true

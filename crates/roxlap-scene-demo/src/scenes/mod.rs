@@ -19,5 +19,6 @@ pub mod primitives;
 pub mod scale;
 pub mod spotlight;
 pub mod sprites;
+pub mod thermae;
 pub mod transparency;
 pub mod world;

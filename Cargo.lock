@@ -2884,6 +2884,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "roxlap-fluids"
+version = "0.34.0"
+
+[[package]]
 name = "roxlap-formats"
 version = "0.34.0"
 dependencies = [
@@ -3001,6 +3005,7 @@ dependencies = [
  "roxlap-audio",
  "roxlap-capture",
  "roxlap-core",
+ "roxlap-fluids",
  "roxlap-formats",
  "roxlap-physics",
  "roxlap-render",

@@ -234,6 +234,7 @@ scene's start pose.
 | **Lighting**   | Runtime dynamic lighting (**GPU-only**): a sweeping coloured sun casting hard shadows + three orbiting coloured point lights (two shadow-casting) over a pillared floor. `P` pause sun · `K` sun shadows · `L` point lights. |
 | **Picking**    | Top-down `view_ray` / `pick` (screen→world): a ground-plane cursor + left-click drops a marker at the picked surface voxel. |
 | **Primitives** | Depth-tested debug-line gizmos (`draw_lines`) + a 2D reference quad (`draw_images`); left-click runs the `pick_image` eyedropper. |
+| [**Thermae**](../roxlap-fluids/README.md) | A reversible Stirling machine. `1` heat · `2` coast · `3` cool and freeze water · `B` brake · `P` pause · `R` reset. |
 | **Empty**      | A blank world (sky only) — the minimal `DemoScene`.                                         |
 
 Each scene's specific controls show in the on-screen HUD (`F1`).

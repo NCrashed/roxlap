@@ -248,6 +248,12 @@ pub trait DemoScene {
     /// renderer's content layers itself on switch.
     fn exit(&mut self, _ctx: &mut SceneCtx) {}
 
+    /// Return true after drawing a custom instrument panel in place of
+    /// the host's default readout. F1, the menu and the pipeline remain shared.
+    fn draw_hud(&self, _ctx: &egui::Context, _fps: f64) -> bool {
+        false
+    }
+
     /// Extra HUD lines (live state) under the host's FPS/pos/backend block.
     fn hud_lines(&self) -> Vec<String> {
         Vec::new()
