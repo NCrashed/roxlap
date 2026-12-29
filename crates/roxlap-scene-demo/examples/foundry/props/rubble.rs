@@ -1,8 +1,10 @@
-//! One reversible terrain layer per scene. Probe sleepers in bounded
+//! One terrain layer per scene. Probe sleepers in bounded
 //! batches. Unsupported deposits take priority over adding new ones.
 use super::{Kind, Works, cascade::on_ground};
 use glam::DVec3;
-use roxlap_physics::{Anchor, BodyId, PhysicsWorld, RubbleLayer, TerrainChipping, TerrainPiece};
+use roxlap_physics::{
+    Anchor, BodyId, PhysicsWorld, RubbleLayer, RubblePolicy, TerrainChipping, TerrainPiece,
+};
 use roxlap_scene::{GridId, GridTransform, RayHit, Scene};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -10,6 +12,47 @@ use std::{
 };
 
 pub(super) const MAX_STONE_CELLS: u32 = 8192;
+
+fn rubble_limit(policy: &mut RubblePolicy, arg: &str) -> io::Result<()> {
+    let (key, value) = arg.split_once('=').unwrap_or((arg, ""));
+    let invalid = || io::Error::other(format!("invalid value for {key}"));
+    match key {
+        "--rubble-max-angle" => {
+            policy.max_angle_degrees = Some(value.parse().map_err(|_| invalid())?);
+        }
+        "--rubble-max-cells" => policy.max_cells = value.parse().map_err(|_| invalid())?,
+        "--rubble-shift" => policy.max_vertical_shift = value.parse().map_err(|_| invalid())?,
+        "--liftable-rubble" | "--rubble-sleep" => return Err(invalid()),
+        _ => {}
+    }
+    Ok(())
+}
+
+const DEFAULT_RUBBLE: RubblePolicy = RubblePolicy {
+    max_cells: MAX_STONE_CELLS,
+    ..RubblePolicy::terrain()
+};
+
+fn rubble_policy(flags: impl IntoIterator<Item = impl AsRef<str>>) -> io::Result<RubblePolicy> {
+    let mut policy = DEFAULT_RUBBLE;
+    for arg in flags {
+        match arg.as_ref() {
+            "--liftable-rubble" => policy.allow_lift = true,
+            "--rubble-sleep" => policy.require_sleep = true,
+            arg => rubble_limit(&mut policy, arg)?,
+        }
+    }
+    if policy.max_cells > MAX_STONE_CELLS {
+        return Err(io::Error::other(format!(
+            "--rubble-max-cells exceeds the {MAX_STONE_CELLS}-cell tick budget"
+        )));
+    }
+    // Never let repeated grabs turn a resampled diagonal into a new source.
+    if policy.allow_lift {
+        policy.max_angle_degrees.get_or_insert(5.);
+    }
+    Ok(policy)
+}
 
 // Inspect up to half a second's worth of the old one-body scan, but only
 // rasterise a few candidates and dirty terrain once per completed tick.
@@ -53,14 +96,14 @@ impl Candidates {
         prop: &super::Prop,
         world: &PhysicsWorld,
         revisions: [u64; 2],
-        exact: bool,
+        policy: RubblePolicy,
     ) -> Option<Stamp> {
         let cells = prop.volume.shape.count();
-        if !prop.fragment || prop.kind != Kind::DEBRIS || cells > MAX_STONE_CELLS {
+        if !prop.fragment || prop.kind != Kind::DEBRIS || cells > policy.max_cells {
             return None;
         }
         let b = world.body(prop.id)?;
-        if b.suspended || (exact && !b.sleeping) {
+        if b.suspended || (policy.require_sleep && !b.sleeping) {
             return None;
         }
         let stamp = Stamp {
@@ -174,7 +217,7 @@ impl Works {
         ground: fn(glam::IVec3) -> bool,
         stream: roxlap_physics::DebrisConfig,
     ) -> io::Result<()> {
-        let mut layer = RubbleLayer::new(scene, grid)?;
+        let mut layer = RubbleLayer::with_policy(scene, grid, DEFAULT_RUBBLE)?;
         layer.enable_streaming(stream)?;
         scene.grid_mut(layer.grid()).unwrap().gpu_residency_hint = Some(region);
         self.rubble = Some(Pile {
@@ -185,6 +228,25 @@ impl Works {
             ground,
         });
         Ok(())
+    }
+
+    pub fn configure_rubble(
+        &mut self,
+        flags: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> io::Result<()> {
+        if let Some(pile) = &mut self.rubble {
+            let mut policy = rubble_policy(flags)?;
+            policy.require_sleep |= self.exact_debris;
+            pile.layer.set_policy(policy)?;
+            pile.candidates.deferred.clear();
+        }
+        Ok(())
+    }
+
+    pub fn can_lift_rubble(&self) -> bool {
+        self.rubble
+            .as_ref()
+            .is_some_and(|p| p.layer.policy().allow_lift && !p.layer.is_empty())
     }
 
     pub fn finish_piles(&mut self, world: &PhysicsWorld, wave_ended: bool) {
@@ -318,7 +380,7 @@ impl Works {
             let index = scan.cursor % self.props.len();
             let prop = &mut self.props[index];
             scan.cursor = index + 1;
-            let Some(stamp) = scan.probe(prop, world, revisions, self.exact_debris) else {
+            let Some(stamp) = scan.probe(prop, world, revisions, pile.layer.policy()) else {
                 continue;
             };
             if !pile.layer.ready_to_pack(world, prop.id) {
@@ -386,6 +448,46 @@ mod tests {
             )
             .unwrap();
             self.props.last().unwrap().id
+        }
+    }
+
+    #[test]
+    fn rubble_flags_choose_terrain_or_rigid_lifting_and_reject_bad_limits() {
+        let standard = super::rubble_policy([] as [&str; 0]).unwrap();
+        assert!(!standard.allow_lift);
+        assert_eq!(standard.max_angle_degrees, None);
+        assert_eq!(standard.max_cells, 8192);
+        let reversible = super::rubble_policy(["--liftable-rubble"]).unwrap();
+        assert!(reversible.allow_lift);
+        assert_eq!(reversible.max_angle_degrees, Some(5.));
+        let strict = super::rubble_policy([
+            "--rubble-max-angle=1.5",
+            "--rubble-shift=0",
+            "--rubble-max-cells=256",
+            "--rubble-sleep",
+        ])
+        .unwrap();
+        assert_eq!(strict.max_angle_degrees, Some(1.5));
+        assert_eq!(strict.max_vertical_shift, 0);
+        assert_eq!(strict.max_cells, 256);
+        assert!(strict.require_sleep);
+        let mut scene = roxlap_scene::Scene::new();
+        let base = scene.add_grid(GridTransform::identity());
+        let mut works = super::Works::default();
+        works.enable_rubble(&mut scene, base).unwrap();
+        for arg in [
+            "--rubble-max-angle=NaN",
+            "--rubble-max-angle=-1",
+            "--rubble-max-cells=8193",
+            "--rubble-max-cells=0",
+            "--rubble-shift=3",
+            "--rubble-max-cells=abc",
+            "--rubble-shift",
+            "--rubble-max-angle=bad",
+            "--rubble-sleep=no",
+            "--liftable-rubble=false",
+        ] {
+            assert!(works.configure_rubble([arg]).is_err(), "{arg}");
         }
     }
 
@@ -521,6 +623,7 @@ mod tests {
         let (mut scene, mut chips, mut works, arcade) = Arcade::build_temple(&mut world).unwrap();
         let id = scene.grids().next().unwrap().0;
         let pos = IVec3::new(-93, 0, 152);
+        works.configure_rubble(["--liftable-rubble"]).unwrap();
         let live = works.drop_test_stone(&mut world, pos);
         let settle = |works: &mut crate::props::Works,
                       world: &mut PhysicsWorld,

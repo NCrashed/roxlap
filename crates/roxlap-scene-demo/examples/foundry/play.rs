@@ -300,6 +300,7 @@ fn physics_world(location: Location) -> io::Result<PhysicsWorld> {
 fn apply_budgets(works: &mut Works) -> io::Result<()> {
     works.fracture_budget = fracture_budget(std::env::args())?;
     works.exact_debris = std::env::args().any(|a| a == "--exact-debris");
+    works.configure_rubble(std::env::args())?;
     if std::env::args().any(|s| s == "--fixed-debris") {
         works.fix_debris_budget();
     }
@@ -543,14 +544,14 @@ impl Playground {
         self.strike.take()
     }
 
-    // Looking at the pile is read-only. Only a deliberate grab or push
-    // restores the selected stone, using the same point as the terrain hit.
+    // Ordinary deposits stay terrain. Only the opt-in rigid placement
+    // mode can lift an intact stone on a deliberate grab or push.
     fn interact(&mut self) -> io::Result<Option<(BodyId, DVec3)>> {
         if let Some((id, hit)) = self.target() {
             self.works.exact_contact(&mut self.world, id)?;
             return Ok(Some((id, hit.point)));
         }
-        if self.works.rubble_count() == 0 {
+        if !self.works.can_lift_rubble() {
             return Ok(None);
         }
         let cam = self.camera();
@@ -1999,14 +2000,15 @@ mod tests {
         assert!(loaded.scene.grid(hit.grid).unwrap().voxel_solid(hit.voxel));
         loaded.pitch = (23f64).atan2(26.);
         loaded.begin_drag().unwrap();
-        assert!(loaded.drag_point().is_some());
+        assert!(loaded.drag_point().is_none());
+        assert_eq!(loaded.works.rubble_count(), 1);
         loaded.save(&path).unwrap();
         drop(loaded);
         let p = Playground::load(Location::Temple, &path).unwrap();
-        assert_eq!(p.works.fragments(), 1);
-        assert_eq!(p.works.rubble_count() + p.works.cached_stones(), 0);
+        assert_eq!(p.works.fragments(), 0);
+        assert_eq!(p.works.rubble_count() + p.works.cached_stones(), 1);
         assert!(p.drag_point().is_none());
-        assert!(!p.scene.grid(hit.grid).unwrap().voxel_solid(hit.voxel));
+        assert!(p.scene.grid(hit.grid).unwrap().voxel_solid(hit.voxel));
         assert!(Playground::load(Location::Foundry, &path).is_err());
     }
 
@@ -2049,7 +2051,7 @@ mod tests {
     }
 
     #[test]
-    fn walking_away_streams_the_pile_and_returns_a_grabbable_stone() {
+    fn walking_away_and_back_keeps_merged_stones_in_terrain() {
         let mut p = Playground::open(Location::Temple).unwrap();
         let mut input = Controls::default();
         p.anchors[0].radius = 32.;
@@ -2077,13 +2079,45 @@ mod tests {
         assert!(p.scene.grid(hit.grid).unwrap().voxel_solid(hit.voxel));
         p.pitch = (23f64).atan2(26.);
         p.begin_drag().unwrap();
-        assert!(p.drag_point().is_some());
-        assert_eq!(p.works.fragments(), 1);
+        assert!(p.drag_point().is_none());
+        assert_eq!(p.works.fragments(), 0);
+        assert_eq!(p.works.rubble_count(), 1);
     }
 
     #[test]
-    fn merged_rubble_can_be_grabbed_dropped_and_pushed_again() {
+    fn merged_rubble_stays_terrain_on_repeated_grabs_and_pushes() {
         let mut p = Playground::open(Location::Temple).unwrap();
+        p.world.remove(p.walker);
+        p.walker = walker(&mut p.world, DVec3::new(-119., 0., 146.)).unwrap();
+        p.works.drop_test_stone(&mut p.world, [-93, 0, 152].into());
+        let mut input = Controls::default();
+        p.pitch = (23f64).atan2(26.);
+        court_steps(&mut p, &mut input, 450, |_, w| w.rubble_count() == 1);
+        assert_eq!(p.works.rubble_count(), 1);
+        let cam = p.camera();
+        let hit = p
+            .scene
+            .raycast(cam.pos.into(), cam.forward.into(), REACH)
+            .unwrap();
+        assert!(p.works.is_rubble(hit.grid));
+        for _ in 0..3 {
+            p.begin_drag().unwrap();
+            assert!(p.drag_point().is_none(), "grab reconstructed a merged body");
+            p.end_drag();
+            for force in [1., -1.] {
+                input.push = force;
+                run(&mut p, &mut input, 1);
+                assert_eq!(p.works.rubble_count(), 1);
+                assert_eq!(p.works.fragments(), 0);
+                assert!(p.scene.grid(hit.grid).unwrap().voxel_solid(hit.voxel));
+            }
+        }
+    }
+
+    #[test]
+    fn explicitly_liftable_rubble_can_be_grabbed_dropped_and_pushed_again() {
+        let mut p = Playground::open(Location::Temple).unwrap();
+        p.works.configure_rubble(["--liftable-rubble"]).unwrap();
         p.world.remove(p.walker);
         p.walker = walker(&mut p.world, DVec3::new(-119., 0., 146.)).unwrap();
         p.works.drop_test_stone(&mut p.world, [-93, 0, 152].into());

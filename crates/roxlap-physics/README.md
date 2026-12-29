@@ -712,6 +712,10 @@ and grabs as in the workshop. **B** cuts one course out of the building
 under the reticle. **F4** returns to the workshop. **R** restores the
 intact town in memory.
 
+Loose stones can be dragged. Once a stone joins the terrain, you can
+shoot it or dig under it. See [the merge settings](#choosing-what-can-merge)
+to keep more stones movable or change how closely they must align.
+
 Follow the cypress-lined road between the smaller sanctuary and the
 waterfront houses to reach the Colosseum. To start facing the main gate,
 run
@@ -1278,10 +1282,19 @@ cargo test --release -p roxlap-scene-demo --example foundry benchmark_moving_loa
 
 After **X**, wait for the fallen masonry to stop moving. The `merged`
 counter in the title counts stones that now share the courtyard's static
-collision pages. Grab one with **LMB**, push it with **Q/E**, shoot it or
-carve the paving underneath. The selected stone becomes a body again.
-If a cut splits a stone, each surviving island gets its own body. Removing
-a lower stone wakes those that rested on it over subsequent ticks.
+collision pages. In Foundry a merged stone becomes terrain. **LMB** and
+**Q/E** still work on loose bodies. Once a piece merges, dragging and
+pushing leave it in place, even after streaming or loading a save.
+This prevents a diagonal beam from losing its shape through repeated
+rounding each time the player moves it. Shoot the pile or carve the
+paving underneath to dislodge pieces. A cut that splits a stone gives
+each surviving island its own body. Removing a lower stone wakes those
+that rested on it over subsequent ticks.
+
+Merging retires the independent physics body, render instance and editable
+volume. The shared grid keeps the voxels, including buried colours and
+material IDs. The layer tracks which cells belong to each stone and where
+it rests so that a later cut can release it.
 
 The courtyard and Helios pack loose fragments of up to 8,192 cells,
 including timber and mixtures of materials. Each completed physics tick
@@ -1306,7 +1319,7 @@ temple's masonry graph.
 The simulation thread combines changed terrain and rubble chunks in
 the render snapshot. The GPU traces one surface for camera and shadow
 rays. Physics, picking and checkpoints keep the two grids separate, so
-lifting a stone can expose the ground or an opening below it.
+removing a stone can expose the ground or an opening below it.
 
 The demo reserves a 4 × 4 × 1 GPU chunk pool for this layer, including
 when empty, to avoid repacking the scene as deposits spread. This allocation
@@ -1324,6 +1337,28 @@ deposits and their voxel count, plus cached fragments and stones.
 Append `--no-rubble` to disable deposits. Compare the number of merged
 stones, resident fragments and surviving supports. Worker timing can
 change the sequence of impacts between runs.
+
+#### Choosing what can merge
+
+By default Foundry accepts any orientation. For a scene that only
+reclaims small, sleeping pieces close to the grid axes, try
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --city --fresh --rubble-max-angle=3 --rubble-max-cells=1024 --rubble-shift=0 --rubble-sleep
+```
+
+| Foundry flag | What changes |
+| --- | --- |
+| `--rubble-max-angle=N` | Accept up to N degrees from the nearest grid orientation (0–45). Snap each accepted piece as a whole. Zero requires aligned axes. |
+| `--rubble-max-cells=N` | Limit the number of solid cells per fragment (1–8,192, default 8,192). |
+| `--rubble-shift=N` | Allow up to N cells of extra vertical correction after rounding (0–2, default 2). |
+| `--rubble-sleep` | Wait for sleep. By default stable contacts can qualify earlier. `--exact-debris` also requires sleep. |
+| `--liftable-rubble` | Let **LMB** and **Q/E** lift intact deposits. Requires rigid alignment for new deposits, with a default tolerance of 5° unless an angle is supplied. |
+| `--no-rubble` | Disable merging. |
+
+Rejected pieces keep their bodies and use ordinary debris streaming.
+The settings apply on each launch. Loading a save keeps the deposited
+geometry and applies the current lifting rule to all stones.
 
 #### Contact detail and sleep
 
@@ -1356,10 +1391,39 @@ with all loose shards retained, also pass `--min-shard-cells=0`.
 
 #### Integrating a pile
 
-1. Create [`RubbleLayer::new(&mut scene, ground)`](src/chips/rubble.rs)
-   before creating the render mirror. Use a resident foundation, a single
-   scene and the same `TerrainChipping::materials` throughout. The grid
-   returned by `layer.grid()` accepts ordinary terrain cuts. Let the layer
+Choose [`RubblePolicy::terrain()`](src/chips/rubble.rs) to retire debris
+without manual lifting. For tighter placement, use explicit limits.
+
+```rust
+use roxlap_physics::{RubbleLayer, RubblePolicy};
+
+let rules = RubblePolicy {
+    max_cells: 1024,
+    max_angle_degrees: Some(3.0),
+    max_vertical_shift: 0,
+    require_sleep: true,
+    ..RubblePolicy::terrain()
+};
+let mut layer = RubbleLayer::with_policy(&mut scene, ground, rules)?;
+```
+
+With `max_angle_degrees: Some(n)`, both deposit methods compare rotations
+in the ground grid's local coordinates against all 24 orientations of a
+cube. Within tolerance they rotate the piece around its bounds centre
+and round its translation once. This preserves the shape of long beams.
+With `None` each method samples oblique pieces at their current angle.
+
+For compatibility `RubbleLayer::new` uses `RubblePolicy::default()`, which
+allows lifting at any angle. Pair `allow_lift: true` with an angular limit
+to avoid repeated resampling. Use `layer.set_policy(rules)?` to change the
+rules at runtime and clear any cached rejections in your game. Only the
+lifting rule affects existing deposits. Reapply your rules before loading
+a checkpoint. To filter by age, material or gameplay tag, select which
+fragments you offer to the layer.
+
+1. Create the layer before the render mirror. Use a resident foundation,
+   a single scene and the same `TerrainChipping::materials` throughout.
+   The grid returned by `layer.grid()` accepts ordinary terrain cuts. Let the layer
    handle all additions. Set `chips.limits.loose = 0` for the layer so the
    ordinary island search does not detach a whole pile.
 2. After edits and impacts, call `layer.release(&mut world, &mut scene,
@@ -1371,8 +1435,9 @@ with all loose shards retained, also pass `--min-shard-cells=0`.
    grid-local coordinates, with +Z pointing down. On `Ok(true)` the body
    is gone. Retire the corresponding prop and render instance. On
    `Ok(false)` keep the body and its usual streaming policy.
-4. To interact with an intact deposit, raycast against the scene and pass
-   the hit voxel to `layer.lift` only if the grid matches. The
+4. If `layer.policy().allow_lift`, raycast against the scene and pass
+   the hit voxel to `layer.lift` only if the grid matches. Otherwise
+   `lift` returns `Ok(None)`. The
    [Foundry integration](../roxlap-scene-demo/examples/foundry/props/rubble.rs)
    shows how to respawn it before applying a spring or impulse.
 
@@ -1384,16 +1449,19 @@ including buried cells. Deposits and their support contacts stay resident
 until you enable streaming.
 
 - `try_settle` requires a sleeping dynamic body or tracked static rest.
-  It samples the centres of destination cells at the current pose and
+  It samples the centres of destination cells at the chosen pose and
   rejects volume changes above 5%.
 - `try_pack` also accepts stream-parked sleepers and slow fragments with
   sustained solver rest and an upward contact on terrain or tracked rest.
-  Use `layer.ready_to_pack(&world, id)` to prefilter bodies after a solved
-  tick. Packing places each source voxel once by growing a connected
-  surface. A rotated edge can move by up to two cells during projection.
-  The entire piece can then move vertically by up to two cells to clear a
-  slight penetration or close a gap. A poor fit leaves the original body
-  intact. Reserve this mode for loose debris where that motion is acceptable.
+  Set `require_sleep` to skip the early contact path. Use
+  `layer.ready_to_pack(&world, id)` to prefilter bodies after a solved
+  tick. The deposit still checks size, angle and fit. Packing places each
+  source voxel once by growing a connected surface. With unrestricted
+  angles, a rotated edge can move by up to two cells during projection.
+  The whole piece can then move vertically by up to `max_vertical_shift`
+  cells to clear a slight penetration or close a gap. A poor fit leaves
+  the original body intact. Reserve this mode for loose debris where
+  that motion is acceptable.
 
 Collision baking merges adjacent boxes with identical shared faces.
 For irregular pages it tries both horizontal orders and keeps the smaller
@@ -1413,9 +1481,9 @@ cargo run --release -p roxlap-scene-demo --example foundry -- --temple --physics
 
 Chip a nearby stone column, wait for the **merged** count to rise,
 then walk to the far side of the court. **Cached stones** counts deposits
-outside the scene, including transfers. Return, grab a stone or dig under
-it. At the default radius of 230 most of the court can stay resident.
-**X** and **G** keep an extra anchor in the court until reset.
+outside the scene, including transfers. Return and dig under a stone
+to dislodge it. At the default radius of 230 most of the court can stay
+resident. **X** and **G** keep an extra anchor in the court until reset.
 
 1. Call [`layer.enable_streaming(config)`](src/chips/rubble/streaming.rs)
    once with a `DebrisConfig`. Use `enable_streaming_in(config, dir)` for a
