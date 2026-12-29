@@ -1,9 +1,9 @@
 # roxlap-fluids
 
 Experimental workspace crate for thermal and fluid models. It includes a
-sealed [Stirling machine](src/lib.rs), a [Newcomen beam pump](src/newcomen.rs)
-and [saturation properties of water](src/water.rs). It has no graphics,
-physics or platform dependencies.
+[sparse flow solver](src/flow.rs), a sealed [Stirling machine](src/lib.rs),
+a [Newcomen beam pump](src/newcomen.rs) and [water saturation data](src/water.rs).
+It has no graphics, physics or platform dependencies.
 
 ## Thermae
 
@@ -29,6 +29,7 @@ roughly half a minute. Press **1** to warm it again.
 | 2 | Disconnect the burner and motor, retaining inertia and room heat exchange |
 | 3 | Engage the reverse motor and insulate the water sample |
 | 4 | Fit a Newcomen steam pump to the plinth |
+| 5 | Fit the [water and steam experiment](#water-and-steam) |
 | H, I | Toggle the pump's furnace or injection valve |
 | L | Cycle the pump load through 45, 65, 95 and 30 kPa |
 | B | Toggle the shaft load on the Stirling machine or lock the steam beam |
@@ -87,6 +88,64 @@ stroke during a stall. At 45 kPa the first stroke delivers 45 J from
 45 J from 2,804 J (1.61%, 15 W average). This efficiency starts at the
 boiler and excludes losses from burning fuel.
 
+## Water and steam
+
+![The cistern discharges down seven steps beside a working flue](../../docs/gallery/thermae-water.png)
+
+Press **5** for a full cistern with the sluice closed. To see the water
+circulating immediately, start the pump, fire and cooling together.
+
+```sh
+ROXLAP_GPU=1 ROXLAP_SCENE=Thermae ROXLAP_THERMAE=flood cargo run --release -p roxlap-scene-demo
+```
+
+Use `ROXLAP_THERMAE=water` for the closed start. **R** restores that
+state in either case. **P** pauses the experiment, **1** returns to the
+Stirling machine. In the top readout, **+** means open or powered.
+
+1. Press **V** to close the underwater valve, then **G** to release the
+   cistern. Watch the left pool rise while the right stays dry. Close **G**
+   after a few seconds. Open **V** and water rises through the other end
+   of the channel under the firebox. **Faces** falls to zero at rest.
+2. **U** pumps water from the right pool back to the cistern. Open **G**
+   to circulate it. The intake stops delivering when the pool runs dry.
+3. With water in the cistern, **H** heats its bottom and lights the flue.
+   **C** condenses steam on the fins above the steps. Close **F** to trap
+   smoke, then turn off **H** and reopen **F** to let the smoke escape.
+
+**Cistern**, **Left** and **Right** show water in the central gauge
+columns in cell heights. **Vapour** counts cell equivalents of steam.
+**H2O total** includes liquid and vapour throughout the experiment,
+including the pipe and falling drops. It stays at 189. Smoke has its own
+source and exhaust. **Faces** counts open pairs visited on the last tick.
+
+## Using the flow kernel
+
+```rust
+use roxlap_fluids::flow::{FluidWorld, Species, FULL};
+
+let mut world = FluidWorld::default();
+let top = [0, 0, -1];
+let bottom = [0, 0, 0];
+world.set_open(top, true);
+world.set_open(bottom, true);
+assert_eq!(world.add(top, Species::Water, FULL), FULL);
+world.set_gate(top, bottom, false);
+world.tick();
+assert_eq!(world.depth(bottom), Some(0.0));
+world.set_gate(top, bottom, true);
+world.tick();
+assert_eq!(world.depth(bottom), Some(1.0));
+```
+
+Run `tick` at 30 Hz. Positive Z points down. Only explicitly open cells
+can hold fluid. Check the returned amount on each transfer and keep any
+unaccepted supply. `sample` returns `None` at closed or unloaded cells.
+`connected` checks a shared face in both directions. `add_pipe` accepts
+an ordered horizontal path including both bottom corners of a U. Leave
+out the path for strictly local flow. See the [working layout](../roxlap-scene-demo/src/scenes/thermae/bath.rs)
+and [regression cases](src/flow/tests.rs).
+
 ## Scope
 
 The Stirling machine computes pressure throughout a turn and integrates work over
@@ -99,12 +158,15 @@ The [thermal machines plan](../../docs/porting/PORTING-THERMAL-MACHINES.md)
 describes the pump's finite charges, energy balance and limits. It also
 covers future pipe networks, independent moving parts and a compression
 refrigerator. The [water study](../../docs/porting/PORTING-FLUIDS.md)
-contains a separate pressure and transport experiment. The pump uses
-a prescribed hydraulic load. The spout
-visualizes delivery. The sea and basin are scenery. The scene has no
-free-flowing liquid or steam network yet.
+compares the pressure rules and describes the remaining work. The Newcomen
+pump still has a prescribed hydraulic load and its own display basin.
+The hydraulic bench uses a separate finite inventory. Steam shares cell
+capacity with water and smoke at gameplay scale. The heater and fins
+supply explicit phase budgets. They do not model local temperatures or
+the density of real steam. The sea remains scenery.
 
 ```sh
 cargo test -p roxlap-fluids
+cargo run --release -p roxlap-fluids --example flow_bench
 cargo test -p roxlap-scene-demo --bin roxlap-scene-demo thermae
 ```

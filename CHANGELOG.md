@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   efficiency, cooling COP and heat and work per completed steam stroke.
   The experimental workspace crate `roxlap-fluids` supplies both machines
   and a low-pressure water saturation table.
+- [Voxel flow](crates/roxlap-fluids/README.md#water-and-steam) in
+  `roxlap-fluids`. Water, steam and smoke share space across sleeping
+  16³ pages. Author a pressure channel between two pools and control
+  its valves. In Thermae, press **5** to flood the steps, pump the water
+  back up, condense steam and vent the chimney.
 
 ## [0.34.0] — 2026-12-30
 

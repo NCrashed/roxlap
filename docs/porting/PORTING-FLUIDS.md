@@ -2,10 +2,11 @@
 
 Design study, 2026-12-30. Baseline [Roxlap 0.34.0](../../CHANGELOG.md)
 at `973225f`. The [standalone experiment](fluids/main.rs) runs on the CPU.
-The open-world solver under **Engine proposal** remains a design.
-The optional [roxlap-fluids](../../crates/roxlap-fluids/README.md) crate
-now contains Stirling and atmospheric steam models. It uses no scene
-save fields.
+The [flow kernel](../../crates/roxlap-fluids/src/flow.rs) and
+[Thermae water bench](../../crates/roxlap-fluids/README.md#water-and-steam)
+are playable. The **Engine proposal** below describes the wider streaming,
+thermal and scheduling design. The current kernel owns its own pages and
+does not change scene save fields.
 
 **Recommendation.** Use conservative six-neighbour transfers for falling
 water, spreading puddles, steam and smoke. Add an optional pressure pass
@@ -13,6 +14,60 @@ that transmits a bounded flow along a verified, liquid-filled path.
 Use local rules alone when the game wants strictly local propagation.
 Leave the ocean and authored swimming zones as [WaterVolume](PORTING-WATER.md).
 Simulate the breach, stream, cistern or boiler that the player can change.
+
+## What runs today
+
+Press **5** in Thermae, close **V**, then open **G**. The raised cistern
+floods seven steps. The left pool rises while the right stays dry.
+Reopen **V** to fill the second pool from below. **U** pumps from the
+right pool to the cistern. **H** evaporates water and emits smoke into
+a separate chimney. **C** collects vapour on the ceiling. **F** operates
+the smoke damper. The [bench tests](../../crates/roxlap-scene-demo/src/scenes/thermae/bath/tests.rs)
+check the finite pump, phase budgets, exhaust and return of condensate.
+
+- **Storage.** `FluidWorld` uses signed 16³ pages. An open-cell mask costs
+  512 bytes. The first fill allocates 48 KiB for the three fields and
+  the first closed gate allocates 4 KiB of face flags. Unused capacity
+  represents air. All three species together fit in 65,536 quanta.
+  Filling a cell with water can displace gas across the same open face.
+- **Transport.** One synchronous tick visits disjoint pairs at 30 Hz.
+  Horizontal water differences of one quantum stay put. Vapour and smoke
+  drift towards available space with an upward bias. A page sleeps after
+  two quiet ticks. An edit or transfer wakes it. A sleeping neighbour
+  still participates in seam exchange with active pages.
+- **Pressure.** `add_pipe` registers an ordered horizontal path with
+  vertical risers. The kernel checks all faces on each active tick,
+  fills deficits and uses the remaining budget to balance the heads.
+  It can finish a partial layer and start the next in the same tick.
+  In the [sparse regression](../../crates/roxlap-fluids/src/flow/tests.rs),
+  the four widths below first reach the quarter-cell threshold after
+  **17, 20, 38 and 136 ticks** respectively. The table retains the original
+  dense probe results for comparison.
+- **Residency.** `evict` seals the missing page and returns its contents.
+  `restore` reinstates it at the same address. Clone the world between
+  ticks for in-memory replay. The demo has no automatic terrain adapter,
+  disk checkpoint, network discovery or background scheduler yet.
+- **Heat.** Evaporation and condensation convert equal quanta in place.
+  The caller supplies the conversion budget. The bench conserves 189 cell
+  equivalents of water across both phases. Gas density, compression work
+  and local temperature are outside this model. The Newcomen pump still
+  uses its own thermodynamic cycle.
+
+### Measure the combined solver
+
+```sh
+cargo run --release -p roxlap-fluids --example flow_bench
+```
+
+The [benchmark](../../crates/roxlap-fluids/examples/flow_bench.rs) mixes
+all three species across eight pages. It measures 200 ticks in batches of
+ten after ten warm-up ticks, excluding setup, cloning and inventory checks.
+On the i7-12700H pinned to logical CPU 2, the median of three release
+runs was **1.731 / 1.838 / 1.927 ms** at p50 / p95 / p99 for 95,232
+faces. Under concurrent load p95 exceeded the 2 ms target. The much
+smaller headless bath measured **0.128 ms p95** over a 1,800-tick
+sequence of flooding, pressure equalisation, pumping, heating and
+condensation. These timings exclude graphics and do not predict frame rate.
 
 ## What the experiment established
 
@@ -321,19 +376,16 @@ cap in the open-air demo cannot model oxygen, vacuum or decompression.
 | Reader | `sample`, `submerged_depth`, `stats` | Read-only snapshots with a tick number |
 | Persistence | `checkpoint`, `restore` | Terrain revision, conserved fields, frontier and command sequence |
 
-1. **Headless kernel.** Sparse pages, conservative water, wake/sleep and
-   the simple pressure link. Compare to the dense reference. Test negative
-   coordinates, seam crossings, hole filling, a mid-flow valve closure,
-   deterministic worker counts and zero transfers in an idle basin.
-2. **Playable bathhouse.** Build an original Roman courtyard with a raised
-   cistern, a transparent U gauge, sluice and low fountain. Break a wall,
-   flood the stairs and close the gate. Integrate depth queries, tile
-   rendering, streaming and checkpoint replay. Show head, active faces,
-   dropped visual updates, tick age and mass balance in a debug overlay.
-3. **Steam room.** A furnace heats water, a cold vault collects drops and
-   a separate flue carries smoke. Block the chimney, reopen it and watch
-   the plume clear. Test energy, impermeable ceilings, flooding occupied
-   gas cells and save/reload mid-condensation.
+1. **Headless kernel.** The single-owner version and sparse regression
+   tests are in place. Add bounded worker scheduling and deterministic
+   replay across different work budgets.
+2. **Playable bathhouse.** The cistern, sluice, two pools, pump and
+   instruments run with reusable sprites. Next connect occupancy changes
+   to terrain edits. Break a wall during flow, stream pages and replay
+   a checkpoint. Measure presentation updates, tick age and mass balance.
+3. **Steam room.** The furnace, cold roof and flue run on explicit phase
+   budgets. Add sensible heat and a finite heat ledger, then test
+   save/reload mid-condensation.
 4. **Networks and scale.** Add junctions and unmarked caves, benchmark a
    breach during a Foundry collapse, then consider optional room atmospheres
    and buoyancy forces. Keep the two-port mode usable on its own.

@@ -1,4 +1,5 @@
-//! Thermal machines for voxel worlds. SI units, absolute temperatures and pressures.
+//! Voxel flow and thermal machines. The machines use SI units and absolute
+//! temperatures and pressures. The flow grid uses fixed-point cell volumes.
 //!
 //! The first model is a sealed alpha Stirling machine. A crank angle of zero
 //! gives maximum volume at the hot end. The cold piston lags by a quarter turn.

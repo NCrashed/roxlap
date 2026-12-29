@@ -3,7 +3,8 @@
 Design and delivery plan, 2026-12-30. Companion to the
 [streamed fluids study](PORTING-FLUIDS.md). The first playable experiment
 is [Thermae](../../crates/roxlap-fluids/README.md). The playable benches cover a sealed
-Stirling machine and an atmospheric steam pump.
+Stirling machine, an atmospheric steam pump and a separate
+[hydraulic bench](../../crates/roxlap-fluids/README.md#water-and-steam).
 
 ## What players should be able to build
 
@@ -127,8 +128,9 @@ shell storage and beam inertia. A closed valve can hold a state indefinitely.
 ## Next experiments
 
 1. **Water and pressure.** Resume the [fluid roadmap](PORTING-FLUIDS.md#api-sketch-and-delivery-order).
-   Build the cistern, sluice, U gauge, wheel and pump in the bathhouse.
-   Test pouring, wall breaches, sleep, streaming and conservation first.
+   Thermae now has a finite cistern, sluice, communicating pools and
+   a return pump. Next test wall breaches and streaming during flow.
+   Couple the pump or a wheel to measured head and shaft work.
 2. **Continuous steam supply.** Replace the metered batch with a
    persistent boiler inventory and a steam port. Add line losses, feed
    limits and a relief valve. Keep the beam pump as a reference load.
