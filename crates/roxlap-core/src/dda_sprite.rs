@@ -26,6 +26,7 @@ use roxlap_formats::sprite::{SPRITE_FLAG_INVISIBLE, SPRITE_FLAG_NO_Z, Sprite};
 use crate::camera_math::CameraState;
 use crate::opticast::OpticastSettings;
 
+mod batch;
 mod dense;
 mod flipbook;
 mod occluder;
@@ -39,6 +40,7 @@ mod shade;
 #[cfg(test)]
 mod tests;
 
+pub use batch::draw_sprite_batch;
 pub use dense::SpriteDense;
 pub use flipbook::ClipFlipbook;
 pub use occluder::SpriteOccluder;
@@ -181,7 +183,10 @@ pub fn draw_sprite_dense(
 ///   lies behind (terrain/sky already in the framebuffer, or an opaque voxel
 ///   of the model). Opaque voxels write the model surface depth; purely
 ///   translucent pixels composite over the framebuffer without touching the
-///   z-buffer (they do not occlude). See `PORTING-TRANSPARENCY.md`.
+///   z-buffer (they do not occlude).
+///
+/// This call resolves immediately. Use [`draw_sprite_batch`] when translucent
+/// sprites may overlap other sprites.
 #[must_use]
 pub fn draw_sprite_dense_shaded(
     fb: &mut [u32],
@@ -199,55 +204,35 @@ pub fn draw_sprite_dense_shaded(
     flags: u32,
     shade_ctx: Option<SpriteShade>,
 ) -> u32 {
-    if flags & SPRITE_FLAG_INVISIBLE != 0 || dense.occ.is_empty() {
-        return 0;
-    }
-    // Clip render scale: `basis · ((v − pivot) · vws)` ≡
-    // `(basis · vws) · (v − pivot)`, so scaling the basis once here
-    // reproduces the GPU shader's per-voxel `* voxel_world_size`
-    // without touching any transform below. Exact no-op at 1.0.
-    let sc = dense.voxel_world_size;
-    let basis = Mat3::from_cols_array_2d(&[s, h, f]) * sc;
-    let Some(minv) = ray::invert_basis(basis) else {
-        return 0;
-    };
-    let pos = Vec3::from(pos);
-
-    // Screen bounding box from the 8 corners of the local voxel box.
-    let Some((xs, ys)) = project_screen_rect(dense, pos, basis, cam, settings, width, height)
-    else {
-        return 0;
-    };
-
-    let origin = minv * (Vec3::from(cam.pos) - pos) + Vec3::from(dense.pivot);
-    let packets = packet::Packets::new(dense, cam, settings, minv, origin);
-    let draw = SpriteDraw {
+    let Some(projected) = project(
         cam,
         settings,
-        origin: origin.to_array(),
-        shader: VoxelShader {
-            dense,
-            basis,
-            minv,
-            pos,
-            light_mode: SpriteLightMode::from_flags(flags),
-            ctx: shade_ctx.as_ref(),
-        },
-        surface: Surface::new(dense, shade_ctx.as_ref()),
-        no_z: flags & SPRITE_FLAG_NO_Z != 0,
+        width,
+        height,
+        dense,
+        pos,
+        s,
+        h,
+        f,
+        flags,
+        shade_ctx.as_ref(),
+    ) else {
+        return 0;
     };
+    let packets = projected.packets();
+    let Projected {
+        draw,
+        xs,
+        ys,
+        cache,
+    } = projected;
     debug_assert_eq!(fb.len(), zb.len());
     let draw_row = |faces: &mut SpriteFaces, (py, (fb, zb)): (usize, (&mut [u32], &mut [f32]))| {
-        draw.draw_row(faces, packets.as_ref(), xs.clone(), py as u32, fb, zb)
+        draw.draw_row(faces, packets.as_ref(), xs.clone(), py as u32, fb, zb, None)
     };
     let rows = ys.len();
     let cols = xs.len();
-    // Lit colours only repeat when a voxel covers a few pixels: compare the
-    // screen rect with the sprite's largest side.
-    let [dx, dy, dz] = dense.dims.map(|d| d as usize);
-    let largest_side = (dx * dy).max(dy * dz).max(dx * dz);
-    let lit = shade_ctx.is_some_and(|s| s.lights.enabled);
-    let new_cache = || SpriteFaces::new(lit && rows * cols >= 4 * largest_side);
+    let new_cache = || SpriteFaces::new(cache);
 
     // PF.8 — the sprite pass was entirely single-threaded after the
     // rayon-parallel terrain; large footprints (a close-up character,
@@ -272,4 +257,83 @@ pub fn draw_sprite_dense_shaded(
             .map(|row| draw_row(&mut faces, row))
             .sum()
     }
+}
+
+struct Projected<'a> {
+    draw: SpriteDraw<'a>,
+    xs: std::ops::Range<u32>,
+    ys: std::ops::Range<u32>,
+    cache: bool,
+}
+
+impl<'a> Projected<'a> {
+    fn packets(&self) -> Option<packet::Packets<'a>> {
+        let d = &self.draw;
+        packet::Packets::new(
+            d.shader.dense,
+            d.cam,
+            d.settings,
+            d.shader.minv,
+            d.origin.into(),
+        )
+    }
+}
+
+fn project<'a>(
+    cam: &'a CameraState,
+    settings: &'a OpticastSettings,
+    width: u32,
+    height: u32,
+    dense: &'a SpriteDense,
+    pos: [f32; 3],
+    s: [f32; 3],
+    h: [f32; 3],
+    f: [f32; 3],
+    flags: u32,
+    shade_ctx: Option<&'a SpriteShade<'a>>,
+) -> Option<Projected<'a>> {
+    if flags & SPRITE_FLAG_INVISIBLE != 0 || dense.occ.is_empty() {
+        return None;
+    }
+    // Clip render scale: `basis · ((v − pivot) · vws)` ≡
+    // `(basis · vws) · (v − pivot)`, so scaling the basis once here
+    // reproduces the GPU shader's per-voxel `* voxel_world_size`
+    // without touching any transform below. Exact no-op at 1.0.
+    let sc = dense.voxel_world_size;
+    let basis = Mat3::from_cols_array_2d(&[s, h, f]) * sc;
+    let minv = ray::invert_basis(basis)?;
+    let pos = Vec3::from(pos);
+
+    // Screen bounding box from the 8 corners of the local voxel box.
+    let (xs, ys) = project_screen_rect(dense, pos, basis, cam, settings, width, height)?;
+
+    let origin = minv * (Vec3::from(cam.pos) - pos) + Vec3::from(dense.pivot);
+    let draw = SpriteDraw {
+        cam,
+        settings,
+        origin: origin.to_array(),
+        shader: VoxelShader {
+            dense,
+            basis,
+            minv,
+            pos,
+            light_mode: SpriteLightMode::from_flags(flags),
+            ctx: shade_ctx,
+        },
+        surface: Surface::new(dense, shade_ctx),
+        no_z: flags & SPRITE_FLAG_NO_Z != 0,
+    };
+    let rows = ys.len();
+    let cols = xs.len();
+    // Lit colours only repeat when a voxel covers a few pixels: compare the
+    // screen rect with the sprite's largest side.
+    let [dx, dy, dz] = dense.dims.map(|d| d as usize);
+    let largest_side = (dx * dy).max(dy * dz).max(dx * dz);
+    let lit = shade_ctx.is_some_and(|s| s.lights.enabled);
+    Some(Projected {
+        draw,
+        xs,
+        ys,
+        cache: lit && rows * cols >= 4 * largest_side,
+    })
 }

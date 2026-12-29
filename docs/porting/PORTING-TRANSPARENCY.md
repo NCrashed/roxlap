@@ -211,13 +211,15 @@ glass/shells). Implemented identically in `cast_local_layers` (CPU) and
 `march_instance` (GPU). The `per_span_thickness_independent` test covers
 this behaviour.
 
-The GPU sprite pass first finds the closest opaque voxel across all models,
-including models with per-voxel materials. That hit supplies both the colour
-and the depth used for volumetric lighting. If a translucent voxel lies in
-front of it, a second sweep blends only the layers up to that depth. Two
-transparent models still blend in tile order. The headless GPU test
-`material_mapped_sprites_obey_opaque_depth` exercises both submission orders,
-a terrain occluder, and a model with glass in front of an opaque backing.
+The GPU sprite pass now finds the nearest solid cell first. Only rays
+that start with a translucent hit collect events across models. Surface
+runs contribute one event, volumes an entry and exit. On overflow the next
+sweep skips the events already consumed at the last depth. The nearest
+opaque voxel sets the cutoff and the depth for volumetric lighting.
+The CPU frame uses `draw_sprite_batch` and collects the same events by
+row before blending. Neither path sorts whole models. See
+`translucent_sprites_follow_the_ray_in_either_submission_order` and
+`coincident_and_interleaved_sprites_keep_their_combined_opacity`.
 
 **`BlendMode::Volumetric`** (Beer–Lambert) is the thickness-aware mode for true
 smoke/fog on *filled* volumes: it weights each voxel's opacity by the ray's

@@ -402,8 +402,8 @@ impl SceneRenderer {
     /// for this whole instance's opacity + blend mode. `0` (the default) is
     /// opaque. Stale handles are ignored.
     ///
-    /// Composited by both backends (CPU since TV.1, GPU since TV.2's
-    /// two-sweep sprite path).
+    /// Both backends blend sprite and clip layers by depth on each ray.
+    /// No need to reorder instances as the camera moves.
     pub fn set_sprite_instance_material(&mut self, id: SpriteInstanceId, material: u8) {
         edit_instance!(self, id, s => s.material = material);
     }

@@ -47,10 +47,29 @@ impl Layers {
         alpha: f32,
         path_len: impl FnOnce() -> f32,
     ) -> Option<f32> {
-        match material.mode {
-            BlendMode::Volumetric => Some(1.0 - (1.0 - alpha).powf(path_len())),
-            _ if self.in_solid && mat_id == self.last_mat => None, // same layer
-            _ => Some(alpha),
+        self.starts(material, mat_id)
+            .then(|| Self::coverage(material, alpha, path_len))
+    }
+
+    #[inline]
+    fn starts(&self, material: Material, mat_id: u8) -> bool {
+        material.mode == BlendMode::Volumetric || !self.in_solid || mat_id != self.last_mat
+    }
+
+    /// Record a run now, even when the colour will be blended by a later pass.
+    #[inline]
+    pub(crate) fn begin(&mut self, material: Material, mat_id: u8) -> bool {
+        let start = self.starts(material, mat_id);
+        self.last_mat = mat_id;
+        start
+    }
+
+    #[inline]
+    pub(crate) fn coverage(material: Material, alpha: f32, path_len: impl FnOnce() -> f32) -> f32 {
+        if material.mode == BlendMode::Volumetric {
+            1.0 - (1.0 - alpha).powf(path_len())
+        } else {
+            alpha
         }
     }
 

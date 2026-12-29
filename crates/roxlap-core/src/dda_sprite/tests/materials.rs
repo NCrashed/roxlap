@@ -167,3 +167,81 @@ fn tint_multiplies_the_colour() {
         assert_color(frame.fb[CENTRE], rgb_to_f32(want), &format!("{tint:06x}"));
     }
 }
+
+#[test]
+fn nested_skins_and_cut_volumes_mix_at_their_actual_depths() {
+    let red = VoxColor(0x80_ff_00_00);
+    let blue = VoxColor(0x80_00_00_ff);
+    let mut table = palette(Material::alpha_blend(128));
+    table.set(2, Material::volumetric(128));
+    table.set(3, Material::additive(128));
+    let sprite = |kv, y, material| {
+        let mut sprite = Sprite::axis_aligned(kv, [0., y, 0.]);
+        sprite.material = material;
+        sprite
+    };
+    let skin = |ink, y| sprite(Kv6::solid_cube(2, ink), y, 1);
+    let mut shell = sprite(
+        Kv6::from_fn(2, 12, 2, |_, y, _| (y == 0 || y == 11).then_some(red)),
+        12.,
+        0,
+    );
+    shell.material_map.push((red.rgb_part(), 1));
+    let water = sprite(Kv6::solid_cube(2, blue), 12., 2);
+    let glow = sprite(Kv6::solid_cube(2, blue), 12., 3);
+    let wall = sprite(Kv6::solid_cube(2, VoxColor(0x8000_ff00)), 15., 0);
+    let draw = |objects: &[&Sprite]| {
+        let mut frame = Frame::new(0x8000_0000, f32::INFINITY);
+        let poses = objects.iter().map(|&s| {
+            let dense = SpriteDense::from_kv6_with_materials(&s.kv6, &s.material_map);
+            (
+                s,
+                std::sync::Arc::new(dense),
+                shade_with(&table, s.material),
+            )
+        });
+        draw_sprite_batch(
+            &mut frame.fb,
+            &mut frame.zb,
+            &cam_looking_y(),
+            &settings(),
+            poses,
+        );
+        (frame.fb[CENTRE], frame.zb[CENTRE])
+    };
+    let near = skin(red, 5.);
+    let mid = skin(red, 12.5);
+    let far = skin(blue, 12.);
+    let tied = skin(red, 12.);
+    for (a, b, expected) in [
+        (&near, &far, 0x8080_0040),
+        (&shell, &far, 0x80a0_0040),
+        (&near, &water, 0x8080_005f),
+        (&mid, &water, 0x805a_0085),
+        (&near, &glow, 0x8080_0040),
+        (&far, &tied, 0x8060_0060),
+    ] {
+        for order in [[a, b], [b, a]] {
+            assert_eq!(draw(&order), (expected, f32::INFINITY));
+        }
+    }
+    let red_mist = sprite(Kv6::solid_cube(2, red), 12., 2);
+    for order in [[&red_mist, &water], [&water, &red_mist]] {
+        assert_eq!(draw(&order), (0x8078_0078, f32::INFINITY));
+    }
+    // A mixed model can put the opaque cutoff at exactly the same
+    // depth as an earlier transparent fragment, or inside a volume.
+    let mut backing = wall.clone();
+    backing.material_map.push((blue.rgb_part(), 1));
+    backing.p[1] = 12.;
+    assert_eq!(draw(&[&far, &backing]), (0x8000_ff00, 11.));
+    backing.p[1] = 12.5;
+    assert_eq!(draw(&[&water, &backing]), (0x8000_b44b, 11.5));
+    let mut overlay = wall.clone();
+    overlay.flags |= SPRITE_FLAG_NO_Z;
+    assert_eq!(draw(&[&near, &overlay]), (0x8000_ff00, 14.));
+    assert_eq!(draw(&[&overlay, &near]), (0x8080_7f00, 14.));
+    for order in [[&shell, &far, &wall], [&wall, &far, &shell]] {
+        assert_eq!(draw(&order), (0x8080_3f40, 14.));
+    }
+}

@@ -444,3 +444,33 @@ fn aerial_fog_replaces_terrain_fog_even_at_unit_distance() {
     assert_eq!(params.fog.max_scan_dist, 0);
     assert!(aerial.is_some());
 }
+
+#[test]
+fn translucent_sprites_follow_the_ray_in_either_submission_order() {
+    let settings = OpticastSettings::for_oracle_framebuffer(SIZE, SIZE);
+    let frame = FrameParams::new(&settings);
+    let mut shared = SceneState::default();
+    shared.materials.set(1, crate::Material::alpha_blend(128));
+    let draw = |order: [usize; 2]| {
+        let mut cpu = backend();
+        let models = [RED, GREEN].map(|ink| {
+            let mut s = Sprite::axis_aligned(Kv6::solid_cube(2, ink), POS);
+            s.material = 1;
+            s
+        });
+        let instances = order.map(|model| SpriteInstanceDesc {
+            model,
+            pos: [32., 32., 10. + model as f32 * 8.],
+        });
+        cpu.set_sprites(&SpriteSet {
+            models: models.into(),
+            instances: instances.into(),
+            carve_model: None,
+        });
+        cpu.render(&mut Scene::new(), &CAMERA, &frame, &shared);
+        cpu.framebuffer[MID]
+    };
+    let front = draw([0, 1]);
+    assert_eq!(front, draw([1, 0]));
+    assert!((front >> 16 & 255) > (front >> 8 & 255), "red is nearer");
+}

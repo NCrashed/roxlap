@@ -5,6 +5,7 @@ use std::ops::Range;
 use glam::{Mat3, Vec3};
 use roxlap_formats::material::Material;
 
+use super::batch::{Ray, Row};
 use super::packet::Packets;
 use super::ray::{LANES, first_solid};
 use super::shade::{SpriteFaces, VoxelShader};
@@ -59,12 +60,20 @@ impl SpriteDraw<'_> {
         py: u32,
         fb: &mut [u32],
         zb: &mut [f32],
+        mut row: Option<&mut Row>,
     ) -> u32 {
         let direction = |px| Vec3::from(pixel_ray(self.cam, self.settings, px, py).1);
         let mut written = 0;
         let mut draw = |px: u32, walk, dir| {
             let x = px as usize;
-            written += u32::from(self.draw_hit(faces, walk, dir, &mut fb[x], &mut zb[x]));
+            written += u32::from(self.draw_hit(
+                faces,
+                walk,
+                dir,
+                &mut fb[x],
+                &mut zb[x],
+                row.as_deref_mut().map(|r| &mut r.rays[x]),
+            ));
         };
         if let Some(packets) = packets {
             let end = xs.end;
@@ -99,6 +108,7 @@ impl SpriteDraw<'_> {
         dir: Vec3,
         pixel: &mut u32,
         z: &mut f32,
+        ray: Option<&mut Ray>,
     ) -> bool {
         // Rays are unnormalised. Terrain stores perpendicular depth.
         let fwd_dot = dir.dot(self.cam.forward.into());
@@ -122,7 +132,7 @@ impl SpriteDraw<'_> {
                 }
                 let len = (self.shader.minv * dir).length();
                 let Some((layers, opaque)) =
-                    cast_layers(&self.shader, ctx, faces, walk, len, fwd_dot, limit)
+                    cast_layers(&self.shader, ctx, faces, walk, len, fwd_dot, limit, ray)
                 else {
                     return false;
                 };
@@ -160,6 +170,8 @@ impl SpriteDraw<'_> {
 /// front to back until an opaque voxel, full opacity, or `max_depth` (the
 /// terrain depth: everything past it is hidden).
 ///
+/// With a batch ray, record the layers there for the final depth test and
+/// return only the opaque hit. A standalone draw blends immediately.
 /// Returns the layers and, if the ray ended on an opaque voxel, its colour
 /// and perpendicular depth. Without one the background is what the framebuffer
 /// already holds. `None` if nothing was added.
@@ -174,6 +186,7 @@ fn cast_layers(
     dir_len: f32,
     fwd_dot: f32,
     max_depth: f32,
+    mut ray: Option<&mut Ray>,
 ) -> Option<(Layers, Option<(u32, f32)>)> {
     let dense = shader.dense;
     let alpha_mul = f32::from(ctx.alpha_mul) / 255.0;
@@ -193,12 +206,15 @@ fn cast_layers(
                 return Some((layers, Some((color, depth))));
             }
             let alpha = f32::from(m.alpha) / 255.0 * alpha_mul;
-            // Only the part of the voxel in front of the terrain counts.
-            let t_end = || walk.t_leave().min(max_depth / fwd_dot);
-            let path_len = || (t_end() - walk.t).max(0.0) * dir_len;
-            if let Some(opacity) = layers.opacity(m, mat_id, alpha, path_len) {
+            if layers.begin(m, mat_id) {
                 let lit = shader.color(faces, &walk, idx, m.emissive);
-                if layers.add(m, mat_id, opacity, lit) {
+                let span = Span {
+                    walk: &walk,
+                    fwd_dot,
+                    dir_len,
+                    max_depth,
+                };
+                if span.emit(&mut layers, ray.as_deref_mut(), m, mat_id, alpha, lit) {
                     break;
                 }
             }
@@ -207,6 +223,44 @@ fn cast_layers(
         walk.advance();
     }
     layers.touched.then_some((layers, None))
+}
+
+/// Converts one cell interval to either a deferred pair of world depths
+/// or an immediate path length clipped by the current background.
+struct Span<'a> {
+    walk: &'a GridWalk,
+    fwd_dot: f32,
+    dir_len: f32,
+    max_depth: f32,
+}
+
+impl Span<'_> {
+    fn emit(
+        &self,
+        layers: &mut Layers,
+        ray: Option<&mut Ray>,
+        m: Material,
+        id: u8,
+        alpha: f32,
+        lit: u32,
+    ) -> bool {
+        if let Some(ray) = ray {
+            ray.record(
+                self.walk.t * self.fwd_dot,
+                self.walk.t_leave() * self.fwd_dot,
+                lit,
+                m.mode,
+                alpha,
+                self.dir_len / self.fwd_dot,
+            );
+            return false;
+        }
+        let opacity = Layers::coverage(m, alpha, || {
+            let end = self.walk.t_leave().min(self.max_depth / self.fwd_dot);
+            (end - self.walk.t).max(0.0) * self.dir_len
+        });
+        layers.add(m, id, opacity, lit)
+    }
 }
 
 /// Project the sprite's local voxel AABB to clipped column and row ranges.

@@ -155,10 +155,11 @@ shadows follow the device's existing sprite-shadow support.
 
 ## Materials: transparent voxels
 
-Both backends march rays strictly front-to-back, which makes
-order-correct transparency *free* — no depth sorting, no OIT scheme:
-a translucent voxel just composites over whatever the ray finds
-behind it.
+For sprites and animated voxel clips, both backends blend the visible
+layers on each pixel's ray from near to far. You can register or move
+instances in any order. If a smaller object sits inside a glass shell,
+the ray sees the front of the shell, the object, then the back of the
+shell. Only opaque surfaces write depth.
 
 Materials stay out of the colour word (its high byte is taken —
 that's the brightness/ambient story above). Instead the renderer owns
@@ -170,7 +171,7 @@ renders exactly as before. A `Material` is an opacity plus a
 - **`Opaque`** — first hit wins (the default path).
 - **`AlphaBlend`** — front-to-back `over` compositing. Glass, shells,
   windows. Opacity is per *surface*, independent of thickness.
-- **`Additive`** — adds light without occluding, order-independent.
+- **`Additive`** — adds light without occluding. Glass in front dims it.
   Spell glows, fire, muzzle flashes.
 - **`Volumetric`** — Beer–Lambert absorption: per-cell opacity is
   `1 − (1 − α)^path_length`, so a **filled** volume reads denser
@@ -209,15 +210,23 @@ face only), this is why.
 
 ### Backend parity
 
-Translucent compositing runs on **both** backends — CPU since the TV
-stage's march rework, GPU via its own per-span accumulation paths
-(sprites and terrain alike). The residual gaps are stylistic, not
-structural: translucent *sprites* stay flat-lit (no side-shades, fog
-or tint on the translucent layers), and compositing is per-pass — a
-translucent sprite over translucent terrain resolves per pass rather
-than through one unified blend. Neither has mattered in practice; if
-one bites you, `supports()` ([chapter 4](rendering.md)) is still the
-place a future split would surface.
+Both backends treat a continuous run of one surface material as one
+layer. At exactly the same depth, opaque wins. Coincident translucent
+skins share their combined opacity in proportion to their individual
+opacities. Overlapping volumes add their absorption coefficients. A
+surface inside water filters only the water behind it.
+
+The GPU collects a small batch of the nearest events per ray. It resumes
+at the last depth if more are visible. Very deep stacks can cost extra
+passes. The CPU reuses row buffers. For direct `roxlap-core` draws, pass
+the sprites to `dda_sprite::draw_sprite_batch` together. Independent
+single-sprite calls resolve immediately and cannot recover earlier layers.
+`SceneRenderer` handles batching automatically.
+
+Terrain and sprites still have separate passes. The sprite pass sees the
+finished terrain colour and the terrain depth. A sprite between a terrain
+glass pane and the wall behind it therefore appears in front of the pane.
+Use a sprite or clip for the pane if it must blend with moving objects.
 
 On the GPU, terrain glass from several grids blends grid by grid, nearest
 grid first. If panes of two grids alternate along a ray (A, B, A), both

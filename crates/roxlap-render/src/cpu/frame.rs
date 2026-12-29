@@ -9,7 +9,7 @@ use std::sync::Arc;
 use glam::Vec3;
 use roxlap_core::camera_math::{self, CameraState};
 use roxlap_core::dda_sprite::{
-    ClipFlipbook, SpriteDense, SpriteOccluder, SpriteShade, draw_sprite_dense_shaded,
+    ClipFlipbook, SpriteDense, SpriteOccluder, SpriteShade, draw_sprite_batch,
 };
 use roxlap_core::opticast::OpticastSettings;
 use roxlap_core::{
@@ -325,7 +325,7 @@ impl Target<'_> {
             (Some(grid), None) => Some(grid),
             (None, casters) => casters,
         };
-        for (s, dense) in sprites {
+        let batch = sprites.map(|(s, dense)| {
             let shade = SpriteShade {
                 materials: &shared.materials,
                 material: s.material,
@@ -334,23 +334,9 @@ impl Target<'_> {
                 lights: params.lights,
                 shadow: if s.receives_shadow() { shadow } else { None },
             };
-            let _ = draw_sprite_dense_shaded(
-                self.pixels,
-                self.depth,
-                self.settings.xres as usize,
-                self.settings.xres,
-                self.settings.yres,
-                &self.cam,
-                self.settings,
-                &dense,
-                s.p,
-                s.s,
-                s.h,
-                s.f,
-                s.flags,
-                Some(shade),
-            );
-        }
+            (s, dense, shade)
+        });
+        draw_sprite_batch(self.pixels, self.depth, &self.cam, self.settings, batch);
     }
 }
 

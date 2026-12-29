@@ -8,10 +8,11 @@ use crate::camera_math::CameraState;
 use crate::grid_walk::GridWalk;
 use crate::opticast::OpticastSettings;
 
-pub(super) enum Packets {}
+pub(super) type Packets<'a> = Unavailable;
+pub(super) enum Unavailable {}
 pub(super) enum Hits {}
 
-impl Packets {
+impl Unavailable {
     pub(super) fn new(
         _: &SpriteDense,
         _: &CameraState,
