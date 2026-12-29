@@ -76,6 +76,7 @@ mod particles;
 mod picking;
 mod prepared_sprite;
 mod resolution;
+pub mod tour;
 pub use resolution::DynamicResolution;
 mod sprites;
 mod tiles;

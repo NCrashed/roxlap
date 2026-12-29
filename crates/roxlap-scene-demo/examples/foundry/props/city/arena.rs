@@ -178,17 +178,12 @@ fn facade(b: &Bay, span: &mut Span<'_>) {
 /// reverse angle from the sea, with both the volcano and arena in frame.
 pub(crate) fn tour_camera(t: f64) -> roxlap_core::Camera {
     use glam::DVec3;
-    let ease = |start: f64, duration: f64| {
-        let p = ((t - start) / duration).clamp(0., 1.);
-        p * p * (3. - 2. * p)
-    };
+    use roxlap_render::tour::Pose;
+    let ease = |start, duration| roxlap_render::tour::ease(t, start, duration);
     let (eye, yaw, pitch) = if t < 5. {
-        let p = ease(-0.4, 6.);
-        (
-            DVec3::new(-109., -469., 30.).lerp(DVec3::new(-236., -138., -137.), p),
-            1.37 - p * 0.63,
-            0.18 + p * 0.31,
-        )
+        return Pose::new([-109., -469., 30.], 1.37, 0.18)
+            .towards(Pose::new([-236., -138., -137.], 0.74, 0.49), ease(-0.4, 6.))
+            .camera();
     } else if t < 12. {
         let y = 99. + 229. * ease(4.5, 5.75);
         let z = 129. - ((y - 150.) / 2.).clamp(0., 32.);
@@ -254,13 +249,13 @@ pub(crate) fn festival_camera(t: f64) -> roxlap_core::Camera {
             std::f64::consts::PI,
             -0.46 + (t - 12.) * 0.07,
         ],
-        ..19. => [
-            -72. + (t - 15.) * 10.,
-            -4.,
-            81. - (t - 15.) * 5.,
-            std::f64::consts::PI,
-            0.02 + (t - 15.) * 0.065,
-        ],
+        ..19. => {
+            use roxlap_render::tour::Pose;
+            use std::f64::consts::PI;
+            return Pose::new([-72., -4., 81.], PI, 0.02)
+                .towards(Pose::new([-32., -4., 61.], PI, 0.28), (t - 15.) / 4.)
+                .camera();
+        }
         ..21.9 => [49., -29., 100. - (t - 19.) * 9., -2.83, 0.35],
         ..24.9 => [136., 367., 78. - (t - 22.) * 5., -2.465, 0.39],
         _ => return tour_camera(t),
