@@ -31,6 +31,22 @@ fn directory(mut args: impl Iterator<Item = String>) -> PathBuf {
         .join("Roxlap")
 }
 
+impl super::Screen {
+    pub(super) fn toggle_recording(&mut self) {
+        let size = self.window.inner_size();
+        self.recorder.toggle((size.width, size.height), |options| {
+            #[cfg(feature = "foundry-audio")]
+            if let Some(playback) = &mut self.playback {
+                return playback
+                    .capture_mix()
+                    .map(|mix| options.with_audio(mix))
+                    .ok_or_else(|| io::Error::other("Audio not ready · retry F10"));
+            }
+            Ok(options)
+        });
+    }
+}
+
 impl Recorder {
     fn say(&mut self, text: String) {
         eprintln!("Foundry — {text}");

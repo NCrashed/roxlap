@@ -2,6 +2,7 @@
 //! cargo run --release -p roxlap-scene-demo --example foundry
 mod architecture;
 mod edit;
+mod input;
 mod live;
 mod play;
 mod props;
@@ -16,16 +17,15 @@ use live::{Action, Live};
 use play::{Controls, Playground};
 use roxlap_render::{BackendPreference, RenderOptions, SceneRenderer};
 use std::{
-    collections::HashSet,
     sync::Arc,
     time::{Duration, Instant},
 };
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
-    event::{DeviceEvent, DeviceId, MouseButton, MouseScrollDelta, WindowEvent},
+    event::{DeviceEvent, DeviceId, MouseButton, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
-    keyboard::{KeyCode, PhysicalKey},
+    keyboard::KeyCode,
     window::{CursorGrabMode, Window, WindowId},
 };
 
@@ -165,16 +165,13 @@ struct Screen {
     window: Arc<Window>,
     gui: egui::Context,
     controls: Controls,
-    keys: HashSet<KeyCode>,
+    input: input::Bindings,
     mouse: bool,
-    painting: Option<(MouseButton, Instant)>,
     #[cfg(feature = "foundry-audio")]
     playback: Option<sound::Playback>,
-    hud: bool,
     last: Instant,
-    quality: roxlap_render::DynamicResolution,
+    settings: quality::Settings,
     bench_size: Option<(u32, u32)>,
-    shadows: bool,
     meter: Meter,
     recorder: recorder::Recorder,
 }
@@ -242,9 +239,12 @@ impl Viewer {
                 slots,
                 notice: slots::Notice::new(notice),
                 models,
-                quality,
+                settings: quality::Settings {
+                    quality,
+                    shadows: !cpu && !std::env::args().any(|a| a == "--no-shadows"),
+                    hud: true,
+                },
                 bench_size: None,
-                shadows: !cpu && !std::env::args().any(|a| a == "--no-shadows"),
                 recorder: recorder::Recorder::default(),
                 meter: Meter {
                     since: Instant::now(),
@@ -257,12 +257,10 @@ impl Viewer {
                 sky,
                 gui: egui::Context::default(),
                 controls: Controls::default(),
-                keys: HashSet::new(),
+                input: input::Bindings::default(),
                 mouse: false,
-                painting: None,
                 #[cfg(feature = "foundry-audio")]
                 playback: audible.then(sound::Playback::open).flatten(),
-                hud: true,
                 last: Instant::now(),
             },
         }
@@ -299,7 +297,7 @@ impl Viewer {
             &mut self.play.scene,
             self.play.location,
             &camera,
-            self.screen.shadows,
+            self.screen.settings.shadows,
             event.as_ref(),
         );
     }
@@ -586,7 +584,7 @@ impl Viewer<Live> {
                 .or_else(|_| self.screen.window.set_cursor_grab(CursorGrabMode::Confined))
                 .is_ok()
         } else {
-            self.screen.painting = None;
+            self.screen.input.cancel_stroke();
             self.play.command(Action::Drop);
             let _ = self.screen.window.set_cursor_grab(CursorGrabMode::None);
             false
@@ -597,15 +595,16 @@ impl Viewer<Live> {
         self.play.look(dx, dy);
     }
     fn keyboard(&mut self, events: &ActiveEventLoop, event: &winit::event::KeyEvent) {
-        let PhysicalKey::Code(key) = event.physical_key else {
-            return;
-        };
-        if !event.state.is_pressed() {
-            self.screen.keys.remove(&key);
-        } else if key == KeyCode::Escape {
-            events.exit();
-        } else if self.screen.keys.insert(key) {
-            self.press(key);
+        if let Some(key) = self
+            .screen
+            .input
+            .key(event.physical_key, event.state.is_pressed())
+        {
+            if key == KeyCode::Escape {
+                events.exit();
+            } else {
+                self.press(key);
+            }
         }
     }
 
@@ -618,7 +617,7 @@ impl Viewer<Live> {
             return;
         }
         if key == KeyCode::KeyV {
-            self.screen.painting = None;
+            self.screen.input.cancel_stroke();
             self.play.editing = !self.play.editing;
             self.play.command(Action::Editing(self.play.editing));
         } else {
@@ -639,7 +638,7 @@ impl Viewer<Live> {
     }
 
     fn replace_playground(&mut self, mut next: Playground) {
-        self.screen.painting = None;
+        self.screen.input.cancel_stroke();
         self.screen.notice = slots::Notice::new("");
         #[cfg(feature = "foundry-audio")]
         if let Some(playback) = &mut self.screen.playback {
@@ -656,63 +655,15 @@ impl Viewer<Live> {
             &mut self.screen.renderer,
         ));
         self.screen.controls = Controls::default();
-        self.screen.quality.reset_timing();
+        self.screen.settings.quality.reset_timing();
         self.screen.last = Instant::now();
     }
 
     fn view_key(&mut self, key: KeyCode) {
         match key {
-            KeyCode::Minus | KeyCode::NumpadSubtract => self.screen.quality.manual(-1),
-            KeyCode::Equal | KeyCode::NumpadAdd => self.screen.quality.manual(1),
-            KeyCode::Digit0 | KeyCode::Numpad0 => self.screen.quality.resume(),
-            KeyCode::KeyL => {
-                self.screen.shadows = !self.screen.shadows;
-                self.screen.quality.reset_timing();
-            }
-            KeyCode::F10 => {
-                let size = self.screen.window.inner_size();
-                self.screen
-                    .recorder
-                    .toggle((size.width, size.height), |options| {
-                        #[cfg(feature = "foundry-audio")]
-                        if let Some(playback) = &mut self.screen.playback {
-                            return playback
-                                .capture_mix()
-                                .map(|mix| options.with_audio(mix))
-                                .ok_or_else(|| {
-                                    std::io::Error::other("Audio not ready · retry F10")
-                                });
-                        }
-                        Ok(options)
-                    });
-            }
-            KeyCode::KeyH => self.screen.hud = !self.screen.hud,
+            KeyCode::F10 => self.screen.toggle_recording(),
             KeyCode::Tab => self.grab(!self.screen.mouse),
-            _ => {}
-        }
-    }
-
-    fn brush_button(&mut self, button: MouseButton, pressed: bool) {
-        if pressed && matches!(button, MouseButton::Left | MouseButton::Right) {
-            self.play
-                .command(Action::Edit(button == MouseButton::Right));
-            self.screen.painting = Some((button, Instant::now() + Duration::from_millis(330)));
-        } else if self
-            .screen
-            .painting
-            .is_some_and(|(active, _)| active == button)
-        {
-            self.screen.painting = None;
-        }
-    }
-
-    fn wheel(&mut self, delta: MouseScrollDelta) {
-        if self.screen.mouse {
-            let lines = match delta {
-                MouseScrollDelta::LineDelta(_, y) => f64::from(y),
-                MouseScrollDelta::PixelDelta(point) => point.y / 40.,
-            };
-            self.play.command(Action::Scroll(lines));
+            _ => self.screen.settings.key(key),
         }
     }
 
@@ -720,41 +671,23 @@ impl Viewer<Live> {
         if down && !self.screen.mouse {
             self.grab(true);
         }
-        let pressed = down && self.screen.mouse;
-        if self.play.editing {
-            return self.brush_button(button, pressed);
-        }
-        match (button, pressed) {
-            (MouseButton::Right, true) => {
-                let heavy = [KeyCode::ShiftLeft, KeyCode::ShiftRight]
-                    .iter()
-                    .any(|key| self.screen.keys.contains(key));
-                self.play.command(Action::Fire(heavy));
-            }
-            (MouseButton::Left, true) => self.play.command(Action::Grab),
-            (MouseButton::Left, false) => self.play.command(Action::Drop),
-            _ => {}
+        if let Some(action) = self.screen.input.button(
+            button,
+            down && self.screen.mouse,
+            self.play.editing,
+            Instant::now(),
+        ) {
+            self.play.command(action);
         }
     }
 
     fn update_controls(&mut self, now: Instant) {
         let elapsed = (now - self.screen.last).as_secs_f64().min(0.1);
         self.screen.last = now;
-        let axis = |a, b| {
-            f64::from(self.screen.keys.contains(&a)) - f64::from(self.screen.keys.contains(&b))
-        };
-        self.screen.controls.forward = axis(KeyCode::KeyW, KeyCode::KeyS);
-        self.screen.controls.right = axis(KeyCode::KeyD, KeyCode::KeyA);
-        self.look(
-            axis(KeyCode::ArrowRight, KeyCode::ArrowLeft) * elapsed * 1.8,
-            axis(KeyCode::ArrowDown, KeyCode::ArrowUp) * elapsed * 1.4,
-        );
-        if let Some((button, next)) = &mut self.screen.painting
-            && now >= *next
-        {
-            self.play
-                .command(Action::Edit(*button == MouseButton::Right));
-            *next = now + Duration::from_millis(115);
+        let (dx, dy) = self.screen.input.motion(&mut self.screen.controls, elapsed);
+        self.look(dx, dy);
+        if let Some(action) = self.screen.input.repeat(now) {
+            self.play.command(action);
         }
     }
 
@@ -782,14 +715,14 @@ impl Viewer<Live> {
         let now = Instant::now();
         // Presenting an unchanged view says nothing about the cost of a new one.
         if !self.screen.meter.last_reused && self.screen.bench_size.is_none() {
-            self.screen.quality.observe(now - self.screen.last);
+            self.screen.settings.quality.observe(now - self.screen.last);
         }
         self.update_controls(now);
         self.update_game();
         let size = self.screen.window.inner_size();
         let resolution = match self.screen.bench_size {
             Some((w, h)) => roxlap_render::RenderResolution::Fixed { w, h },
-            None => self.screen.quality.resolution(size.height),
+            None => self.screen.settings.quality.resolution(size.height),
         };
         self.screen.renderer.set_render_resolution(resolution);
         self.screen
@@ -798,18 +731,18 @@ impl Viewer<Live> {
         self.screen.meter.last_reused = self.play.render(
             &mut self.screen.renderer,
             &mut self.screen.sky,
-            self.screen.shadows,
+            self.screen.settings.shadows,
         );
         self.screen.meter.update(
             &self.screen.window,
             &self.screen.renderer,
-            self.screen.shadows,
-            self.screen.quality.automatic(),
+            self.screen.settings.shadows,
+            self.screen.settings.quality.automatic(),
             &self.play.summary,
             self.screen.recorder.status(),
         );
         let notice = self.save_notice().or_else(|| self.screen.recorder.status());
-        if self.screen.hud {
+        if self.screen.settings.hud {
             view::overlay(
                 &self.screen.gui,
                 &mut self.screen.renderer,
@@ -828,7 +761,7 @@ impl Viewer<Live> {
         for _ in 0..5 {
             self.draw();
         }
-        if self.screen.quality.automatic() {
+        if self.screen.settings.quality.automatic() {
             // Let the two initial timing windows settle before triggering the cut.
             let start = Instant::now();
             while start.elapsed() < Duration::from_millis(1300) {
@@ -852,7 +785,7 @@ impl Viewer<Live> {
         eprintln!(
             "Foundry cascade {:?}, shadows={}, intact={intact}, key={key:?}",
             self.screen.renderer.logical_dims(),
-            self.screen.shadows
+            self.screen.settings.shadows
         );
         let mut frames = Vec::new();
         let sweep = Instant::now();
@@ -966,22 +899,24 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => events.exit(),
             WindowEvent::Resized(size) => {
-                v.screen.quality.reset_timing();
+                v.screen.settings.quality.reset_timing();
                 v.screen
                     .renderer
                     .resize(size.width.max(1), size.height.max(1));
             }
             WindowEvent::Focused(false) => {
-                v.screen.quality.reset_timing();
+                v.screen.settings.quality.reset_timing();
                 v.grab(false);
-                v.screen.keys.clear();
+                v.screen.input.blur();
                 v.screen.controls = Controls::default();
                 v.play.command(Action::Blur);
             }
             WindowEvent::MouseInput { button, state, .. } => {
                 v.button(button, state.is_pressed());
             }
-            WindowEvent::MouseWheel { delta, .. } => v.wheel(delta),
+            WindowEvent::MouseWheel { delta, .. } if v.screen.mouse => {
+                v.play.command(input::scroll(delta));
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 v.keyboard(events, &event);
             }
