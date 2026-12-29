@@ -1,8 +1,8 @@
 //! Spatial playback and offline recordings share the same sound bank.
 pub(crate) mod city;
-#[cfg(feature = "foundry-audio")]
-mod output;
 use crate::play::Strike;
+#[cfg(feature = "foundry-audio")]
+use roxlap_audio::output;
 #[cfg(feature = "foundry-audio")]
 use roxlap_audio::{AudioOut, KiraAudio, SoundKey, listener_orientation};
 use roxlap_audio::{SoundBuffer, synth};
@@ -63,6 +63,7 @@ impl Playback {
             let mut audio = device.map_err(|e| e.to_string())?;
             let bell = audio.register(&synth::bell(RATE));
             let city = city::Bank::new(|buffer| audio.register(&buffer));
+            eprintln!("Foundry audio ready (default output)");
             Ok(Device {
                 audio,
                 bell,

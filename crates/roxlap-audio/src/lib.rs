@@ -1,9 +1,9 @@
 //! Voxel-aware acoustics for the roxlap engine (stage AU —
 //! `docs/porting/PORTING-AUDIO.md`).
 //!
-//! This crate computes **acoustic parameters** from the voxel world; it
-//! deliberately owns no audio device and spawns no audio thread. The
-//! host feeds the numbers into whatever playback stack it uses (such as
+//! The core computes **acoustic parameters** without a device or worker.
+//! Native hosts can opt into device recovery through the `output` module.
+//! Feed the numbers into any playback stack (such as
 //! the optional `kira` backend): per sound source an occlusion-driven
 //! gain + lowpass cutoff + reverb send, and per listener a cavity-driven
 //! reverb feedback/mix.
@@ -37,6 +37,8 @@ pub mod impact;
 #[cfg(feature = "kira")]
 mod kira_out;
 mod occlusion;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod output;
 pub mod synth;
 
 pub use backend::{
