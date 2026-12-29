@@ -169,7 +169,7 @@ fn pedestal(g: &mut Grid) {
 
 pub const CYLINDERS: [(i32, i32); 2] = [(-38, 20), (38, 6)];
 
-fn engine(g: &mut Grid) {
+pub(super) fn engine(g: &mut Grid) {
     // The tubes turn into the regenerator behind the gauge.
     for (x, y) in CYLINDERS {
         let color = if x < 0 { COPPER } else { TEAL };
@@ -239,7 +239,7 @@ pub fn build() -> Scene {
 }
 
 /// Refit just the volume above the plinth. The arcade and sea stay resident.
-pub fn install(scene: &mut Scene, steam: bool) {
+pub fn install(scene: &mut Scene, build: fn(&mut Grid)) {
     let id = scene.grids().next().unwrap().0;
     let g = scene.grid_mut(id).unwrap();
     g.set_rect(
@@ -250,11 +250,7 @@ pub fn install(scene: &mut Scene, steam: bool) {
     // Covered top voxels lose their surface paint. Restore the whole inlay
     // before stamping the new equipment onto it.
     block(g, [-81, -14, 13], [81, 34, 13], TEAL);
-    if steam {
-        super::beam::build(g);
-    } else {
-        engine(g);
-    }
+    build(g);
 }
 
 #[cfg(test)]
@@ -265,7 +261,7 @@ mod tests {
         let mut scene = Scene::new();
         let id = scene.add_grid(GridTransform::identity());
         pedestal(scene.grid_mut(id).unwrap());
-        install(&mut scene, false);
+        install(&mut scene, engine);
         let top = |scene: &Scene| {
             let g = scene.grid(id).unwrap();
             (-81..=81)
@@ -273,8 +269,9 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let before = top(&scene);
-        install(&mut scene, true);
-        install(&mut scene, false);
+        install(&mut scene, super::super::beam::build);
+        install(&mut scene, super::super::works::build);
+        install(&mut scene, engine);
         let after = top(&scene);
         let changed = before.iter().zip(after).filter(|(a, b)| **a != *b).count();
         assert_eq!(changed, 0);

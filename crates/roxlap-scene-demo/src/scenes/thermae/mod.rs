@@ -1,18 +1,19 @@
-//! Stirling and atmospheric steam experiments in a Roman seaside bathhouse.
+//! Thermal machines and hydraulic experiments in a Roman seaside bathhouse.
+mod bath;
 mod beam;
 mod hall;
 mod instruments;
 mod parts;
 mod plant;
+mod works;
 
 use crate::scene_api::{
     CameraPose, DemoScene, SceneCtx, SceneInput, frame_params, opticast_settings,
 };
 use plant::{Bench, Mode, STEP};
-use roxlap_fluids::{Newcomen, Phase, Stroke};
+use roxlap_fluids::{Newcomen, Phase, Stroke, flow::FluidWorld};
 use roxlap_render::{Backend, DirectionalLight, LightRig, PointLight};
 use roxlap_scene::Scene;
-
 use winit::keyboard::KeyCode;
 
 #[derive(Default)]
@@ -55,11 +56,16 @@ impl Steam {
     }
 }
 
+enum Equipment {
+    Motors(Box<parts::Parts>),
+    Water(Box<works::Works>),
+}
+
 #[derive(Default)]
 pub struct Thermae {
     steam: Option<Steam>,
     hall: Option<Scene>,
-    parts: Option<parts::Parts>,
+    parts: Option<Equipment>,
     bench: Bench,
     remaining: f64,
     elapsed: f64,
@@ -67,7 +73,17 @@ pub struct Thermae {
 }
 
 impl Thermae {
+    fn bath(&self) -> Option<&bath::Bath> {
+        match &self.parts {
+            Some(Equipment::Water(w)) => Some(&w.bath),
+            _ => None,
+        }
+    }
+
     fn firing(&self) -> bool {
+        if let Some(b) = self.bath() {
+            return b.fire;
+        }
         self.steam
             .as_ref()
             .map_or(self.bench.mode == Mode::Heat, |s| {
@@ -94,13 +110,19 @@ impl Thermae {
             0.65
         };
         [
-            lamp(-69., [1., 0.35, 0.07], fire),
+            lamp(
+                if self.bath().is_some() { 28. } else { -69. },
+                [1., 0.35, 0.07],
+                fire,
+            ),
             lamp(69., [0.12, 0.85, 1.], blue),
         ]
     }
 
     fn control(&mut self, key: KeyCode) {
-        if let Some(steam) = &mut self.steam {
+        if let Some(Equipment::Water(w)) = &mut self.parts {
+            w.control(key);
+        } else if let Some(steam) = &mut self.steam {
             steam.control(key);
         } else if key == KeyCode::KeyB {
             self.bench.brake = !self.bench.brake;
@@ -108,6 +130,9 @@ impl Thermae {
     }
 
     fn reset(&mut self) {
+        if let Some(Equipment::Water(w)) = &mut self.parts {
+            w.reset();
+        }
         self.steam = self.steam.as_ref().map(|_| Steam::default());
         self.bench = Bench::default();
         self.elapsed = 0.;
@@ -118,13 +143,33 @@ impl Thermae {
     fn install(&mut self, ctx: &mut SceneCtx) {
         let steam = self.steam.is_some();
         ctx.renderer.clear_sprites();
-        hall::install(self.hall.as_mut().unwrap(), steam);
-        self.parts = Some(parts::Parts::install(ctx.renderer, steam));
+        let build = if steam { beam::build } else { hall::engine };
+        hall::install(self.hall.as_mut().unwrap(), build);
+        self.parts = Some(Equipment::Motors(Box::new(parts::Parts::install(
+            ctx.renderer,
+            steam,
+        ))));
+    }
+
+    fn water(&mut self, ctx: &mut SceneCtx, circulating: bool) {
+        if self.bath().is_some() {
+            return;
+        }
+        self.steam = None;
+        self.bench = Bench::default();
+        self.remaining = 0.;
+        ctx.renderer.clear_sprites();
+        hall::install(self.hall.as_mut().unwrap(), works::build);
+        let mut works = works::Works::install(ctx.renderer);
+        if circulating {
+            works.bath.start_circulation();
+        }
+        self.parts = Some(Equipment::Water(Box::new(works)));
     }
 
     fn select(&mut self, ctx: &mut SceneCtx, mode: Option<Mode>) {
         let steam = mode.is_none();
-        if self.steam.is_some() != steam {
+        if self.steam.is_some() != steam || self.bath().is_some() {
             self.steam = steam.then(Steam::default);
             self.bench = Bench::default();
             self.remaining = 0.;
@@ -135,19 +180,41 @@ impl Thermae {
         }
     }
 
+    fn press(&mut self, ctx: &mut SceneCtx, key: KeyCode) {
+        match key {
+            KeyCode::Digit1 => self.select(ctx, Some(Mode::Heat)),
+            KeyCode::Digit2 => self.select(ctx, Some(Mode::Coast)),
+            KeyCode::Digit3 => self.select(ctx, Some(Mode::Cool)),
+            KeyCode::Digit4 => self.select(ctx, None),
+            KeyCode::Digit5 => self.water(ctx, false),
+            KeyCode::KeyR => {
+                self.reset();
+                *ctx.cam = crate::scene_api::CameraRig::from_pose(self.start_pose());
+            }
+            _ => {}
+        }
+    }
+
     fn advance(&mut self, dt: f64) {
         if self.paused {
             return;
         }
         self.remaining += dt.min(0.25);
-        while self.remaining >= STEP {
-            if let Some(steam) = &mut self.steam {
+        let step = if self.bath().is_some() {
+            FluidWorld::STEP
+        } else {
+            STEP
+        };
+        while self.remaining >= step {
+            if let Some(Equipment::Water(w)) = &mut self.parts {
+                w.bath.tick();
+            } else if let Some(steam) = &mut self.steam {
                 steam.step();
             } else {
                 self.bench.step();
             }
-            self.remaining -= STEP;
-            self.elapsed += STEP;
+            self.remaining -= step;
+            self.elapsed += step;
         }
     }
 }
@@ -157,10 +224,12 @@ impl DemoScene for Thermae {
         "Thermae"
     }
     fn controls(&self) -> &'static str {
-        if self.steam.is_some() {
-            "1 Stirling  H Fire  I Spray  L Load  B Lock  P Pause  R Reset"
+        if self.bath().is_some() {
+            "G Gate  V Valve  U Pump  H Fire  C Cool  F Flue  P Pause  R Reset  1 Exit"
+        } else if self.steam.is_some() {
+            "1 Stirling  5 Water  H Fire  I Spray  L Load  B Lock  P Pause  R Reset"
         } else {
-            "1 Heat  2 Coast  3 Cool  4 Steam  B Brake  P Pause  R Reset"
+            "1 Heat  2 Coast  3 Cool  4 Steam  5 Water  B Brake  P Pause  R Reset"
         }
     }
     fn start_pose(&self) -> CameraPose {
@@ -173,10 +242,14 @@ impl DemoScene for Thermae {
     fn enter(&mut self, ctx: &mut SceneCtx) {
         self.reset();
         self.hall = Some(hall::build());
-        self.steam = std::env::var("ROXLAP_THERMAE")
-            .is_ok_and(|s| s.eq_ignore_ascii_case("steam"))
-            .then(Steam::default);
-        self.install(ctx);
+        let preset = std::env::var("ROXLAP_THERMAE").unwrap_or_default();
+        let flood = preset.eq_ignore_ascii_case("flood");
+        if flood || preset.eq_ignore_ascii_case("water") {
+            self.water(ctx, flood);
+        } else {
+            self.steam = preset.eq_ignore_ascii_case("steam").then(Steam::default);
+            self.install(ctx);
+        }
     }
 
     fn exit(&mut self, _: &mut SceneCtx) {
@@ -188,18 +261,12 @@ impl DemoScene for Thermae {
             return;
         };
         // Toggle on release so keyboard auto-repeat cannot invert the state twice.
-        match (code, pressed) {
-            (KeyCode::Digit1, true) => self.select(ctx, Some(Mode::Heat)),
-            (KeyCode::Digit2, true) => self.select(ctx, Some(Mode::Coast)),
-            (KeyCode::Digit3, true) => self.select(ctx, Some(Mode::Cool)),
-            (KeyCode::Digit4, true) => self.select(ctx, None),
-            (KeyCode::KeyP, false) => self.paused = !self.paused,
-            (KeyCode::KeyR, true) => {
-                self.reset();
-                *ctx.cam = crate::scene_api::CameraRig::from_pose(self.start_pose());
-            }
-            (_, false) => self.control(*code),
-            _ => {}
+        if *pressed {
+            self.press(ctx, *code);
+        } else if *code == KeyCode::KeyP {
+            self.paused = !self.paused;
+        } else {
+            self.control(*code);
         }
     }
 
@@ -207,14 +274,13 @@ impl DemoScene for Thermae {
         ctx.cam.fly_free(ctx.input, dt);
         self.advance(dt);
         let firing = self.firing();
-        if let Some(parts) = &mut self.parts {
-            parts.update(
-                ctx.renderer,
-                &self.bench,
-                self.steam.as_ref(),
-                firing,
-                self.elapsed as f32,
-            );
+        let time = self.elapsed as f32;
+        match &mut self.parts {
+            Some(Equipment::Motors(parts)) => {
+                parts.update(ctx.renderer, &self.bench, self.steam.as_ref(), firing, time);
+            }
+            Some(Equipment::Water(w)) => w.update(ctx.renderer, time),
+            None => {}
         }
     }
 

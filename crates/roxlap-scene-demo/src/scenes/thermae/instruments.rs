@@ -1,6 +1,7 @@
 //! Keep the moving linkages visible between the two readouts.
 use super::{
     DemoScene, Phase, Steam, Thermae,
+    bath::{Bath, LEFT, RIGHT},
     plant::{Bench, MELT, Mode},
 };
 use egui::{Align2, Color32 as Color, FontId, Id, LayerId, Order, Rect, pos2, vec2};
@@ -90,7 +91,40 @@ fn pump_state(s: &Steam) -> (&'static str, Color, String) {
     (if p.held { "LOCKED" } else { state }, AQUA, status)
 }
 
+fn water(b: &Bath) -> Meters {
+    let volumes = |n| n as f64 / f64::from(roxlap_fluids::flow::FULL);
+    [
+        ("CISTERN", AQUA, format!("{:.2}", b.level(-17))),
+        ("LEFT", AQUA, format!("{:.2}", b.level(LEFT))),
+        ("RIGHT", AQUA, format!("{:.2}", b.level(RIGHT))),
+        (
+            "VAPOUR",
+            LIGHT,
+            format!("{:.2}", volumes(b.inventory.steam)),
+        ),
+        (
+            "H2O TOTAL",
+            LIGHT,
+            format!("{:.1}", volumes(b.water_total())),
+        ),
+        ("FACES", BRASS, b.stats.faces.to_string()),
+    ]
+}
+
 fn header(scene: &Thermae) -> (&'static str, Color, String) {
+    if let Some(b) = scene.bath() {
+        let valve = |v| if v { "+" } else { "-" };
+        let state = format!(
+            "G{} V{} U{} H{} C{} F{}",
+            valve(b.gate()),
+            valve(b.valve()),
+            valve(b.pump),
+            valve(b.fire),
+            valve(b.cool),
+            valve(b.flue())
+        );
+        return ("WATER", AQUA, state);
+    }
     if let Some(s) = &scene.steam {
         return pump_state(s);
     }
@@ -120,7 +154,7 @@ pub fn paint(ctx: &egui::Context, scene: &Thermae, fps: f64) {
     let (mode, tint, performance) = header(scene);
     let state = if scene.paused { "PAUSED" } else { mode };
     let width = area.width();
-    let header = Rect::from_min_size(area.min + vec2(9., 9.), vec2(421., 31.) * scale);
+    let header = Rect::from_min_size(area.min + vec2(9., 9.), vec2(450., 31.) * scale);
     p.rect_filled(header, 5., dark);
     let x = header.left() + 11. * scale;
     let y = header.center().y;
@@ -133,17 +167,18 @@ pub fn paint(ctx: &egui::Context, scene: &Thermae, fps: f64) {
         MUTED,
         &format!("{fps:.0} fps  TAB Menu"),
     );
-    text(x + 298. * scale, y, 13., tint, &performance);
+    text(x + 290. * scale, y, 13., tint, &performance);
     let top = area.bottom() - 80. * scale;
     p.rect_filled(
         Rect::from_min_max(pos2(area.left(), top), area.max),
         0.,
         dark,
     );
-    let metrics = scene
-        .steam
-        .as_ref()
-        .map_or_else(|| stirling(&scene.bench), steam);
+    let metrics = match (scene.bath(), &scene.steam) {
+        (Some(b), _) => water(b),
+        (_, Some(s)) => steam(s),
+        _ => stirling(&scene.bench),
+    };
     for (i, (label, color, value)) in metrics.iter().enumerate() {
         let x = area.left() + width * i as f32 / 6. + 12. * scale;
         text(x, top + 14. * scale, 11., MUTED, label);
