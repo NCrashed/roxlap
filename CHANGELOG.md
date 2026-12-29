@@ -11,7 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - [Thermae](crates/roxlap-fluids/README.md) in the scene demo. Run an
   ideal Stirling engine under load or drive it backwards to freeze water.
-  The experimental workspace crate `roxlap-fluids` supplies the cycle model.
+  Switch to a Newcomen pump with **4**. Change the load or shut off the
+  cooling spray and watch the beam stall. Instruments show Stirling cycle
+  efficiency, cooling COP and heat and work per completed steam stroke.
+  The experimental workspace crate `roxlap-fluids` supplies both machines
+  and a low-pressure water saturation table.
 
 ## [0.34.0] — 2026-12-30
 

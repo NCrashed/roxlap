@@ -2,8 +2,8 @@
 
 Design and delivery plan, 2026-12-30. Companion to the
 [streamed fluids study](PORTING-FLUIDS.md). The first playable experiment
-is [Thermae](../../crates/roxlap-fluids/README.md). Only the sealed Stirling
-model and its test bench are implemented in this stage.
+is [Thermae](../../crates/roxlap-fluids/README.md). The playable benches cover a sealed
+Stirling machine and an atmospheric steam pump.
 
 ## What players should be able to build
 
@@ -76,20 +76,62 @@ motion. Ice fraction comes from the sample's energy, including its latent
 heat plateau. This is the reference for later comparisons with the coupled
 piston model.
 
+## Atmospheric beam pump
+
+[Newcomen](../../crates/roxlap-fluids/src/newcomen.rs) is a second, independent
+experiment. It uses the [atmospheric engine principle](https://physics.weber.edu/carroll/honors/newcomen.htm).
+All dimensions, loads and conductances are game parameters. Results describe
+the simulated rig. No historical efficiency was fitted.
+
+The [water table](../../crates/roxlap-fluids/src/water.rs) samples
+[NISTIR 5078, table 1](https://www.nist.gov/system/files/documents/srd/NISTIR5078-Tab1.pdf)
+at 5 K intervals from 20 to 110 °C. Interpolate vapour density, pressure
+and both specific enthalpies linearly. Reject temperatures outside this
+range. The table covers saturation only.
+
+1. **Boiler.** Start with 20 °C feed. A 700 K firebox transfers heat through
+   a 7.5 W/K contact until the finite charge has boiled at 105 °C. Use
+   mean liquid heat capacity during preheat. The required heat is the feed
+   mass times the difference between outgoing steam and feed enthalpies.
+2. **Return.** Steam reheats the cylinder to 100 °C. A counterweight
+   equivalent to 7.5 kPa helps lift the piston. Gas volume rises from 0.2
+   to 1.2 litres. Integrate steam and trapped-air work over that change.
+   Determine the charge before firing from
+   `m_in h_boiler = ΔU + W_return + (m_in − Δm) h_liquid,hot`.
+   The last term is hot condensate drained during admission. This assumes
+   rapid wall heating and a metered batch with no line losses.
+3. **Injection.** Close the inlet, inject 15 g of water at 20 °C over
+   half a second and add its enthalpy. Solve for thermal equilibrium at
+   fixed gas volume. Use `U = C T + m h_liquid + ρ_v V (h_v − h_liquid) − p_sat V`.
+   Here C includes a 22 J/K wall and the heat capacity of trapped air.
+   Liquid volume and liquid flow work are neglected. The total pressure
+   is `p_sat + nR_air T / V` with `nR_air = 0.004 J/K`.
+4. **Power.** Atmospheric pressure must overcome cylinder pressure,
+   counterweight and pump head. The overdamped beam moves in proportion
+   to the available pressure difference. At 120 Hz, integrate work over
+   the actual displacement at the current temperature, then solve for the
+   new equilibrium including compression heat. The pump receives
+   `p_load × swept volume`. Excess work goes to the damper. At the bottom,
+   discharge liquid and retain the wall heat, air and residual vapour.
+
+The [tests](../../crates/roxlap-fluids/src/newcomen/tests.rs) compare feed
+and spray against drain and retained mass. Boiler heat plus incoming
+enthalpy must equal drain enthalpy, pump work, dissipation and the change
+in stored energy. At the default 45 kPa load the first stroke takes 411
+ticks. Each subsequent 360-tick cycle uses 1.0785 g of feed, 2,803.54 J
+of heat and delivers 45 J of useful work. This gives 1.605% and 15 W.
+The warm cycle rejects 38.54 J to the damper. The rest leaves with the
+water. The model omits fuel losses, hydraulic transients, leakage, boiler
+shell storage and beam inertia. A closed valve can hold a state indefinitely.
+
 ## Next experiments
 
 1. **Water and pressure.** Resume the [fluid roadmap](PORTING-FLUIDS.md#api-sketch-and-delivery-order).
    Build the cistern, sluice, U gauge, wheel and pump in the bathhouse.
    Test pouring, wall breaches, sleep, streaming and conservation first.
-2. **Boiler and condensing engine.** Add conductivity, heat capacity, latent
-   heat and a saturation curve. Use a bounded table from
-   [IAPWS](https://iapws.org/technical-guidance/release/IF97-Rev) with
-   explicit range checks. At 100 °C liquid water is about 1,600 times
-   denser than saturated steam, so use enough precision in the gas ledger
-   ([NIST saturation table](https://www.nist.gov/system/files/documents/srd/NISTIR5078-Tab1.pdf)).
-   Start with the [Newcomen beam pump](https://physics.weber.edu/carroll/honors/newcomen.htm).
-   Condensation lowers cylinder pressure and ambient air pushes the piston.
-   Account for trapped air, injected cooling water and the return stroke.
+2. **Continuous steam supply.** Replace the metered batch with a
+   persistent boiler inventory and a steam port. Add line losses, feed
+   limits and a relief valve. Keep the beam pump as a reference load.
 3. **Modular power.** Add a separate condenser and feed pump, timed inlet
    and exhaust valves, a double-acting cylinder, a flywheel and a brake.
    Compare a reaction rotor and a turbine under load. Validate overpressure,

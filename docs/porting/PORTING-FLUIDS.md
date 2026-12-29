@@ -4,7 +4,8 @@ Design study, 2026-12-30. Baseline [Roxlap 0.34.0](../../CHANGELOG.md)
 at `973225f`. The [standalone experiment](fluids/main.rs) runs on the CPU.
 The open-world solver under **Engine proposal** remains a design.
 The optional [roxlap-fluids](../../crates/roxlap-fluids/README.md) crate
-now contains the first sealed thermal machine. It uses no scene save fields.
+now contains Stirling and atmospheric steam models. It uses no scene
+save fields.
 
 **Recommendation.** Use conservative six-neighbour transfers for falling
 water, spreading puddles, steam and smoke. Add an optional pressure pass
