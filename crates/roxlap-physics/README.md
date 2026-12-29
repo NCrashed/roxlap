@@ -1303,6 +1303,11 @@ still reaches the gallery. The pile has a separate editable grid aligned to
 the ground. It cannot repair a broken column or become a new support in the
 temple's masonry graph.
 
+The simulation thread combines changed terrain and rubble chunks in
+the render snapshot. The GPU traces one surface for camera and shadow
+rays. Physics, picking and checkpoints keep the two grids separate, so
+lifting a stone can expose the ground or an opening below it.
+
 The demo reserves a 4 × 4 × 1 GPU chunk pool for this layer, including
 when empty, to avoid repacking the scene as deposits spread. This allocation
 is local to the courtyard. Other games can choose their own residency hints.

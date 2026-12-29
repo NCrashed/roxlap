@@ -207,6 +207,10 @@ impl Works {
         self.rubble.as_ref().map_or(0, |p| p.layer.len())
     }
 
+    pub fn rubble_grids(&self) -> Option<(GridId, GridId)> {
+        self.rubble.as_ref().map(|p| (p.base, p.layer.grid()))
+    }
+
     pub fn rubble_voxels(&self) -> usize {
         self.rubble.as_ref().map_or(0, |p| p.layer.voxel_count())
     }
