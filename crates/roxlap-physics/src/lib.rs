@@ -24,6 +24,8 @@ pub mod checkpoint;
 mod debris;
 mod supports;
 pub use supports::{JointContacts, MovingSupports};
+mod settling;
+pub use settling::{SettlingConfig, SettlingPass};
 mod simulation;
 mod walker;
 mod worker;

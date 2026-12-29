@@ -2,11 +2,12 @@
 //! batches. Unsupported deposits take priority over adding new ones.
 use super::{Kind, Works, cascade::on_ground};
 use glam::DVec3;
+use roxlap_physics::SettlingPass;
 use roxlap_physics::{
     Anchor, BodyId, PhysicsWorld, RubbleLayer, RubblePolicy, TerrainChipping, TerrainPiece,
 };
 use roxlap_scene::{GridId, GridTransform, RayHit, Scene};
-use std::{collections::BTreeMap, io};
+use std::io;
 
 pub(super) const MAX_STONE_CELLS: u32 = 8192;
 
@@ -51,83 +52,9 @@ fn rubble_policy(flags: impl IntoIterator<Item = impl AsRef<str>>) -> io::Result
     Ok(policy)
 }
 
-// Outside the player's radius a falling body may have been suspended in
-// midair when a building's short-lived anchor expired. Finish one cluster
-// at a time after the surge, never baking suspended poses into the ground.
-#[derive(Default)]
-struct Distant {
-    visited: Vec<Anchor>,
-    focus: Option<Anchor>,
-    remaining: u32,
-    stops: u8,
-}
-
-impl Distant {
-    fn start(&mut self) {
-        // Give the last buildings a chance to release their debris before
-        // choosing the first pile. End the pass even if streaming replaces
-        // every body handle or more props enter the region later.
-        *self = Self {
-            remaining: 120,
-            stops: 6,
-            ..Self::default()
-        };
-    }
-
-    fn advance(&mut self, world: &PhysicsWorld, props: &[super::Prop]) {
-        if self.remaining == 0 {
-            return;
-        }
-        self.remaining -= 1;
-        if self.remaining != 0 {
-            return;
-        }
-        self.focus = None;
-        if self.stops > 0 {
-            self.stops -= 1;
-            self.remaining = 180;
-            self.focus = self.choose(world, props);
-            if let Some(anchor) = self.focus {
-                self.visited.push(anchor);
-            }
-        }
-    }
-
-    // Only spend a visit on clusters. The player can still wake isolated
-    // stones by walking up to them.
-    fn choose(&self, world: &PhysicsWorld, props: &[super::Prop]) -> Option<Anchor> {
-        let mut groups = BTreeMap::<_, (usize, DVec3)>::new();
-        for p in props
-            .iter()
-            .filter(|p| p.fragment && p.kind == Kind::DEBRIS)
-        {
-            if let Some(b) = world.body(p.id).filter(|b| b.suspended) {
-                let key = (b.position / 96.).floor().as_ivec3().to_array();
-                let group = groups.entry(key).or_default();
-                group.0 += 1;
-                group.1 += b.position;
-            }
-        }
-        groups
-            .into_values()
-            .filter(|(n, _)| *n >= 4)
-            .map(|(n, sum)| (n, sum / n as f64))
-            .filter(|(_, center)| {
-                self.visited
-                    .iter()
-                    .all(|a| a.center.distance_squared(*center) > a.radius * a.radius)
-            })
-            .max_by_key(|(n, _)| *n)
-            .map(|(_, center)| Anchor {
-                center,
-                radius: 112.,
-            })
-    }
-}
-
 pub(super) struct Pile {
     base: GridId,
-    distant: Distant,
+    distant: SettlingPass,
     pub(super) layer: RubbleLayer,
     ground: fn(glam::IVec3) -> bool,
 }
@@ -157,7 +84,7 @@ impl Works {
         scene.grid_mut(layer.grid()).unwrap().gpu_residency_hint = Some(region);
         self.rubble = Some(Pile {
             base: grid,
-            distant: Distant::default(),
+            distant: SettlingPass::default(),
             layer,
             ground,
         });
@@ -187,13 +114,18 @@ impl Works {
             if wave_ended {
                 pile.distant.start();
             } else {
-                pile.distant.advance(world, &self.props);
+                let debris = self
+                    .props
+                    .iter()
+                    .filter(|p| p.fragment && p.kind == Kind::DEBRIS)
+                    .filter_map(|p| world.body(p.id));
+                pile.distant.advance(debris);
             }
         }
     }
 
     pub fn pile_anchor(&self, anchors: &mut Vec<Anchor>) {
-        if let Some(anchor) = self.rubble.as_ref().and_then(|pile| pile.distant.focus) {
+        if let Some(anchor) = self.rubble.as_ref().and_then(|pile| pile.distant.anchor()) {
             anchors.push(anchor);
         }
     }
