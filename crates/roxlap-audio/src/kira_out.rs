@@ -14,7 +14,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use kira::backend::cpal::cpal::ErrorKind;
 mod capture;
-pub use capture::{MixBlock, MixCapture};
+use crate::capture::{MixCapture, MixControl};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -162,7 +162,7 @@ pub struct KiraAudio {
     // thread. Native hosts can also poll it for output errors.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     manager: AudioManager<Backend>,
-    capture: capture::Control,
+    capture: MixControl,
     /// The reverb aux send — its VOLUME is the room wetness (the reverb
     /// itself runs fully wet on the bus). Driven by `apply_listener`.
     send: SendTrackHandle,

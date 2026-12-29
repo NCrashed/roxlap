@@ -39,9 +39,11 @@ rtrb = { version = "0.4.1", optional = true }
 [features]
 # Read contacts from the optional rigid-body simulation.
 physics = ["dep:roxlap-physics"]
+# A bounded stereo tap for hosts with their own mixer.
+capture = ["dep:rtrb"]
 # The kira 0.12 playback backend (native; needs an audio device — on
 # Linux, ALSA headers at build time via pkg-config, see flake.nix).
-kira = ["dep:kira", "dep:mint", "glam/mint-05", "dep:rtrb"]
+kira = ["dep:kira", "dep:mint", "glam/mint-05", "capture"]
 
 # Maintainer's listening probe (a real audio device required):
 # `cargo run -p roxlap-audio --features kira --example audio_probe`

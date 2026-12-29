@@ -2810,7 +2810,6 @@ name = "roxlap-capture"
 version = "0.33.0"
 dependencies = [
  "crossbeam-channel",
- "glam 0.34.4",
  "roxlap-audio",
  "roxlap-render",
  "tempfile",

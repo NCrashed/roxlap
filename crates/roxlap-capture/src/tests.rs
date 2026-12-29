@@ -160,15 +160,12 @@ fn no_capture_requests_when_idle_or_when_the_queue_is_full() {
 
 #[cfg(feature = "audio")]
 #[test]
-#[ignore = "requires a running audio device and ffmpeg with libx264 and AAC"]
+#[ignore = "requires ffmpeg with libx264 and AAC"]
 fn a_live_mix_survives_encoding_and_decoding() {
-    use roxlap_audio::{AudioOut, KiraAudio, synth};
-
     let tmp = tempfile::tempdir().unwrap();
-    let mut audio = KiraAudio::new().unwrap();
-    let bell = audio.register(&synth::bell(48_000));
+    let (mut tap, mut control) = roxlap_audio::capture::MixTap::new();
     let mut rec = Recorder::default();
-    let mix = audio.capture_mix().unwrap();
+    let mix = control.capture().unwrap();
     rec.start(RecordingOptions::new(tmp.path(), (16, 16)).with_audio(mix))
         .unwrap();
     let session = rec.live.as_mut().unwrap();
@@ -176,7 +173,12 @@ fn a_live_mix_survives_encoding_and_decoding() {
         .tx
         .send((0, CapturedFrame::Cpu(vec![0x00ff_ffff], 1, 1)))
         .unwrap();
-    audio.play(bell, glam::DVec3::X, None).unwrap();
+    let mut buffer = tap.buffer(48_000);
+    for i in 0..24_000 {
+        let signal = (i as f32 * 0.1).sin() * 0.25;
+        buffer.push([signal, -signal]);
+    }
+    drop(buffer);
     thread::sleep(Duration::from_millis(500));
     let path = rec.finish().unwrap().unwrap();
     let decoded = std::process::Command::new("ffmpeg")
@@ -195,4 +197,33 @@ fn a_live_mix_survives_encoding_and_decoding() {
             .iter()
             .any(|b| f32::from_le_bytes(*b).abs() > 0.001)
     );
+}
+
+#[test]
+fn a_clip_directory_can_be_chosen_independently_of_the_scene() {
+    assert_eq!(
+        video_directory(
+            "Roxlap",
+            ["--city".into(), "--record-dir=demo clips".into()].into_iter()
+        ),
+        PathBuf::from("demo clips")
+    );
+    assert!(video_directory("Roxlap", ["--record-dir=".into()].into_iter()).ends_with("Roxlap"));
+}
+
+#[test]
+fn toggle_never_reopens_a_mix_while_stopping_or_collecting_a_worker_error() {
+    let dir = tempfile::NamedTempFile::new().unwrap();
+    let mut rec = Recorder::default();
+    assert!(rec.toggle(|| Err(io::Error::other("busy"))).is_err());
+    rec.toggle(|| Ok(RecordingOptions::new(dir.path(), (8, 8))))
+        .unwrap();
+    assert_eq!(rec.status(), Status::Recording { audio: false });
+    for _ in 0..2 {
+        rec.toggle(|| panic!("unexpected second audio reader"))
+            .unwrap();
+        assert_eq!(rec.status(), Status::Finishing);
+    }
+    assert!(rec.finish().unwrap().is_err());
+    assert_eq!(rec.status(), Status::Idle);
 }

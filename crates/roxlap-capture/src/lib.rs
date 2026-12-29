@@ -38,6 +38,27 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Use a nonempty `--record-dir=PATH` override or the game's directory
+/// under Videos (Movies on macOS). The encoder creates it on first use.
+#[must_use]
+pub fn video_directory(game: &str, mut args: impl Iterator<Item = String>) -> PathBuf {
+    if let Some(path) = args.find_map(|s| {
+        s.strip_prefix("--record-dir=")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+    }) {
+        return path;
+    }
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    home.map_or_else(|| PathBuf::from("."), PathBuf::from)
+        .join(if cfg!(target_os = "macos") {
+            "Movies"
+        } else {
+            "Videos"
+        })
+        .join(game)
+}
+
 type Size = (u32, u32);
 type Frame = (u64, CapturedFrame);
 type Finish = Arc<OnceLock<u64>>;
@@ -160,6 +181,23 @@ impl Recorder {
         } else {
             Status::Idle
         }
+    }
+
+    /// Toggle against the last displayed state. Only an idle recorder
+    /// opens a new audio tap. Ignore key presses while finalizing the MP4.
+    ///
+    /// # Errors
+    /// Propagates setup and [start](Self::start) errors.
+    pub fn toggle(
+        &mut self,
+        configure: impl FnOnce() -> io::Result<RecordingOptions>,
+    ) -> io::Result<()> {
+        match self.status() {
+            Status::Idle => return self.start(configure()?),
+            Status::Recording { .. } => self.stop(),
+            Status::Finishing => {}
+        }
+        Ok(())
     }
 
     /// Start a worker. Queue at most three frame copies. On overload the

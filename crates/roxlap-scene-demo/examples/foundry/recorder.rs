@@ -13,24 +13,6 @@ pub(super) struct Recorder {
     message: Option<(Instant, String)>,
 }
 
-fn directory(mut args: impl Iterator<Item = String>) -> PathBuf {
-    if let Some(path) = args.find_map(|s| {
-        s.strip_prefix("--record-dir=")
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-    }) {
-        return path;
-    }
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
-    home.map_or_else(|| PathBuf::from("."), PathBuf::from)
-        .join(if cfg!(target_os = "macos") {
-            "Movies"
-        } else {
-            "Videos"
-        })
-        .join("Roxlap")
-}
-
 impl super::Screen {
     pub(super) fn toggle_recording(&mut self) {
         let size = self.window.inner_size();
@@ -71,21 +53,16 @@ impl Recorder {
         size: (u32, u32),
         configure: impl FnOnce(RecordingOptions) -> io::Result<RecordingOptions>,
     ) {
-        // Interpret F10 against the state shown in the last frame. A worker
-        // error between draws must not turn a stop into a second start.
-        match self.encoder.status() {
-            Status::Recording { .. } => self.encoder.stop(),
-            Status::Finishing => {}
-            Status::Idle => {
-                let mut options = RecordingOptions::new(directory(std::env::args()), size);
-                options.prefix = "foundry".into();
-                let fps = options.fps;
-                if let Err(e) = configure(options).and_then(|o| self.encoder.start(o)) {
-                    self.say(format!("Cannot record · {e}"));
-                } else if let Status::Recording { audio } = self.encoder.status() {
-                    eprintln!("Foundry — recording at {fps} fps, audio={audio} · F10 to stop");
-                }
-            }
+        let result = self.encoder.toggle(|| {
+            let path = roxlap_capture::video_directory("Roxlap", std::env::args());
+            let mut options = RecordingOptions::new(path, size);
+            options.prefix = "foundry".into();
+            configure(options)
+        });
+        if let Err(e) = result {
+            self.say(format!("Cannot record · {e}"));
+        } else if let Status::Recording { audio } = self.encoder.status() {
+            eprintln!("Foundry — recording, audio={audio} · F10 to stop");
         }
     }
 
@@ -150,14 +127,5 @@ mod tests {
         assert_eq!(rec.status(), Some("Finishing MP4…"));
         rec.shutdown();
         assert!(rec.status().unwrap().contains("Recording failed"));
-    }
-
-    #[test]
-    fn a_clip_directory_can_be_chosen_independently_of_the_scene() {
-        assert_eq!(
-            directory(["--city".into(), "--record-dir=demo clips".into()].into_iter()),
-            PathBuf::from("demo clips")
-        );
-        assert!(directory(["--record-dir=".into()].into_iter()).ends_with("Roxlap"));
     }
 }

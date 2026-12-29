@@ -18,10 +18,7 @@ audio = ["dep:roxlap-audio"]
 crossbeam-channel.workspace = true
 tempfile = { version = "3.27", default-features = false }
 roxlap-render = { path = "../roxlap-render", version = "0.33" }
-roxlap-audio = { path = "../roxlap-audio", version = "0.33", features = ["kira"], optional = true }
-
-[dev-dependencies]
-glam.workspace = true
+roxlap-audio = { path = "../roxlap-audio", version = "0.33", features = ["capture"], optional = true }
 
 [lints]
 workspace = true
