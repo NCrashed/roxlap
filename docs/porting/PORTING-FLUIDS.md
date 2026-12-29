@@ -1,0 +1,346 @@
+# Liquids and gases in streamed voxel worlds
+
+Design study, 2026-12-30. Baseline [Roxlap 0.34.0](../../CHANGELOG.md)
+at `973225f`. The [standalone experiment](fluids/main.rs) runs on the CPU.
+Everything under **Engine proposal** is a design for a future optional
+`roxlap-fluids` crate. No runtime or save format changes in this study.
+
+**Recommendation.** Use conservative six-neighbour transfers for falling
+water, spreading puddles, steam and smoke. Add an optional pressure pass
+that transmits a bounded flow along a verified, liquid-filled path.
+Use local rules alone when the game wants strictly local propagation.
+Leave the ocean and authored swimming zones as [WaterVolume](PORTING-WATER.md).
+Simulate the breach, stream, cistern or boiler that the player can change.
+
+## What the experiment established
+
+### Can water rise in the other arm?
+
+Two open 24-cell arms start with 17 and 1 cells of water above a full bottom
+row. The width includes both corners. One cell per cross-section, no inlet
+or drain. Run 1,800 ticks at a nominal 30 Hz. Measure each arm by summing
+`min(mass, FULL) / FULL` above the bottom row. This counts partially filled
+layers during compression. Report the first tick from which the absolute
+gap stays at most 0.25 cell through the end of the run.
+
+| Bottom width | Gravity only, gap at 60 s | Local compression, gap at 60 s | Filled path, gap at 1 s | Filled path, time to threshold |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 16 | 13.768 | 0.000 | 17 ticks / 0.57 s |
+| 32 | 16 | 14.830 | 0.006 | 21 ticks / 0.70 s |
+| 128 | 16 | 15.203 | 0.790 | 40 ticks / 1.33 s |
+| 512 | 16 | 15.203 | 6.863 | 140 ticks / 4.67 s |
+
+- **Gravity** fills the lower cell first. Horizontal neighbours split their
+  combined mass evenly. A one-quantum difference stays put. A level full
+  pipe has no sideways gradient and this rule cannot lift water.
+- **Local compression** allows a full cell to carry an extra 1/512 of its
+  capacity per cell of head. Pressure diffuses across pairs. Some water
+  goes into compression before any reaches the outlet. At this stiffness
+  and sweep count it is too slow for a puzzle. A smaller gap alone does
+  not prove transport. The tests also check that the receiving arm rises.
+- **Filled path** uses gravity plus a flux between two exposed ends.
+  Every edge in the saturated run carries the same amount, so the interior
+  changes cancel. The path in [tube.rs](fluids/tube.rs) is known in advance.
+  This measures gameplay response for tunable conductance, not the cost of
+  discovering networks in an arbitrary cave.
+
+A separate empty-pipe test pours 17 cells into an eight-cell U. Both arms
+settle at 4.5 above the filled base. Waiting for exact saturation can stall
+on integer rounding. Spending the entire turn on the first tiny deficit
+also stalls as lateral spreading reopens it. Advance the front while budget
+remains, debiting every deficit before proceeding. A dry gap cannot transmit
+flow past itself. Tests cover a closed face, reversed head, a short pipe,
+conservation and bounded flow.
+
+### What does a local step cost?
+
+Single thread pinned to logical CPU 2, i7-12700H, Linux x86-64, rustc
+1.103.0-nightly `7e1da703d`, `-O`. Dense boxes with all interior faces
+enabled. One sweep visits each face once. Each run warms for 20 ticks and
+times 200 with a fresh deterministic mixed field every ten ticks. Median of
+three runs for each percentile, milliseconds per sweep. Water and gas
+are independent workloads.
+
+| Side | Cells | Faces | Gravity p50 / p95 | Local compression p50 / p95 | Steam + smoke p50 / p95 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 4,096 | 11,520 | 0.027 / 0.029 | 0.029 / 0.038 | 0.085 / 0.094 |
+| 32 | 32,768 | 95,232 | 0.223 / 0.280 | 0.263 / 0.450 | 0.674 / 0.744 |
+| 48 | 110,592 | 324,864 | 0.673 / 0.842 | 0.871 / 1.483 | 2.038 / 2.573 |
+| 64 | 262,144 | 774,144 | 1.535 / 1.748 | 2.207 / 4.104 | 5.430 / 6.037 |
+
+The host was busy. The worst run's p95 at 32³ was 2.682 ms for gravity
+and 3.738 ms for gas. At 64³ gas reached 11.806 ms. Face lists are prebuilt.
+These figures exclude scheduling, phase changes, pressure, terrain updates,
+streaming, snapshots, graphics and physics. They cannot establish game FPS.
+
+### Can a boiler feed a condenser without inventing water?
+
+[model.rs](fluids/model.rs) transports two independently capped tracers.
+For a vertical pair with upper concentration `a` and lower `b`, upward
+transport is `(3b - a) / 8`, truncated toward zero and limited by available
+space. Horizontal transport uses `(b - a) / 8`. A hot plate spends latent
+heat to evaporate water. A cold plate receives that heat when it collects
+condensate. Smoke cannot condense into water.
+
+The eight-cell horizontal duct starts with 65,536 liquid quanta. After
+300 ticks the hot plate holds 63,488, the duct holds 524 as steam and the
+cold plate has collected 1,524. A separate vertical test checks lift,
+smoke conservation and the water and heat ledgers every tick. The plates
+have fixed heat capacity. Only latent heat travels with steam here.
+The coefficients and thresholds are game units, with no calibration to
+thermodynamic data.
+
+### Reproduce from the repository root
+
+```sh
+mkdir -p target/fluids-study
+rustc --edition 2024 --test docs/porting/fluids/main.rs -o target/fluids-study/tests
+target/fluids-study/tests
+rustc --edition 2024 -O docs/porting/fluids/main.rs -o target/fluids-study/probe
+target/fluids-study/probe
+```
+
+On Linux the measured runs used `taskset -c 2 target/fluids-study/probe`
+after one warm-up run. The experiment has no external dependencies.
+
+## Engine proposal
+
+### Ownership and coordinates
+
+One simulation owner per domain. Start with one aligned, upright grid
+per domain, one fluid cell per voxel, +Z down. Convert scale at the
+adapter. Keep the CPU kernel independent of the scene, Rapier and GPU.
+Use signed page coordinates with Euclidean division. Independent grids
+exchange mass only through explicit ports. Arbitrarily tilted dynamic
+tanks and two-way rigid-body interaction are later work.
+
+- **Terrain** supplies solid occupancy and optional face conductance for
+  liquids, gas and heat separately. A grille can vent steam and hold water.
+  Derive occupancy from solid runs, including colourless VXL interiors.
+  A thin wall or closed valve blocks the shared face in both directions.
+- **Fluid pages** own water mass, vapour mass, smoke amount and sensible
+  heat. Start with 16³ pages aligned inside Roxlap's 128×128×256 terrain
+  chunks. Store separate arrays only for present fields. Four 32-bit
+  fields take 64 KiB per fully allocated page, plus masks, metadata and
+  caches. Densely covering one terrain chunk would cost 64 MiB in fields
+  alone. Default air, ambient heat and dry rock need no field allocation.
+  Sleeping wet pages retain compact state. Use wide temporaries and checked
+  totals at boundaries. One cell holds 65,536 liquid quanta.
+- **Gameplay** reads the latest complete tick. Expose fill, contiguous
+  submerged depth in world units, flow, temperature and concentrations.
+  A ceiling or dry gap ends the depth scan. Cache wet column spans.
+  Distinguish dry, out-of-domain and pending data. Keep
+  [Scene::water_depth_at](../../crates/roxlap-scene/src/water.rs) intact.
+  Require explicit domain precedence where static water overlaps simulation.
+  A sea connection uses an authored reservoir with a head and a maximum
+  rate. Record exchanged mass in the source/sink ledger.
+- **Presentation** consumes changed tiles and removal records. Quantize
+  fill and optical depth only for display. Prototype exposed surfaces and
+  translucent density bands via [VoxelTiles](../../crates/roxlap-render/src/tiles.rs)
+  and TiledSprites. Measure rebuild and alpha overdraw before choosing a
+  dedicated density atlas. Preserve depth order across water, steam,
+  terrain and sprites. Never rewrite VXL or rebake collision for fluid motion.
+
+### Material rules
+
+Start with water as the only liquid. Give material definitions a stable ID,
+density, flow limits, heat capacity, conductivity, phase partners and optical
+properties. Use a uniform page ID until different liquids share a page.
+Dispatch by material pair at a contact. An authored rule can exchange heat,
+emit vapour or request a solid deposit. Commit the products and consume
+the inputs together, subject to space and energy. A rejected terrain edit
+leaves the reactants intact.
+
+For a later oil layer, allow a full denser parcel above a full lighter
+one to swap once in the gravity pass, carrying its heat with it. Leave
+unrepresentable mixed fractions separate until there is an explicit
+mixture model. Restrict a pressure link to one liquid. An oil/water stack
+needs a sum of density-weighted heads before it can drive such a link.
+
+### One fixed tick
+
+1. Apply commands in sequence at a tick boundary. Patch occupancy and
+   face masks, invalidate affected links and wake both sides of edits.
+   Reject or defer a placement if displaced water or gas has no destination.
+   For mandatory terrain changes, retain the displaced quantities and energy
+   in a persistent pending queue until they can escape. Never silently delete.
+2. Visit liquid faces in six disjoint batches, Z first, then X/Y. Alternate
+   horizontal order and starting parity each tick. Colour a face by the
+   global coordinate of its lower-index endpoint on that axis, including
+   across page seams. The owner processes it once. Within a batch no two
+   faces write the same cell. A barrier separates batches. The local pass can move
+   liquid two cells on an axis. Use a rate cap for more viscous liquids.
+3. Optionally transmit pressure through verified passages as below.
+   In both passes reserve gas space before accepting liquid. Limit inflow
+   if trapped vapour or smoke cannot move to an open neighbour. Use the
+   actual remaining void fraction for partial cells. Implicit ambient air
+   can vent freely in the initial open-air model.
+4. Transport vapour, smoke and their sensible heat through available
+   gas faces. Conduct heat across permitted contacts. Exchange water and
+   vapour only at a wet surface or cold collector with capacity. Queue new
+   droplets for the next gravity pass. Every exchange is a paired debit
+   and credit capped by donor mass, receiver space, rate and heat budget.
+5. Update wake sets and presentation deltas. Publish the completed tick
+   and its counters. Persist tick parity and pending work for replay.
+
+A changed cell wakes itself and its six neighbours, including neighbours
+across a page boundary. Mark active subregions in 4³ blocks and generate
+face batches from masks. Avoid the experiment's dense face lists in the
+runtime. Sleep after a full two-tick parity cycle with no transfer, pending
+reaction or residual large enough to advance. Retain tiny amounts.
+A scheduled heater, leak, gate, arriving page or pressure change wakes its
+dependants. A static pressurised tank has no reason to scan its interior.
+
+### Pressure without a whole-world solve
+
+Use `H = -(z + 1 - fill)` for a free surface in grid coordinates. Larger
+`H` means higher water. The initial model assumes equal external pressure
+at both ends. The probe's per-tick transfer in cell volumes is bounded by
+
+```text
+min(available at donor, space at receiver, abs(ΔH)/2,
+    0.5, 8 × abs(ΔH) / path_length_in_faces)
+```
+
+The resistance term rounds up to the nearest quantum. The half-gap bound
+rounds down. The constants are game tuning parameters. Half the gap prevents
+overshoot for the two unit columns in the probe. For wider basins debit
+actual surface columns and recompute their heads as they empty or fill.
+Avoid treating every branch as an independent copy of the same supply.
+
+1. Start with **simple passages**. Discover maximal unbranched runs of
+   open faces between two ports. A port touches a free surface or a
+   contiguous wet column leading to one. Allow an authored route as a hint,
+   validated against the same masks. Track length, bottleneck, wet spans
+   and page revisions. Reject dry crests, unrelated puddles, diagonals,
+   closed faces and unknown pages. A newly cut channel primes through the
+   first reachable deficit. Do not start a siphon across an air pocket.
+2. **Cache geometry separately from saturation.** Build page-local runs
+   and boundary contacts on terrain or valve changes. Update saturation
+   from fluid deltas. Only dirty spans need revalidation. A valve close,
+   drained interior cell or eviction invalidates the affected links before
+   any transfer. Rebuild under a separate work budget. Fall back to the
+   local rule while a path is unverified. No per-cell flood search per tick.
+3. **Then generalise to branches and caves.** Use page-local connected
+   wet regions, boundary ports and shared edge capacities. Process a
+   bounded set of candidate paths in stable, rotating order. Reserve donor
+   and receiver space and the bottleneck on every shared edge. Deduct
+   prior local flux from the same allowance. Recheck revisions at commit.
+   Update all endpoints together. Carry unserved demand to the next tick.
+   Require a T-junction fairness test, a loop and two disjoint pipes in
+   one page before enabling this generally. The U probe does not validate
+   a multi-port solver, jets, water hammer or pressure forces on structures.
+
+### Steam, smoke and a future atmosphere
+
+Keep **water** and **energy** ledgers. In an isolated domain, including
+sleeping pages, archives and pending displacement, these sums must be exact.
+
+```text
+water  = liquid + vapour + collected droplets
+energy = sensible heat of all carriers and solids + latent_heat × vapour
+```
+
+Count each quantity once. Droplets already deposited are liquid. Moving
+mass carries its sensible heat and vapour carries latent heat. For external
+sources, vents, drains or heaters record their signed contributions.
+Use a dead band and a per-contact rate so a nearly balanced surface
+does not flash between phases. Start with calibrated gameplay thresholds.
+A later temperature-dependent vapour saturation curve allows mist and
+condensation on cold ceilings. Deposit a droplet into free space beside
+the wall, never inside rock.
+
+For smoke, emit hot tracer with an explicit heat source. Drive upward
+bias by excess temperature, let smoke pool and spread under a roof, then
+lose lift as it cools. Horizontal wind can bias a face flux. Seed small
+variations by face and tick for repeatable curls without a global RNG.
+Specify smoke decay or wall deposition as a named sink. Cooling, wind,
+coupled water/gas occupancy and turbulence are outside the probe.
+
+For a future **sealed atmosphere**, preserve physical cell scale, free
+volume, face permeability, species mass and energy in the interfaces.
+Give sealed domains an explicit gas inventory, including background air.
+Convert species to moles and derive pressure from `pV = nRT` at positive
+absolute temperature. Add external gas head `p / (ρg)` in metres before
+converting to cell units. Rooms may aggregate stable mixtures and exchange
+through doors, vents and breaches. Opening or splitting a room must partition
+mass and energy by accessible volume. Trapped gas can then resist flooding.
+Keep this opt-in. The initial smoke tracer is an aerosol, and a concentration
+cap in the open-air demo cannot model oxygen, vacuum or decompression.
+
+### Scene, streaming and frame time
+
+- Feed the fluid owner immutable occupancy patches from the terrain
+  writer. Fan out edits before consuming [dirty extents](../../crates/roxlap-scene/src/grid/changes.rs).
+  Use a full refresh on missing history. Check grid identity, residency
+  generation and chunk version together. An absent chunk can have version
+  zero. [TerrainMirror](../../crates/roxlap-scene/src/mirror.rs) already
+  has a single publisher. Share the edit feed instead of subscribing twice.
+- Distinguish known empty space from unloaded terrain. An
+  [archived chunk](../../crates/roxlap-scene/src/archive.rs) may fault on
+  a voxel query. Prefetch around players, scripted anchors and moving
+  fronts off the frame thread. Seal unknown faces on both sides. Reopen
+  and wake both sides after matching terrain and fluid revisions arrive.
+  Evict at tick boundaries, retaining mass and pending commands. Save a
+  versioned sidecar keyed by stable world/grid and page identity, with
+  the terrain checkpoint ID. Persist changed pages and deletion markers,
+  rebuild derived links on load and reject incompatible checkpoints.
+- Start at **30 Hz** on a worker. In a 60 Hz
+  [SimulationThread](../../crates/roxlap-physics/src/simulation.rs) host,
+  request one fluid tick every other step. Keep input, camera, Rapier
+  and rendering independent of fluid backlog. Exchange immutable snapshots.
+  Coalesce unconsumed display deltas by tile, including removals. Never
+  discard a simulation command or apply half a transfer.
+- Initial envelope for measurement is 95k water faces and 95k gas faces
+  per tick plus a separately metered link build. Time-slice work at
+  disjoint batch boundaries, resume a saved cursor and publish complete
+  ticks only. Rotate the first page to avoid starvation. Under overload
+  defer distant fronts and reduce visual density updates first. Freeze
+  both sides of any deferred boundary. Track tick age so graceful slowdown
+  is visible. A replay uses the same work counts and command order.
+- **Targets to verify** on the same laptop with shadows at 640×360.
+  Aim for p95 under 2 ms of fluid worker time per nominal tick and under
+  0.5 ms of added presentation CPU time per frame. Compare p50/p95/p99
+  frame times, GPU uploads, memory, backlog, active faces and pressure
+  rebuilds with fluids off, idle, flooding and a terrain collapse. At
+  100 FPS a frame has 10 ms for everything. Verify with a moving camera
+  and warm and cold pages. Report any missed target before raising caps.
+
+### API sketch and delivery order
+
+| Boundary | Proposed operations | Contract |
+| --- | --- | --- |
+| World owner | `install_page`, `patch_faces`, `evict_page` | Generation-checked, one writer |
+| Gameplay | `pour`, `emit`, `heat`, `set_gate`, `set_reservoir` | Tick-stamped commands, return accepted and pending amounts |
+| Scheduler | `advance(work_budget)`, `take_delta` | Resume in-flight work, sequence complete ticks |
+| Reader | `sample`, `submerged_depth`, `stats` | Read-only snapshots with a tick number |
+| Persistence | `checkpoint`, `restore` | Terrain revision, conserved fields, frontier and command sequence |
+
+1. **Headless kernel.** Sparse pages, conservative water, wake/sleep and
+   the simple pressure link. Compare to the dense reference. Test negative
+   coordinates, seam crossings, hole filling, a mid-flow valve closure,
+   deterministic worker counts and zero transfers in an idle basin.
+2. **Playable bathhouse.** Build an original Roman courtyard with a raised
+   cistern, a transparent U gauge, sluice and low fountain. Break a wall,
+   flood the stairs and close the gate. Integrate depth queries, tile
+   rendering, streaming and checkpoint replay. Show head, active faces,
+   dropped visual updates, tick age and mass balance in a debug overlay.
+3. **Steam room.** A furnace heats water, a cold vault collects drops and
+   a separate flue carries smoke. Block the chimney, reopen it and watch
+   the plume clear. Test energy, impermeable ceilings, flooding occupied
+   gas cells and save/reload mid-condensation.
+4. **Networks and scale.** Add junctions and unmarked caves, benchmark a
+   breach during a Foundry collapse, then consider optional room atmospheres
+   and buoyancy forces. Keep the two-port mode usable on its own.
+
+### Background
+
+[Petri Purho's GDC talk](https://www.youtube.com/watch?v=prXuyMCgbTc)
+gives the gameplay motivation for combining falling material with solids.
+[Tom Forsyth's cellular automata notes](https://tomforsyth1000.github.io/papers/cellular_automata_for_physical_modelling.html)
+discuss pair exchange and sparse ambient state.
+[Macuyiko's communicating-vessels example](https://blog.macuyiko.com/post/2017/an-exploration-of-cellular-automata-and-graph-based-game-systems-part-2.html)
+motivates the connected-path comparison.
+[The tgstation atmosphere overview](https://github.com/tgstation/tgstation/blob/master/code/modules/atmospherics/Atmospherics.md)
+is useful background on mixtures and groups of active cells for the later
+room model. The probe's coefficients and timings are specific to this study.

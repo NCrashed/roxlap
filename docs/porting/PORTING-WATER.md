@@ -1,5 +1,9 @@
 # PORTING-WATER.md — water + swimming (Stage WT)
 
+For flowing water, communicating vessels, steam and smoke, see the
+[fluids design study](PORTING-FLUIDS.md). The existing swimming volumes
+described here remain static.
+
 Entry doc written 2026-07-13, right after the PW platform wave closed
 (workspace 0.28.0 + unreleased PW work). This is the **entry doc** for
 the water stage — tag **WT**. A fresh-context session should read it
