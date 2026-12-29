@@ -5,6 +5,10 @@
 //! See the Thermae demo for finite heat stores and a driven flywheel.
 
 use std::f64::consts::TAU;
+mod newcomen;
+mod water;
+pub use newcomen::{Newcomen, Phase, Stroke};
+pub use water::{Saturation, saturated_water};
 
 #[cfg(test)]
 mod tests;

@@ -56,3 +56,21 @@ fn reject_impossible_geometry_and_nonphysical_states() {
     assert!(Stirling::new(2., 2., 1., 1.).is_none());
     assert!(Stirling::new(3., 2., 1., 1.).is_none());
 }
+
+#[test]
+fn steam_table_is_bounded_and_interpolates_in_si_units() {
+    for k in [293.14, 383.16, f64::NAN, f64::INFINITY] {
+        assert!(saturated_water(k).is_none());
+    }
+    let s = saturated_water(373.15).unwrap();
+    close(s.pressure_pa, 101_420.);
+    close(s.vapour_kg_m3, 0.59817);
+    close(s.vapour_j_kg - s.liquid_j_kg, 2_256_430.);
+    close(saturated_water(293.15).unwrap().liquid_j_kg, 83_910.);
+    close(saturated_water(383.15).unwrap().pressure_pa, 143_380.);
+    let mid = saturated_water(370.65).unwrap();
+    close(mid.liquid_j_kg, 408_630.);
+    close(mid.pressure_pa, 93_014.);
+    close(mid.vapour_kg_m3, 0.55154);
+    close(mid.vapour_j_kg, 2_671_600.);
+}
