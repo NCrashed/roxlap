@@ -671,16 +671,20 @@ impl Viewer<Live> {
             }
             KeyCode::F10 => {
                 let size = self.screen.window.inner_size();
-                self.screen.recorder.toggle((size.width, size.height), || {
-                    #[cfg(feature = "foundry-audio")]
-                    if let Some(playback) = &mut self.screen.playback {
-                        return playback
-                            .capture_mix()
-                            .map(Some)
-                            .ok_or_else(|| std::io::Error::other("Audio not ready · retry F10"));
-                    }
-                    Ok(None)
-                });
+                self.screen
+                    .recorder
+                    .toggle((size.width, size.height), |options| {
+                        #[cfg(feature = "foundry-audio")]
+                        if let Some(playback) = &mut self.screen.playback {
+                            return playback
+                                .capture_mix()
+                                .map(|mix| options.with_audio(mix))
+                                .ok_or_else(|| {
+                                    std::io::Error::other("Audio not ready · retry F10")
+                                });
+                        }
+                        Ok(options)
+                    });
             }
             KeyCode::KeyH => self.screen.hud = !self.screen.hud,
             KeyCode::Tab => self.grab(!self.screen.mouse),
@@ -788,10 +792,9 @@ impl Viewer<Live> {
             None => self.screen.quality.resolution(size.height),
         };
         self.screen.renderer.set_render_resolution(resolution);
-        let capture = self.screen.recorder.next_slot();
-        if capture.is_some() {
-            self.screen.renderer.request_capture();
-        }
+        self.screen
+            .recorder
+            .request_frame(&mut self.screen.renderer);
         self.screen.meter.last_reused = self.play.render(
             &mut self.screen.renderer,
             &mut self.screen.sky,
@@ -818,11 +821,7 @@ impl Viewer<Live> {
         } else {
             self.screen.renderer.present();
         }
-        if let Some(slot) = capture {
-            self.screen
-                .recorder
-                .captured(slot, &mut self.screen.renderer);
-        }
+        self.screen.recorder.submit_frame(&mut self.screen.renderer);
     }
 
     fn warm_up_window(&mut self) {

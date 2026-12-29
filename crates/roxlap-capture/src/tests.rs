@@ -1,8 +1,47 @@
 use super::*;
 
 #[test]
+fn invalid_options_cannot_start_a_worker_or_leave_the_output_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rec = Recorder::default();
+    for (size, fps, prefix) in [
+        ((0, 4), 30, "clip"),
+        ((4, 4), 0, "clip"),
+        ((4, 4), 60, "../escape"),
+        ((4, 4), 30, "a\\b"),
+    ] {
+        let mut options = RecordingOptions::new(dir.path(), size);
+        options.fps = fps;
+        options.prefix = prefix.into();
+        assert_eq!(
+            rec.start(options).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(rec.status(), Status::Idle);
+    }
+    assert!(rec.finish().is_none());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn recording_cannot_be_replaced_before_the_result_is_collected() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rec = Recorder::default();
+    let options = || RecordingOptions::new(dir.path(), (4, 4));
+    rec.start(options()).unwrap();
+    assert!(rec.start(options()).is_err());
+    rec.stop();
+    assert_eq!(rec.status(), Status::Finishing);
+    assert!(rec.start(options()).is_err());
+    assert!(rec.finish().unwrap().is_err());
+    assert_eq!(rec.status(), Status::Idle);
+}
+
+use crate::encoder::resize;
+
+#[test]
 fn the_clock_skips_busy_slots_and_holds_the_last_picture() {
-    let mut clock = Clock::default();
+    let mut clock = Clock::new(30);
     assert_eq!(clock.claim(Duration::ZERO), Some(0));
     assert_eq!(clock.claim(Duration::from_millis(30)), None);
     assert_eq!(clock.claim(Duration::from_millis(35)), Some(1));
@@ -25,11 +64,23 @@ fn start_failure_returns_control_and_allows_retry() {
     let bad_dir = tempfile::NamedTempFile::new().unwrap();
     let mut rec = Recorder::default();
     for _ in 0..2 {
-        rec.start(bad_dir.path().to_owned(), (4, 4), None, Instant::now())
+        rec.start(RecordingOptions::new(bad_dir.path(), (4, 4)))
             .unwrap();
-        assert!(rec.status().unwrap().contains("No audio"));
-        rec.shutdown();
-        assert!(rec.status().unwrap().contains("Recording failed"));
+        assert_eq!(rec.status(), Status::Recording { audio: false });
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(result) = rec.poll() {
+                assert!(result.is_err());
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "worker did not return the path error"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(rec.status(), Status::Idle);
+        assert!(rec.poll().is_none());
     }
 }
 
@@ -39,9 +90,11 @@ fn stop_publishes_exactly_one_complete_clip_per_session() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("two takes");
     let mut rec = Recorder::default();
-    for _ in 0..2 {
-        rec.start(dir.clone(), (9, 7), None, Instant::now())
-            .unwrap();
+    for fps in [30, 60] {
+        let mut options = RecordingOptions::new(&dir, (9, 7));
+        options.fps = fps;
+        options.prefix = "game".into();
+        rec.start(options).unwrap();
         let session = rec.live.as_mut().unwrap();
         session
             .tx
@@ -51,21 +104,18 @@ fn stop_publishes_exactly_one_complete_clip_per_session() {
             .tx
             .send((4, CapturedFrame::Cpu(vec![0xff], 1, 1)))
             .unwrap();
-        session.clock = Clock(7);
+        session.clock.next = 7;
         session.start = Instant::now();
-        rec.toggle((9, 7), || panic!("stopping must not request another mix"));
-        assert_eq!(rec.status(), Some("Finishing MP4…"));
-        rec.shutdown();
-        assert!(rec.status().unwrap().starts_with("Saved "));
-    }
-    let files = std::fs::read_dir(dir)
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-    assert_eq!(files.len(), 2);
-    for clip in files {
-        let path = clip.path();
+        rec.stop();
+        assert_eq!(rec.status(), Status::Finishing);
+        let path = rec.finish().unwrap().unwrap();
         assert_eq!(path.extension().unwrap(), "mp4");
+        assert!(
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("game-")
+        );
         let probe = std::process::Command::new("ffprobe")
             .args([
                 "-v",
@@ -81,43 +131,34 @@ fn stop_publishes_exactly_one_complete_clip_per_session() {
         assert!(probe.status.success());
         assert_eq!(
             String::from_utf8(probe.stdout).unwrap().trim(),
-            "h264,8,6,30/1,7"
+            format!("h264,8,6,{fps}/1,7")
         );
     }
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2);
 }
 
 #[test]
 fn no_capture_requests_when_idle_or_when_the_queue_is_full() {
     let mut rec = Recorder::default();
-    assert_eq!(rec.next_slot(), None);
-    rec.toggle((8, 8), || Err(io::Error::other("Audio not ready")));
-    assert!(rec.status().unwrap().contains("Audio not ready"));
-    assert_eq!(rec.next_slot(), None);
+    assert_eq!(rec.reserve_frame(), None);
     let (tx, rx) = bounded(1);
     tx.send((0, CapturedFrame::Cpu(vec![1], 1, 1))).unwrap();
     rec.live = Some(Session {
         tx,
         start: Instant::now(),
-        clock: Clock::default(),
+        clock: Clock::new(30),
         finish: Finish::default(),
         sound: true,
+        pending: None,
     });
-    assert!(rec.status().unwrap().contains("REC"));
-    assert_eq!(rec.next_slot(), None);
+    assert_eq!(rec.status(), Status::Recording { audio: true });
+    assert_eq!(rec.reserve_frame(), None);
     rx.recv().unwrap();
-    assert!(rec.next_slot().is_some());
+    assert!(rec.reserve_frame().is_some());
+    assert!(rec.reserve_frame().is_none());
 }
 
-#[test]
-fn a_clip_directory_can_be_chosen_independently_of_the_scene() {
-    assert_eq!(
-        directory(["--city".into(), "--record-dir=demo clips".into()].into_iter()),
-        PathBuf::from("demo clips")
-    );
-    assert!(directory(["--record-dir=".into()].into_iter()).ends_with("Roxlap"));
-}
-
-#[cfg(feature = "foundry-audio")]
+#[cfg(feature = "audio")]
 #[test]
 #[ignore = "requires a running audio device and ffmpeg with libx264 and AAC"]
 fn a_live_mix_survives_encoding_and_decoding() {
@@ -128,7 +169,7 @@ fn a_live_mix_survives_encoding_and_decoding() {
     let bell = audio.register(&synth::bell(48_000));
     let mut rec = Recorder::default();
     let mix = audio.capture_mix().unwrap();
-    rec.start(tmp.path().to_owned(), (16, 16), Some(mix), Instant::now())
+    rec.start(RecordingOptions::new(tmp.path(), (16, 16)).with_audio(mix))
         .unwrap();
     let session = rec.live.as_mut().unwrap();
     session
@@ -137,16 +178,7 @@ fn a_live_mix_survives_encoding_and_decoding() {
         .unwrap();
     audio.play(bell, glam::DVec3::X, None).unwrap();
     thread::sleep(Duration::from_millis(500));
-    rec.shutdown();
-    assert!(rec.status().unwrap().starts_with("Saved "));
-    let path = tmp
-        .path()
-        .read_dir()
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+    let path = rec.finish().unwrap().unwrap();
     let decoded = std::process::Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
         .arg(path)

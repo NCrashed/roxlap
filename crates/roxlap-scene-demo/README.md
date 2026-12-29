@@ -22,6 +22,7 @@ covers controls, saves, destruction and profiling.
 | Editing an object without replacing its whole model | [`VoxelSource`](../roxlap-scene/src/voxel_source.rs), [`VoxelTiles`](../roxlap-render/src/tiles.rs) and [`TiledSprites`](../roxlap-render/src/tiles/instances.rs) | [Strokes](examples/foundry/edit.rs) and [render updates](examples/foundry/props/presentation.rs) |
 | Pulling a body by a picked corner | [`PhysicsWorld::pin_at`, `move_pin` and `joint_points`](../roxlap-physics/src/joint.rs) | [Grab and release](examples/foundry/play.rs) |
 | Automatic internal resolution | [`DynamicResolution`](../roxlap-render/src/resolution.rs) | [Presets](examples/foundry/quality.rs) and [frame timing](examples/foundry/main.rs) |
+| Native MP4 clips with optional game audio | [`roxlap_capture::Recorder`](../roxlap-capture/src/lib.rs) | [F10 notifications and paths](examples/foundry/recorder.rs) and [frame loop](examples/foundry/main.rs) |
 | Settled fragments that become editable terrain | [`RubbleLayer` and `RubblePolicy`](../roxlap-physics/src/chips/rubble.rs) | [Placement rules](examples/foundry/props/rubble.rs) |
 
 ### Presenting a changing world
@@ -88,6 +89,38 @@ Skip cached redraws, reset timing after a pause and pass
 `quality.resolution(window_height)` to the renderer. Foundry targets 60 Hz
 with a 360-pixel automatic ceiling. The 450 and 540 presets and native size
 are available manually. A fixed benchmark size bypasses automatic sampling.
+
+### Recording gameplay
+
+Add `roxlap-capture` to a native game and put FFmpeg with `libx264` on
+`PATH`. Keep one `Recorder` in the window state. Choose the output size
+once. Changes to the renderer's resolution are letterboxed to fit the clip.
+
+```rust
+let mut options = RecordingOptions::new("clips", (1280, 720));
+options.prefix = "replay".into();
+options.fps = 60;
+recorder.start(options)?;
+
+// Every draw, including while a previous clip is finishing
+if let Some(result) = recorder.poll() {
+    println!("Saved {}", result?.display());
+}
+recorder.request_frame(renderer);
+draw_and_present(renderer);
+recorder.submit_frame(renderer);
+```
+
+With the `audio` feature, call `options.with_audio(mix)` before starting,
+using a fresh `mix` from `KiraAudio::capture_mix()`. The tap records the game
+mix without microphone or system audio. A silent recording needs no audio
+device. The capture slot belongs to the recorder between the two frame calls.
+Call `recorder.stop()` on the second key press and keep polling until the
+worker returns the path or an error. On exit, call `recorder.finish()` to
+join a pending encode and collect its result. See the [F10 walkthrough](../roxlap-physics/README.md#record-live-gameplay)
+for file locations and encoder requirements.
+
+### Running the scenarios
 
 [Gameplay](examples/foundry/play.rs) owns scene selection, input, budgets
 and the order of simulation steps. Its [scenario tests](examples/foundry/play/tests)

@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/roxlap-audio",
+    "crates/roxlap-capture",
     "crates/roxlap-cave-common",
     "crates/roxlap-cave-demo",
     "crates/roxlap-cave-web",
@@ -23,6 +24,7 @@ members = [
 # `--workspace`, as CI's clippy job does).
 default-members = [
     "crates/roxlap-audio",
+    "crates/roxlap-capture",
     "crates/roxlap-cave-common",
     "crates/roxlap-cave-demo",
     "crates/roxlap-cave-web",

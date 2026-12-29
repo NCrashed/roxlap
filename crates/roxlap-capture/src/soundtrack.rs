@@ -6,17 +6,17 @@ use std::{
     path::Path,
 };
 
-#[cfg(feature = "foundry-audio")]
+#[cfg(feature = "audio")]
 pub type Input = Option<roxlap_audio::MixCapture>;
-#[cfg(not(feature = "foundry-audio"))]
+#[cfg(not(feature = "audio"))]
 pub type Input = Option<std::convert::Infallible>;
 
 pub(super) struct Track {
-    #[cfg(feature = "foundry-audio")]
+    #[cfg(feature = "audio")]
     input: Input,
     out: Option<BufWriter<File>>,
     rate: Option<u32>,
-    #[cfg(feature = "foundry-audio")]
+    #[cfg(feature = "audio")]
     at: u64,
 }
 
@@ -27,11 +27,11 @@ impl Track {
             .map(|_| File::create(path).map(BufWriter::new))
             .transpose()?;
         Ok(Self {
-            #[cfg(feature = "foundry-audio")]
+            #[cfg(feature = "audio")]
             input,
             out,
             rate: None,
-            #[cfg(feature = "foundry-audio")]
+            #[cfg(feature = "audio")]
             at: 0,
         })
     }
@@ -40,7 +40,7 @@ impl Track {
         let Some(out) = &mut self.out else {
             return Ok(());
         };
-        #[cfg(feature = "foundry-audio")]
+        #[cfg(feature = "audio")]
         if let Some(input) = &mut self.input {
             while let Some(block) = input.pop() {
                 if *self.rate.get_or_insert(block.sample_rate()) != block.sample_rate() {
@@ -60,7 +60,7 @@ impl Track {
 }
 
 // A stalled encoder must not move later sounds forward.
-#[cfg(feature = "foundry-audio")]
+#[cfg(feature = "audio")]
 fn write_block(
     out: &mut impl Write,
     at: u64,
@@ -79,7 +79,7 @@ fn write_block(
     Ok(position + stereo.len() as u64)
 }
 
-#[cfg(all(test, feature = "foundry-audio"))]
+#[cfg(all(test, feature = "audio"))]
 #[test]
 fn a_gap_preserves_the_following_stereo_samples() {
     let mut output = vec![];

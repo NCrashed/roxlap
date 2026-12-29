@@ -1,9 +1,6 @@
 //! One H.264 encode during play. The final pass copies the video packets
 //! and converts only the stereo track to AAC. Keep incomplete files private.
-use super::{
-    FPS, Finish, Frame, Size,
-    soundtrack::{Input, Track},
-};
+use super::{Finish, Frame, RecordingOptions, Size, soundtrack::Track};
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use std::{
     fs::{self, File},
@@ -122,7 +119,7 @@ fn check(mut child: Child, dir: &Path) -> io::Result<()> {
         return Ok(());
     }
     let log = fs::read_to_string(dir.join("ffmpeg.log")).unwrap_or_default();
-    eprintln!("Foundry FFmpeg — {log}");
+    eprintln!("Roxlap FFmpeg — {log}");
     Err(io::Error::other(
         log.lines()
             .next()
@@ -139,6 +136,7 @@ fn encode(
     rx: &Receiver<Frame>,
     end: &Finish,
     track: &mut Track,
+    fps: u32,
 ) -> io::Result<()> {
     let (w, h) = frames.size;
     let mut child = ffmpeg(dir)?
@@ -150,7 +148,7 @@ fn encode(
             "-video_size",
             &format!("{w}x{h}"),
             "-framerate",
-            &FPS.to_string(),
+            &fps.to_string(),
             "-i",
             "pipe:0",
             "-an",
@@ -181,7 +179,7 @@ fn encode(
     result.and(status)
 }
 
-fn mux(dir: &Path, rate: Option<u32>, count: u64, output: &Path) -> io::Result<()> {
+fn mux(dir: &Path, rate: Option<u32>, count: u64, fps: u32, output: &Path) -> io::Result<()> {
     let mut cmd = ffmpeg(dir)?;
     cmd.args(["-i", "video.mkv"]);
     if let Some(rate) = rate {
@@ -204,7 +202,7 @@ fn mux(dir: &Path, rate: Option<u32>, count: u64, output: &Path) -> io::Result<(
             "48000",
         ]);
     }
-    let duration = count as f64 / f64::from(FPS);
+    let duration = count as f64 / f64::from(fps);
     let child = cmd
         .args([
             "-t",
@@ -214,7 +212,7 @@ fn mux(dir: &Path, rate: Option<u32>, count: u64, output: &Path) -> io::Result<(
             // Matroska timestamps are rounded to milliseconds. Put every
             // packet back on the exact frame grid, even for short clips.
             "-video_track_timescale",
-            &FPS.to_string(),
+            &fps.to_string(),
             "-movflags",
             "+faststart",
             "-f",
@@ -227,37 +225,42 @@ fn mux(dir: &Path, rate: Option<u32>, count: u64, output: &Path) -> io::Result<(
 }
 
 pub(super) fn record(
-    dir: &Path,
-    size: Size,
+    options: RecordingOptions,
     rx: &Receiver<Frame>,
     end: &Finish,
-    input: Input,
 ) -> io::Result<PathBuf> {
-    fs::create_dir_all(dir)?;
+    let RecordingOptions {
+        directory: dir,
+        size,
+        fps,
+        prefix,
+        mix,
+    } = options;
+    fs::create_dir_all(&dir)?;
     let dir = dir.canonicalize()?;
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     let scratch = tempfile::Builder::new()
-        .prefix(&format!("foundry-{stamp}-"))
+        .prefix(&format!("{prefix}-{stamp}-"))
         .tempdir_in(&dir)?;
     let work = scratch.path();
-    let mut track = Track::new(&work.join("mix.f32le"), input)?;
+    let mut track = Track::new(&work.join("mix.f32le"), mix)?;
     let mut frames = Pictures::new(size);
-    let result = encode(work, &mut frames, rx, end, &mut track)
+    let result = encode(work, &mut frames, rx, end, &mut track, fps)
         .and_then(|()| track.finish())
-        .and_then(|rate| publish(work, rate, frames.written));
+        .and_then(|rate| publish(work, rate, frames.written, fps));
     if result.is_err() && frames.written > 0 && work.join("video.mkv").is_file() {
-        eprintln!("Foundry — keeping tracks in {}", scratch.keep().display());
+        eprintln!("Roxlap — keeping tracks in {}", scratch.keep().display());
     }
     result
 }
 
-fn publish(work: &Path, rate: Option<u32>, count: u64) -> io::Result<PathBuf> {
+fn publish(work: &Path, rate: Option<u32>, count: u64, fps: u32) -> io::Result<PathBuf> {
     let output = tempfile::NamedTempFile::new_in(work)?.into_temp_path();
     let path = work.with_extension("mp4");
-    mux(work, rate, count, &output)?;
+    mux(work, rate, count, fps, &output)?;
     output.persist_noclobber(&path).map_err(|e| e.error)?;
     Ok(path)
 }

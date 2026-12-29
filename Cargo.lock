@@ -2805,6 +2805,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "roxlap-capture"
+version = "0.33.0"
+dependencies = [
+ "crossbeam-channel",
+ "glam 0.34.4",
+ "roxlap-audio",
+ "roxlap-render",
+ "tempfile",
+]
+
+[[package]]
 name = "roxlap-cave-common"
 version = "0.33.0"
 dependencies = [
@@ -2972,7 +2983,6 @@ dependencies = [
 name = "roxlap-scene-demo"
 version = "0.33.0"
 dependencies = [
- "crossbeam-channel",
  "egui",
  "egui-winit",
  "env_logger",
@@ -2980,6 +2990,7 @@ dependencies = [
  "glam 0.34.4",
  "png",
  "roxlap-audio",
+ "roxlap-capture",
  "roxlap-core",
  "roxlap-formats",
  "roxlap-physics",

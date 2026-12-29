@@ -38,6 +38,7 @@ ORDER=(
     roxlap-audio   # scene
     roxlap-cli     # formats, scene
     roxlap-render  # core, formats, gpu, scene
+    roxlap-capture # render, optional audio
 )
 
 version=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "(.*)".*/\1/')

@@ -950,6 +950,7 @@ bars as needed. When the game or encoder falls behind, the previous
 picture holds to keep real time. The encoder streams video to disk and
 temporarily stores the mix as stereo floats (about 23 MB/min at 48 kHz).
 The final pass copies the video and encodes the mix to 48 kHz AAC.
+To add recording to another game, see the [`roxlap-capture` guide](../roxlap-scene-demo/README.md#recording-gameplay).
 
 ### Record the festival
 

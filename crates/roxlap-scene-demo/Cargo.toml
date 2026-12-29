@@ -57,14 +57,14 @@ egui-winit = "0.38"
 # Foundry rings by default. Keep the main demo's Audio tab opt-in,
 # and support builds without a native output stack via --no-default-features.
 default = ["foundry-audio"]
-foundry-audio = ["roxlap-audio/kira"]
+foundry-audio = ["roxlap-audio/kira", "roxlap-capture/audio"]
 audio = ["foundry-audio"]
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-crossbeam-channel.workspace = true
+roxlap-capture = { path = "../roxlap-capture" }
 serde.workspace = true
 tempfile = { version = "3.27", default-features = false }
 roxlap-physics = { path = "../roxlap-physics" }

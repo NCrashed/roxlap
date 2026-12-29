@@ -1,0 +1,27 @@
+[package]
+name = "roxlap-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+keywords = ["voxels", "capture", "ffmpeg", "gamedev"]
+categories = ["game-development", "multimedia::video"]
+description = "Native MP4 gameplay recording for Roxlap with optional stereo game audio."
+
+[features]
+audio = ["dep:roxlap-audio"]
+
+[dependencies]
+crossbeam-channel.workspace = true
+tempfile = { version = "3.27", default-features = false }
+roxlap-render = { path = "../roxlap-render", version = "0.33" }
+roxlap-audio = { path = "../roxlap-audio", version = "0.33", features = ["kira"], optional = true }
+
+[dev-dependencies]
+glam.workspace = true
+
+[lints]
+workspace = true

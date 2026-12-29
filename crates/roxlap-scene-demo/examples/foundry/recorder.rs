@@ -1,59 +1,15 @@
-//! F10 captures the game clock, not the number of renders or physics steps.
-//! The queue owns at most three outstanding frame copies. On overload the
-//! encoder holds the previous picture and the game can keep drawing.
-mod encoder;
-mod soundtrack;
-#[cfg(test)]
-mod tests;
-
-use crossbeam_channel::{Sender, bounded};
-#[cfg(test)]
-use encoder::resize;
-use roxlap_render::{CapturedFrame, SceneRenderer};
+//! F10, the clip directory and short HUD notifications belong to Foundry.
+use roxlap_capture::{Recorder as Encoder, RecordingOptions, Status};
+use roxlap_render::SceneRenderer;
 use std::{
     io,
     path::PathBuf,
-    sync::{Arc, OnceLock},
-    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-const FPS: u32 = 30;
-type Size = (u32, u32);
-type Frame = (u64, CapturedFrame);
-type Finish = Arc<OnceLock<u64>>;
-
-#[derive(Default)]
-struct Clock(u64);
-
-impl Clock {
-    fn claim(&mut self, elapsed: Duration) -> Option<u64> {
-        let slot = (elapsed.as_nanos() * u128::from(FPS) / 1_000_000_000) as u64;
-        if slot < self.0 {
-            return None;
-        }
-        self.0 = slot + 1;
-        Some(slot)
-    }
-
-    fn end(&self, elapsed: Duration) -> u64 {
-        let count = (elapsed.as_nanos() * u128::from(FPS)).div_ceil(1_000_000_000);
-        self.0.max(count as u64)
-    }
-}
-
-struct Session {
-    tx: Sender<Frame>,
-    start: Instant,
-    clock: Clock,
-    finish: Finish,
-    sound: bool,
-}
-
 #[derive(Default)]
 pub(super) struct Recorder {
-    live: Option<Session>,
-    worker: Option<JoinHandle<io::Result<PathBuf>>>,
+    encoder: Encoder,
     message: Option<(Instant, String)>,
 }
 
@@ -82,113 +38,110 @@ impl Recorder {
     }
 
     pub fn status(&self) -> Option<&str> {
-        if let Some(s) = &self.live {
-            return Some(if s.sound {
-                "● REC   ·   F10 Stop"
-            } else {
-                "● REC   ·   No audio   ·   F10 Stop"
-            });
+        match self.encoder.status() {
+            Status::Recording { audio: true } => Some("● REC   ·   F10 Stop"),
+            Status::Recording { audio: false } => Some("● REC   ·   No audio   ·   F10 Stop"),
+            Status::Finishing => Some("Finishing MP4…"),
+            Status::Idle => self
+                .message
+                .as_ref()
+                .filter(|(at, _)| at.elapsed() < Duration::from_secs(6))
+                .map(|(_, text)| text.as_str()),
         }
-        if self.worker.is_some() {
-            return Some("Finishing MP4…");
-        }
-        self.message
-            .as_ref()
-            .filter(|(at, _)| at.elapsed() < Duration::from_secs(6))
-            .map(|(_, text)| text.as_str())
     }
 
-    pub fn toggle(&mut self, size: Size, mix: impl FnOnce() -> io::Result<soundtrack::Input>) {
-        self.poll();
-        if self.live.is_some() {
-            self.stop();
-        } else if self.worker.is_none() {
-            let at = Instant::now();
-            let result =
-                mix().and_then(|input| self.start(directory(std::env::args()), size, input, at));
-            if let Err(e) = result {
-                self.say(format!("Cannot record · {e}"));
+    pub fn toggle(
+        &mut self,
+        size: (u32, u32),
+        configure: impl FnOnce(RecordingOptions) -> io::Result<RecordingOptions>,
+    ) {
+        // Interpret F10 against the state shown in the last frame. A worker
+        // error between draws must not turn a stop into a second start.
+        match self.encoder.status() {
+            Status::Recording { .. } => self.encoder.stop(),
+            Status::Finishing => {}
+            Status::Idle => {
+                let mut options = RecordingOptions::new(directory(std::env::args()), size);
+                options.prefix = "foundry".into();
+                let fps = options.fps;
+                if let Err(e) = configure(options).and_then(|o| self.encoder.start(o)) {
+                    self.say(format!("Cannot record · {e}"));
+                } else if let Status::Recording { audio } = self.encoder.status() {
+                    eprintln!("Foundry — recording at {fps} fps, audio={audio} · F10 to stop");
+                }
             }
         }
     }
 
-    fn start(
-        &mut self,
-        dir: PathBuf,
-        size: Size,
-        mix: soundtrack::Input,
-        start: Instant,
-    ) -> io::Result<()> {
-        let (tx, rx) = bounded(3);
-        let finish = Finish::default();
-        let end = finish.clone();
-        let sound = mix.is_some();
-        let worker = thread::Builder::new()
-            .name("foundry-mp4".into())
-            .spawn(move || encoder::record(&dir, size, &rx, &end, mix))?;
-        self.worker = Some(worker);
-        self.live = Some(Session {
-            tx,
-            start,
-            clock: Clock::default(),
-            finish,
-            sound,
-        });
-        eprintln!("Foundry — recording at {FPS} fps, audio={sound} · F10 to stop");
-        Ok(())
-    }
-
-    pub fn next_slot(&mut self) -> Option<u64> {
+    pub fn request_frame(&mut self, renderer: &mut SceneRenderer) {
         self.poll();
-        let s = self.live.as_mut()?;
-        if s.tx.is_full() {
-            return None;
-        }
-        s.clock.claim(s.start.elapsed())
+        self.encoder.request_frame(renderer);
     }
 
-    pub fn captured(&self, slot: u64, renderer: &mut SceneRenderer) {
-        if let Some(s) = &self.live
-            && let Some(frame) = renderer.defer_capture()
-        {
-            let _ = s.tx.try_send((slot, frame));
-        }
-    }
-
-    fn stop(&mut self) {
-        if let Some(s) = self.live.take() {
-            // Publish the end time before closing the queue. Never wait for
-            // queue space on the winit thread, even when stopping.
-            let _ = s.finish.set(s.clock.end(s.start.elapsed()));
-        }
+    pub fn submit_frame(&mut self, renderer: &mut SceneRenderer) {
+        self.encoder.submit_frame(renderer);
     }
 
     fn poll(&mut self) {
-        if self.worker.as_ref().is_some_and(JoinHandle::is_finished) {
-            self.shutdown();
+        if let Some(result) = self.encoder.poll() {
+            self.report(result);
         }
     }
 
     pub fn shutdown(&mut self) {
-        self.stop();
-        if let Some(worker) = self.worker.take() {
-            match worker.join() {
-                Ok(Ok(path)) => {
-                    eprintln!("Foundry — {}", path.display());
-                    self.say(format!(
-                        "Saved {}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    ));
-                }
-                Ok(Err(e)) => self.say(format!("Recording failed · {e}")),
-                Err(_) => self.say("Recording worker failed".into()),
+        if let Some(result) = self.encoder.finish() {
+            self.report(result);
+        }
+    }
+
+    fn report(&mut self, result: io::Result<PathBuf>) {
+        match result {
+            Ok(path) => {
+                eprintln!("Foundry — {}", path.display());
+                self.say(format!(
+                    "Saved {}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ));
             }
+            Err(e) => self.say(format!("Recording failed · {e}")),
         }
     }
 }
 
-impl Drop for Recorder {
-    fn drop(&mut self) {
-        self.shutdown();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_mix_reports_an_error_without_recording() {
+        let mut rec = Recorder::default();
+        rec.toggle((8, 8), |_| Err(io::Error::other("Audio not ready")));
+        assert!(rec.status().unwrap().contains("Audio not ready"));
+        assert_eq!(rec.encoder.status(), Status::Idle);
+    }
+
+    #[test]
+    fn stopping_never_opens_a_second_audio_tap() {
+        let dir = tempfile::NamedTempFile::new().unwrap();
+        let mut rec = Recorder::default();
+        rec.toggle((8, 8), |mut options| {
+            assert_eq!(options.prefix, "foundry");
+            options.directory = dir.path().to_owned();
+            Ok(options)
+        });
+        assert!(rec.status().unwrap().contains("No audio"));
+        rec.toggle((8, 8), |_| panic!("unexpected second tap"));
+        assert_eq!(rec.status(), Some("Finishing MP4…"));
+        rec.shutdown();
+        assert!(rec.status().unwrap().contains("Recording failed"));
+    }
+
+    #[test]
+    fn a_clip_directory_can_be_chosen_independently_of_the_scene() {
+        assert_eq!(
+            directory(["--city".into(), "--record-dir=demo clips".into()].into_iter()),
+            PathBuf::from("demo clips")
+        );
+        assert!(directory(["--record-dir=".into()].into_iter()).ends_with("Roxlap"));
     }
 }
