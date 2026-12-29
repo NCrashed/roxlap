@@ -113,36 +113,68 @@ fn pillar(g: &mut Grid, x: i32, y: i32, top: i32) {
     }
 }
 
-// A sun wheel of brass and enamel, with eight long rays and a pierced rim.
+// The workshop and Helios both use an eight-rayed sun. Width is the
+// number of extra grid lines on either side of an axis or diagonal.
+pub(crate) fn sun_ray(u: i32, v: i32, width: i32) -> bool {
+    let (a, b) = (u.abs(), v.abs());
+    a.min(b) <= width || (a - b).abs() <= width
+}
+
+fn brass_trim(y: i32, z: i32, r2: i32) -> bool {
+    (21 * 21..24 * 24).contains(&r2)
+        || (28 * 28..30 * 30).contains(&r2)
+        || (r2 < 35 * 35 && sun_ray(y, z, 1))
+}
+
+// Front depth and finish of the brass hub, pierced rim and enamel inlay.
+fn dial_face(y: i32, z: i32) -> Option<(i32, u32)> {
+    let r2 = y * y + z * z;
+    match r2 {
+        0..=49 => Some((88, EMBER)),
+        50..=100 => Some((88, GOLD)),
+        _ if brass_trim(y, z, r2) => Some((90, GOLD)),
+        _ if r2 < 21 * 21 && (y.abs() - z.abs()).abs() < 4 => Some((92, JADE)),
+        _ if r2 < 28 * 28 => Some((92, TEAL)),
+        _ => None,
+    }
+}
+
 fn dial(g: &mut Grid) {
-    for y in -35i32..=35 {
-        for z in -35i32..=35 {
-            let r = y * y + z * z;
-            let (a, b) = (y.abs(), z.abs());
-            let spoke = a.min(b) <= 1 || (a - b).abs() <= 1;
-            let color = if r <= 7 * 7 {
-                EMBER
-            } else if r <= 10 * 10
-                || (21 * 21..24 * 24).contains(&r)
-                || (28 * 28..30 * 30).contains(&r)
-                || spoke && r < 35 * 35
-            {
-                GOLD
-            } else if r < 21 * 21 && (a - b).abs() < 4 {
-                JADE
-            } else if r < 28 * 28 {
-                TEAL
-            } else {
-                continue;
-            };
-            let x = if r <= 100 {
-                88
-            } else if color == GOLD {
-                90
-            } else {
-                92
-            };
-            block(g, [x, y, 73 + z], [96, y, 73 + z], color);
+    for y in -35..=35 {
+        for z in -35..=35 {
+            if let Some((x, color)) = dial_face(y, z) {
+                block(g, [x, y, 73 + z], [96, y, 73 + z], color);
+            }
+        }
+    }
+}
+
+fn arcade(g: &mut Grid, s: i32) {
+    // Cut-out arcade with a silk pennant.
+    g.set_rect(
+        IVec3::new(95, s * 38, 100),
+        IVec3::new(106, s * 55, 149),
+        None,
+    );
+    for i in 0..5 {
+        block(
+            g,
+            [96, s * (38 + i), 99 - i],
+            [106, s * (55 - i), 99 - i],
+            TEAL,
+        );
+    }
+    block(g, [92, s * 35, 149], [110, s * 57, 151], STONE);
+    for y in 38..=55i32 {
+        let d = (2 * y - 93).abs() / 2;
+        block(
+            g,
+            [89, s * y, 78],
+            [90, s * y, 121 - d],
+            if d >= 8 { GOLD } else { TEAL },
+        );
+        for z in [99 - d, 99 + d, 116 - d] {
+            block(g, [88, s * y, z], [89, s * y, z + 1], GOLD);
         }
     }
 }
@@ -154,33 +186,7 @@ fn gate(g: &mut Grid) {
         for (x, y, top) in [(100, 28, 49), (101, 65, 68), (155, 65, 85)] {
             pillar(g, x, s * y, top);
         }
-        // Cut-out arcade and a pair of silk pennants.
-        g.set_rect(
-            IVec3::new(95, s * 38, 100),
-            IVec3::new(106, s * 55, 149),
-            None,
-        );
-        for i in 0..5 {
-            block(
-                g,
-                [96, s * (38 + i), 99 - i],
-                [106, s * (55 - i), 99 - i],
-                TEAL,
-            );
-        }
-        block(g, [92, s * 35, 149], [110, s * 57, 151], STONE);
-        for y in 38..=55i32 {
-            let d = (2 * y - 93).abs() / 2;
-            block(
-                g,
-                [89, s * y, 78],
-                [90, s * y, 121 - d],
-                if d >= 8 { GOLD } else { TEAL },
-            );
-            for z in [99 - d, 99 + d, 116 - d] {
-                block(g, [88, s * y, z], [89, s * y, z + 1], GOLD);
-            }
-        }
+        arcade(g, s);
         block(g, [91, s * 23, 70], [110, s * 74, 76], TEAL);
         block(g, [89, s * 23, 73], [110, s * 74, 74], GOLD);
         for j in 0..6 {
@@ -266,4 +272,26 @@ pub fn build() -> Scene {
     block(g, [x - 11, -3, 155], [x + 10, 2, 159], IRON);
     block(g, [x - 12, -1, 153], [x + 11, 0, 155], GOLD);
     scene
+}
+
+#[test]
+fn workshop_dial_has_a_raised_hub_and_open_gaps_between_rays() {
+    let mut grid = Grid::new(GridTransform::identity());
+    dial(&mut grid);
+    let at = |x, y, z| grid.voxel_color(IVec3::new(x, y, 73 + z));
+    assert_eq!(at(88, 0, 0), Some(paint(EMBER)));
+    assert_eq!(at(90, 21, 3), Some(paint(GOLD)));
+    assert_eq!(at(90, 28, 3), Some(paint(GOLD)));
+    assert_eq!(at(92, 24, 3), Some(paint(TEAL)));
+    assert_eq!(at(92, 12, 8), Some(paint(TEAL)));
+    assert!(!grid.voxel_solid(IVec3::new(92, 35, 73)));
+    assert_eq!(at(88, 7, 0), Some(paint(EMBER)));
+    assert_eq!(at(88, 8, 0), Some(paint(GOLD)));
+    for sign in [-1, 1] {
+        assert_eq!(at(90, sign * 34, 1), Some(paint(GOLD)));
+        assert_eq!(at(90, 23, sign * 24), Some(paint(GOLD)));
+        assert_eq!(at(92, sign * 10, 12), Some(paint(JADE)));
+        assert_eq!(at(92, 12, sign * 6), Some(paint(TEAL)));
+        assert!(!grid.voxel_solid(IVec3::new(92, sign * 34, 75)));
+    }
 }

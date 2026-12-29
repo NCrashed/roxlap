@@ -182,37 +182,34 @@ fn gate(g: &mut Grid) {
 }
 
 fn bell(g: &mut Grid) {
-    for z in -11i32..=10 {
-        let radius = match z {
-            -11..=-8 => 3,
-            -7..=-5 => 7,
-            5.. => 11,
-            _ => 9,
+    for z in -11..=10 {
+        let (outer, inner) = match z {
+            -11..=-8 => (3, 0),
+            -7..=-5 => (7, 0),
+            -4..=4 => (9, 6),
+            _ => (11, 7),
         };
-        let col = match z {
+        let color = match z {
             -11 | -6 | 1 | 5 | 9 => GOLD,
             -1 | 7 => JADE,
             _ => TEAL,
         };
-        let inner = if z < -4 {
-            0
-        } else if z < 5 {
-            6
-        } else {
-            7
+        bell_ring(g, z, outer, inner, color);
+    }
+}
+
+fn bell_ring(g: &mut Grid, z: i32, radius: i32, inner: i32, col: u32) {
+    for y in -radius..radius {
+        let row = |r: i32| {
+            (f64::from(r * r) - (f64::from(y) + 0.5).powi(2))
+                .max(0.)
+                .sqrt()
+                .round() as i32
         };
-        for y in -radius..radius {
-            let row = |r: i32| {
-                (f64::from(r * r) - (f64::from(y) + 0.5).powi(2))
-                    .max(0.)
-                    .sqrt()
-                    .round() as i32
-            };
-            let (x, hole) = (row(radius), row(inner));
-            for (lo, hi) in [(-x, -hole), (hole, x)] {
-                if lo < hi {
-                    block(g, [32 + lo, 32 + y, 32 + z], [31 + hi, 32 + y, 32 + z], col);
-                }
+        let (x, hole) = (row(radius), row(inner));
+        for (lo, hi) in [(-x, -hole), (hole, x)] {
+            if lo < hi {
+                block(g, [32 + lo, 32 + y, 32 + z], [31 + hi, 32 + y, 32 + z], col);
             }
         }
     }
@@ -247,6 +244,10 @@ fn weight_mesh(g: &mut Grid) {
     });
 }
 
+fn crate_brace(face: i32, along: i32, z: i32) -> bool {
+    matches!(face, 25 | 38) && (along == z || along + z == 63)
+}
+
 fn cargo(g: &mut Grid) {
     g.set_rect_with_colfunc(
         IVec3::splat(25),
@@ -255,8 +256,7 @@ fn cargo(g: &mut Grid) {
         |x, y, z| {
             let edge = |n| !(27..37).contains(&n);
             let rim = [x, y, z].into_iter().filter(|&v| edge(v)).count();
-            let cross = (x == 25 || x == 38) && (y == z || y + z == 63)
-                || (y == 25 || y == 38) && (x == z || x + z == 63);
+            let cross = crate_brace(x, y, z) || crate_brace(y, x, z);
             paint(if rim == 3 {
                 GOLD
             } else if rim == 2 {
@@ -1193,5 +1193,49 @@ mod tests {
         assert!(!works.edit(&mut world, target, false, 1).unwrap());
         assert!(world.joint_attachments(hinge).is_none());
         assert_eq!(works.hinges.len(), PLANKS);
+    }
+
+    #[test]
+    fn workshop_bell_has_a_solid_cap_and_a_flared_hollow_mouth() {
+        let mut g = Grid::new(GridTransform::identity());
+        bell(&mut g);
+        let solid = |x, z| g.voxel_solid(IVec3::new(32 + x, 32, 32 + z));
+        assert!(solid(0, -5) && !solid(0, -4));
+        // Voxel centres on opposite sides of the axis are half a cell off.
+        for y in [32 + 5, 32 - 6] {
+            assert!(g.voxel_solid(IVec3::new(32 + 6, y, 32)));
+            assert!(!g.voxel_solid(IVec3::new(32 + 7, y, 32)));
+        }
+        for (z, inner, outer) in [(-4, 6, 9), (4, 6, 9), (5, 7, 11), (10, 7, 11)] {
+            assert!(!solid(inner - 1, z) && solid(inner, z));
+            assert!(solid(outer - 1, z) && !solid(outer, z));
+            assert!(solid(-outer, z) && !solid(-outer - 1, z));
+        }
+    }
+
+    #[test]
+    fn workshop_crates_have_cross_braces_on_the_four_sides_only() {
+        let mut g = Grid::new(GridTransform::identity());
+        cargo(&mut g);
+        assert_eq!(
+            g.voxel_color(IVec3::new(25, 28, 33)),
+            Some(paint(0xaf_5a_33))
+        );
+        assert_eq!(
+            g.voxel_color(IVec3::new(25, 28, 32)),
+            Some(paint(0xd7_80_3b))
+        );
+        let brace = Some(paint(0xff_cd_75));
+        for side in [25, 38] {
+            for z in 27..37 {
+                for along in [z, 63 - z] {
+                    assert_eq!(g.voxel_color(IVec3::new(side, along, z)), brace);
+                    assert_eq!(g.voxel_color(IVec3::new(along, side, z)), brace);
+                    assert_ne!(g.voxel_color(IVec3::new(along, z, side)), brace);
+                }
+            }
+            assert_eq!(g.voxel_color(IVec3::splat(side)), Some(paint(GOLD)));
+            assert_eq!(g.voxel_color(IVec3::new(side, side, 32)), Some(paint(WOOD)));
+        }
     }
 }

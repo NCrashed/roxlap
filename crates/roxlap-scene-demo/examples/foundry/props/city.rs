@@ -550,10 +550,7 @@ impl City {
 
     pub fn load(scene: &mut Scene, input: &mut Reader, version: u32) -> io::Result<Self> {
         let mut city = Self::empty(scene)?;
-        city.wave = input
-            .read::<Option<usize>>()?
-            .map(|tick| eruption::resume(tick, version))
-            .transpose()?;
+        city.wave = eruption::read_wave(input, version)?;
         city.restore_buildings(scene, input, version)?;
         if version >= 6 {
             city.people = input.read::<people::People>()?.checked()?;

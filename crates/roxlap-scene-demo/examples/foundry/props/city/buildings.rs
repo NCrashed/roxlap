@@ -3,6 +3,8 @@ use super::{
     CERAMIC, GLASS, TIMBER,
     plan::{Design, Mason},
 };
+use crate::architecture::sun_ray;
+
 const IVORY: u32 = 0xff_ed_c4;
 const STONE: u32 = 0xd7_b8_8c;
 const GOLD: u32 = 0xf6_b3_3d;
@@ -16,7 +18,7 @@ fn mosaic(u: i32, v: i32, trim: u32) -> u32 {
     match (edge, diamond) {
         (_, 0..=2) => GOLD,
         (_, 3 | 8) | (2, _) => trim,
-        (_, 4..=7) if u == 0 || v == 0 || u.abs() == v.abs() => RED,
+        (_, 4..=7) if sun_ray(u, v, 0) => RED,
         (3, _) => IVORY,
         _ => super::coast::paving(u + 4, v + 3),
     }
@@ -296,8 +298,7 @@ impl Mason<'_> {
         for y in -9i32..=9 {
             for z in -9i32..=9 {
                 let r = y * y + z * z;
-                let ray = y == 0 || z == 0 || y.abs() == z.abs();
-                if r <= 23 || (ray && r <= 81) || (73..=84).contains(&r) {
+                if r <= 23 || (sun_ray(y, z, 0) && r <= 81) || (73..=84).contains(&r) {
                     self.dot([wall, y, height + z], if r < 11 { IVORY } else { GOLD });
                 }
             }
@@ -381,4 +382,28 @@ impl Mason<'_> {
             self.block([-r, -r, lo], [r, r, hi], col);
         }
     }
+}
+
+#[test]
+fn temple_sun_has_single_cell_rays_and_a_gold_rim() {
+    let plot = super::plan::PLOTS[0];
+    let mut cols = Vec::new();
+    Mason {
+        plot,
+        cols: &mut cols,
+        materials: None,
+    }
+    .sun_disk(0, 20);
+    let at = |y, z| {
+        let p = plot.at(0, y, 20 + z);
+        cols.iter()
+            .find(|c| (c.x, c.y, c.z0) == (p.x, p.y, p.z))
+            .map(|c| c.color)
+    };
+    assert_eq!(at(0, 0), Some(crate::architecture::paint(IVORY)));
+    assert_eq!(at(6, -6), Some(crate::architecture::paint(GOLD)));
+    assert_eq!(at(1, 7), None);
+    assert_eq!(at(7, 7), None);
+    assert_eq!(at(8, 0), Some(crate::architecture::paint(GOLD)));
+    assert_eq!(at(8, 4), Some(crate::architecture::paint(GOLD)));
 }
