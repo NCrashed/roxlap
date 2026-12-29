@@ -393,7 +393,10 @@ fn oblique_projection_rejects_a_thin_diagonal_but_handles_a_block() {
         .spawn_voxels(pos, angle, DVec3::ZERO, &shape, 1.)
         .unwrap();
     c.world.sim.bodies[id.0].sleep();
-    assert!(c.settle(&mut (id, volume)));
+    let mut block = (id, volume);
+    assert!(!c.settle(&mut block));
+    assert!(c.world.remove(thin.0));
+    assert!(c.settle(&mut block));
     let layer = c.scene.grid(c.pile.grid()).unwrap();
     assert!(layer.voxel_solid([0, 0, 11].into()));
     assert!(!layer.voxel_solid([6, 6, 11].into()));
@@ -655,6 +658,8 @@ fn angular_limit_uses_grid_space_and_snaps_the_whole_object() {
     assert!(c.world.body(bad.0).is_some());
     assert!(c.pile.is_empty());
     let mut good = c.stone(pos, turn * DQuat::from_rotation_z(85_f64.to_radians()));
+    assert!(!c.pack(&mut good));
+    assert!(c.world.remove(bad.0));
     assert!(c.pack(&mut good));
     for y in 0..3 {
         assert_eq!(
@@ -848,4 +853,135 @@ fn rigid_repacking_preserves_shape_and_materials_through_repeated_lifts() {
             volume.set_material(p, v.material);
         }
     }
+}
+
+#[test]
+fn rounding_a_stone_must_not_push_out_its_neighbour() {
+    let mut c = Court::new();
+    c.load();
+    c.world.sim.gravity = crate::rp::Vector::ZERO;
+    // The true gap is 0.01. Rounding the bar left would embed the other
+    // body 0.48 cells deep even though both were previously at rest.
+    let mut bar = c.stone([0.49, 0., 11.].into(), DQuat::IDENTITY);
+    let start = DVec3::new(-2.52, 0., 11.);
+    let other = c.stone(start, DQuat::IDENTITY).0;
+    c.world.sim.bodies[bar.0.0].sleep();
+    assert!(c.pile.ready_to_pack(&c.world, bar.0));
+    let installed = c.pack(&mut bar);
+    c.load();
+    let anchor = Anchor {
+        center: DVec3::ZERO,
+        radius: 40.,
+    };
+    for _ in 0..30 {
+        assert!(c.world.step(&c.scene, &[anchor]).unwrap().advanced);
+        let b = c.world.body(other).unwrap();
+        assert!(b.velocity.length() < 1e-6);
+        assert!(b.position.distance(start) < 1e-6);
+    }
+    assert!(!installed);
+    assert!(c.world.body(bar.0).is_some());
+    assert_eq!(c.pile.voxel_count(), 0);
+}
+
+#[test]
+fn clearance_uses_the_final_height_and_allows_touching_and_empty_space() {
+    let mut c = Court::new();
+    let mut bar = c.stone([0., 0., 9.].into(), DQuat::IDENTITY);
+    let ball = c
+        .world
+        .spawn(crate::Body::ball([0.5, 0.5, 11.5].into(), 0.3, 1.))
+        .unwrap();
+    c.world.sim.bodies[ball.0].set_enabled(false);
+    assert!(
+        !c.pack(&mut bar),
+        "the gap correction intersects a suspended ball"
+    );
+    c.world.remove(ball);
+    // This cube only touches the final top face. The ball's bounding
+    // box clips the end corner of the bar but the sphere itself is clear.
+    c.world
+        .spawn(crate::Body::cuboid(
+            [0.5, 0.5, 10.5].into(),
+            DVec3::splat(0.5),
+            1.,
+        ))
+        .unwrap();
+    c.world
+        .spawn(crate::Body::ball([3.2, 1.2, 11.5].into(), 0.25, 1.))
+        .unwrap();
+    assert!(c.pack(&mut bar));
+    assert_eq!(c.pile.voxel_count(), 3);
+}
+
+#[test]
+fn extending_a_page_keeps_unrelated_resting_supports() {
+    let mut c = Court::new();
+    let mut support = c.stone([1., 1., 11.].into(), DQuat::IDENTITY);
+    assert!(c.pack(&mut support));
+    c.load();
+    let id = c.stone([1., 1., 10.].into(), DQuat::IDENTITY).0;
+    c.world.sim.bodies[id.0].wake_up(true);
+    let anchor = Anchor {
+        center: DVec3::ZERO,
+        radius: 40.,
+    };
+    for _ in 0..180 {
+        assert!(c.world.step(&c.scene, &[anchor]).unwrap().advanced);
+        if c.world.rest_debris(id, |grid, _| grid == c.pile.grid()) {
+            break;
+        }
+    }
+    assert!(
+        c.world.resting_debris(id),
+        "must start on a tracked support"
+    );
+    let mut far = c.stone([5., 7., 11.].into(), DQuat::IDENTITY);
+    assert!(c.pack(&mut far));
+    assert!(c.world.step(&c.scene, &[anchor]).unwrap().advanced);
+    assert!(c.world.resting_debris(id), "changed an unrelated support");
+    c.pile
+        .lift(
+            &mut c.world,
+            &mut c.scene,
+            &mut c.materials,
+            IVec3::new(1, 1, 11),
+        )
+        .unwrap()
+        .unwrap();
+    c.load();
+    assert!(c.world.step(&c.scene, &[anchor]).unwrap().advanced);
+    assert!(!c.world.resting_debris(id));
+}
+
+#[test]
+fn rounding_checks_the_tip_omitted_from_a_distant_proxy() {
+    let mut c = Court::new();
+    let mut elbow = VoxelVolume::default();
+    for x in -3..0 {
+        elbow.set_voxel(IVec3::X * x, Some(GOLD));
+    }
+    elbow.set_voxel(IVec3::new(-1, 1, 0), Some(GOLD));
+    let shape = elbow.bake(DVec3::ZERO, 1.).unwrap().unwrap();
+    let id = c
+        .world
+        .spawn_voxels(
+            [0.46, 0., 11.].into(),
+            DQuat::IDENTITY,
+            DVec3::ZERO,
+            &shape,
+            1.,
+        )
+        .unwrap();
+    assert!(
+        c.world
+            .simplify_debris_with_limit(id, &shape, std::num::NonZeroUsize::MIN)
+    );
+    let mut bar = c.stone([0.49, 1., 11.].into(), DQuat::IDENTITY);
+    let merged = c.pack(&mut bar);
+    assert!(c.world.set_voxel_shape(id, &shape, 1.).unwrap());
+    assert!(!merged, "projection occupied the hidden tip");
+    assert!(c.world.remove(id));
+    c.world.sim.bodies[bar.0.0].sleep();
+    assert!(c.pack(&mut bar));
 }

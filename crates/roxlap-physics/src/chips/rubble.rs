@@ -1,6 +1,7 @@
 //! Merge resting fragments into a shared terrain grid without welding them
 //! to the buildings that support them. The layer retains only voxel data
 //! and the original downward contacts needed to reverse a deposit.
+mod clearance;
 mod projection;
 mod streaming;
 use super::{
@@ -110,6 +111,18 @@ impl Default for RubblePolicy {
             ..Self::terrain()
         }
     }
+}
+
+/// Outcome of an attempt to merge a loose fragment into terrain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RubbleOutcome {
+    /// The source body was retired. Discard its editable volume and visual instance.
+    Merged,
+    /// Another body's geometry occupies the proposed cells. Retry later even if
+    /// the fragment and terrain are unchanged.
+    Occupied(crate::BodyId),
+    /// The motion, attachment, projection or support checks failed.
+    Rejected,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -412,7 +425,10 @@ impl RubbleLayer {
         fragment: &Debris<'_, T>,
         support: impl Fn(IVec3) -> bool,
     ) -> io::Result<bool> {
-        self.deposit(world, scene, materials, fragment, support, Placement::Exact)
+        Ok(
+            self.deposit(world, scene, materials, fragment, support, Placement::Exact)?
+                == RubbleOutcome::Merged,
+        )
     }
 
     /// Check the body's motion, contacts and attachments without scanning its
@@ -468,6 +484,25 @@ impl RubbleLayer {
         fragment: &Debris<'_, T>,
         support: impl Fn(IVec3) -> bool,
     ) -> io::Result<bool> {
+        Ok(
+            self.try_pack_detailed(world, scene, materials, fragment, support)?
+                == RubbleOutcome::Merged,
+        )
+    }
+
+    /// Like [`Self::try_pack`], distinguishing temporary obstruction by
+    /// another body from a failed fit. Neither refusal changes the scene.
+    ///
+    /// # Errors
+    /// As for [`Self::try_settle`].
+    pub fn try_pack_detailed<T>(
+        &mut self,
+        world: &mut PhysicsWorld,
+        scene: &mut Scene,
+        materials: &mut TerrainMaterials,
+        fragment: &Debris<'_, T>,
+        support: impl Fn(IVec3) -> bool,
+    ) -> io::Result<RubbleOutcome> {
         self.deposit(
             world,
             scene,
@@ -478,6 +513,11 @@ impl RubbleLayer {
         )
     }
 
+    // A cut must release affected stones before any new deposit relies on them.
+    fn awaiting_release(&self, base: &Grid, layer: &Grid) -> bool {
+        !self.is_empty() && self.revisions != (base.mutation_counter(), layer.mutation_counter())
+    }
+
     fn deposit<T>(
         &mut self,
         world: &mut PhysicsWorld,
@@ -486,19 +526,18 @@ impl RubbleLayer {
         fragment: &Debris<'_, T>,
         support: impl Fn(IVec3) -> bool,
         mode: Placement,
-    ) -> io::Result<bool> {
+    ) -> io::Result<RubbleOutcome> {
         fragment.validate()?;
         let id = fragment.body;
         let pose = world
             .body(id)
             .ok_or_else(|| invalid("expired rubble body"))?;
         if fragment.shape.count() > self.policy.max_cells || !self.eligible(world, id, pose, mode) {
-            return Ok(false);
+            return Ok(RubbleOutcome::Rejected);
         }
         let (base, layer) = self.grids(scene, materials)?;
-        if !self.is_empty() && self.revisions != (base.mutation_counter(), layer.mutation_counter())
-        {
-            return Ok(false);
+        if self.awaiting_release(base, layer) {
+            return Ok(RubbleOutcome::Rejected);
         }
         let Some(mut voxels) = projection::project(
             fragment,
@@ -507,7 +546,7 @@ impl RubbleLayer {
             mode,
             self.policy.max_angle_degrees,
         ) else {
-            return Ok(false);
+            return Ok(RubbleOutcome::Rejected);
         };
         let Some(stone) = Stone::fit(
             base,
@@ -517,19 +556,22 @@ impl RubbleLayer {
             support,
             mode,
         ) else {
-            return Ok(false);
+            return Ok(RubbleOutcome::Rejected);
         };
         if self
             .stream
             .as_ref()
             .is_some_and(|stream| stream.reserved(&stone))
         {
-            return Ok(false);
+            return Ok(RubbleOutcome::Rejected);
+        }
+        if let Some(other) = stone.blocker(world, id, layer.transform) {
+            return Ok(RubbleOutcome::Occupied(other));
         }
         self.revisions.0 = base.mutation_counter();
         world.remove(id);
         self.install(world, scene, materials, stone, voxels);
-        Ok(true)
+        Ok(RubbleOutcome::Merged)
     }
 
     fn install(
@@ -555,9 +597,13 @@ impl RubbleLayer {
             .collect();
         layer.set_columns(&spans);
         self.revisions.1 = layer.mutation_counter();
-        world
-            .terrain
-            .patch(&mut world.sim, scene, self.grid, &changes);
+        world.terrain.patch(
+            &mut world.sim,
+            scene,
+            self.grid,
+            &changes,
+            crate::terrain::Patch::Deposit,
+        );
         self.stones.push(stone);
     }
 

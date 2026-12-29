@@ -201,6 +201,12 @@ fn worker(input: &mpsc::Receiver<Job>, output: &mpsc::Sender<(Key, Built)>, poli
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Patch {
+    Cut,
+    Deposit,
+}
+
 struct Tile {
     revision: Revision,
     pose: rp::Pose,
@@ -274,6 +280,7 @@ impl Terrain {
         scene: &Scene,
         id: GridId,
         changes: &crate::chips::Changes,
+        edit: Patch,
     ) -> usize {
         if !self.paged {
             return 0;
@@ -302,20 +309,29 @@ impl Terrain {
             );
             for &page in pages {
                 let at = IVec3::from_array(page);
-                if let Some(old) = tile.handles.remove(&at) {
-                    wake_near(sim, old);
-                    self.owners.remove(&old);
-                    sim.remove_collider(old);
-                }
-                if let Some(shape) = geometry::page(
+                let shape = geometry::page(
                     grid.chunk(chunk).unwrap(),
                     self.policy,
                     t.voxel_world_size,
                     at,
-                ) {
-                    let handle = add_shape(sim, pos, shape);
-                    self.owners.insert(handle, (key, at));
-                    tile.handles.insert(at, handle);
+                );
+                let old = tile.handles.get(&at).copied();
+                // An additive edit preserves all existing support faces. Keep
+                // the handle tracked by Rest. Cuts must invalidate it instead.
+                if let (Patch::Deposit, Some(handle), Some(new)) = (edit, old, &shape) {
+                    sim.colliders[handle].set_shape(new.clone());
+                } else {
+                    if let Some(handle) = old {
+                        wake_near(sim, handle);
+                        self.owners.remove(&handle);
+                        tile.handles.remove(&at);
+                        sim.remove_collider(handle);
+                    }
+                    if let Some(new) = shape {
+                        let handle = add_shape(sim, pos, new);
+                        self.owners.insert(handle, (key, at));
+                        tile.handles.insert(at, handle);
+                    }
                 }
                 count += 1;
             }

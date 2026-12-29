@@ -4,10 +4,6 @@ use super::{Block, VoxelShape, compact};
 use crate::{BodyId, PhysicsWorld, rp};
 use std::sync::Arc;
 
-// This tag belongs to the single replacement collider. Exact parts have
-// their normal default tag again after a cut, edit or stream restore.
-const PROXY: u128 = u128::from_be_bytes(*b"roxlap debris v1");
-
 fn volume(b: &Block) -> u32 {
     (b.hi - b.lo).as_uvec3().element_product()
 }
@@ -80,11 +76,7 @@ impl PhysicsWorld {
     /// [`Self::simplify_debris`]. Editing the volume restores exact contacts.
     #[must_use]
     pub fn simplified_debris(&self, id: BodyId) -> bool {
-        self.sim
-            .bodies
-            .get(id.0)
-            .and_then(|b| b.colliders().first())
-            .is_some_and(|&h| self.sim.colliders[h].user_data == PROXY)
+        self.simplified.contains_key(&id)
     }
 
     fn matches_debris(&self, handles: &[rp::ColliderHandle], shape: &VoxelShape) -> bool {
@@ -133,8 +125,8 @@ impl PhysicsWorld {
         let collider = rp::ColliderBuilder::new(shape.debris_collider(limit.get()))
             .mass_properties(body.mass_properties().local_mprops)
             .friction(material.friction)
-            .friction_combine_rule(material.friction_combine_rule)
-            .user_data(PROXY);
+            .friction_combine_rule(material.friction_combine_rule);
+        self.simplified.insert(id, shape.clone());
         // Removing the first collider invalidates the borrowed handle slice.
         let old = handles.to_vec();
         for h in old {

@@ -31,9 +31,9 @@ mod geometry;
 pub use geometry::{VoxelHit, VoxelPiece, VoxelShape, VoxelVolume};
 mod chips;
 pub use chips::{
-    AsyncDemolition, ChipLimits, ChipMaterial, FractureAction, RubbleLayer, RubblePolicy,
-    TerrainChipping, TerrainCut, TerrainDemolition, TerrainFragments, TerrainMaterials,
-    TerrainPiece, TerrainVoxel,
+    AsyncDemolition, ChipLimits, ChipMaterial, FractureAction, RubbleLayer, RubbleOutcome,
+    RubblePolicy, TerrainChipping, TerrainCut, TerrainDemolition, TerrainFragments,
+    TerrainMaterials, TerrainPiece, TerrainVoxel,
 };
 mod district;
 pub use district::{
@@ -250,6 +250,8 @@ pub struct PhysicsWorld {
     // At most one current fracture per body, without retaining its snapshot.
     fractures: std::collections::HashMap<BodyId, std::sync::Weak<()>>,
     resting: std::collections::HashMap<rp::RigidBodyHandle, debris::rest::Rest>,
+    // Shared exact pages while the solver uses a subset of the boxes.
+    simplified: std::collections::HashMap<BodyId, VoxelShape>,
     fixed: rp::RigidBodyHandle,
 }
 
@@ -275,6 +277,7 @@ impl PhysicsWorld {
             demolition: worker::Worker::default(),
             fractures: std::collections::HashMap::new(),
             resting: std::collections::HashMap::new(),
+            simplified: std::collections::HashMap::new(),
         })
     }
 
@@ -402,6 +405,7 @@ impl PhysicsWorld {
     ) {
         use std::{collections::HashMap, sync::Arc};
         self.fractures.remove(&id);
+        self.simplified.remove(&id);
         // Cached pages retain the same shape allocation. Keep the corresponding
         // live collider and its contact history even when a sibling was edited.
         let key = |shape: &rp::SharedShape| Arc::as_ptr(&shape.0).cast::<()>();
@@ -490,6 +494,7 @@ impl PhysicsWorld {
     pub fn remove(&mut self, id: BodyId) -> bool {
         self.fractures.remove(&id);
         self.resting.remove(&id.0);
+        self.simplified.remove(&id);
         self.sim.remove_body(id.0).is_some()
     }
 

@@ -6,7 +6,7 @@ use crate::{PhysicsWorld, TerrainImpact, geometry::PAGE, positive};
 use glam::IVec3;
 pub use plan::{AsyncDemolition, TerrainDemolition};
 use roxlap_scene::{Grid, GridId, Scene, Texture3D, VoxColor, archive::ArchivedChunk, voxel_split};
-pub use rubble::{RubbleLayer, RubblePolicy};
+pub use rubble::{RubbleLayer, RubbleOutcome, RubblePolicy};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     io, thread,
@@ -317,7 +317,13 @@ impl PhysicsWorld {
         };
         let changes = changed_pages(grid, cells, self.terrain.policy.passable.is_some());
         grid.carve_cells_with_colfunc(cells, paint);
-        self.terrain.patch(&mut self.sim, scene, id, &changes)
+        self.terrain.patch(
+            &mut self.sim,
+            scene,
+            id,
+            &changes,
+            crate::terrain::Patch::Cut,
+        )
     }
 }
 
