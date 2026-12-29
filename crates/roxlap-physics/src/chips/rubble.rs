@@ -52,10 +52,70 @@ fn column(v: TerrainVoxel) -> ColumnSpan {
     }
 }
 
+/// Rules for a whole rubble layer, including stones restored from a save.
+/// The host can also filter which [`Debris`] to offer by material, tag or age.
+/// Use [`Self::terrain`] for cleanup. The default retains manual lifting
+/// for compatibility with [`RubbleLayer::new`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RubblePolicy {
+    /// Largest source volume admitted by either deposit method. Must be positive.
+    pub max_cells: u32,
+    /// Maximum angular distance in degrees from a grid-aligned orientation
+    /// (0..=45). Snap the whole piece rigidly about its bounds centre. With
+    /// `None`, allow oblique deposits and resample individual cells.
+    pub max_angle_degrees: Option<f64>,
+    /// Maximum vertical correction for [`RubbleLayer::try_pack`], in cells (0..=2).
+    pub max_vertical_shift: u8,
+    /// Require full solver sleep even for [`RubbleLayer::try_pack`].
+    pub require_sleep: bool,
+    /// Permit [`RubbleLayer::lift`] on intact deposits. Cutting and loss
+    /// of support always work, independently of this setting.
+    pub allow_lift: bool,
+}
+
+impl RubblePolicy {
+    /// Retire loose pieces into terrain that can be damaged or undermined.
+    #[must_use]
+    pub const fn terrain() -> Self {
+        Self {
+            max_cells: u32::MAX,
+            max_angle_degrees: None,
+            max_vertical_shift: 2,
+            require_sleep: false,
+            allow_lift: false,
+        }
+    }
+
+    fn validate(self) -> io::Result<()> {
+        if self.max_cells == 0 {
+            return Err(invalid("rubble max_cells must be positive"));
+        }
+        if self.max_vertical_shift > 2 {
+            return Err(invalid("rubble vertical shift must be in 0..=2"));
+        }
+        if self
+            .max_angle_degrees
+            .is_some_and(|angle| !(0.0..=45.0).contains(&angle))
+        {
+            return Err(invalid("rubble angle must be in 0..=45 degrees"));
+        }
+        Ok(())
+    }
+}
+
+impl Default for RubblePolicy {
+    fn default() -> Self {
+        Self {
+            allow_lift: true,
+            ..Self::terrain()
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Placement {
     Exact,
-    Pack,
+    Pack(u8),
 }
 
 enum Contact {
@@ -110,7 +170,10 @@ impl Stone {
         {
             return None;
         }
-        let limit = if mode == Placement::Pack { 2 } else { 0 };
+        let limit = match mode {
+            Placement::Exact => 0,
+            Placement::Pack(shift) => i32::from(shift),
+        };
         let (dz, feet) = Self::surface(base, layer, voxels, policy, support, limit)?;
         let cells: Vec<_> = voxels
             .iter_mut()
@@ -119,7 +182,7 @@ impl Stone {
                 v.at
             })
             .collect();
-        (mode == Placement::Pack || connected(&cells)).then(|| Self::new(cells, feet))
+        (mode != Placement::Exact || connected(&cells)).then(|| Self::new(cells, feet))
     }
 
     fn surface(
@@ -221,6 +284,7 @@ impl PhysicsWorld {
 /// physics world and material map for the lifetime of the layer. The host
 /// may carve cells from the layer, but must leave insertion to this type.
 pub struct RubbleLayer {
+    policy: RubblePolicy,
     scene: SceneInstance,
     base: GridId,
     grid: GridId,
@@ -235,12 +299,23 @@ impl RubbleLayer {
     /// # Errors
     /// Returns an error when the ground grid does not exist.
     pub fn new(scene: &mut Scene, base: GridId) -> io::Result<Self> {
+        Self::with_policy(scene, base, RubblePolicy::default())
+    }
+
+    /// Create a layer with explicit admission and interaction rules. Configure
+    /// these again before loading. A save holds geometry, not game rules.
+    ///
+    /// # Errors
+    /// Returns an error for invalid limits or a missing foundation.
+    pub fn with_policy(scene: &mut Scene, base: GridId, policy: RubblePolicy) -> io::Result<Self> {
+        policy.validate()?;
         let g = scene
             .grid(base)
             .ok_or_else(|| invalid("missing rubble foundation"))?;
         let revision = g.mutation_counter();
         let grid = scene.add_grid(g.transform);
         Ok(Self {
+            policy,
             scene: scene.instance(),
             base,
             grid,
@@ -248,6 +323,24 @@ impl RubbleLayer {
             revisions: (revision, 0),
             stream: None,
         })
+    }
+
+    /// Rules used for new deposits and manual lifting.
+    #[must_use]
+    pub fn policy(&self) -> RubblePolicy {
+        self.policy
+    }
+
+    /// Update admission rules for future deposits. Changes to `allow_lift`
+    /// also affect existing deposits, including those restored from disk.
+    /// No voxels are reprojected. Invalidate host-side rejection caches.
+    ///
+    /// # Errors
+    /// Invalid limits leave the previous rules intact.
+    pub fn set_policy(&mut self, policy: RubblePolicy) -> io::Result<()> {
+        policy.validate()?;
+        self.policy = policy;
+        Ok(())
     }
 
     /// The editable rubble grid. It uses the ground's local coordinates.
@@ -327,9 +420,14 @@ impl RubbleLayer {
     /// and requires actual solid support at the new voxel positions.
     #[must_use]
     pub fn ready_to_pack(&self, world: &PhysicsWorld, id: crate::BodyId) -> bool {
-        world
-            .body(id)
-            .is_some_and(|pose| self.eligible(world, id, pose, Placement::Pack))
+        world.body(id).is_some_and(|pose| {
+            self.eligible(
+                world,
+                id,
+                pose,
+                Placement::Pack(self.policy.max_vertical_shift),
+            )
+        })
     }
 
     fn eligible(
@@ -343,7 +441,10 @@ impl RubbleLayer {
             Placement::Exact => {
                 pose.sleeping && (world.sim.bodies[id.0].is_dynamic() || world.resting_debris(id))
             }
-            Placement::Pack => pose.sleeping || world.quiet_on(id, self.base, self.grid),
+            Placement::Pack(_) => {
+                pose.sleeping
+                    || (!self.policy.require_sleep && world.quiet_on(id, self.base, self.grid))
+            }
         };
         stable && !pose.suspended && world.free_fragment(id)
     }
@@ -355,7 +456,7 @@ impl RubbleLayer {
     /// is placed once in a face-connected deposit. If a centre cannot be
     /// matched within two cells before vertical adjustment, refuse the
     /// whole fragment. Use only for debris, on stable ground. A
-    /// successful deposit is still separately pickable and reversible.
+    /// successful deposit can only be lifted when the layer permits it.
     ///
     /// # Errors
     /// As for [`Self::try_settle`].
@@ -367,7 +468,14 @@ impl RubbleLayer {
         fragment: &Debris<'_, T>,
         support: impl Fn(IVec3) -> bool,
     ) -> io::Result<bool> {
-        self.deposit(world, scene, materials, fragment, support, Placement::Pack)
+        self.deposit(
+            world,
+            scene,
+            materials,
+            fragment,
+            support,
+            Placement::Pack(self.policy.max_vertical_shift),
+        )
     }
 
     fn deposit<T>(
@@ -384,7 +492,7 @@ impl RubbleLayer {
         let pose = world
             .body(id)
             .ok_or_else(|| invalid("expired rubble body"))?;
-        if !self.eligible(world, id, pose, mode) {
+        if fragment.shape.count() > self.policy.max_cells || !self.eligible(world, id, pose, mode) {
             return Ok(false);
         }
         let (base, layer) = self.grids(scene, materials)?;
@@ -392,7 +500,13 @@ impl RubbleLayer {
         {
             return Ok(false);
         }
-        let Some(mut voxels) = projection::project(fragment, pose, layer.transform, mode) else {
+        let Some(mut voxels) = projection::project(
+            fragment,
+            pose,
+            layer.transform,
+            mode,
+            self.policy.max_angle_degrees,
+        ) else {
             return Ok(false);
         };
         let Some(stone) = Stone::fit(
@@ -448,7 +562,7 @@ impl RubbleLayer {
     }
 
     /// Lift one intact stone by a grid-local cell, for example to grab or
-    /// push it. Returns `None` if the cell is empty or the stone is already
+    /// push it. Returns `None` if lifting is disabled, the cell is empty or the stone is already
     /// cut and waiting for [release](Self::release). Call release on the
     /// following ticks to wake anything that was resting on this stone.
     ///
@@ -462,6 +576,9 @@ impl RubbleLayer {
         at: IVec3,
     ) -> io::Result<Option<super::TerrainPiece>> {
         let (_, layer) = self.grids(scene, materials)?;
+        if !self.policy.allow_lift {
+            return Ok(None);
+        }
         let Some(index) = self.stones.iter().position(|s| s.cells.contains(&at)) else {
             return Ok(None);
         };

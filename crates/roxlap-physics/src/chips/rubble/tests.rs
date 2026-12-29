@@ -15,13 +15,17 @@ struct Court {
 
 impl Court {
     fn new() -> Self {
+        Self::with_policy(RubblePolicy::default())
+    }
+
+    fn with_policy(policy: RubblePolicy) -> Self {
         let mut scene = Scene::new();
         let base = scene.add_grid(GridTransform::identity());
         scene
             .grid_mut(base)
             .unwrap()
             .set_rect([-8, -8, 12].into(), [8, 8, 13].into(), Some(RED));
-        let pile = RubbleLayer::new(&mut scene, base).unwrap();
+        let pile = RubbleLayer::with_policy(&mut scene, base, policy).unwrap();
         Self {
             scene,
             pile,
@@ -601,4 +605,247 @@ fn reload(c: &mut Court) -> Court {
         .unwrap();
     reader.finish().unwrap();
     restored
+}
+
+#[test]
+fn terrain_policy_blocks_lifting_but_releases_an_undercut_diagonal() {
+    let mut c = Court::with_policy(RubblePolicy::terrain());
+    let mut diagonal = c.stone(
+        [0., 0., 11.].into(),
+        DQuat::from_rotation_z(std::f64::consts::FRAC_PI_4),
+    );
+    assert!(c.pack(&mut diagonal));
+    let at = c.pile.stones[0].cells[0];
+    for _ in 0..3 {
+        assert!(
+            c.pile
+                .lift(&mut c.world, &mut c.scene, &mut c.materials, at)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(c.pile.voxel_count(), 3);
+    }
+    c.scene
+        .grid_mut(c.pile.base)
+        .unwrap()
+        .set_rect([-8, -8, 12].into(), [8, 8, 13].into(), None);
+    let broken = c.wake().unwrap();
+    assert_eq!(broken.pieces.len(), 1);
+    assert_eq!(broken.pieces[0].cells.len(), 3);
+    assert!(c.pile.is_empty());
+}
+
+#[test]
+fn angular_limit_uses_grid_space_and_snaps_the_whole_object() {
+    let mut c = Court::with_policy(RubblePolicy {
+        max_angle_degrees: Some(5.),
+        ..RubblePolicy::default()
+    });
+    let turn = DQuat::from_rotation_y(0.7);
+    let mut t = GridTransform::identity();
+    t.rotation = turn;
+    t.origin = DVec3::new(12., -25., 42.);
+    for id in [c.pile.grid, c.pile.base] {
+        c.scene.grid_mut(id).unwrap().transform = t;
+    }
+    let pos = t.origin + turn * DVec3::new(1., -2., 11.);
+    let mut bad = c.stone(pos, turn * DQuat::from_rotation_z(84.9_f64.to_radians()));
+    assert!(!c.pack(&mut bad));
+    assert!(!c.settle(&mut bad));
+    assert!(c.world.body(bad.0).is_some());
+    assert!(c.pile.is_empty());
+    let mut good = c.stone(pos, turn * DQuat::from_rotation_z(85_f64.to_radians()));
+    assert!(c.pack(&mut good));
+    for y in 0..3 {
+        assert_eq!(
+            c.materials.at(c.pile.grid, IVec3::new(0, y - 2, 11)),
+            (y + 2) as u8
+        );
+    }
+}
+
+#[test]
+fn strict_alignment_preserves_a_long_beam_instead_of_bending_the_ends() {
+    let mut c = Court::with_policy(RubblePolicy {
+        max_angle_degrees: Some(6.),
+        ..RubblePolicy::default()
+    });
+    let mut v = VoxelVolume::default();
+    for x in -18..=18 {
+        v.set_voxel(IVec3::X * x, Some(GOLD));
+    }
+    let shape = v.bake(DVec3::ZERO, 1.).unwrap().unwrap();
+    let id = c
+        .world
+        .spawn_voxels(
+            [0., 0., 11.].into(),
+            DQuat::from_rotation_z(5_f64.to_radians()),
+            DVec3::ZERO,
+            &shape,
+            1.,
+        )
+        .unwrap();
+    c.world.sim.bodies[id.0].sleep();
+    assert!(c.pack(&mut (id, v)));
+    let stone = &c.pile.stones[0];
+    assert_eq!(stone.hi - stone.lo, IVec3::X * 36);
+    assert_eq!(stone.cells.len(), 37);
+}
+
+#[test]
+fn size_and_vertical_limits_leave_rejected_bodies_in_the_world() {
+    let mut c = Court::with_policy(RubblePolicy {
+        max_cells: 2,
+        ..RubblePolicy::terrain()
+    });
+    let mut big = c.stone([0., 0., 11.].into(), DQuat::IDENTITY);
+    assert!(!c.pack(&mut big));
+    assert!(!c.settle(&mut big));
+    assert!(c.world.body(big.0).is_some());
+    let mut c = Court::with_policy(RubblePolicy {
+        max_cells: 3,
+        max_vertical_shift: 1,
+        ..RubblePolicy::terrain()
+    });
+    let mut high = c.stone([0., 0., 9.].into(), DQuat::IDENTITY);
+    assert!(!c.pack(&mut high));
+    assert!(c.world.body(high.0).is_some());
+    let mut low = c.stone([0., 0., 10.].into(), DQuat::IDENTITY);
+    assert!(c.pack(&mut low));
+}
+
+#[test]
+fn invalid_policy_does_not_add_a_grid() {
+    let mut c = Court::new();
+    for policy in [
+        RubblePolicy {
+            max_vertical_shift: 3,
+            ..RubblePolicy::terrain()
+        },
+        RubblePolicy {
+            max_angle_degrees: Some(f64::NAN),
+            ..RubblePolicy::terrain()
+        },
+        RubblePolicy {
+            max_angle_degrees: Some(-1.),
+            ..RubblePolicy::terrain()
+        },
+        RubblePolicy {
+            max_angle_degrees: Some(46.),
+            ..RubblePolicy::terrain()
+        },
+        RubblePolicy {
+            max_cells: 0,
+            ..RubblePolicy::terrain()
+        },
+    ] {
+        assert!(RubbleLayer::with_policy(&mut c.scene, c.pile.base, policy).is_err());
+        assert!(c.pile.set_policy(policy).is_err());
+        assert_eq!(c.pile.policy(), RubblePolicy::default());
+    }
+    assert_eq!(c.scene.grids().count(), 2);
+}
+
+#[test]
+fn changing_policy_keeps_existing_voxels_and_controls_lifting() {
+    let mut c = Court::new();
+    let mut stone = c.stone([0., 0., 11.].into(), DQuat::IDENTITY);
+    assert!(c.pack(&mut stone));
+    let before = c.pile.stones[0].cells.clone();
+    let at = before[0];
+    c.pile
+        .set_policy(RubblePolicy {
+            max_cells: 1,
+            ..RubblePolicy::terrain()
+        })
+        .unwrap();
+    assert!(
+        c.pile
+            .lift(&mut c.world, &mut c.scene, &mut c.materials, at)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(c.pile.stones[0].cells, before);
+    let mut next = c.stone([4., 0., 11.].into(), DQuat::IDENTITY);
+    assert!(!c.pack(&mut next));
+    c.pile.set_policy(RubblePolicy::default()).unwrap();
+    assert!(c.pack(&mut next));
+    assert!(
+        c.pile
+            .lift(&mut c.world, &mut c.scene, &mut c.materials, at)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn sleep_only_policy_waits_through_quiet_contacts() {
+    let mut c = Court::with_policy(RubblePolicy {
+        require_sleep: true,
+        ..RubblePolicy::terrain()
+    });
+    let mut stone = c.stone([0., 0., 11.].into(), DQuat::IDENTITY);
+    let id = stone.0;
+    c.world.sim.bodies[id.0].wake_up(true);
+    let anchor = Anchor {
+        center: [0., 0., 11.].into(),
+        radius: 5.,
+    };
+    c.load();
+    let mut quiet = false;
+    for _ in 0..300 {
+        assert!(c.world.step(&c.scene, &[anchor]).unwrap().advanced);
+        if c.world.body(id).unwrap().sleeping {
+            assert!(quiet);
+            assert!(c.pack(&mut stone));
+            return;
+        }
+        quiet |= c.world.quiet_on(id, c.pile.base, c.pile.grid);
+        assert!(!c.pile.ready_to_pack(&c.world, id));
+    }
+    panic!("no sleep");
+}
+
+#[test]
+fn rigid_repacking_preserves_shape_and_materials_through_repeated_lifts() {
+    let mut c = Court::with_policy(RubblePolicy {
+        max_angle_degrees: Some(5.),
+        ..RubblePolicy::default()
+    });
+    let mut volume = VoxelVolume::default();
+    for x in -18..=18 {
+        let p = IVec3::X * x;
+        volume.set_voxel(p, Some(if x == 18 { GOLD } else { RED }));
+        volume.set_material(p, (x + 19) as u8);
+    }
+    for i in 0..12 {
+        let shape = volume.bake(DVec3::ZERO, 1.).unwrap().unwrap();
+        let angle = DQuat::from_rotation_z((90. * f64::from(i) + 4.).to_radians());
+        let id = c
+            .world
+            .spawn_voxels([0., 0., 11.].into(), angle, DVec3::ZERO, &shape, 1.)
+            .unwrap();
+        c.world.sim.bodies[id.0].sleep();
+        assert!(c.pack(&mut (id, volume)));
+        let at = c.pile.stones[0].cells[0];
+        let mut piece = c
+            .pile
+            .lift(&mut c.world, &mut c.scene, &mut c.materials, at)
+            .unwrap()
+            .unwrap();
+        piece.cells.sort_by_key(|v| v.material);
+        assert_eq!(piece.cells.len(), 37);
+        let step = piece.cells[1].at - piece.cells[0].at;
+        assert_eq!(step.length_squared(), 1);
+        assert_eq!(piece.cells.last().unwrap().color, GOLD);
+        let center = piece.cells[18].at;
+        volume = VoxelVolume::default();
+        for (index, v) in piece.cells.into_iter().enumerate() {
+            let p = v.at - center;
+            assert_eq!(p, step * (index as i32 - 18));
+            assert_eq!(v.material, index as u8 + 1);
+            volume.set_voxel(p, Some(v.color));
+            volume.set_material(p, v.material);
+        }
+    }
 }

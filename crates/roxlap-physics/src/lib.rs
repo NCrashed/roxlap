@@ -31,8 +31,9 @@ mod geometry;
 pub use geometry::{VoxelHit, VoxelPiece, VoxelShape, VoxelVolume};
 mod chips;
 pub use chips::{
-    AsyncDemolition, ChipLimits, ChipMaterial, FractureAction, RubbleLayer, TerrainChipping,
-    TerrainCut, TerrainDemolition, TerrainFragments, TerrainMaterials, TerrainPiece, TerrainVoxel,
+    AsyncDemolition, ChipLimits, ChipMaterial, FractureAction, RubbleLayer, RubblePolicy,
+    TerrainChipping, TerrainCut, TerrainDemolition, TerrainFragments, TerrainMaterials,
+    TerrainPiece, TerrainVoxel,
 };
 mod district;
 pub use district::{

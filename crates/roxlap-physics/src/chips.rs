@@ -6,7 +6,7 @@ use crate::{PhysicsWorld, TerrainImpact, geometry::PAGE, positive};
 use glam::IVec3;
 pub use plan::{AsyncDemolition, TerrainDemolition};
 use roxlap_scene::{Grid, GridId, Scene, Texture3D, VoxColor, archive::ArchivedChunk, voxel_split};
-pub use rubble::RubbleLayer;
+pub use rubble::{RubbleLayer, RubblePolicy};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     io, thread,

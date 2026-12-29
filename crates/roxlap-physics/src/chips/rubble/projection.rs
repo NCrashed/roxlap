@@ -14,8 +14,31 @@ struct Projection {
     pivot: DVec3,
 }
 
+// All 24 proper signed permutations. The trace of the relative
+// rotation is 1 + 2 cos(angle), including rotations around a tilted axis.
+fn aligned(axes: DMat3, degrees: f64) -> Option<DMat3> {
+    let directions = || plan::neighbors(IVec3::ZERO).map(IVec3::as_dvec3);
+    let mut best = None;
+    let mut score = f64::NEG_INFINITY;
+    for x in directions() {
+        for y in directions().filter(|y| x.dot(*y) == 0.) {
+            let z = x.cross(y);
+            let trace = axes.x_axis.dot(x) + axes.y_axis.dot(y) + axes.z_axis.dot(z);
+            if trace > score {
+                score = trace;
+                best = Some(DMat3::from_cols(x, y, z));
+            }
+        }
+    }
+    best.filter(|_| score + 1e-12 >= 1. + 2. * degrees.to_radians().cos())
+}
+
 impl Projection {
-    fn bounds<T>(&self, fragment: &Debris<'_, T>) -> Option<(IVec3, IVec3)> {
+    fn bounds<T>(
+        &mut self,
+        fragment: &Debris<'_, T>,
+        angle: Option<f64>,
+    ) -> Option<(IVec3, IVec3)> {
         let (lo, hi) = fragment
             .volume
             .cells()
@@ -24,7 +47,15 @@ impl Projection {
             });
         let lo = lo.as_dvec3();
         let hi = hi.as_dvec3() + 1.;
-        let center = self.origin + self.axes * ((lo + hi) * 0.5 - self.pivot);
+        let mid = (lo + hi) * 0.5;
+        let mut center = self.origin + self.axes * (mid - self.pivot);
+        if let Some(angle) = angle {
+            self.axes = aligned(self.axes, angle)?;
+            // Snap once, even when the sprite pivot is far outside its cells.
+            self.origin = (center - self.axes * mid).round();
+            self.pivot = DVec3::ZERO;
+            center = self.origin + self.axes * mid;
+        }
         let half = self.axes.abs() * ((hi - lo) * 0.5);
         let start = (center - half).floor();
         let end = (center + half).ceil();
@@ -49,17 +80,18 @@ pub(super) fn project<T>(
     pose: BodyState,
     t: GridTransform,
     mode: Placement,
+    angle: Option<f64>,
 ) -> Option<Vec<TerrainVoxel>> {
     if fragment.shape.scale != t.voxel_world_size {
         return None;
     }
-    let map = Projection {
+    let mut map = Projection {
         origin: t.world_to_local(pose.position),
         axes: DMat3::from_quat(t.rotation.inverse() * pose.rotation),
         pivot: fragment.shape.pivot,
     };
-    let (lo, hi) = map.bounds(fragment)?;
-    if mode == Placement::Pack {
+    let (lo, hi) = map.bounds(fragment, angle)?;
+    if mode != Placement::Exact {
         return map.pack(fragment, lo, hi);
     }
     let count = fragment.shape.count() as usize;
