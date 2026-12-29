@@ -310,7 +310,12 @@ fn march_instance(inst_idx: u32, ray_dir: vec3<f32>, limit: f32, layers: bool) -
                     res.layer_end = t_exit;
                     a = 1.0 - pow(1.0 - a, max(min(t_exit, limit) - r.t, 0.0) * voxels_per_t);
                 }
-                let color = sprite_color(inst, inst_idx, m, vidx, mm, r.cell, normal, r.t, ray_dir);
+                var color = sprite_color(inst, inst_idx, m, vidx, mm, r.cell, normal, r.t, ray_dir);
+                // A volume has no depth write. Its contribution must fade
+                // into the same air as the opaque surface behind it.
+                if (mm.mode == 3u) {
+                    color = apply_fog(color, r.t, ray_dir, u.cam_pos.z);
+                }
                 res.rgb += res.trans * a * color;
                 if (mm.mode != 2u) { res.trans *= 1.0 - a; } // a glow hides nothing
                 prev_mat = mat_id;

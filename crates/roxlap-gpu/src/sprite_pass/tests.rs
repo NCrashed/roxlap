@@ -83,6 +83,7 @@ fn sample_lit(
     assert_eq!(visible.count as usize, objects.len());
     let mut palette = MaterialTable::default();
     palette.set(1, Material::alpha_blend(128));
+    palette.set(2, Material::volumetric(128));
     let palette = Palette::from(&palette);
     let mut uni = SpriteModelUniform {
         cam_right: f.right,
@@ -250,6 +251,30 @@ fn material_mapped_sprites_obey_opaque_depth() {
     uniform.material = 1;
     assert_eq!(draw(&[&uniform, &ram, &chip]), filtered);
     assert_eq!(draw(&[&uniform]), [0, 128, 0, 255]);
+}
+
+#[test]
+fn distant_water_takes_the_horizon_colour_without_writing_depth() {
+    let Some((gpu, pass)) = sprite_pass() else {
+        return;
+    };
+    let mut water = Sprite::axis_aligned(Kv6::solid_cube(2, RED), [0., 12., 0.]);
+    water.material = 2;
+    let air = crate::AerialFog {
+        sky: [BLUE.rgb_part(); 4],
+        base_z: 0.,
+        layer_height: 10.,
+        extra_density: 0.,
+        light_dir: [0.; 3],
+        light_color: RED.rgb_part(),
+        glow: 0.,
+    };
+    // Two cells absorb about three quarters of the light. The black
+    // background still contributes the last quarter, with no depth write.
+    let clear = sample(&gpu, &pass, &[&water], 100., None);
+    assert_eq!(clear, [192, 0, 0, 255]);
+    let foggy = sample(&gpu, &pass, &[&water], 100., Some(air));
+    assert_eq!(foggy, [0, 0, clear[0], 255]);
 }
 
 /// Scaling a sprite must not change how brightly it is lit.
