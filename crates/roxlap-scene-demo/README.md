@@ -19,6 +19,8 @@ covers controls, saves, destruction and profiling.
 | --- | --- | --- |
 | A simulation on a worker thread | [`SimulationThread`](../roxlap-physics/src/simulation.rs) and [`Scene::terrain_mirror`](../roxlap-scene/src/mirror.rs) | [World and Live](examples/foundry/live.rs) |
 | The same brush on terrain and moving objects | [`VoxelHit`](../roxlap-scene/src/brush.rs) from a terrain ray or `VoxelShape::pick` | [Ground selection](examples/foundry/quarry.rs) and [prop editing](examples/foundry/edit.rs) |
+| Editing an object without replacing its whole model | [`VoxelSource`](../roxlap-scene/src/voxel_source.rs), [`VoxelTiles`](../roxlap-render/src/tiles.rs) and [`TiledSprites`](../roxlap-render/src/tiles/instances.rs) | [Strokes](examples/foundry/edit.rs) and [render updates](examples/foundry/props/presentation.rs) |
+| Pulling a body by a picked corner | [`PhysicsWorld::pin_at`, `move_pin` and `joint_points`](../roxlap-physics/src/joint.rs) | [Grab and release](examples/foundry/play.rs) |
 | Automatic internal resolution | [`DynamicResolution`](../roxlap-render/src/resolution.rs) | [Presets](examples/foundry/quality.rs) and [frame timing](examples/foundry/main.rs) |
 | Settled fragments that become editable terrain | [`RubbleLayer` and `RubblePolicy`](../roxlap-physics/src/chips/rubble.rs) | [Placement rules](examples/foundry/props/rubble.rs) |
 
@@ -43,6 +45,34 @@ partial GPU refresh. Only the publisher should drain the source grid's dirty
 extents. If the window skips a frame, defer capture until the next free slot.
 Deliver captured changes in order. Recreate the pair after changing the grid
 set or losing a nonempty delta. Water, sprites and game state travel separately.
+
+### Editing a moving model
+
+Keep one `VoxelTiles` per object on the simulation side. Supply a
+`VoxelVolume`, a slice of `(IVec3, VoxColor)` pairs or your own `VoxelSource`.
+Use a stable local pivot even when adding cells at negative coordinates.
+For custom storage, implement `cells_in_box` with a spatial index to avoid
+scanning the whole object after each stroke.
+
+```rust
+// At creation, pick the same pivot as the physics body.
+let mut tiles = VoxelTiles::new(pivot, &materials);
+// After a stroke, pass the coordinates of every added, removed or painted cell.
+tiles.changed(edited_cells);
+if let Some(delta) = tiles.publish(&volume, backend) {
+    updates.insert(id, delta);
+}
+// On the render thread, keep one TiledSprites collection across frames.
+sprites.apply(renderer, updates);
+sprites.set_pose(renderer, id, transform);
+```
+
+Publish even before the first edit to display the initial shape. When many
+objects start with the same model, pair `VoxelTiles::shared` with
+`sprites.attach(renderer, id, model)`. The first edit detaches that instance.
+Send each published batch in order. Use `tiles.rebuild()` after losing a batch
+or replacing the volume, including when it becomes empty. Call `sprites.retain`
+to remove retired IDs and `sprites.clear` before dropping the collection.
 
 ### Picking and frame timing
 

@@ -28,6 +28,16 @@ struct Storage {
     pages: super::pages::Pages,
 }
 
+impl roxlap_scene::VoxelSource for VoxelVolume {
+    fn cells(&self) -> impl Iterator<Item = (IVec3, VoxColor)> + '_ {
+        self.cells()
+    }
+
+    fn cells_in_box(&self, lo: IVec3, hi: IVec3) -> impl Iterator<Item = (IVec3, VoxColor)> + '_ {
+        self.cells_in_box(lo, hi)
+    }
+}
+
 impl VoxelVolume {
     /// Import the local cells of a prop, including buried voxels and the last
     /// layer of each chunk. The grid's world transform is intentionally ignored.

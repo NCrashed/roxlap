@@ -1,16 +1,15 @@
 //! Only the window owns renderer instances. A drawing contains all poses,
 //! plus exactly the voxel pages changed since the preceding publication.
 use super::*;
-use crate::tiles::{Changes, Instances};
 use roxlap_physics::BodyState;
-use roxlap_render::{ParticleEmitterDef, Rgb, SpriteModelId};
+use roxlap_render::{ParticleEmitterDef, Rgb, TileDelta, TiledSprites};
 use std::collections::HashMap;
 
 #[derive(Default)]
 pub struct Drawing {
     pub(crate) people: Vec<city::people::Pose>,
     bodies: HashMap<BodyId, (BodyState, f64)>,
-    pages: Vec<(BodyId, Changes)>,
+    pages: HashMap<BodyId, TileDelta>,
     cables: HashMap<JointId, [DVec3; 2]>,
     shot: Option<(BodyId, BodyState)>,
     dust: Vec<(DynSpriteTransform, Rgb, u8)>,
@@ -40,12 +39,11 @@ impl Drawing {
 
 pub struct Models {
     costumes: city::people::costume::Costumes,
-    bodies: HashMap<BodyId, Instances>,
+    bodies: TiledSprites<BodyId>,
     cables: HashMap<JointId, SpriteInstanceId>,
     shot: Option<SpriteInstanceId>,
     dust: Vec<SpriteInstanceId>,
     emitter: ParticleEmitterDef,
-    spare: Vec<SpriteModelId>,
     previous: Drawing,
     current: Drawing,
 }
@@ -68,7 +66,7 @@ impl Works {
                 )
             })
             .collect();
-        let mut bodies = HashMap::new();
+        let mut bodies = TiledSprites::default();
         let mut crate_model = None;
         for p in &mut self.props {
             if p.volume.tiled() {
@@ -79,10 +77,7 @@ impl Works {
             } else {
                 p.volume.register(r)
             };
-            let mut instances = Instances::default();
-            instances.attach(r, model);
-            bodies.insert(p.id, instances);
-            p.volume.tiles.shared = true;
+            assert!(bodies.attach(r, p.id, model));
         }
         Models {
             costumes: city::people::costume::Costumes::default(),
@@ -91,7 +86,6 @@ impl Works {
             emitter,
             shot: None,
             dust: Vec::new(),
-            spare: Vec::new(),
             previous: Drawing::default(),
             current: Drawing::default(),
         }
@@ -108,13 +102,13 @@ impl Works {
                 .tiles
                 .publish(&v.grid, self.backend.expect("registered scene"))
             {
-                frame.pages.push((p.id, changes));
+                frame.pages.insert(p.id, changes);
             }
         }
         frame.cables = self
             .cables
             .iter()
-            .filter_map(|&id| Some((id, endpoints(world, id)?)))
+            .filter_map(|&id| Some((id, world.joint_points(id)?)))
             .collect();
         frame.shot = self.shot.and_then(|id| Some((id, world.body(id)?)));
         if let Some(dust) = &self.dust {
@@ -147,13 +141,7 @@ fn shot_model() -> roxlap_render::Kv6 {
 impl Models {
     pub fn accept(&mut self, mut frame: Drawing, r: &mut SceneRenderer) -> bool {
         let unchanged = frame.unchanged(&self.current);
-        self.bodies.retain(|id, instances| {
-            if frame.bodies.contains_key(id) {
-                return true;
-            }
-            std::mem::take(instances).release(r);
-            false
-        });
+        self.bodies.retain(r, |id| frame.bodies.contains_key(&id));
         self.cables.retain(|id, instance| {
             let keep = frame.cables.contains_key(id);
             if !keep {
@@ -161,41 +149,10 @@ impl Models {
             }
             keep
         });
-        self.pages(frame.pages.drain(..), r);
+        self.bodies.apply(r, std::mem::take(&mut frame.pages));
         self.dust(&frame.dust, r);
         self.previous = std::mem::replace(&mut self.current, frame);
         unchanged
-    }
-
-    fn pages(&mut self, updates: impl Iterator<Item = (BodyId, Changes)>, r: &mut SceneRenderer) {
-        let mut sites = Vec::new();
-        let mut models = Vec::new();
-        for (id, changes) in updates {
-            let tiles = self.bodies.entry(id).or_default();
-            if changes.replace {
-                std::mem::take(tiles).release(r);
-            }
-            for (key, kv6) in changes.edited {
-                tiles.upload(key, &kv6, r, &mut self.spare);
-            }
-            for (key, prepared) in changes.fresh {
-                if self.spare.is_empty() {
-                    sites.push((id, key));
-                    models.push(prepared);
-                } else {
-                    tiles.upload(key, prepared.kv6(), r, &mut self.spare);
-                }
-            }
-        }
-        // Removal returns voxel slots immediately. Each GPU buffer reclaims
-        // holes on overflow. A full repack here stalls presentation for every
-        // batch of settling rubble, even on frames with no new geometry.
-        for ((body, key), model) in sites.into_iter().zip(r.add_prepared_sprite_models(models)) {
-            self.bodies
-                .get_mut(&body)
-                .unwrap()
-                .instantiate(key, model, r);
-        }
     }
 
     // Both Foundry emitters share the same model and material. Slots are
@@ -225,7 +182,16 @@ impl Models {
             .draw(&self.previous.people, &self.current.people, alpha, r);
         for (id, &(body, scale)) in &self.current.bodies {
             let old = self.previous.bodies.get(id).map(|p| p.0);
-            self.bodies[id].pose(blend(old, body, alpha), scale, r);
+            let pose = blend(old, body, alpha);
+            self.bodies.set_pose(
+                r,
+                *id,
+                GridTransform {
+                    origin: pose.position,
+                    rotation: pose.rotation,
+                    voxel_world_size: scale,
+                },
+            );
         }
         for (id, points) in &self.current.cables {
             let old = self.previous.cables.get(id).unwrap_or(points);
@@ -282,15 +248,43 @@ mod tests {
         new.dust.push((DynSpriteTransform::default(), Rgb(0), 255));
         assert!(!new.unchanged(&old) && !old.unchanged(&new));
         new.dust.clear();
-        new.pages.push((
-            body,
-            Changes {
-                replace: true,
-                fresh: std::collections::BTreeMap::new(),
-                edited: vec![],
-            },
-        ));
+        let mut tiles = roxlap_render::VoxelTiles::new(PIVOT, &[]);
+        let replacement = tiles.publish(&[][..], roxlap_render::Backend::Cpu).unwrap();
+        new.pages.insert(body, replacement);
         assert!(!new.unchanged(&old));
+    }
+
+    #[test]
+    fn drawing_publishes_only_the_edited_crate_and_resolves_live_cables() {
+        let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
+        let mut works = Works {
+            backend: Some(roxlap_render::Backend::Cpu),
+            ..Works::default()
+        };
+        works.stack_cargo(&mut world).unwrap();
+        let id = works.props[0].id;
+        let point = world.body(id).unwrap().position;
+        let tie = world.pin_at(id, point, Joint::Ball).unwrap();
+        works.cables.push(tie);
+        let before = works.drawing(&world);
+        assert!(before.pages.is_empty());
+        assert_eq!(before.cables[&tie], [point, point]);
+
+        let v = &mut works.props[0].volume;
+        let corner = IVec3::splat(25);
+        assert!(v.grid.set_voxel(corner, None));
+        v.tiles.changed([corner]);
+        let edited = works.drawing(&world);
+        assert_eq!(edited.pages.len(), 1);
+        assert!(edited.pages[&id].replaces_all());
+        assert_eq!(edited.pages[&id].keys().collect::<Vec<_>>(), [[0; 3]]);
+        assert!(!edited.unchanged(&before));
+
+        assert!(world.disconnect(tie));
+        let next = works.drawing(&world);
+        assert!(next.pages.is_empty());
+        assert!(next.cables.is_empty());
+        assert!(works.drawing(&world).unchanged(&next));
     }
 
     #[test]

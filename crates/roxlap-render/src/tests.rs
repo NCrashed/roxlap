@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "linux")]
 mod gpu;
+mod tiled;
 
 use super::*;
 use crate::cpu::Shown;

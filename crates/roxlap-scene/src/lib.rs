@@ -67,6 +67,7 @@ mod scene;
 pub mod snapshot;
 pub mod streaming;
 mod transform;
+mod voxel_source;
 /// Water volumes (stage WT) — the physics representation of water;
 /// see `docs/porting/PORTING-WATER.md`.
 pub mod water;
@@ -96,6 +97,7 @@ pub use roxlap_formats::color::{OverlayColor, Rgb, VoxColor};
 pub use scene::{Scene, SceneInstance};
 pub use streaming::{ChunkGenerator, ChunkStore, StreamRadius};
 pub use transform::GridTransform;
+pub use voxel_source::VoxelSource;
 pub use water::WaterVolume;
 
 /// XY size of one chunk in voxels. The plan locks 128 — keeps

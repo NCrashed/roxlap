@@ -10,7 +10,6 @@ mod quarry;
 mod recorder;
 mod slots;
 mod sound;
-mod tiles;
 mod view;
 
 use live::{Action, Live};

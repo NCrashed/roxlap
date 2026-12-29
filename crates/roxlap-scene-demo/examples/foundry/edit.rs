@@ -4,7 +4,7 @@ use glam::{DVec3, IVec3};
 use roxlap_physics::{
     BodyId, BodyState, PhysicsWorld, VoxelHit, VoxelPiece, VoxelShape, VoxelVolume,
 };
-use roxlap_render::{Kv6, SceneRenderer, SpriteModelId};
+use roxlap_render::{Kv6, SceneRenderer, SpriteModelId, VoxelTiles};
 use roxlap_scene::{Grid, GridTransform};
 use std::io;
 
@@ -24,7 +24,7 @@ pub struct Volume {
     pub shape: VoxelShape,
     pub scale: f64,
     pub kg_per_cell: f64,
-    pub tiles: crate::tiles::Tiles,
+    pub tiles: VoxelTiles,
 }
 
 pub fn crop(g: &VoxelVolume, [a, b, c]: [u32; 3]) -> Kv6 {
@@ -71,7 +71,7 @@ impl Volume {
             shape,
             scale,
             kg_per_cell,
-            tiles: crate::tiles::Tiles::default(),
+            tiles: VoxelTiles::shared(PIVOT, &materials()),
         })
     }
 
@@ -90,8 +90,7 @@ impl Volume {
     }
 
     pub fn fragment(grid: VoxelVolume, shape: VoxelShape, scale: f64, kg_per_cell: f64) -> Self {
-        let mut tiles = crate::tiles::Tiles::default();
-        tiles.rebuild(&grid);
+        let tiles = VoxelTiles::new(PIVOT, &materials());
         Self {
             grid,
             half: [0; 3],
@@ -162,8 +161,7 @@ impl Volume {
                 Self::fragment(grid, part.shape, self.scale, self.kg_per_cell),
             ));
         }
-        self.tiles
-            .changed(&self.grid, changes.iter().copied().chain(detached));
+        self.tiles.changed(changes.iter().copied().chain(detached));
         fragments
     }
 
@@ -180,6 +178,15 @@ impl Volume {
 mod tests {
     use super::*;
     use roxlap_physics::{Body, Config};
+    use roxlap_render::Backend;
+
+    fn changed_keys(volume: &mut Volume) -> Vec<[i32; 3]> {
+        volume
+            .tiles
+            .publish(&volume.grid, Backend::Cpu)
+            .map(|d| d.keys().collect())
+            .unwrap_or_default()
+    }
 
     #[test]
     fn splitting_a_tip_keeps_the_untouched_end_of_the_beam_resident() {
@@ -192,13 +199,13 @@ mod tests {
         }
         grid.set_material(at(19), 7);
         let mut volume = Volume::debris(grid, 1.).unwrap();
-        assert_eq!(volume.tiles.take_changes().len(), 3);
+        assert_eq!(changed_keys(&mut volume).len(), 3);
         volume.grid.set_voxel(at(14), None);
         let pieces = world
             .rebuild_volume(id, &volume.grid, PIVOT.as_dvec3(), 1., DEBRIS_KG_PER_CELL)
             .unwrap();
         let mut fragments = volume.accept_pieces(pieces, &[at(14)]);
-        assert_eq!(volume.tiles.take_changes(), [[0, 0, 0], [1, 0, 0]]);
+        assert_eq!(changed_keys(&mut volume), [[0, 0, 0], [1, 0, 0]]);
         assert_eq!(volume.grid.cells().len(), 54);
         assert_eq!(volume.shape.count(), 54);
         assert!(volume.grid.voxel_solid(at(-40)));
@@ -208,7 +215,7 @@ mod tests {
         assert_eq!(tip.grid.material(at(19)), Some(7));
         assert_eq!(tip.grid.voxel_color(at(15)), Some(paint(EMBER)));
         assert_eq!(tip.grid.cells().len(), 5);
-        assert_eq!(tip.tiles.take_changes(), [[0, 0, 0], [1, 0, 0]]);
+        assert_eq!(changed_keys(tip), [[0, 0, 0], [1, 0, 0]]);
     }
 
     #[test]
@@ -222,7 +229,7 @@ mod tests {
             g.set_voxel(PIVOT, Some(paint(EMBER)));
         })
         .unwrap();
-        assert!(volume.tiles.take_changes().is_empty());
+        assert!(changed_keys(&mut volume).is_empty());
         assert_eq!(
             materials(),
             [
@@ -255,10 +262,10 @@ mod tests {
             }
             assert!(volume.edit(&mut world, at, false, 1).unwrap().is_none());
             assert!(volume.edit(&mut world, at, true, 1).unwrap().is_some());
-            let keys = volume.tiles.take_changes();
-            assert_eq!(keys.len(), 1);
-            let grown = crate::tiles::tile_model(&volume.grid, keys[0]);
-            assert!(volume.tiles.take_changes().is_empty());
+            let update = volume.tiles.publish(&volume.grid, Backend::Cpu).unwrap();
+            assert_eq!(update.keys().len(), 1);
+            let grown = update.model([0; 3]).unwrap();
+            assert!(volume.tiles.publish(&volume.grid, Backend::Cpu).is_none());
             assert_eq!(grown.voxels.len(), 10);
             let half = IVec3::splat(16);
             let pos = (half + normal).as_uvec3();

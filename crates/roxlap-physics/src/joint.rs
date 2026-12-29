@@ -119,6 +119,52 @@ impl PhysicsWorld {
         Ok((id, point))
     }
 
+    /// Pin a picked point on a body without moving it first. Both ends
+    /// start at the world-space hit. The world pin is always the first end.
+    /// Use [`Joint::PointSpring`] for dragging and [`Self::move_pin`] to
+    /// update the target. [`Self::disconnect`] releases the object.
+    ///
+    /// ```
+    /// use roxlap_physics::{Body, Config, Joint, PhysicsWorld};
+    /// use glam::DVec3;
+    /// let mut world = PhysicsWorld::new(Config::default())?;
+    /// let body = world.spawn(Body::ball(DVec3::ZERO, 1., 1.))?;
+    /// let grab = world.pin_at(body, DVec3::X, Joint::PointSpring {
+    ///     stiffness: 400., damping: 34., max_force: 650.,
+    /// })?;
+    /// world.move_pin(grab, DVec3::X * 2.)?;
+    /// let [target, corner] = world.joint_points(grab).unwrap();
+    /// assert_eq!(target - corner, DVec3::X);
+    /// assert!(world.disconnect(grab));
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// Rejects expired bodies, non-finite points and invalid joint settings.
+    pub fn pin_at(&mut self, id: BodyId, point: DVec3, joint: Joint) -> io::Result<JointId> {
+        let body = self.body(id).ok_or_else(|| invalid("expired body"))?;
+        let local = body.rotation.conjugate() * (point - body.position);
+        self.connect(
+            Attachment::World(point),
+            Attachment::Local(id, local),
+            joint,
+        )
+    }
+
+    /// Current endpoints in world space, in connection order. Resolve
+    /// them again after a split to follow a pin transferred to a fragment.
+    /// An expired joint or body returns `None`.
+    #[must_use]
+    pub fn joint_points(&self, id: JointId) -> Option<[DVec3; 2]> {
+        let [a, b] = self.joint_attachments(id)?.map(|end| match end {
+            Attachment::World(point) => Some(point),
+            Attachment::Local(body, offset) => {
+                self.body(body).map(|p| p.position + p.rotation * offset)
+            }
+        });
+        Some([a?, b?])
+    }
+
     /// Connect a body to a world pin or a second body. Use coincident anchors
     /// for hinges and ball joints to avoid a large initial correction.
     ///
@@ -337,5 +383,43 @@ impl PhysicsWorld {
             }
         }
         active
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Body, Config};
+    use glam::DQuat;
+
+    #[test]
+    fn grab_keeps_the_picked_corner_when_the_world_pin_moves() {
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let mut b = Body::cuboid(DVec3::new(1., 2., 3.), DVec3::ONE, 1.);
+        b.rotation = DQuat::from_rotation_z(0.58);
+        let id = world.spawn(b).unwrap();
+        let p = b.position + b.rotation * DVec3::ONE;
+        let spring = Joint::PointSpring {
+            stiffness: 300.,
+            damping: 30.,
+            max_force: 60.,
+        };
+        assert!(world.pin_at(id, DVec3::NAN, spring).is_err());
+        let grab = world.pin_at(id, p, spring).unwrap();
+        assert!(
+            world
+                .joint_points(grab)
+                .unwrap()
+                .iter()
+                .all(|q| q.distance(p) < 1e-10)
+        );
+        let target = p + DVec3::Z;
+        assert!(world.move_pin(grab, target).unwrap());
+        let [pin, corner] = world.joint_points(grab).unwrap();
+        assert_eq!(pin, target);
+        assert!(corner.distance(p) < 1e-10);
+        assert!(world.remove(id));
+        assert!(world.joint_points(grab).is_none());
+        assert!(world.pin_at(id, p, spring).is_err());
     }
 }

@@ -149,7 +149,7 @@ fn launch(world: &mut PhysicsWorld, works: &mut Works, index: usize) -> io::Resu
         });
     })?;
     // This prop appears after registration. Publish its initial sprite pages.
-    rock.tiles.rebuild(&rock.grid);
+    rock.tiles.rebuild();
     let id = world.spawn_voxels(VENT, DQuat::IDENTITY, v, &rock.shape, rock.kg_per_cell)?;
     // A couple gives the bomb spin without changing its ballistic target.
     world.apply_impulse_at(id, DVec3::Y * 1300., VENT - DVec3::Z * 7.)?;
@@ -272,7 +272,7 @@ fn city_bomb_publishes_a_solid_sprite_and_starts_above_the_vent() {
         .tiles
         .publish(&rock.grid, roxlap_render::Backend::Gpu)
         .unwrap();
-    assert!(pages.replace && !pages.fresh.is_empty());
+    assert!(pages.replaces_all() && pages.keys().len() > 0);
     assert!(
         rock.tiles
             .publish(&rock.grid, roxlap_render::Backend::Gpu)

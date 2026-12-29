@@ -37,13 +37,8 @@ fn grow_and_break_across_multiple_chunks_without_moving_the_pivot() {
     }
     let pivot = DVec3::splat(0.5);
     let anchor = DVec3::Z * 140.;
-    let joint = w
-        .connect(
-            Attachment::World(b.position + b.rotation * anchor),
-            Attachment::Local(id, anchor),
-            Joint::Ball,
-        )
-        .unwrap();
+    let picked = b.position + b.rotation * anchor;
+    let joint = w.pin_at(id, picked, Joint::Ball).unwrap();
     let parts = w.rebuild_volume(id, &v, pivot, 0.5, 2.).unwrap();
     assert_eq!(parts.len(), 1);
     assert_eq!(parts[0].shape.count(), 601);
@@ -66,6 +61,12 @@ fn grow_and_break_across_multiple_chunks_without_moving_the_pivot() {
     assert_eq!(parts[1].shape.count(), 44);
     assert_eq!(w.body(id).unwrap().position, b.position);
     let tip = parts[1].body;
+    assert!(
+        w.joint_points(joint)
+            .unwrap()
+            .iter()
+            .all(|p| p.distance(picked) < 1e-9)
+    );
     assert!(matches!(w.joint_attachments(joint),Some([_,Attachment::Local(to,_)]) if to==tip));
     let mut piece = parts[1].to_volume(&v);
     assert_eq!(piece.cells().count(), 44);

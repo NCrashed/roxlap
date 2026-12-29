@@ -352,8 +352,10 @@ on the first edit.
 Untouched crates share a compact model. After the first edit, the CPU and
 GPU renderers draw occupied 32³ regions as separate KV6 instances under
 the same body transform. Subsequent strokes update only touched regions.
-A split rebuilds the affected pieces. Empty regions give up their instances
-and their model slots are reused until reset.
+A split rebuilds the affected pieces. Empty regions release their instances.
+The renderer reuses available model slots within the batch and releases
+the rest. See [editing a moving model](../roxlap-scene-demo/README.md#editing-a-moving-model)
+for the worker and render calls.
 
 ### Updating the physics world
 
@@ -2011,11 +2013,12 @@ to a local frame without moving the anchor or rotating its axes. The
 handle stays valid, so future edits can transfer that end again. Call
 `disconnect` if the mount breaks or the brush removed its voxel.
 
-For a spring grip, convert the hit point to the body's local frame with
-`rotation.conjugate() * (hit.point - position)`. Connect `World(hit.point)`
-to `Local(body, offset)` with `Joint::PointSpring`. Each physics tick, pass
-the desired position to `move_pin`. The three drives limit force per axis
-and leave the body free to rotate. The Foundry keeps the original distance
+For a spring grip, call `world.pin_at(body, hit.point, spring)?` with a
+`Joint::PointSpring`. The spring starts at the picked point with zero
+extension. Each physics tick, pass the desired target to `move_pin`.
+Use `world.joint_points(grip)` to draw the line from the target to the
+grabbed corner, even after the joint transfers to a fragment. The three
+drives limit force per axis and leave the body free to rotate. The Foundry keeps the original distance
 along the view ray until you scroll. It disconnects the spring when you
 let go, lose pointer capture or move more than 6 m from the grip.
 

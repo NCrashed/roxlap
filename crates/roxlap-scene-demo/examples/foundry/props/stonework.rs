@@ -14,6 +14,19 @@ use roxlap_physics::{
 use roxlap_render::{CollisionMode, Kv6, ParticleEmitterDef, ParticleSystem};
 use roxlap_scene::{GridId, GridTransform, Scene};
 
+/// Start a detached block on a 16-cell collision page. Longer axes start
+/// on a render tile boundary as well. Choose the pivot nearest the middle.
+fn fragment_origin(lo: IVec3, hi: IVec3) -> IVec3 {
+    let side = roxlap_render::VoxelTiles::SIDE;
+    let half = IVec3::splat(side / 2);
+    let extent = hi - lo;
+    lo + IVec3::select(
+        extent.cmplt(half),
+        IVec3::ZERO,
+        (extent / (2 * side)) * side + half,
+    )
+}
+
 // Only bodies above this size participate in secondary structural impacts.
 pub(super) const STRUCTURAL_CELLS: u32 = 96;
 pub(super) const GLASS: u8 = 1;
@@ -308,7 +321,7 @@ impl ChipBatch {
             .cells
             .iter()
             .fold((first, first), |(lo, hi), c| (lo.min(c.at), hi.max(c.at)));
-        let origin = crate::tiles::fragment_origin(lo, hi);
+        let origin = fragment_origin(lo, hi);
         // to_volume places the first cell at its argument. Compensate for
         // the shifted pivot so the world pose and mounting points stay put.
         let (_, cells) = piece.to_volume(PIVOT + (first - origin));
@@ -600,7 +613,12 @@ mod tests {
             .piece(&piece, GridTransform::identity(), 0., true)
             .unwrap()
             .unwrap();
-        assert_eq!(chip.volume.tiles.take_changes(), [[0; 3]]);
+        let updates = chip
+            .volume
+            .tiles
+            .publish(&chip.volume.grid, roxlap_render::Backend::Cpu)
+            .unwrap();
+        assert_eq!(updates.keys().collect::<Vec<_>>(), [[0; 3]]);
         for cell in piece.cells {
             let at = PIVOT + (cell.at - chip.origin);
             assert_eq!(chip.volume.grid.voxel_color(at), Some(cell.color));

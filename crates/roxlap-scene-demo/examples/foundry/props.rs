@@ -92,26 +92,17 @@ pub struct Works {
     pub bell: Option<JointId>,
 }
 pub fn pose(pos: DVec3, rot: DQuat, scale: f64) -> DynSpriteTransform {
-    let axis = |v: DVec3| (rot * v * scale).as_vec3().to_array();
-    DynSpriteTransform {
-        pos: pos.as_vec3().to_array(),
-        right: axis(DVec3::X),
-        up: axis(DVec3::Y),
-        forward: axis(DVec3::Z),
+    GridTransform {
+        origin: pos,
+        rotation: rot,
+        voxel_world_size: scale,
     }
+    .into()
 }
 
 #[cfg(test)]
 fn link_pose(world: &PhysicsWorld, link: JointId) -> Option<DynSpriteTransform> {
-    Some(cable_pose(endpoints(world, link)?))
-}
-
-fn endpoints(world: &PhysicsWorld, link: JointId) -> Option<[DVec3; 2]> {
-    let [from, to] = world.joint_attachments(link)?.map(|end| match end {
-        World(point) => Some(point),
-        Local(id, offset) => world.body(id).map(|b| b.position + b.rotation * offset),
-    });
-    Some([from?, to?])
+    Some(cable_pose(world.joint_points(link)?))
 }
 
 fn cable_pose([from, to]: [DVec3; 2]) -> DynSpriteTransform {

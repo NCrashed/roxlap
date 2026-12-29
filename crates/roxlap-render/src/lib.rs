@@ -78,6 +78,9 @@ mod prepared_sprite;
 mod resolution;
 pub use resolution::DynamicResolution;
 mod sprites;
+mod tiles;
+pub use roxlap_scene::VoxelSource;
+pub use tiles::{TileDelta, TiledSprites, VoxelTiles};
 
 pub use aerial::aerial_color;
 pub use billboard::{

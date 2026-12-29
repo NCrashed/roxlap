@@ -10,7 +10,7 @@ pub(super) fn lod(kv6: &Kv6, materials: &[(Rgb, u8)]) -> SpriteLod {
 /// No device resources or registry ids are reserved until registration.
 pub struct PreparedSpriteModel {
     kv6: Kv6,
-    materials: Vec<(Rgb, u8)>,
+    pub(crate) materials: Vec<(Rgb, u8)>,
     levels: Option<SpriteLod>,
 }
 

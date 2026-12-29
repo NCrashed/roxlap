@@ -595,11 +595,9 @@ impl Playground {
         let Some((id, point)) = self.interact()? else {
             return Ok(());
         };
-        let body = self.world.body(id).unwrap();
-        let local = body.rotation.conjugate() * (point - body.position);
-        let joint = self.world.connect(
-            Attachment::World(point),
-            Attachment::Local(id, local),
+        let joint = self.world.pin_at(
+            id,
+            point,
             Joint::PointSpring {
                 stiffness: 400.,
                 damping: 34.,
@@ -642,11 +640,7 @@ impl Playground {
             Handle::Rigid(joint) => joint,
             Handle::Resident(grip) => return grip.point(&self.city.as_ref()?.people),
         };
-        let [_, Attachment::Local(id, local)] = self.world.joint_attachments(joint)? else {
-            return None;
-        };
-        let body = self.world.body(id)?;
-        Some(body.position + body.rotation * local)
+        Some(self.world.joint_points(joint)?[1])
     }
 
     fn update_drag(&mut self) -> io::Result<()> {
