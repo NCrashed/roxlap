@@ -1,0 +1,124 @@
+use super::{BTreeSet, FlowStats, FluidPage, FluidWorld, Pos, STRIDE, flux};
+
+impl FluidPage {
+    // Words cover 16 × 4 × 1 cells. Filter by parity before iterating set bits.
+    fn internal(&mut self, axis: usize, parity: usize, stats: &mut FlowStats) {
+        let Some(cells) = self.cells.as_mut() else {
+            return;
+        };
+        let stride = STRIDE[axis];
+        for (row, &open) in self.open.iter().enumerate() {
+            let mut bits = open & batch_mask(axis, parity, row);
+            while bits != 0 {
+                let i = row * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let j = i + stride;
+                if i / stride % 16 == 15 || self.open[j / 64] & (1 << (j % 64)) == 0 {
+                    continue;
+                }
+                if self.gates.as_ref().is_some_and(|g| g[i] & (1 << axis) != 0) {
+                    continue;
+                }
+                stats.faces += 1;
+                let pair = flux::pair(cells[i], cells[j], axis == 2);
+                if pair != (cells[i], cells[j]) {
+                    (cells[i], cells[j]) = pair;
+                    self.quiet = 0;
+                    stats.changed += 1;
+                }
+            }
+        }
+    }
+}
+
+impl FluidWorld {
+    /// Advance one complete fixed tick. Six globally coloured face batches
+    /// precede pressure. A changed page must see two quiet ticks to sleep.
+    pub fn tick(&mut self) -> FlowStats {
+        let mut stats = FlowStats::default();
+        let first = self.parity;
+        self.parity ^= 1;
+        if self.awake.is_empty() {
+            return stats;
+        }
+        for key in &self.awake {
+            self.pages.get_mut(key).unwrap().quiet += 1;
+        }
+        for axis in [2, first, 1 - first] {
+            for parity in [first, 1 - first] {
+                for key in &self.awake {
+                    self.pages
+                        .get_mut(key)
+                        .unwrap()
+                        .internal(axis, parity, &mut stats);
+                }
+                if parity == 1 {
+                    self.seams(axis, &mut stats);
+                }
+            }
+        }
+        let pipes = std::mem::take(&mut self.pipes);
+        for path in &pipes {
+            stats.pressure += self.balance(path);
+        }
+        self.pipes = pipes;
+        self.awake.retain(|key| self.pages[key].quiet < 2);
+        stats
+    }
+
+    fn seams(&mut self, axis: usize, stats: &mut FlowStats) {
+        let mut borders = BTreeSet::new();
+        for &key in &self.awake {
+            for offset in [-1, 1] {
+                let mut other = key;
+                other[axis] += offset;
+                if self.pages.contains_key(&other) {
+                    borders.insert((key.min(other), key.max(other)));
+                }
+            }
+        }
+        for (left, right) in borders {
+            self.border(left, right, axis, stats);
+        }
+    }
+
+    fn border(&mut self, left: Pos, right: Pos, axis: usize, stats: &mut FlowStats) {
+        let stride = STRIDE[axis];
+        let a = &self.pages[&left];
+        let b = &self.pages[&right];
+        let mut transfers = Vec::new();
+        for n in 0..256 {
+            let j = n % stride + n / stride * stride * 16;
+            let i = j + 15 * stride;
+            if a.contains(i) && b.contains(j) && a.permits(i, axis) {
+                stats.faces += 1;
+                let before = (a.get(i), b.get(j));
+                let after = flux::pair(before.0, before.1, axis == 2);
+                if after != before {
+                    transfers.push((i, j, after));
+                }
+            }
+        }
+        if transfers.is_empty() {
+            return;
+        }
+        stats.changed += transfers.len();
+        for (i, j, (first, second)) in transfers {
+            self.pages.get_mut(&left).unwrap().put(i, first);
+            self.pages.get_mut(&right).unwrap().put(j, second);
+        }
+        self.wake(left);
+        self.wake(right);
+    }
+}
+
+// The page edge is even, so every page starts on global parity zero.
+fn batch_mask(axis: usize, parity: usize, row: usize) -> u64 {
+    let even = match axis {
+        0 => 0x5555_5555_5555_5555,
+        1 => 0x0000_ffff_0000_ffff,
+        _ if (row / 4) % 2 == 0 => u64::MAX,
+        _ => 0,
+    };
+    if parity == 0 { even } else { !even }
+}

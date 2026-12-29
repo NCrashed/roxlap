@@ -1,0 +1,434 @@
+use super::*;
+
+fn wet(w: &FluidWorld, p: Pos) -> u32 {
+    w.sample(p).unwrap().water
+}
+
+fn line(n: i32) -> FluidWorld {
+    let mut w = FluidWorld::default();
+    for x in -n..n {
+        assert!(w.set_open([x, 0, 0], true));
+    }
+    w
+}
+
+#[test]
+fn signed_seam_sleeps_and_reopens_without_losing_a_quantum() {
+    let mut w = line(1);
+    let [a, b] = [[-1, 0, 0], [0; 3]];
+    assert_eq!(w.add(a, Species::Water, u32::MAX), FULL);
+    assert!(!w.set_open(a, false));
+    assert!(w.set_gate(a, b, false));
+    for _ in 0..5 {
+        w.tick();
+    }
+    assert_eq!(w.tick(), FlowStats::default());
+    assert_eq!(wet(&w, a), FULL);
+    let left = w.evict(a).unwrap();
+    assert!(w.sample(a).is_none());
+    assert_eq!(left.inventory().water, u64::from(FULL));
+    assert_eq!(w.inventory().water, 0);
+    assert!(w.restore(left).is_ok());
+    w.tick();
+    assert_eq!(wet(&w, b), 0);
+    assert!(w.set_gate(b, a, true));
+    assert_eq!(w.tick().changed, 1);
+    assert_eq!(wet(&w, b), FULL / 2);
+    assert_eq!(w.take(b, Species::Water, u32::MAX), FULL / 2);
+    assert!(w.set_open(b, false));
+    assert_eq!(w.add(b, Species::Water, FULL), 0);
+    assert!(!w.set_gate(a, b, true));
+    assert_eq!(w.take(a, Species::Water, 2), 2);
+    assert_eq!(wet(&w, a), FULL / 2 - 2);
+}
+
+#[test]
+fn falling_water_displaces_gas_and_phase_changes_close_both_ledgers() {
+    let mut w = FluidWorld::default();
+    for z in -2..2 {
+        w.set_open([4, 8, z], true);
+    }
+    let top = [4, 8, -2];
+    let bottom = [4, 8, 1];
+    w.add(top, Species::Water, FULL);
+    w.add(bottom, Species::Smoke, FULL / 2);
+    assert_eq!(w.add(bottom, Species::Steam, FULL), FULL / 2);
+    for _ in 0..40 {
+        w.tick();
+    }
+    assert_eq!(wet(&w, bottom), FULL);
+    let gas = w.sample(top).unwrap();
+    assert!(gas.steam > FULL / 5 && gas.smoke > FULL / 5);
+    assert_eq!(w.evaporate(bottom, FULL / 4), FULL / 4);
+    for _ in 0..40 {
+        w.tick();
+    }
+    assert_eq!(w.condense(top, 100), 100);
+    let m = w.inventory();
+    assert_eq!(m.smoke, u64::from(FULL / 2));
+    assert_eq!(m.water + m.steam, u64::from(FULL + FULL / 2));
+    assert_eq!(m.steam, u64::from(3 * FULL / 4 - 100));
+}
+
+fn tube(n: i32) -> (FluidWorld, Vec<Pos>) {
+    let mut w = FluidWorld::default();
+    let path: Vec<_> = (0..n).map(|x| [x - 16, 0, 0]).collect();
+    for &p in &path {
+        w.set_open(p, true);
+    }
+    for x in [-16, n - 17] {
+        for h in 1..=24 {
+            w.set_open([x, 0, -h], true);
+        }
+    }
+    assert!(w.add_pipe(&path));
+    (w, path)
+}
+
+#[test]
+fn an_empty_pipe_primes_from_both_directions_and_sleeps() {
+    for x in [-16, -9] {
+        let (mut w, _) = tube(8);
+        for z in -17..0 {
+            w.add([x, 0, z], Species::Water, FULL);
+        }
+        for _ in 0..300 {
+            w.tick();
+        }
+        assert_eq!(w.inventory().water, 17 * u64::from(FULL));
+        assert_eq!(w.depth([-16, 0, 0]), Some(5.5));
+        assert_eq!(w.depth([-9, 0, 0]), Some(5.5));
+        assert_eq!(w.tick(), FlowStats::default());
+    }
+}
+
+#[test]
+fn mid_flow_gate_and_missing_page_block_pressure_until_reconnected() {
+    let (mut w, path) = tube(48);
+    for &p in &path {
+        w.add(p, Species::Water, FULL);
+    }
+    for h in 1..=17 {
+        w.add([-16, 0, -h], Species::Water, FULL);
+    }
+    let end = [31, 0, 0];
+    assert!(w.tick().pressure > 0);
+    let first = w.depth(end);
+    assert_eq!(first, Some(1.5));
+    assert!(w.set_gate(path[15], path[16], false));
+    for _ in 0..50 {
+        w.tick();
+    }
+    assert_eq!(w.depth(end), first);
+    w.set_gate(path[15], path[16], true);
+    let missing = w.evict([0; 3]).unwrap();
+    for _ in 0..50 {
+        w.tick();
+    }
+    assert_eq!(w.depth(end), first);
+    w.restore(missing).unwrap();
+    let mut replay = w.clone();
+    for _ in 0..300 {
+        assert_eq!(w.tick(), replay.tick());
+    }
+    assert_eq!(w.depth(end), Some(9.5));
+    assert_eq!(w.inventory().water, 65 * u64::from(FULL));
+}
+
+#[test]
+fn rejects_broken_routes_and_preserves_a_rejected_page() {
+    let mut w = line(2);
+    let a = [0; 3];
+    let b = [1, 0, 0];
+    assert!(w.set_open([i32::MIN, 10, 0], false));
+    assert!(!w.set_gate(a, a, false));
+    assert!(!w.set_gate(a, [1, 1, 0], false));
+    assert!(!w.add_pipe(&[a]));
+    assert!(!w.add_pipe(&[a, [0, 0, 1]]));
+    assert!(!w.add_pipe(&[a, b, a]));
+    assert!(w.add_pipe(&[a, b]));
+    assert!(!w.add_pipe(&[[-1, 0, 0], a]));
+    w.add(a, Species::Water, 42);
+    let page = w.evict(a).unwrap();
+    w.set_open(b, true);
+    let rejected = w.restore(page).unwrap_err();
+    assert_eq!(rejected.inventory().water, 42);
+    assert_eq!(w.depth(a), None);
+    assert_eq!(w.evaporate(a, 5), 0);
+    assert_eq!(w.condense(b, 1), 0);
+}
+
+#[test]
+fn compare_mixed_basin_on_eight_pages_with_an_unbroken_one() {
+    let mut a = FluidWorld::default();
+    let mut b = FluidWorld::default();
+    let mut positions = Vec::new();
+    for x in 0..6 {
+        for y in 0..6 {
+            for z in 0..6 {
+                let p = [x, y, z];
+                let q = p.map(|v| v - 4);
+                positions.push((p, q));
+                let n = (x * 967 + y * 109 + z * 353) as u32;
+                for (domain, cell) in [(&mut a, p), (&mut b, q)] {
+                    domain.set_open(cell, true);
+                    domain.add(cell, Species::Water, n * 7);
+                    domain.add(cell, Species::Steam, (n * 13) % 5000);
+                    domain.add(cell, Species::Smoke, (n * 17) % 7000);
+                }
+            }
+        }
+    }
+    let start = a.inventory();
+    for i in 0..35 {
+        if i == 12 || i == 22 {
+            for axis in 0..3 {
+                let mut high = [3; 3];
+                high[axis] += 1;
+                a.set_gate([3; 3], high, i == 22);
+                b.set_gate(high.map(|v| v - 4), [-1; 3], i == 22);
+            }
+        }
+        let sa = a.tick();
+        let sb = b.tick();
+        assert_eq!(sa.changed, sb.changed);
+        assert_eq!(a.inventory(), start);
+        for &(p, q) in &positions {
+            let fill = a.sample(p).unwrap();
+            assert!(fill.water + fill.steam + fill.smoke <= FULL);
+            assert_eq!(Some(fill), b.sample(q));
+        }
+    }
+}
+
+#[test]
+fn sparse_gauge_reaches_quarter_cell_within_the_dense_probe_budget() {
+    for (width, expected) in [(8, 17), (32, 20), (128, 38), (512, 136)] {
+        let (mut w, path) = tube(width);
+        for &p in &path {
+            w.add(p, Species::Water, FULL);
+        }
+        for h in 1..=17 {
+            w.add([-16, 0, -h], Species::Water, FULL);
+        }
+        w.add([width - 17, 0, -1], Species::Water, FULL);
+        for tick in 1..=expected {
+            w.tick();
+            let gap = w.depth([-16, 0, 0]).unwrap() - w.depth([width - 17, 0, 0]).unwrap();
+            assert!(gap >= 0.);
+            if gap <= 0.25 {
+                assert_eq!(tick, expected);
+                break;
+            }
+            assert!(tick < expected, "width {width}, tick {tick}, gap {gap}");
+        }
+    }
+}
+
+#[test]
+fn one_face_counts_work_and_needs_two_quiet_ticks() {
+    for x in [-1, 0] {
+        let mut w = FluidWorld::default();
+        for p in [[x, 0, 0], [x + 1, 0, 0]] {
+            assert!(w.set_open(p, true));
+            assert!(w.set_open(p, true));
+        }
+        w.add([x, 0, 0], Species::Water, 20);
+        assert_eq!(
+            w.tick(),
+            FlowStats {
+                faces: 1,
+                changed: 1,
+                pressure: 0
+            }
+        );
+        for _ in 0..2 {
+            assert_eq!(w.tick().faces, 1);
+        }
+        assert_eq!(w.tick().faces, 0);
+        w.take([x, 0, 0], Species::Water, 1);
+        assert_eq!(w.tick().faces, 1);
+        assert_eq!(w.tick().faces, 1);
+        assert_eq!(w.tick().faces, 0);
+        assert_eq!(w.depth([x, 0, 0]), Some(9. / 65536.));
+    }
+}
+
+#[test]
+fn gas_exchange_uses_void_and_resolves_single_quanta() {
+    let a = Fill {
+        water: FULL / 4,
+        steam: 1000,
+        smoke: 1000,
+    };
+    let b = Fill {
+        water: FULL * 3 / 4,
+        steam: 3000,
+        smoke: 3000,
+    };
+    let (a, b) = flux::pair(a, b, true);
+    assert_eq!(a.water, 0);
+    assert_eq!(a.steam, 4000);
+    assert_eq!(
+        b,
+        Fill {
+            water: FULL,
+            ..Default::default()
+        }
+    );
+    let upper = Fill {
+        water: FULL / 2,
+        steam: 20,
+        smoke: 10,
+    };
+    let lower = Fill {
+        water: FULL / 2,
+        steam: 36,
+        smoke: 26,
+    };
+    let (a, b) = flux::pair(upper, lower, false);
+    assert_eq!((a.steam, b.steam, a.smoke, b.smoke), (21, 35, 11, 25));
+    let (a, b) = flux::pair(
+        Fill {
+            steam: 20,
+            ..Default::default()
+        },
+        Fill {
+            water: FULL / 2,
+            steam: 20,
+            ..Default::default()
+        },
+        true,
+    );
+    assert_eq!((a.steam, b.steam), (26, 14));
+    let (a, b) = flux::pair(
+        Fill {
+            steam: 32,
+            ..Default::default()
+        },
+        Fill {
+            water: FULL / 2,
+            ..Default::default()
+        },
+        true,
+    );
+    assert_eq!((a.steam, b.steam), (30, 2));
+    let (a, b) = flux::pair(
+        Fill::default(),
+        Fill {
+            steam: 8,
+            smoke: 8,
+            ..Default::default()
+        },
+        false,
+    );
+    assert_eq!((a.steam, a.smoke, b.steam, b.smoke), (1, 1, 7, 7));
+}
+
+#[test]
+fn a_riser_valve_blocks_pressure_and_tiny_gaps_do_not_oscillate() {
+    let (mut w, path) = tube(3);
+    for &p in &path {
+        w.add(p, Species::Water, FULL);
+    }
+    let a = [-16, 0, -1];
+    let b = [-14, 0, -1];
+    w.add(a, Species::Water, 101);
+    w.set_gate(path[2], b, false);
+    assert_eq!(w.tick().pressure, 0);
+    w.set_gate(path[2], b, true);
+    assert_eq!(w.tick().pressure, 50);
+    assert_eq!(w.tick().pressure, 0);
+    assert_eq!(wet(&w, b), 50);
+    assert_eq!(wet(&w, a), 51);
+}
+
+#[test]
+fn deficit_and_path_resistance_share_the_same_budget() {
+    let (mut w, path) = tube(128);
+    for &p in &path {
+        w.add(p, Species::Water, FULL);
+    }
+    assert_eq!(w.balance(&path), 0);
+    w.take(path[0], Species::Water, 1);
+    w.take(path[79], Species::Water, FULL / 2);
+    assert_eq!(w.balance(&path), 0);
+    w.add([-16, 0, -1], Species::Water, FULL);
+    let initial = w.inventory();
+    let budget = (8 * (FULL - 1 + FULL / 2)).div_ceil(80);
+    assert_eq!(w.balance(&path), u64::from(budget));
+    assert_eq!(wet(&w, path[0]), FULL);
+    assert_eq!(wet(&w, path[79]), FULL / 2 + budget - 1);
+    assert_eq!(w.inventory(), initial);
+}
+
+#[test]
+fn one_tick_can_finish_a_nearly_full_layer_and_start_the_next() {
+    let (mut w, path) = tube(8);
+    for &p in &path {
+        w.add(p, Species::Water, FULL);
+    }
+    for h in 1..=4 {
+        w.add([-16, 0, -h], Species::Water, FULL);
+    }
+    w.add([-16, 0, -5], Species::Water, 11);
+    w.add([-9, 0, -1], Species::Water, FULL - 2);
+    w.take(path[3], Species::Water, 1);
+    let before = w.inventory();
+    assert_eq!(w.balance(&path), u64::from(FULL / 2));
+    assert_eq!(w.inventory(), before);
+    assert_eq!(wet(&w, [-9, 0, -2]), FULL / 2 - 3);
+}
+
+#[test]
+fn axis_parity_changes_after_an_idle_tick() {
+    let mut w = line(2);
+    w.tick();
+    w.add([-2, 0, 0], Species::Water, FULL);
+    w.tick();
+    assert_eq!(wet(&w, [0, 0, 0]), 0);
+    assert_eq!(wet(&w, [-1, 0, 0]), FULL / 2);
+}
+
+#[test]
+fn equal_partial_layers_fall_and_a_sealed_bore_never_reports_pressure() {
+    let a = Fill {
+        water: FULL / 2,
+        ..Fill::default()
+    };
+    assert_eq!(flux::pair(a, a, true).0.water, 0);
+    let (mut w, path) = tube(3);
+    w.set_gate(path[0], path[1], false);
+    assert_eq!(w.tick().pressure, 0);
+}
+
+#[test]
+fn priming_debits_a_partially_wet_corner_before_the_long_run() {
+    let (mut w, path) = tube(128);
+    for &p in &path {
+        w.add(p, Species::Water, FULL);
+    }
+    w.take(path[0], Species::Water, FULL / 32);
+    w.take(path[79], Species::Water, FULL / 2);
+    w.add([-16, 0, -1], Species::Water, FULL);
+    let expected = (8 * (FULL - FULL / 32 + FULL / 2)).div_ceil(80);
+    assert_eq!(w.balance(&path), u64::from(expected));
+    assert_eq!(wet(&w, path[79]), FULL / 2 + expected - FULL / 32);
+}
+
+#[test]
+fn pressure_pays_for_both_risers_and_stops_before_a_trapped_gas_pocket() {
+    let (mut w, path) = tube(128);
+    for &p in &path {
+        w.add(p, Species::Water, FULL);
+    }
+    w.add([-16, 0, -1], Species::Water, FULL);
+    let far = [111, 0, -1];
+    let mut blocked = w.clone();
+    blocked.add(far, Species::Smoke, FULL);
+    assert_eq!(blocked.balance(&path), 0);
+    assert_eq!(blocked.inventory().smoke, u64::from(FULL));
+    let expected = (8 * FULL).div_ceil(129);
+    assert_eq!(w.balance(&path), u64::from(expected));
+    assert_eq!(wet(&w, far), expected);
+}
