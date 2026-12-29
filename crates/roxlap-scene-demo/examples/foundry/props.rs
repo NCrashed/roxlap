@@ -576,14 +576,16 @@ impl Works {
         &mut self,
         world: &mut PhysicsWorld,
         grid: &mut Grid,
-        quarry: crate::quarry::Quarry,
+        quarry: roxlap_physics::TerrainBrush,
         hit: roxlap_physics::VoxelHit,
         radius: i32,
     ) -> io::Result<bool> {
         if !grid.voxel_solid(hit.cell) {
             return Ok(false);
         }
-        for (origin, cells) in quarry.carve(grid, hit, radius) {
+        let removed = quarry.cut(grid, hit, radius);
+        for piece in quarry.detach_neighbors(grid, &removed, crate::quarry::MAX_LOOSE, |_| false) {
+            let (origin, cells) = piece.to_volume(PIVOT);
             let volume = Volume::debris(cells, grid.transform.voxel_world_size)?;
             self.detach(world, grid.transform, origin, volume, DVec3::ZERO)?;
         }
@@ -821,7 +823,7 @@ mod tests {
                     .carve(
                         &mut world,
                         grid,
-                        crate::quarry::Quarry::new(grid_id, &TerrainMaterials::default()),
+                        roxlap_physics::TerrainBrush::new(grid_id, &TerrainMaterials::default()),
                         hit,
                         2
                     )
@@ -856,7 +858,7 @@ mod tests {
                 .carve(
                     &mut world,
                     grid,
-                    crate::quarry::Quarry::new(grid_id, &TerrainMaterials::default()),
+                    roxlap_physics::TerrainBrush::new(grid_id, &TerrainMaterials::default()),
                     hit,
                     0
                 )
@@ -919,7 +921,7 @@ mod tests {
                 .carve(
                     &mut world,
                     &mut grid,
-                    crate::quarry::Quarry::new(grid_id, &TerrainMaterials::default()),
+                    roxlap_physics::TerrainBrush::new(grid_id, &TerrainMaterials::default()),
                     hit,
                     0
                 )
@@ -963,7 +965,10 @@ mod tests {
                         .carve(
                             &mut world,
                             grid,
-                            crate::quarry::Quarry::new(grid_id, &TerrainMaterials::default()),
+                            roxlap_physics::TerrainBrush::new(
+                                grid_id,
+                                &TerrainMaterials::default()
+                            ),
                             hit,
                             0
                         )

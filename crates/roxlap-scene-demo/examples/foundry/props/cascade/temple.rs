@@ -321,7 +321,7 @@ impl Works {
         &mut self,
         world: &mut PhysicsWorld,
         grid: &mut Grid,
-        quarry: crate::quarry::Quarry,
+        quarry: roxlap_physics::TerrainBrush,
         hit: roxlap_physics::VoxelHit,
         radius: i32,
     ) -> bool {

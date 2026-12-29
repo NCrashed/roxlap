@@ -499,7 +499,7 @@ impl Playground {
             }
             Some(Selection::Ground(id, hit, _)) if !add => {
                 let grid = self.scene.grid_mut(id).unwrap();
-                let quarry = crate::quarry::Quarry::new(id, &self.chips.materials);
+                let quarry = roxlap_physics::TerrainBrush::new(id, &self.chips.materials);
                 if self.works.is_rubble(id) {
                     return Ok(!quarry.cut(grid, hit, self.brush).is_empty());
                 }

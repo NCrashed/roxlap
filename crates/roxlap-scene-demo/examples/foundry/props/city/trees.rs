@@ -101,7 +101,7 @@ impl Grove {
                 continue;
             }
             if let Some((origin, mut cells)) =
-                tree.release(grid, crate::quarry::Quarry::new(hit.grid, materials))
+                tree.release(grid, roxlap_physics::TerrainBrush::new(hit.grid, materials))
             {
                 cells.fill_material(TIMBER);
                 let volume = Volume::debris(cells, grid.transform.voxel_world_size)?;
@@ -155,7 +155,7 @@ impl Tree {
     fn release(
         &self,
         grid: &mut Grid,
-        quarry: crate::quarry::Quarry,
+        quarry: roxlap_physics::TerrainBrush,
     ) -> Option<(IVec3, VoxelVolume)> {
         let top = self
             .spans()
@@ -168,7 +168,11 @@ impl Tree {
             .find(|&p| grid.voxel_solid(p))?;
         // The pine roots reach two cells below grade. A chip can undercut
         // those too, so require a connection to soil beyond the root ball.
-        quarry.release(grid, seed, |p| p.z > self.at.z + 2)
+        quarry
+            .detach(grid, seed, crate::quarry::MAX_LOOSE, |p| {
+                p.z > self.at.z + 2
+            })
+            .map(|piece| piece.to_volume(crate::edit::PIVOT))
     }
 
     fn detach(&self, world: &mut PhysicsWorld, scene: &mut Scene, id: GridId) -> Option<Kv6> {
@@ -256,6 +260,25 @@ fn city_sweeps_both_species_and_never_resurrects_them() {
 }
 
 #[test]
+fn city_pine_root_ball_falls_only_when_cut_free_of_the_soil() {
+    let grove = Grove::new();
+    let tree = &grove.sites[0];
+    let mut scene = Scene::new();
+    let id = scene.add_grid(roxlap_scene::GridTransform::identity());
+    let grid = scene.grid_mut(id).unwrap();
+    let materials = roxlap_physics::TerrainMaterials::default();
+    let brush = roxlap_physics::TerrainBrush::new(id, &materials);
+    let soil = tree.at + 3 * IVec3::Z;
+    let trunk = tree.at - IVec3::Z;
+    grid.set_rect(trunk, soil, Some(roxlap_scene::VoxColor::rgb(120, 80, 40)));
+    assert!(tree.release(grid, brush).is_none());
+    grid.set_voxel(soil, None);
+    let (_, cells) = tree.release(grid, brush).unwrap();
+    assert_eq!(cells.cells().len(), 4);
+    assert!(!grid.voxel_solid(trunk));
+}
+
+#[test]
 fn city_pine_keeps_one_connected_strip_but_releases_after_the_last_cut() {
     let (mut scene, chips, _) = super::build().unwrap();
     let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
@@ -275,23 +298,16 @@ fn city_pine_keeps_one_connected_strip_but_releases_after_the_last_cut() {
     let at = tree.at - IVec3::Z * 8;
     let crown = tree.at - IVec3::Z * 21;
     let stump = at + IVec3::Z;
+    let brush = roxlap_physics::TerrainBrush::new(id, &chips.materials);
     assert!(grid.voxel_solid(crown) && grid.voxel_solid(stump));
     grid.set_rect(at - IVec3::new(1, 1, 0), at + IVec3::Y, None);
-    assert!(
-        tree.release(grid, crate::quarry::Quarry::new(id, &chips.materials))
-            .is_none()
-    );
+    assert!(tree.release(grid, brush).is_none());
     assert!(grid.voxel_solid(crown));
     grid.set_rect(at + IVec3::new(1, -1, 0), at + IVec3::new(1, 1, 0), None);
-    let (origin, cells) = tree
-        .release(grid, crate::quarry::Quarry::new(id, &chips.materials))
-        .unwrap();
+    let (origin, cells) = tree.release(grid, brush).unwrap();
     assert!(cells.voxel_solid(crate::edit::PIVOT + crown - origin));
     assert!(!grid.voxel_solid(crown) && grid.voxel_solid(stump));
-    assert!(
-        tree.release(grid, crate::quarry::Quarry::new(id, &chips.materials))
-            .is_none()
-    );
+    assert!(tree.release(grid, brush).is_none());
     assert!(
         tree.detach(&mut world, &mut scene, id).is_some(),
         "wave can still take the stump"

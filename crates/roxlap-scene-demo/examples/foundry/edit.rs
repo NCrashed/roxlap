@@ -143,26 +143,23 @@ impl Volume {
         pieces: Vec<VoxelPiece>,
         changes: &[IVec3],
     ) -> Vec<(BodyId, Self)> {
-        let mut pieces = pieces.into_iter();
-        let main = pieces.next().unwrap();
-        // Local coordinates survive a split. Keep the largest component's
-        // live pages and remove only the disjoint pieces that left it.
-        self.shape = main.shape;
-        let mut fragments = Vec::with_capacity(pieces.len());
-        let mut detached = Vec::new();
-        for part in pieces {
-            let grid = part.to_volume(&self.grid);
-            for (p, _) in grid.cells() {
-                self.grid.set_voxel(p, None);
-                detached.push(p);
-            }
-            fragments.push((
-                part.body,
-                Self::fragment(grid, part.shape, self.scale, self.kg_per_cell),
-            ));
-        }
-        self.tiles.changed(changes.iter().copied().chain(detached));
-        fragments
+        let split = self
+            .grid
+            .apply_split(pieces)
+            .expect("a rebuilt body has a retained piece");
+        self.tiles
+            .changed(changes.iter().copied().chain(split.detached_cells()));
+        self.shape = split.retained.shape;
+        split
+            .fragments
+            .into_iter()
+            .map(|(part, grid)| {
+                (
+                    part.body,
+                    Self::fragment(grid, part.shape, self.scale, self.kg_per_cell),
+                )
+            })
+            .collect()
     }
 
     pub fn tiled(&self) -> bool {

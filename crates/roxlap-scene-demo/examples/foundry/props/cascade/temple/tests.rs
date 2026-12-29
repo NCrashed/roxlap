@@ -249,7 +249,7 @@ fn cutting_through_a_flight_releases_its_upper_end_only() {
             assert!(works.carve_masonry(
                 &mut world,
                 g,
-                crate::quarry::Quarry::new(id, &TerrainMaterials::default()),
+                roxlap_physics::TerrainBrush::new(id, &TerrainMaterials::default()),
                 hit,
                 3
             ));

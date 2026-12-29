@@ -19,6 +19,8 @@ covers controls, saves, destruction and profiling.
 | --- | --- | --- |
 | A simulation on a worker thread | [`SimulationThread`](../roxlap-physics/src/simulation.rs) and [`Scene::terrain_mirror`](../roxlap-scene/src/mirror.rs) | [World and Live](examples/foundry/live.rs) |
 | The same brush on terrain and moving objects | [`VoxelHit`](../roxlap-scene/src/brush.rs) from a terrain ray or `VoxelShape::pick` | [Ground selection](examples/foundry/quarry.rs) and [prop editing](examples/foundry/edit.rs) |
+| Detaching unsupported terrain after a cut | [`TerrainBrush::detach_neighbors` and `detach`](../roxlap-physics/src/chips/plan/brush.rs) | [Workshop cuts](examples/foundry/props.rs) and [pine roots](examples/foundry/props/city/trees.rs) |
+| Splitting an edited body while keeping the main volume | [`VoxelVolume::apply_split` and `VolumeSplit::detached_cells`](../roxlap-physics/src/geometry/fracture.rs) | [Tile invalidation and fragments](examples/foundry/edit.rs) |
 | Editing an object without replacing its whole model | [`VoxelSource`](../roxlap-scene/src/voxel_source.rs), [`VoxelTiles`](../roxlap-render/src/tiles.rs) and [`TiledSprites`](../roxlap-render/src/tiles/instances.rs) | [Strokes](examples/foundry/edit.rs) and [render updates](examples/foundry/props/presentation.rs) |
 | Pulling a body by a picked corner | [`PhysicsWorld::pin_at`, `move_pin` and `joint_points`](../roxlap-physics/src/joint.rs) | [Grab and release](examples/foundry/play.rs) |
 | Camera motion and frame cues | [`tour::Pose`, `ease` and `cues`](../roxlap-render/src/tour.rs) | [Workshop script](examples/foundry/tours.rs) and [festival shots](examples/foundry/props/city/arena.rs) |
