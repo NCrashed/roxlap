@@ -24,7 +24,7 @@ covers controls, saves, destruction and profiling.
 | Automatic internal resolution | [`DynamicResolution`](../roxlap-render/src/resolution.rs) | [Presets](examples/foundry/quality.rs) and [frame timing](examples/foundry/main.rs) |
 | Material sounds from solver contacts | [`impact::Thresholds` and `impact::Bank`](../roxlap-audio/src/impact.rs) | [Surface mapping](examples/foundry/props/city/contacts.rs) and [playback](examples/foundry/sound/city.rs) |
 | Native MP4 clips with optional game audio | [`roxlap_capture::Recorder`](../roxlap-capture/src/lib.rs) | [F10 notifications and paths](examples/foundry/recorder.rs) and [frame loop](examples/foundry/main.rs) |
-| Settled fragments that become editable terrain | [`RubbleLayer` and `RubblePolicy`](../roxlap-physics/src/chips/rubble.rs) | [Placement rules](examples/foundry/props/rubble.rs) |
+| Settled fragments that become editable terrain | [`RubbleLayer::pack_next` and `RubbleBudget`](../roxlap-physics/README.md#integrating-a-pile) | [Placement rules](examples/foundry/props/rubble.rs) |
 
 ### Presenting a changing world
 

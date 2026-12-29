@@ -1314,7 +1314,8 @@ including timber and mixtures of materials. Each completed physics tick
 checks up to 32 props in rotation, projects up to three fragments within
 one 8,192-cell budget and installs at most one. A failed fit waits at least
 two seconds of simulation. When the terrain fit fails, unchanged poses,
-cell counts and terrain revisions let Foundry skip further projections.
+baked shapes and terrain revisions let the layer skip further projections.
+Rebuilding a shape with the same voxel count still invalidates the fit.
 
 A candidate can fit the ground but intrude into a neighbouring body after
 rounding. It then keeps its pose and can rest on tracked supports. Once
@@ -1436,7 +1437,7 @@ With `None` each method samples oblique pieces at their current angle.
 For compatibility `RubbleLayer::new` uses `RubblePolicy::default()`, which
 allows lifting at any angle. Pair `allow_lift: true` with an angular limit
 to avoid repeated resampling. Use `layer.set_policy(rules)?` to change the
-rules at runtime and clear any cached rejections in your game. Only the
+rules at runtime and clear the layer’s cached rejections. Only the
 lifting rule affects existing deposits. Reapply your rules before loading
 a checkpoint. To filter by age, material or gameplay tag, select which
 fragments you offer to the layer.
@@ -1450,7 +1451,32 @@ fragments you offer to the layer.
    &mut chips.materials)` each tick. Spawn the returned pieces with the
    layer transform and your material densities. It processes one disturbed
    stone per call, including stones that were completely destroyed.
-3. When release returns `None`, offer a disposable `Debris` to
+3. When release returns `None`, run one [bounded pass](src/chips/rubble/packing.rs)
+   over your props. Return `None` from the closure for anything that must stay live.
+
+   ```rust
+   // Configure once. The default scans 32 slots and attempts up to
+   // three projections totalling at most 8,192 cells per call.
+   layer.budget.cells = 4096;
+   layer.budget.retry_ticks = 60;
+
+   // After each solved tick with no pending release.
+   if let Some(i) = layer.pack_next(
+       &mut world, &mut scene, &mut chips.materials, &mut props,
+       |p| p.disposable.then(|| p.debris()), is_foundation,
+   )? {
+       let retired = props.swap_remove(i);
+       remove_visual(retired);
+   }
+   ```
+
+   The layer resumes with the replacement at slot `i`. It skips pieces larger
+   than the entire budget. Set `retry_ticks` to zero to disable caching, or
+   call `layer.reset_packing()` if your foundation rule changes. Enable
+   `layer.budget.rest_blocked` to park supported pieces behind an obstruction
+   when live load transfer is unnecessary.
+
+   To schedule individual pieces yourself, pass a disposable `Debris` to
    `layer.try_settle` or `layer.try_pack`. The predicate selects fixed foundation cells in
    grid-local coordinates, with +Z pointing down. On `Ok(true)` the body
    is gone. Retire the corresponding prop and render instance. On
@@ -1463,7 +1489,7 @@ fragments you offer to the layer.
    [Foundry integration](../roxlap-scene-demo/examples/foundry/props/rubble.rs)
    shows how to respawn it before applying a spring or impulse.
 
-Both methods reject held, jointed, suspended and fracturing bodies,
+All placement methods reject held, jointed, suspended and fracturing bodies,
 scale mismatches, passable colours, unavailable chunks and sampling boxes
 above 65,536 cells. An accepted deposit must be face-connected and cannot
 overwrite existing terrain. Colours and material IDs survive later cuts,

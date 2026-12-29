@@ -3,14 +3,10 @@
 use super::{Kind, Works, cascade::on_ground};
 use glam::DVec3;
 use roxlap_physics::{
-    Anchor, BodyId, PhysicsWorld, RubbleLayer, RubbleOutcome, RubblePolicy, TerrainChipping,
-    TerrainPiece,
+    Anchor, BodyId, PhysicsWorld, RubbleLayer, RubblePolicy, TerrainChipping, TerrainPiece,
 };
 use roxlap_scene::{GridId, GridTransform, RayHit, Scene};
-use std::{
-    collections::{BTreeMap, HashMap},
-    io,
-};
+use std::{collections::BTreeMap, io};
 
 pub(super) const MAX_STONE_CELLS: u32 = 8192;
 
@@ -53,121 +49,6 @@ fn rubble_policy(flags: impl IntoIterator<Item = impl AsRef<str>>) -> io::Result
         policy.max_angle_degrees.get_or_insert(5.);
     }
     Ok(policy)
-}
-
-// Inspect up to half a second's worth of the old one-body scan, but only
-// rasterise a few candidates and dirty terrain once per completed tick.
-const SCAN: usize = 32;
-const ATTEMPTS: usize = 3;
-const RETRY: u64 = 120;
-
-// Do not keep voxelising the same impossible fit when both the pose and
-// supporting grids are unchanged. Awake or edited pieces can try again.
-#[derive(PartialEq)]
-struct Stamp {
-    position: DVec3,
-    rotation: glam::DQuat,
-    cells: u32,
-    revisions: [u64; 2],
-}
-
-struct Deferred {
-    retry: u64,
-    stamp: Stamp,
-    blocker: Option<(BodyId, DVec3, glam::DQuat)>,
-}
-
-impl Deferred {
-    fn unchanged(&self, tick: u64, stamp: &Stamp, world: &PhysicsWorld) -> bool {
-        if tick < self.retry {
-            return true;
-        }
-        if *stamp != self.stamp {
-            return false;
-        }
-        let Some((id, position, rotation)) = self.blocker else {
-            return true;
-        };
-        // A shape can be edited in place. Recheck even a stationary
-        // obstacle after ten seconds, within the usual projection budget.
-        tick < self.retry + 4 * RETRY
-            && world
-                .body(id)
-                .is_some_and(|b| b.position == position && b.rotation == rotation)
-    }
-}
-
-#[derive(Default)]
-struct Candidates {
-    cursor: usize,
-    tick: u64,
-    deferred: HashMap<BodyId, Deferred>,
-}
-
-impl Candidates {
-    fn advance(&mut self, world: &PhysicsWorld) {
-        self.tick += 1;
-        if self.tick.is_multiple_of(RETRY) {
-            self.deferred.retain(|&id, _| world.body(id).is_some());
-        }
-    }
-
-    fn defer(
-        &mut self,
-        id: BodyId,
-        stamp: Stamp,
-        outcome: RubbleOutcome,
-        world: &mut PhysicsWorld,
-        supports: Option<[GridId; 2]>,
-    ) {
-        let blocker = match outcome {
-            RubbleOutcome::Occupied(other) => {
-                // A supported fit with no room to merge can rest at the
-                // original pose. Lost support or an impact still wakes it.
-                if let Some(grids) = supports {
-                    world.rest_debris(id, |grid, _| grids.contains(&grid));
-                }
-                world.body(other).map(|b| (other, b.position, b.rotation))
-            }
-            _ => None,
-        };
-        self.deferred.insert(
-            id,
-            Deferred {
-                retry: self.tick + RETRY,
-                stamp,
-                blocker,
-            },
-        );
-    }
-
-    fn probe(
-        &self,
-        prop: &super::Prop,
-        world: &PhysicsWorld,
-        revisions: [u64; 2],
-        policy: RubblePolicy,
-    ) -> Option<Stamp> {
-        let cells = prop.volume.shape.count();
-        if !prop.fragment || prop.kind != Kind::DEBRIS || cells > policy.max_cells {
-            return None;
-        }
-        let b = world.body(prop.id)?;
-        if b.suspended || (policy.require_sleep && !b.sleeping) {
-            return None;
-        }
-        let stamp = Stamp {
-            position: b.position,
-            rotation: b.rotation,
-            cells,
-            revisions,
-        };
-        let waiting = self
-            .deferred
-            .get(&prop.id)
-            .is_some_and(|d| d.unchanged(self.tick, &stamp, world));
-        (!waiting).then_some(stamp)
-    }
 }
 
 // Outside the player's radius a falling body may have been suspended in
@@ -248,7 +129,6 @@ pub(super) struct Pile {
     base: GridId,
     distant: Distant,
     pub(super) layer: RubbleLayer,
-    candidates: Candidates,
     ground: fn(glam::IVec3) -> bool,
 }
 
@@ -272,13 +152,13 @@ impl Works {
         stream: roxlap_physics::DebrisConfig,
     ) -> io::Result<()> {
         let mut layer = RubbleLayer::with_policy(scene, grid, DEFAULT_RUBBLE)?;
+        layer.budget.cells = MAX_STONE_CELLS;
         layer.enable_streaming(stream)?;
         scene.grid_mut(layer.grid()).unwrap().gpu_residency_hint = Some(region);
         self.rubble = Some(Pile {
             base: grid,
             distant: Distant::default(),
             layer,
-            candidates: Candidates::default(),
             ground,
         });
         Ok(())
@@ -292,7 +172,6 @@ impl Works {
             let mut policy = rubble_policy(flags)?;
             policy.require_sleep |= self.exact_debris;
             pile.layer.set_policy(policy)?;
-            pile.candidates.deferred.clear();
         }
         Ok(())
     }
@@ -425,45 +304,16 @@ impl Works {
         chips: &mut TerrainChipping,
     ) -> io::Result<()> {
         let pile = self.rubble.as_mut().unwrap();
-        let scan = &mut pile.candidates;
-        scan.advance(world);
-        let revisions =
-            [pile.base, pile.layer.grid()].map(|id| scene.grid(id).unwrap().mutation_counter());
-        let (mut tries, mut cells) = (0, 0);
-        for _ in 0..SCAN.min(self.props.len()) {
-            let index = scan.cursor % self.props.len();
-            let prop = &mut self.props[index];
-            scan.cursor = index + 1;
-            let Some(stamp) = scan.probe(prop, world, revisions, pile.layer.policy()) else {
-                continue;
-            };
-            if !pile.layer.ready_to_pack(world, prop.id) {
-                continue;
-            }
-            let count = stamp.cells;
-            if cells + count > MAX_STONE_CELLS {
-                scan.cursor = index;
-                break;
-            }
-            let outcome = pile.layer.try_pack_detailed(
-                world,
-                scene,
-                &mut chips.materials,
-                &prop.debris(),
-                pile.ground,
-            )?;
-            if outcome == RubbleOutcome::Merged {
-                self.props.swap_remove(index);
-                scan.cursor = index;
-                break;
-            }
-            let supports = (!self.exact_debris).then_some([pile.base, pile.layer.grid()]);
-            scan.defer(prop.id, stamp, outcome, world, supports);
-            cells += count;
-            tries += 1;
-            if tries == ATTEMPTS {
-                break;
-            }
+        pile.layer.budget.rest_blocked = !self.exact_debris;
+        if let Some(index) = pile.layer.pack_next(
+            world,
+            scene,
+            &mut chips.materials,
+            &mut self.props,
+            |prop| (prop.fragment && prop.kind == Kind::DEBRIS).then(|| prop.debris()),
+            pile.ground,
+        )? {
+            self.props.swap_remove(index);
         }
         Ok(())
     }
@@ -648,16 +498,13 @@ mod tests {
             .unwrap();
         assert_eq!(works.rubble_count(), 0);
         assert!(world.resting_debris(id));
-        let retry = works.rubble.as_ref().unwrap().candidates.deferred[&id].retry;
-        for _ in 0..=super::RETRY {
+        let delay = works.rubble.as_ref().unwrap().layer.budget.retry_ticks;
+        for _ in 0..=delay {
             works
                 .update_rubble(&mut world, &mut scene, &mut chips)
                 .unwrap();
         }
-        assert_eq!(
-            works.rubble.as_ref().unwrap().candidates.deferred[&id].retry,
-            retry
-        );
+        assert_eq!(works.rubble_count(), 0);
         assert!(world.remove(blocker));
         works
             .update_rubble(&mut world, &mut scene, &mut chips)
@@ -704,16 +551,13 @@ mod tests {
         works
             .update_rubble(&mut world, &mut scene, &mut chips)
             .unwrap();
-        let retry = works.rubble.as_ref().unwrap().candidates.deferred[&id].retry;
-        for _ in 0..=super::RETRY {
+        let delay = works.rubble.as_ref().unwrap().layer.budget.retry_ticks;
+        for _ in 0..=delay {
             works
                 .update_rubble(&mut world, &mut scene, &mut chips)
                 .unwrap();
         }
-        assert_eq!(
-            works.rubble.as_ref().unwrap().candidates.deferred[&id].retry,
-            retry
-        );
+        assert_eq!(works.rubble_count(), 0);
         scene.grid_mut(base).unwrap().set_rect(
             [-8, -8, 12].into(),
             [8, 8, 13].into(),
@@ -729,7 +573,7 @@ mod tests {
             .unwrap();
         assert_eq!(works.rubble_count(), 0);
         assert!(world.remove(blocker));
-        for _ in 1..super::RETRY {
+        for _ in 1..delay {
             works
                 .update_rubble(&mut world, &mut scene, &mut chips)
                 .unwrap();

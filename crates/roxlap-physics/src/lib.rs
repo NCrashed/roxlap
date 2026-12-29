@@ -32,8 +32,8 @@ pub use geometry::{VoxelPiece, VoxelShape, VoxelVolume};
 pub use roxlap_scene::VoxelHit;
 mod chips;
 pub use chips::{
-    AsyncDemolition, ChipLimits, ChipMaterial, FractureAction, RubbleLayer, RubbleOutcome,
-    RubblePolicy, TerrainChipping, TerrainCut, TerrainDemolition, TerrainFragments,
+    AsyncDemolition, ChipLimits, ChipMaterial, FractureAction, RubbleBudget, RubbleLayer,
+    RubbleOutcome, RubblePolicy, TerrainChipping, TerrainCut, TerrainDemolition, TerrainFragments,
     TerrainMaterials, TerrainPiece, TerrainVoxel,
 };
 mod district;

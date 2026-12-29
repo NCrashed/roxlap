@@ -2,6 +2,8 @@
 //! to the buildings that support them. The layer retains only voxel data
 //! and the original downward contacts needed to reverse a deposit.
 mod clearance;
+mod packing;
+pub use packing::RubbleBudget;
 mod projection;
 mod streaming;
 use super::{
@@ -297,6 +299,9 @@ impl PhysicsWorld {
 /// physics world and material map for the lifetime of the layer. The host
 /// may carve cells from the layer, but must leave insertion to this type.
 pub struct RubbleLayer {
+    /// Per-call limits for [automatic packing](Self::pack_next).
+    pub budget: RubbleBudget,
+    packing: packing::Packing,
     policy: RubblePolicy,
     scene: SceneInstance,
     base: GridId,
@@ -328,6 +333,8 @@ impl RubbleLayer {
         let revision = g.mutation_counter();
         let grid = scene.add_grid(g.transform);
         Ok(Self {
+            budget: RubbleBudget::default(),
+            packing: packing::Packing::default(),
             policy,
             scene: scene.instance(),
             base,
@@ -346,13 +353,14 @@ impl RubbleLayer {
 
     /// Update admission rules for future deposits. Changes to `allow_lift`
     /// also affect existing deposits, including those restored from disk.
-    /// No voxels are reprojected. Invalidate host-side rejection caches.
+    /// Clears cached packing decisions without reprojecting existing voxels.
     ///
     /// # Errors
     /// Invalid limits leave the previous rules intact.
     pub fn set_policy(&mut self, policy: RubblePolicy) -> io::Result<()> {
         policy.validate()?;
         self.policy = policy;
+        self.reset_packing();
         Ok(())
     }
 
