@@ -3,8 +3,12 @@
 use super::{BTreeSet, FULL, FluidWorld, Pos, Species, address, edge};
 
 impl FluidWorld {
-    fn connected(&self, a: Pos, b: Pos) -> bool {
-        let (lo, axis) = edge(a, b).expect("adjacent passage cells");
+    /// True exactly when two resident cells share an unblocked face.
+    #[must_use]
+    pub fn connected(&self, a: Pos, b: Pos) -> bool {
+        let Some((lo, axis)) = edge(a, b) else {
+            return false;
+        };
         let (key, i) = address(lo);
         self.sample(a).is_some() && self.sample(b).is_some() && self.pages[&key].permits(i, axis)
     }

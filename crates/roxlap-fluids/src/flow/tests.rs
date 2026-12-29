@@ -16,9 +16,13 @@ fn line(n: i32) -> FluidWorld {
 fn signed_seam_sleeps_and_reopens_without_losing_a_quantum() {
     let mut w = line(1);
     let [a, b] = [[-1, 0, 0], [0; 3]];
+    assert!(w.connected(a, b) && w.connected(b, a));
+    assert!(!w.connected(a, a));
+    assert!(!w.connected(a, [0, 0, 1]));
     assert_eq!(w.add(a, Species::Water, u32::MAX), FULL);
     assert!(!w.set_open(a, false));
     assert!(w.set_gate(a, b, false));
+    assert!(!w.connected(b, a));
     for _ in 0..5 {
         w.tick();
     }
@@ -32,11 +36,13 @@ fn signed_seam_sleeps_and_reopens_without_losing_a_quantum() {
     w.tick();
     assert_eq!(wet(&w, b), 0);
     assert!(w.set_gate(b, a, true));
+    assert!(w.connected(b, a));
     assert_eq!(w.tick().changed, 1);
     assert_eq!(wet(&w, b), FULL / 2);
     assert_eq!(w.take(b, Species::Water, u32::MAX), FULL / 2);
     assert!(w.set_open(b, false));
     assert_eq!(w.add(b, Species::Water, FULL), 0);
+    assert!(!w.connected(a, b));
     assert!(!w.set_gate(a, b, true));
     assert_eq!(w.take(a, Species::Water, 2), 2);
     assert_eq!(wet(&w, a), FULL / 2 - 2);
