@@ -58,8 +58,21 @@ fn report_commit(
     changed
 }
 
+fn report_debris(play: &Playground) {
+    println!(
+        "Final debris: {} active, {} resident fragments, {} cached, {} merged ({} voxels), {} cached stones",
+        play.works.active_fragments(&play.world),
+        play.works.fragments(),
+        play.debris.archived(),
+        play.works.rubble_count(),
+        play.works.rubble_voxels(),
+        play.works.cached_stones()
+    );
+}
+
 fn report_city(play: &Playground, initial: Option<usize>, loaded: usize) -> io::Result<()> {
     let city = play.city.as_ref().unwrap();
+    report_debris(play);
     let remaining = city.remaining(&play.scene);
     let settle = std::env::args().any(|a| a == "--settle");
     if let Some(total) = initial {

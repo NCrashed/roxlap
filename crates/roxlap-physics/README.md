@@ -1283,12 +1283,26 @@ carve the paving underneath. The selected stone becomes a body again.
 If a cut splits a stone, each surviving island gets its own body. Removing
 a lower stone wakes those that rested on it over subsequent ticks.
 
-The temple tries one prop per completed physics tick. Only sleeping,
-unattached sandstone and granite fragments up to 8,192 cells resting on
-the paving, lower rock bed or earlier deposits qualify. A stone on a suspended gallery
-stays dynamic so its weight still reaches the gallery. The pile has a
-separate editable grid aligned to the paving. It cannot repair a broken
-column or become a new support in the temple's masonry graph.
+The courtyard and Helios pack loose fragments of up to 8,192 cells,
+including timber and mixtures of materials. Each completed physics tick
+checks up to 32 props in rotation, projects up to three fragments within
+one 8,192-cell budget and installs at most one. A failed fit waits at least
+two seconds of simulation. An unchanged pose, cell count and terrain skip
+the expensive projection until something changes.
+
+After the eruption, Helios gives distant debris a chance to finish falling.
+Two seconds after the wave passes, it starts up to six visits to groups
+of four or more suspended fragments. One extra simulation region with a
+radius of 112 units stays active for three seconds per stop.
+The route ends even if streaming has reloaded fragments with fresh handles.
+The player retains the usual physics radius throughout.
+
+A deposit needs a solid cell directly beneath it on approved ground or an
+earlier deposit. A stone on a suspended gallery stays dynamic so its weight
+still reaches the gallery. The pile has a separate editable grid aligned to
+the ground. It cannot repair a broken column or become a new support in the
+temple's masonry graph.
+
 The demo reserves a 4 × 4 × 1 GPU chunk pool for this layer, including
 when empty, to avoid repacking the scene as deposits spread. This allocation
 is local to the courtyard. Other games can choose their own residency hints.
@@ -1297,8 +1311,11 @@ To give the pile 40 seconds of simulated time, run
 
 ```sh
 cargo run --release -p roxlap-scene-demo --example foundry -- --collapse --bench-demolition --settle
+cargo run --release -p roxlap-scene-demo --example foundry -- --city --fresh --bench-wave --settle --mute
 ```
 
+The city prints final counts of active and resident fragments, resident
+deposits and their voxel count, plus cached fragments and stones.
 Append `--no-rubble` to disable deposits. Compare the number of merged
 stones, resident fragments and surviving supports. Worker timing can
 change the sequence of impacts between runs.
@@ -1345,7 +1362,7 @@ with all loose shards retained, also pass `--min-shard-cells=0`.
    layer transform and your material densities. It processes one disturbed
    stone per call, including stones that were completely destroyed.
 3. When release returns `None`, offer a disposable `Debris` to
-   `layer.try_settle`. Its predicate selects fixed foundation cells in
+   `layer.try_settle` or `layer.try_pack`. The predicate selects fixed foundation cells in
    grid-local coordinates, with +Z pointing down. On `Ok(true)` the body
    is gone. Retire the corresponding prop and render instance. On
    `Ok(false)` keep the body and its usual streaming policy.
@@ -1354,12 +1371,24 @@ with all loose shards retained, also pass `--min-shard-cells=0`.
    [Foundry integration](../roxlap-scene-demo/examples/foundry/props/rubble.rs)
    shows how to respawn it before applying a spring or impulse.
 
-A resting body's pose is resampled at the centres of terrain voxels.
-This can shift an oblique edge slightly. The layer rejects scale mismatches,
-overlaps, passable colours, disconnected projections, more than 5% volume
-change and sampling boxes above 65,536 cells. The sampled colours and
-material IDs survive later cuts, including buried cells. Deposits and
-their support contacts stay resident until you enable streaming.
+Both methods reject held, jointed, suspended and fracturing bodies,
+scale mismatches, passable colours, unavailable chunks and sampling boxes
+above 65,536 cells. An accepted deposit must be face-connected and cannot
+overwrite existing terrain. Colours and material IDs survive later cuts,
+including buried cells. Deposits and their support contacts stay resident
+until you enable streaming.
+
+- `try_settle` requires a sleeping dynamic body or tracked static rest.
+  It samples the centres of destination cells at the current pose and
+  rejects volume changes above 5%.
+- `try_pack` also accepts stream-parked sleepers and slow fragments with
+  sustained solver rest and an upward contact on terrain or tracked rest.
+  Use `layer.ready_to_pack(&world, id)` to prefilter bodies after a solved
+  tick. Packing places each source voxel once by growing a connected
+  surface. A rotated edge can move by up to two cells during projection.
+  The entire piece can then move vertically by up to two cells to clear a
+  slight penetration or close a gap. A poor fit leaves the original body
+  intact. Reserve this mode for loose debris where that motion is acceptable.
 
 Collision baking merges adjacent boxes with identical shared faces.
 For irregular pages it tries both horizontal orders and keeps the smaller

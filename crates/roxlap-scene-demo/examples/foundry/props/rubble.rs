@@ -1,16 +1,157 @@
-//! One reversible terrain layer per scene. Probe one prop per completed
-//! tick. Unsupported deposits take priority over adding new ones.
-use super::{Works, cascade::on_ground, shards::is_grit};
+//! One reversible terrain layer per scene. Probe sleepers in bounded
+//! batches. Unsupported deposits take priority over adding new ones.
+use super::{Kind, Works, cascade::on_ground};
 use glam::DVec3;
 use roxlap_physics::{Anchor, BodyId, PhysicsWorld, RubbleLayer, TerrainChipping, TerrainPiece};
 use roxlap_scene::{GridId, GridTransform, RayHit, Scene};
-use std::io;
+use std::{
+    collections::{BTreeMap, HashMap},
+    io,
+};
 
 pub(super) const MAX_STONE_CELLS: u32 = 8192;
 
-pub(super) struct Pile {
-    pub(super) layer: RubbleLayer,
+// Inspect up to half a second's worth of the old one-body scan, but only
+// rasterise a few candidates and dirty terrain once per completed tick.
+const SCAN: usize = 32;
+const ATTEMPTS: usize = 3;
+const RETRY: u64 = 120;
+
+// Do not keep voxelising the same impossible fit when both the pose and
+// supporting grids are unchanged. Awake or edited pieces can try again.
+#[derive(PartialEq)]
+struct Stamp {
+    position: DVec3,
+    rotation: glam::DQuat,
+    cells: u32,
+    revisions: [u64; 2],
+}
+
+#[derive(Default)]
+struct Candidates {
     cursor: usize,
+    tick: u64,
+    deferred: HashMap<BodyId, (u64, Stamp)>,
+}
+
+impl Candidates {
+    fn advance(&mut self, world: &PhysicsWorld) {
+        self.tick += 1;
+        if self.tick.is_multiple_of(RETRY) {
+            self.deferred.retain(|&id, _| world.body(id).is_some());
+        }
+    }
+
+    fn deferred(&self, id: BodyId, stamp: &Stamp) -> bool {
+        self.deferred
+            .get(&id)
+            .is_some_and(|(until, last)| self.tick < *until || stamp == last)
+    }
+
+    fn probe(
+        &self,
+        prop: &super::Prop,
+        world: &PhysicsWorld,
+        revisions: [u64; 2],
+        exact: bool,
+    ) -> Option<Stamp> {
+        let cells = prop.volume.shape.count();
+        if !prop.fragment || prop.kind != Kind::DEBRIS || cells > MAX_STONE_CELLS {
+            return None;
+        }
+        let b = world.body(prop.id)?;
+        if b.suspended || (exact && !b.sleeping) {
+            return None;
+        }
+        let stamp = Stamp {
+            position: b.position,
+            rotation: b.rotation,
+            cells,
+            revisions,
+        };
+        (!self.deferred(prop.id, &stamp)).then_some(stamp)
+    }
+}
+
+// Outside the player's radius a falling body may have been suspended in
+// midair when a building's short-lived anchor expired. Finish one cluster
+// at a time after the surge, never baking suspended poses into the ground.
+#[derive(Default)]
+struct Distant {
+    visited: Vec<Anchor>,
+    focus: Option<Anchor>,
+    remaining: u32,
+    stops: u8,
+}
+
+impl Distant {
+    fn start(&mut self) {
+        // Give the last buildings a chance to release their debris before
+        // choosing the first pile. End the pass even if streaming replaces
+        // every body handle or more props enter the region later.
+        *self = Self {
+            remaining: 120,
+            stops: 6,
+            ..Self::default()
+        };
+    }
+
+    fn advance(&mut self, world: &PhysicsWorld, props: &[super::Prop]) {
+        if self.remaining == 0 {
+            return;
+        }
+        self.remaining -= 1;
+        if self.remaining != 0 {
+            return;
+        }
+        self.focus = None;
+        if self.stops > 0 {
+            self.stops -= 1;
+            self.remaining = 180;
+            self.focus = self.choose(world, props);
+            if let Some(anchor) = self.focus {
+                self.visited.push(anchor);
+            }
+        }
+    }
+
+    // Only spend a visit on clusters. The player can still wake isolated
+    // stones by walking up to them.
+    fn choose(&self, world: &PhysicsWorld, props: &[super::Prop]) -> Option<Anchor> {
+        let mut groups = BTreeMap::<_, (usize, DVec3)>::new();
+        for p in props
+            .iter()
+            .filter(|p| p.fragment && p.kind == Kind::DEBRIS)
+        {
+            if let Some(b) = world.body(p.id).filter(|b| b.suspended) {
+                let key = (b.position / 96.).floor().as_ivec3().to_array();
+                let group = groups.entry(key).or_default();
+                group.0 += 1;
+                group.1 += b.position;
+            }
+        }
+        groups
+            .into_values()
+            .filter(|(n, _)| *n >= 4)
+            .map(|(n, sum)| (n, sum / n as f64))
+            .filter(|(_, center)| {
+                self.visited
+                    .iter()
+                    .all(|a| a.center.distance_squared(*center) > a.radius * a.radius)
+            })
+            .max_by_key(|(n, _)| *n)
+            .map(|(_, center)| Anchor {
+                center,
+                radius: 112.,
+            })
+    }
+}
+
+pub(super) struct Pile {
+    base: GridId,
+    distant: Distant,
+    pub(super) layer: RubbleLayer,
+    candidates: Candidates,
     ground: fn(glam::IVec3) -> bool,
 }
 
@@ -37,15 +178,37 @@ impl Works {
         layer.enable_streaming(stream)?;
         scene.grid_mut(layer.grid()).unwrap().gpu_residency_hint = Some(region);
         self.rubble = Some(Pile {
+            base: grid,
+            distant: Distant::default(),
             layer,
-            cursor: 0,
+            candidates: Candidates::default(),
             ground,
         });
         Ok(())
     }
 
+    pub fn finish_piles(&mut self, world: &PhysicsWorld, wave_ended: bool) {
+        if let Some(pile) = &mut self.rubble {
+            if wave_ended {
+                pile.distant.start();
+            } else {
+                pile.distant.advance(world, &self.props);
+            }
+        }
+    }
+
+    pub fn pile_anchor(&self, anchors: &mut Vec<Anchor>) {
+        if let Some(anchor) = self.rubble.as_ref().and_then(|pile| pile.distant.focus) {
+            anchors.push(anchor);
+        }
+    }
+
     pub fn rubble_count(&self) -> usize {
         self.rubble.as_ref().map_or(0, |p| p.layer.len())
+    }
+
+    pub fn rubble_voxels(&self) -> usize {
+        self.rubble.as_ref().map_or(0, |p| p.layer.voxel_count())
     }
 
     pub fn cached_stones(&self) -> usize {
@@ -141,25 +304,44 @@ impl Works {
         scene: &mut Scene,
         chips: &mut TerrainChipping,
     ) -> io::Result<()> {
-        if self.props.is_empty() {
-            return Ok(());
-        }
         let pile = self.rubble.as_mut().unwrap();
-        let index = pile.cursor % self.props.len();
-        pile.cursor = index + 1;
-        let prop = &mut self.props[index];
-        if prop.fragment
-            && world.body(prop.id).is_some_and(|b| b.sleeping)
-            && is_grit(prop.kind, &prop.volume, MAX_STONE_CELLS + 1)
-            && pile.layer.try_settle(
+        let scan = &mut pile.candidates;
+        scan.advance(world);
+        let revisions =
+            [pile.base, pile.layer.grid()].map(|id| scene.grid(id).unwrap().mutation_counter());
+        let (mut tries, mut cells) = (0, 0);
+        for _ in 0..SCAN.min(self.props.len()) {
+            let index = scan.cursor % self.props.len();
+            let prop = &mut self.props[index];
+            scan.cursor = index + 1;
+            let Some(stamp) = scan.probe(prop, world, revisions, self.exact_debris) else {
+                continue;
+            };
+            if !pile.layer.ready_to_pack(world, prop.id) {
+                continue;
+            }
+            let count = stamp.cells;
+            if cells + count > MAX_STONE_CELLS {
+                scan.cursor = index;
+                break;
+            }
+            if pile.layer.try_pack(
                 world,
                 scene,
                 &mut chips.materials,
                 &prop.debris(),
                 pile.ground,
-            )?
-        {
-            self.props.swap_remove(index);
+            )? {
+                self.props.swap_remove(index);
+                scan.cursor = index;
+                break;
+            }
+            scan.deferred.insert(prop.id, (scan.tick + RETRY, stamp));
+            cells += count;
+            tries += 1;
+            if tries == ATTEMPTS {
+                break;
+            }
         }
         Ok(())
     }
@@ -201,6 +383,128 @@ mod tests {
             .unwrap();
             self.props.last().unwrap().id
         }
+    }
+
+    #[test]
+    fn distant_settling_visits_one_frozen_pile_at_a_time_and_finishes() {
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let mut scene = roxlap_scene::Scene::new();
+        let base = scene.add_grid(GridTransform::identity());
+        let mut works = super::Works::default();
+        works.enable_rubble(&mut scene, base).unwrap();
+        for x in [300, 600] {
+            for y in 0..12 {
+                works.drop_test_stone(&mut world, IVec3::new(x, y * 6, 10));
+            }
+        }
+        let player = Anchor {
+            center: DVec3::ZERO,
+            radius: 12.,
+        };
+        assert!(world.step(&scene, &[player]).unwrap().advanced);
+        let mut visits = Vec::new();
+        for tick in 0..1500 {
+            works.finish_piles(&world, tick == 0);
+            let mut anchors = vec![player];
+            works.pile_anchor(&mut anchors);
+            assert_eq!(
+                anchors.len(),
+                if (120..480).contains(&tick) { 2 } else { 1 }
+            );
+            if let Some(a) = anchors.get(1) {
+                let x = a.center.x;
+                if visits.last() != Some(&x) {
+                    assert_eq!(tick, 120 + visits.len() * 180);
+                    visits.push(x);
+                }
+            }
+        }
+        assert_eq!(visits.len(), 2);
+        let mut anchors = vec![player];
+        works.pile_anchor(&mut anchors);
+        assert_eq!(anchors.len(), 1);
+    }
+
+    #[test]
+    fn mixed_fragments_settle_behind_awake_props_in_one_tick() {
+        let mut world = PhysicsWorld::with_paged_terrain(Config::default()).unwrap();
+        let mut scene = roxlap_scene::Scene::new();
+        let base = scene.add_grid(GridTransform::identity());
+        scene.grid_mut(base).unwrap().set_rect(
+            [-8, -8, 12].into(),
+            [8, 8, 13].into(),
+            Some(paint(0x84_b1_ad)),
+        );
+        let mut works = super::Works::default();
+        works
+            .enable_rubble_in(
+                &mut scene,
+                base,
+                ([-1, -1, 0], [2, 2, 1]),
+                |p| p.z == 12,
+                crate::play::DEBRIS_STREAM,
+            )
+            .unwrap();
+        let mut chips = roxlap_physics::TerrainChipping::default();
+        for x in 0..8 {
+            works.drop_test_stone(&mut world, IVec3::new(x * 8, 0, -300));
+        }
+        let pos = IVec3::new(0, 0, 8);
+        let id = works.drop_test_stone(&mut world, pos);
+        let timber = crate::props::stonework::TIMBER;
+        works
+            .props
+            .last_mut()
+            .unwrap()
+            .volume
+            .grid
+            .set_material(PIVOT, timber);
+        let anchor = Anchor {
+            center: pos.as_dvec3(),
+            radius: 30.,
+        };
+        for _ in 0..300 {
+            while !world.step(&scene, &[anchor]).unwrap().advanced {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            if world.body(id).unwrap().sleeping {
+                break;
+            }
+        }
+        assert!(world.body(id).unwrap().sleeping);
+        // No ground under the sleeper yet. A stationary failed probe should
+        // cost nothing until the supporting terrain actually changes.
+        scene
+            .grid_mut(base)
+            .unwrap()
+            .set_rect([-8, -8, 12].into(), [8, 8, 13].into(), None);
+        works
+            .update_rubble(&mut world, &mut scene, &mut chips)
+            .unwrap();
+        let retry = works.rubble.as_ref().unwrap().candidates.deferred[&id].0;
+        for _ in 0..=super::RETRY {
+            works
+                .update_rubble(&mut world, &mut scene, &mut chips)
+                .unwrap();
+        }
+        assert_eq!(
+            works.rubble.as_ref().unwrap().candidates.deferred[&id].0,
+            retry
+        );
+        scene.grid_mut(base).unwrap().set_rect(
+            [-8, -8, 12].into(),
+            [8, 8, 13].into(),
+            Some(paint(0x84_b1_ad)),
+        );
+        works
+            .update_rubble(&mut world, &mut scene, &mut chips)
+            .unwrap();
+        assert_eq!(works.rubble_count(), 1);
+        assert!(world.body(id).is_none());
+        assert_eq!(works.fragments(), 8);
+        let grid = works.rubble.as_ref().unwrap().layer.grid();
+        assert_eq!(chips.materials.at(grid, pos), timber);
+        assert_eq!(chips.materials.at(grid, pos + IVec3::Z), GRANITE);
     }
 
     #[test]

@@ -773,12 +773,16 @@ impl Playground {
                 &self.chips.materials,
                 self.impacts.terrain(),
             )?;
+            let erupting = city.wave_tick().is_some();
             city.commands(
                 &mut self.world,
                 &mut self.scene,
                 &self.chips.materials,
                 blast,
             );
+            if city.wave_tick().is_none() {
+                self.works.finish_piles(&self.world, erupting);
+            }
             city.step(
                 &mut self.world,
                 &mut self.scene,
@@ -823,6 +827,9 @@ impl Playground {
         self.anchors[0].center = self.centre();
         if let Some(city) = &self.city {
             city.anchors(&mut self.anchors);
+            if city.wave_tick().is_none() {
+                self.works.pile_anchor(&mut self.anchors);
+            }
             city.track_bombs(&self.works, &self.world, &mut self.anchors);
         }
         if !self
