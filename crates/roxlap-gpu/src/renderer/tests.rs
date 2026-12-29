@@ -34,6 +34,12 @@ impl ApplicationHandler for Host {
             renderer.adapter_info(),
             renderer.sprite_shadows_capable()
         );
+        let kind = renderer.device().adapter_info().device_type;
+        assert_eq!(
+            renderer.is_software_adapter(),
+            kind == wgpu::DeviceType::Cpu
+        );
+        assert_eq!(renderer.low_power(), kind != wgpu::DeviceType::DiscreteGpu);
         exercise_frame(&mut renderer);
         events.exit();
     }

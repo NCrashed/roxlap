@@ -375,6 +375,27 @@ impl SceneRenderer {
     where
         W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
     {
+        Self::try_new_with_diagnostics(window, size, opts, backends, report, |_| {})
+    }
+
+    /// Like [`Self::try_new_with_progress`], also reporting why automatic GPU
+    /// selection fell back to the CPU before opening the software surface.
+    /// Explicit CPU and GPU-only requests never call `fallback`.
+    ///
+    /// # Errors
+    /// See [`Self::try_new`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn try_new_with_diagnostics<W>(
+        window: Arc<W>,
+        size: (u32, u32),
+        opts: &RenderOptions,
+        backends: GpuBackends,
+        report: impl FnMut(GpuInitStage),
+        fallback: impl FnOnce(&GpuInitError),
+    ) -> Result<Self, RenderError>
+    where
+        W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
+    {
         // QE-C6 — resolve `ROXLAP_*` env overrides once, here, and
         // thread plain options into the backends (no env reads below).
         let opts = &env_config::EnvOverrides::from_env().applied(opts);
@@ -386,6 +407,7 @@ impl SceneRenderer {
                 }
                 Err(e) => {
                     log::warn!("GPU init failed ({e}); falling back to the CPU renderer");
+                    fallback(&e);
                 }
             }
         }
@@ -494,6 +516,13 @@ impl SceneRenderer {
             BackendImpl::Gpu(g) => Some(g.adapter_info()),
             BackendImpl::Cpu(_) => None,
         }
+    }
+
+    /// Whether the GPU backend uses a CPU rasterizer such as WARP or llvmpipe.
+    /// False for integrated GPUs and for Roxlap's own CPU backend.
+    #[must_use]
+    pub fn is_software_adapter(&self) -> bool {
+        matches!(&self.inner, BackendImpl::Gpu(g) if g.is_software_adapter())
     }
 
     /// `true` when this renderer runs on modest hardware: the CPU

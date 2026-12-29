@@ -18,6 +18,7 @@ impl ApplicationHandler for Host {
         let size = PhysicalSize::new(SIZE, SIZE);
         let attributes = Window::default_attributes().with_inner_size(size);
         let window = Arc::new(events.create_window(attributes).unwrap());
+        check_fallback_reporting(&window);
         let options = RenderOptions {
             backend: BackendPreference::RequireGpu,
             ..Default::default()
@@ -34,6 +35,36 @@ impl ApplicationHandler for Host {
     }
 
     fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+}
+
+fn check_fallback_reporting(window: &Arc<Window>) {
+    use BackendPreference::{Cpu, PreferGpu, RequireGpu};
+    for backend in [Cpu, PreferGpu, RequireGpu] {
+        let options = RenderOptions {
+            backend,
+            ..Default::default()
+        };
+        let mut stages = Vec::new();
+        let mut fallback = None;
+        // DX12 cannot create a surface on Linux, even with working Vulkan.
+        let result = SceneRenderer::try_new_with_diagnostics(
+            window.clone(),
+            (SIZE, SIZE),
+            &options,
+            GpuBackends::DX12,
+            |stage| stages.push(stage),
+            |error| fallback = Some(error.to_string()),
+        );
+        assert_eq!(stages.is_empty(), backend == Cpu);
+        assert_eq!(fallback.is_some(), backend == PreferGpu);
+        if backend == RequireGpu {
+            assert!(matches!(result, Err(RenderError::GpuInit(_))));
+        } else {
+            let renderer = result.unwrap();
+            assert!(renderer.adapter_info().is_none());
+            assert!(!renderer.is_software_adapter());
+        }
+    }
 }
 
 type Check = (&'static str, fn(&mut SceneRenderer));

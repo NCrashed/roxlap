@@ -38,7 +38,7 @@ pub struct GpuRenderer {
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,
     adapter_info: String,
-    low_power: bool,
+    device_type: wgpu::DeviceType,
     /// Whether the device grants enough storage buffers per stage for
     /// sprite shadows. Without them sprites are drawn unshadowed.
     sprite_shadows_capable: bool,
@@ -221,7 +221,7 @@ impl GpuRenderer {
             surface,
             surface_config,
             adapter_info: device::describe(&info),
-            low_power: info.device_type != wgpu::DeviceType::DiscreteGpu,
+            device_type: info.device_type,
             sprite_shadows_capable,
             clear_colour: settings.clear_colour,
             flip_x: false,
@@ -314,7 +314,12 @@ impl GpuRenderer {
     /// software rasterizer, virtual, unknown) — a hint that hosts
     /// should default to a lighter render resolution.
     pub fn low_power(&self) -> bool {
-        self.low_power
+        self.device_type != wgpu::DeviceType::DiscreteGpu
+    }
+
+    /// Whether wgpu classified this adapter as a CPU rasterizer (e.g. WARP).
+    pub fn is_software_adapter(&self) -> bool {
+        self.device_type == wgpu::DeviceType::Cpu
     }
 
     /// Borrow the underlying wgpu device — hosts use this to build

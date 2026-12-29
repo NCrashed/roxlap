@@ -329,6 +329,10 @@ impl GpuBackend {
         self.gpu.low_power()
     }
 
+    pub(crate) fn is_software_adapter(&self) -> bool {
+        self.gpu.is_software_adapter()
+    }
+
     /// World-t depth at window pixel `(x, y)` from the last frame (for
     /// screen→world picking). See [`SceneRenderer::pick_depth`].
     #[cfg(not(target_arch = "wasm32"))]
