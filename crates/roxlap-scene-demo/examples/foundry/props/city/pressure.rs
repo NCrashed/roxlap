@@ -266,7 +266,7 @@ mod tests {
             scene
                 .grid_mut(id)
                 .unwrap()
-                .set_voxel(at, Some(paint(0xffffff)));
+                .set_voxel(at, Some(paint(0xff_ff_ff)));
             let street = Street {
                 grid: scene.grid(id).unwrap(),
                 id,
@@ -335,7 +335,7 @@ mod tests {
         scene.grid_mut(grid).unwrap().set_rect(
             pier - IVec3::new(4, 4, 22),
             pier + IVec3::new(4, 4, 0),
-            Some(paint(0xffffff)),
+            Some(paint(0xff_ff_ff)),
         );
         let mut city = City::register(&scene).unwrap();
         let mut front = Front::default();

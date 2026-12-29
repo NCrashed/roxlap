@@ -759,7 +759,7 @@ impl Works {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use roxlap_physics::{Anchor, Config, VoxelHit};
+    use roxlap_physics::{Anchor, Config, TerrainMaterials, VoxelHit};
 
     fn step(world: &mut PhysicsWorld, scene: &roxlap_scene::Scene, center: DVec3) {
         while !world
@@ -830,7 +830,7 @@ mod tests {
                     .carve(
                         &mut world,
                         grid,
-                        crate::quarry::Quarry::new(grid_id, &Default::default()),
+                        crate::quarry::Quarry::new(grid_id, &TerrainMaterials::default()),
                         hit,
                         2
                     )
@@ -865,7 +865,7 @@ mod tests {
                 .carve(
                     &mut world,
                     grid,
-                    crate::quarry::Quarry::new(grid_id, &Default::default()),
+                    crate::quarry::Quarry::new(grid_id, &TerrainMaterials::default()),
                     hit,
                     0
                 )
@@ -928,7 +928,7 @@ mod tests {
                 .carve(
                     &mut world,
                     &mut grid,
-                    crate::quarry::Quarry::new(grid_id, &Default::default()),
+                    crate::quarry::Quarry::new(grid_id, &TerrainMaterials::default()),
                     hit,
                     0
                 )
@@ -972,7 +972,7 @@ mod tests {
                         .carve(
                             &mut world,
                             grid,
-                            crate::quarry::Quarry::new(grid_id, &Default::default()),
+                            crate::quarry::Quarry::new(grid_id, &TerrainMaterials::default()),
                             hit,
                             0
                         )

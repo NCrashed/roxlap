@@ -5,6 +5,69 @@ scene-graph engine: a free-flying camera over a procedurally-
 generated planet surface with rotated multi-chunk voxel grids in
 the sky.
 
+## Foundry as an engine example
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --city --fresh
+```
+
+Omit `--city` for the workshop. Use `--cascade` for the aqueduct or
+`--colonnade` for the temple. The [walkthrough](../roxlap-physics/README.md#walk-through-the-sun-foundry)
+covers controls, saves, destruction and profiling.
+
+| To build | Engine API | Where Foundry uses it |
+| --- | --- | --- |
+| A simulation on a worker thread | [`SimulationThread`](../roxlap-physics/src/simulation.rs) and [`Scene::terrain_mirror`](../roxlap-scene/src/mirror.rs) | [World and Live](examples/foundry/live.rs) |
+| The same brush on terrain and moving objects | [`VoxelHit`](../roxlap-scene/src/brush.rs) from a terrain ray or `VoxelShape::pick` | [Ground selection](examples/foundry/quarry.rs) and [prop editing](examples/foundry/edit.rs) |
+| Automatic internal resolution | [`DynamicResolution`](../roxlap-render/src/resolution.rs) | [Presets](examples/foundry/quality.rs) and [frame timing](examples/foundry/main.rs) |
+| Settled fragments that become editable terrain | [`RubbleLayer` and `RubblePolicy`](../roxlap-physics/src/chips/rubble.rs) | [Placement rules](examples/foundry/props/rubble.rs) |
+
+### Presenting a changing world
+
+Create the mirror once after loading the scene. The simulation owns the
+source and the publisher. The window owns the mirror. With a single grid
+use `world.terrain_mirror([])?`. For two aligned layers, pass their IDs.
+
+```rust
+let (mut publisher, mut view) = world.terrain_mirror([(ground, rubble)])?;
+// On the simulation thread, when a frame slot becomes available
+let delta = publisher.capture(&mut world)?;
+// Send the owned delta with the frame. On the window thread
+view.apply(delta)?;
+let render_scene = view.scene_mut();
+```
+
+Simulation queries still see two grids. Rendering visits one combined grid.
+A delta replaces each affected chunk once and preserves the dirty bounds for
+partial GPU refresh. Only the publisher should drain the source grid's dirty
+extents. If the window skips a frame, defer capture until the next free slot.
+Deliver captured changes in order. Recreate the pair after changing the grid
+set or losing a nonempty delta. Water, sprites and game state travel separately.
+
+### Picking and frame timing
+
+For terrain, call `VoxelHit::from_ray(ray, direction, transform)` with the hit
+grid's transform. A picked physics shape already returns a `VoxelHit`.
+Use `hit.outline(radius)` for the preview and `hit.face_cells(radius)` or
+`hit.adjacent_cells(radius)` to cut or build. Coordinates are local to the
+grid or volume. The game decides which cells may change and how to colour
+newly exposed surfaces. Terrain editing works with `roxlap-scene` alone.
+
+Feed elapsed frame time to `DynamicResolution::observe` after a fresh draw.
+Skip cached redraws, reset timing after a pause and pass
+`quality.resolution(window_height)` to the renderer. Foundry targets 60 Hz
+with a 360-pixel automatic ceiling. The 450 and 540 presets and native size
+are available manually. A fixed benchmark size bypasses automatic sampling.
+
+[Gameplay](examples/foundry/play.rs) owns scene selection, input, budgets
+and the order of simulation steps. Its [scenario tests](examples/foundry/play/tests)
+exercise the workshop, city, structures, damage and persistence. For example,
+run the city scenarios without a window with the following command.
+
+```sh
+cargo test --release -p roxlap-scene-demo --example foundry -- play::tests::city
+```
+
 ## Vision (full-power demo)
 
 Once the scene-graph stage closes (S7 in

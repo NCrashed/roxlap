@@ -9,6 +9,9 @@ use [paged terrain](#chipping-static-terrain). Empty results are cached too.
 
 ## Walk through the Sun Foundry
 
+See the [Foundry API guide](../roxlap-scene-demo/README.md#foundry-as-an-engine-example)
+for terrain updates across threads, editing brushes and dynamic resolution.
+
 [![A growing crate and a bridge plank split into separate bodies](../../docs/gallery/foundry.gif)](../../docs/gallery/foundry.png)
 
 ```sh

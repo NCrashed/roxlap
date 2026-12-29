@@ -593,7 +593,7 @@ mod tests {
     fn city_rock_soil_masonry_and_trunks_have_distinct_interiors() {
         let (scene, chips, _) = build().unwrap();
         let id = scene.grids().next().unwrap().0;
-        let inside = |p| chips.materials.interior_at(id, p, paint(0xff00ff));
+        let inside = |p| chips.materials.interior_at(id, p, paint(0xff_00_ff));
         let cone = IVec3::new(VENT.x as i32, 0, 50);
         let earth = IVec3::new(-34, 30, 190);
         assert_ne!(inside(cone), inside(earth));

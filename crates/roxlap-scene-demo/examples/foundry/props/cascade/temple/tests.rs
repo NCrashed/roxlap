@@ -1,5 +1,6 @@
 use super::*;
 use crate::architecture::paint;
+use roxlap_physics::TerrainMaterials;
 
 fn frame(g: &Grid) -> Masonry {
     Masonry::solve(
@@ -248,7 +249,7 @@ fn cutting_through_a_flight_releases_its_upper_end_only() {
             assert!(works.carve_masonry(
                 &mut world,
                 g,
-                crate::quarry::Quarry::new(id, &Default::default()),
+                crate::quarry::Quarry::new(id, &TerrainMaterials::default()),
                 hit,
                 3
             ));

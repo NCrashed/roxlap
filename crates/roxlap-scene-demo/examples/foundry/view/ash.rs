@@ -403,6 +403,12 @@ fn city_ash_layers_keep_a_dense_core_and_clear_corners() {
         }
         assert!(texture[centre + 3] > 170);
         assert!(texture[3] == 0 && texture[79] == 0);
-        assert!(texture.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255));
+        assert!(
+            texture
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[3] > 0 && p[3] < 255)
+        );
     }
 }
