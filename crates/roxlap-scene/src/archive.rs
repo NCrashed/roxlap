@@ -185,6 +185,25 @@ pub(crate) struct Archive {
     live: Live,
 }
 
+impl Archive {
+    // Share immutable file ranges without tying eviction in one scene
+    // to the lifetime of a read or a worker in the other.
+    pub(crate) fn mirror_page(&mut self, at: IVec3, page: Option<ArchivedChunk>) {
+        self.pages.remove(&at);
+        self.live.lock().expect("terrain cache").remove(&at);
+        if let Some(page) = page {
+            self.pages.insert(
+                at,
+                ArchivedChunk {
+                    live: self.live.clone(),
+                    value: Arc::default(),
+                    ..page
+                },
+            );
+        }
+    }
+}
+
 fn block_lengths((_, words, preview, fine): Entry) -> io::Result<u64> {
     let columns = (CHUNK_SIZE_XY * CHUNK_SIZE_XY) as usize;
     if !(columns..=MAX_BLOCK / 4).contains(&(words as usize))

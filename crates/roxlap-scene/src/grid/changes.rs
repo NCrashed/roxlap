@@ -19,6 +19,15 @@ pub enum DirtyExtent {
     Bbox(IVec3, IVec3),
 }
 
+impl DirtyExtent {
+    pub(crate) fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Bbox(a, b), Self::Bbox(c, d)) => Self::Bbox(a.min(c), b.max(d)),
+            _ => Self::Full,
+        }
+    }
+}
+
 impl Grid {
     /// Current per-chunk edit version (S7.2). Returns `0` for any
     /// chunk that hasn't been edited yet (including absent chunks
@@ -79,12 +88,11 @@ impl Grid {
     pub fn bump_chunk_version_bbox(&mut self, chunk_idx: IVec3, lo: IVec3, hi: IVec3) {
         let entry = self.chunk_versions.entry(chunk_idx).or_insert(0);
         *entry = entry.saturating_add(1);
-        let merged = match self.chunk_dirty.get(&chunk_idx) {
-            Some(DirtyExtent::Full) => DirtyExtent::Full,
-            Some(DirtyExtent::Bbox(l, h)) => DirtyExtent::Bbox(l.min(lo), h.max(hi)),
-            None => DirtyExtent::Bbox(lo, hi),
-        };
-        self.chunk_dirty.insert(chunk_idx, merged);
+        let extent = DirtyExtent::Bbox(lo, hi);
+        self.chunk_dirty
+            .entry(chunk_idx)
+            .and_modify(|previous| *previous = previous.union(extent))
+            .or_insert(extent);
         self.mutations = self.mutations.wrapping_add(1);
     }
 
@@ -111,6 +119,14 @@ impl Grid {
     /// This consumes the same extents as [Self::take_chunk_dirty].
     pub fn take_dirty_chunks(&mut self) -> HashMap<IVec3, DirtyExtent> {
         std::mem::take(&mut self.chunk_dirty)
+    }
+
+    /// Streaming changes residency without incrementing the edit version.
+    pub(crate) fn note_streamed(&mut self, at: IVec3) {
+        self.note_chunk_set_changed();
+        if self.mirror.strong_count() != 0 {
+            self.chunk_dirty.insert(at, DirtyExtent::Full);
+        }
     }
 
     /// QE.3b — record a chunk-**set** mutation (materialise / install /

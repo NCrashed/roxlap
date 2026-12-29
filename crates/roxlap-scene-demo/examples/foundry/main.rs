@@ -15,7 +15,6 @@ mod view;
 
 use live::{Action, Live};
 use play::{Controls, Playground};
-use quality::Quality;
 use roxlap_render::{BackendPreference, RenderOptions, SceneRenderer};
 use std::{
     collections::HashSet,
@@ -174,7 +173,7 @@ struct Screen {
     playback: Option<sound::Playback>,
     hud: bool,
     last: Instant,
-    quality: Quality,
+    quality: roxlap_render::DynamicResolution,
     bench_size: Option<(u32, u32)>,
     shadows: bool,
     meter: Meter,
@@ -233,7 +232,7 @@ impl Viewer {
         let sky = view::setup(&mut renderer, play.location);
         let models = play.works.register(&mut renderer);
         let cpu = renderer.backend() == roxlap_render::Backend::Cpu;
-        let quality = Quality::new(
+        let quality = quality::initial(
             renderer.is_low_power(),
             std::env::args().any(|a| a == "--native"),
             cpu || std::env::args().any(|a| a == "--fixed-resolution"),
@@ -735,12 +734,7 @@ impl Viewer<Live> {
         }
     }
 
-    fn draw(&mut self) {
-        let now = Instant::now();
-        // Presenting an unchanged view says nothing about the cost of a new one.
-        if !self.screen.meter.last_reused && self.screen.bench_size.is_none() {
-            self.screen.quality.observe(now - self.screen.last);
-        }
+    fn update_controls(&mut self, now: Instant) {
         let elapsed = (now - self.screen.last).as_secs_f64().min(0.1);
         self.screen.last = now;
         let axis = |a, b| {
@@ -759,6 +753,9 @@ impl Viewer<Live> {
                 .command(Action::Edit(*button == MouseButton::Right));
             *next = now + Duration::from_millis(115);
         }
+    }
+
+    fn update_game(&mut self) {
         let strike = or_exit(self.play.draw(
             std::mem::take(&mut self.screen.controls),
             &mut self.screen.models,
@@ -767,7 +764,7 @@ impl Viewer<Live> {
         #[cfg(feature = "foundry-audio")]
         if let Some(playback) = &mut self.screen.playback {
             playback.update(
-                &self.play.scene,
+                self.play.terrain.scene(),
                 &self.play.hud.camera,
                 strike,
                 self.play.hud.eruption.as_ref().map(|event| event.tick),
@@ -776,11 +773,20 @@ impl Viewer<Live> {
         }
         #[cfg(not(feature = "foundry-audio"))]
         let _ = strike;
+    }
+
+    fn draw(&mut self) {
+        let now = Instant::now();
+        // Presenting an unchanged view says nothing about the cost of a new one.
+        if !self.screen.meter.last_reused && self.screen.bench_size.is_none() {
+            self.screen.quality.observe(now - self.screen.last);
+        }
+        self.update_controls(now);
+        self.update_game();
         let size = self.screen.window.inner_size();
-        let scale = (self.screen.quality.height() as f32 / size.height.max(1) as f32).min(1.);
         let resolution = match self.screen.bench_size {
             Some((w, h)) => roxlap_render::RenderResolution::Fixed { w, h },
-            None => roxlap_render::RenderResolution::Scale(scale),
+            None => self.screen.quality.resolution(size.height),
         };
         self.screen.renderer.set_render_resolution(resolution);
         let capture = self.screen.recorder.next_slot();
@@ -890,7 +896,7 @@ impl Viewer<Live> {
                 .hud
                 .foundation
                 .map_or_else(String::new, |(id, n)| {
-                    let grid = self.play.scene.grid(id).unwrap();
+                    let grid = self.play.terrain.scene().grid(id).unwrap();
                     let left = props::cascade::Arcade::remaining_masonry(grid);
                     format!(", foundation {n}%, {left} masonry cells")
                 });
@@ -1037,11 +1043,11 @@ fn main() {
 #[test]
 fn startup_resolution_respects_the_backend_and_explicit_native_mode() {
     for (cpu, low_power, expected) in [(false, false, 360), (false, true, 180), (true, true, 180)] {
-        let q = Quality::new(low_power, false, cpu);
-        assert_eq!(q.height(), expected);
+        let q = quality::initial(low_power, false, cpu);
+        assert_eq!(q.height(), Some(expected));
         assert_eq!(q.automatic(), !cpu);
-        let native = Quality::new(low_power, true, cpu);
-        assert_eq!(native.height(), u32::MAX);
+        let native = quality::initial(low_power, true, cpu);
+        assert_eq!(native.height(), None);
         assert!(!native.automatic());
     }
 }

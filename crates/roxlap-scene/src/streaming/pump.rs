@@ -90,7 +90,7 @@ impl Grid {
         if let Some(version) = restored_version {
             self.restore_chunk_version(idx, version);
         }
-        self.note_chunk_set_changed();
+        self.note_streamed(idx);
         // S7.4: a new chunk can grow the bounding sphere, which makes the
         // impostor projections wrong. The next Far-tier render rebuilds.
         self.billboards = None;
@@ -336,7 +336,7 @@ fn evict_grid_chunks_with_cam(grid: &mut Grid, cam_local: DVec3) {
         {
             store.store(idx, &vxl, version);
         }
-        grid.note_chunk_set_changed();
+        grid.note_streamed(idx);
         // The bounding sphere can shrink, see `Grid::install_chunk`.
         grid.billboards = None;
     }

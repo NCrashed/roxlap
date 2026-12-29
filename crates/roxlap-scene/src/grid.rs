@@ -187,6 +187,8 @@ pub struct Grid {
     /// incremental-remip companion to [`Self::chunk_versions`]. Bounded
     /// by the chunk count (one merged entry per chunk). Not serialised.
     chunk_dirty: HashMap<IVec3, DirtyExtent>,
+    // Only track streaming addresses while a terrain mirror consumes them.
+    pub(crate) mirror: std::sync::Weak<()>,
     /// PF.13 (H9) — monotonic counter bumped by EVERY chunk-set /
     /// chunk-content mutation (edits, installs, evictions). Per-frame
     /// consumers (the GPU dirty poll, the brick-cache sweep) compare it
@@ -260,6 +262,7 @@ impl Grid {
             gen_tickets: HashMap::new(),
             dda_brick_cache: BrickCache::new(),
             chunk_dirty: HashMap::new(),
+            mirror: std::sync::Weak::new(),
             mutations: 0,
             last_bricks: None,
             render_excluded: false,

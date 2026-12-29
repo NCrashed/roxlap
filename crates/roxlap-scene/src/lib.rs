@@ -58,6 +58,7 @@ mod texture;
 pub use texture::Texture3D;
 pub mod islands;
 pub mod lod;
+mod mirror;
 pub mod occluder;
 mod preload;
 mod raycast;
@@ -88,6 +89,7 @@ pub use fow::{
 pub use grid::{DirtyExtent, Grid};
 pub use islands::{DEFAULT_ISLAND_BUDGET, FracturePattern, Island, detect_islands};
 pub use lod::{Lod, LodThresholds, select_lod};
+pub use mirror::{TerrainDelta, TerrainMirror, TerrainSync};
 pub use raycast::RayHit;
 pub use roxlap_core::AoParams;
 pub use roxlap_formats::color::{OverlayColor, Rgb, VoxColor};

@@ -6,12 +6,11 @@ use crate::{
     props::{Drawing, Models},
     view::Hud,
 };
-use glam::{DVec3, IVec3};
+use glam::DVec3;
 use roxlap_core::Camera;
-use roxlap_formats::vxl::Vxl;
 use roxlap_physics::{BodyId, DT, Simulation, SimulationThread};
 use roxlap_render::SceneRenderer;
-use roxlap_scene::{DirtyExtent, GridId, Scene};
+use roxlap_scene::{TerrainDelta, TerrainMirror, TerrainSync};
 use std::{
     io,
     sync::mpsc,
@@ -64,12 +63,26 @@ struct Input {
 }
 
 struct World {
+    terrain: TerrainSync,
     save: Option<Save>,
     play: Playground,
     controls: Controls,
 }
 
 impl World {
+    fn new(mut play: Playground) -> io::Result<(Self, TerrainMirror)> {
+        let (terrain, view) = play.scene.terrain_mirror(play.works.rubble_grids())?;
+        Ok((
+            Self {
+                play,
+                terrain,
+                save: None,
+                controls: Controls::default(),
+            },
+            view,
+        ))
+    }
+
     fn spawn(self) -> io::Result<SimulationThread<Self>> {
         SimulationThread::spawn_coalescing(self, |input, missed| {
             input.missed = missed.min(roxlap_physics::WalkerDrive::MAX_CATCH_UP);
@@ -128,138 +141,6 @@ impl Controls {
     }
 }
 
-struct Chunk {
-    grid: GridId,
-    at: IVec3,
-    extent: DirtyExtent,
-    data: Option<Vxl>,
-}
-
-// Physics and picking retain separate, editable grids. The render mirror
-// keeps their IDs and traces the union once per camera or shadow ray.
-type Layers = Option<(GridId, GridId)>;
-
-fn mirror(scene: &mut Scene, layers: Layers) -> Scene {
-    let mut copy = Scene::new();
-    let mut grids: Vec<_> = scene.grids().collect();
-    grids.sort_by_key(|(id, _)| *id);
-    for (id, g) in grids {
-        assert_eq!(copy.add_grid(g.transform), id);
-        let dst = copy.grid_mut(id).unwrap();
-        dst.render_sky = g.render_sky;
-        dst.gpu_residency_hint = g.gpu_residency_hint;
-    }
-    for change in collect_terrain(scene, layers, true) {
-        change.install(&mut copy);
-    }
-    copy
-}
-
-fn union(a: DirtyExtent, b: DirtyExtent) -> DirtyExtent {
-    match (a, b) {
-        (DirtyExtent::Bbox(lo, hi), DirtyExtent::Bbox(l, h)) => {
-            DirtyExtent::Bbox(lo.min(l), hi.max(h))
-        }
-        _ => DirtyExtent::Full,
-    }
-}
-
-fn terrain(scene: &mut Scene, layers: Layers) -> Vec<Chunk> {
-    collect_terrain(scene, layers, false)
-}
-
-fn collect_terrain(scene: &mut Scene, layers: Layers, initial: bool) -> Vec<Chunk> {
-    let mut changes = std::collections::HashMap::new();
-    for (id, g) in scene.grids_mut() {
-        let grid = layers
-            .filter(|&(_, pile)| id == pile)
-            .map_or(id, |(base, _)| base);
-        let mut dirty = g.take_dirty_chunks();
-        if initial {
-            dirty.clear();
-            dirty.extend(g.chunks.keys().map(|&at| (at, DirtyExtent::Full)));
-        }
-        for (at, extent) in dirty {
-            changes
-                .entry((grid, at))
-                .and_modify(|e| *e = union(*e, extent))
-                .or_insert(extent);
-        }
-    }
-    changes
-        .into_iter()
-        .map(|((grid, at), extent)| {
-            let get = |id| scene.grid(id).unwrap().chunk(at);
-            let top = layers
-                .filter(|&(base, _)| grid == base)
-                .and_then(|(_, pile)| get(pile));
-            let data = match (get(grid), top) {
-                (Some(base), Some(overlay)) => Some(composite(base, overlay)),
-                (base, overlay) => base.or(overlay).map(Vxl::packed_base),
-            };
-            Chunk {
-                grid,
-                at,
-                extent,
-                data,
-            }
-        })
-        .collect()
-}
-
-// The two solids share a lattice. Insert only the occupied runs of the
-// sparse rubble chunk. The VXL editor keeps openings under overhangs.
-fn composite(base: &Vxl, pile: &Vxl) -> Vxl {
-    use roxlap_formats::edit::{MAXZDIM, SpanOp, Vspan, expandrle, set_spans_with_colfunc};
-    let mut result = base.packed_base();
-    let mut spans = Vec::new();
-    let mut runs = [0; MAXZDIM as usize + 2];
-    for i in 0..pile.vsid * pile.vsid {
-        if pile.column_is_empty(i as usize) {
-            continue;
-        }
-        expandrle(pile.column_data(i as usize), &mut runs);
-        for &[top, bottom] in runs
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .take_while(|r| r[0] < MAXZDIM)
-        {
-            spans.push(Vspan {
-                x: i % pile.vsid,
-                y: i / pile.vsid,
-                z0: top as u8,
-                z1: (bottom - 1) as u8,
-            });
-            if bottom == MAXZDIM {
-                break;
-            }
-        }
-    }
-    result.reserve_edit_capacity(spans.len() * 32 + 4096);
-    set_spans_with_colfunc(&mut result, &spans, SpanOp::Insert, |x, y, z| {
-        pile.voxel_color(x as u32, y as u32, z as u32)
-            .unwrap_or(roxlap_scene::VoxColor::BEDROCK_FALLBACK)
-    });
-    result.packed_base()
-}
-
-impl Chunk {
-    fn install(self, scene: &mut Scene) {
-        let g = scene.grid_mut(self.grid).unwrap();
-        let Some(data) = self.data else {
-            g.chunks.remove(&self.at);
-            g.bump_chunk_version(self.at);
-            return;
-        };
-        g.chunks.insert(self.at, data);
-        match self.extent {
-            DirtyExtent::Full => g.bump_chunk_version(self.at),
-            DirtyExtent::Bbox(lo, hi) => g.bump_chunk_version_bbox(self.at, lo, hi),
-        }
-    }
-}
-
 struct Frame {
     aim: Aim,
     eye: DVec3,
@@ -270,12 +151,12 @@ struct Frame {
     strike: Option<Strike>,
     sounds: Vec<crate::sound::city::Cue>,
     drawing: Drawing,
-    terrain: Vec<Chunk>,
+    terrain: TerrainDelta,
 }
 
 impl Simulation for World {
     type Input = Input;
-    type Frame = Frame;
+    type Frame = io::Result<Frame>;
 
     fn step(&mut self, input: Input) -> io::Result<bool> {
         let missed = input.missed;
@@ -287,9 +168,10 @@ impl Simulation for World {
         Ok(advanced)
     }
 
-    fn snapshot(&mut self) -> Frame {
+    fn snapshot(&mut self) -> Self::Frame {
         let p = &mut self.play;
-        Frame {
+        Ok(Frame {
+            terrain: self.terrain.capture(&mut p.scene)?,
             aim: Aim::read(p),
             eye: p.camera().pos.into(),
             hud: Hud::read(p),
@@ -299,8 +181,7 @@ impl Simulation for World {
             strike: p.take_strike(),
             sounds: p.take_sounds(),
             drawing: p.drawing(),
-            terrain: terrain(&mut p.scene, p.works.rubble_grids()),
-        }
+        })
     }
 }
 
@@ -388,7 +269,7 @@ pub struct Live {
     camera: CameraTrack,
     pub location: Location,
     pub editing: bool,
-    pub scene: Scene,
+    pub terrain: TerrainMirror,
     pub hud: Hud,
     pub summary: String,
     pub fragments: usize,
@@ -397,20 +278,12 @@ pub struct Live {
 }
 
 impl Live {
-    pub fn start(
-        mut play: Playground,
-        models: &mut Models,
-        r: &mut SceneRenderer,
-    ) -> io::Result<Self> {
-        let scene = mirror(&mut play.scene, play.works.rubble_grids());
+    pub fn start(play: Playground, models: &mut Models, r: &mut SceneRenderer) -> io::Result<Self> {
         let location = play.location;
         let editing = play.editing;
-        let mut world = World {
-            save: None,
-            play,
-            controls: Controls::default(),
-        };
-        let frame = world.snapshot();
+        let (mut world, mut terrain) = World::new(play)?;
+        let frame = world.snapshot()?;
+        terrain.apply(frame.terrain)?;
         models.accept(frame.drawing, r);
         Ok(Self {
             cached: CachedView::default(),
@@ -419,7 +292,7 @@ impl Live {
             camera: CameraTrack::new(frame.aim, frame.eye),
             location,
             editing,
-            scene,
+            terrain,
             hud: frame.hud,
             summary: frame.summary,
             fragments: frame.fragments,
@@ -469,11 +342,13 @@ impl Live {
 
     fn accept(
         &mut self,
-        sample: roxlap_physics::SimulationFrame<Frame>,
+        sample: roxlap_physics::SimulationFrame<io::Result<Frame>>,
         models: &mut Models,
         renderer: &mut SceneRenderer,
-    ) -> Option<Strike> {
-        let frame = sample.data;
+    ) -> io::Result<Option<Strike>> {
+        let frame = sample.data?;
+        let clean = frame.terrain.is_empty();
+        self.terrain.apply(frame.terrain)?;
         self.camera
             .advance(sample.tick, sample.at, frame.eye, frame.aim);
         self.hud = frame.hud;
@@ -481,13 +356,9 @@ impl Live {
         self.fragments = frame.fragments;
         self.particles = frame.particles;
         self.sounds = frame.sounds;
-        let clean = frame.terrain.is_empty();
-        for chunk in frame.terrain {
-            chunk.install(&mut self.scene);
-        }
         self.cached.stable =
             models.accept(frame.drawing, renderer) && clean && self.hud.eruption.is_none();
-        frame.strike
+        Ok(frame.strike)
     }
 
     pub fn render(
@@ -496,14 +367,15 @@ impl Live {
         sky: &mut crate::view::Atmosphere,
         shadows: bool,
     ) -> bool {
-        if self.cached.reusable(self.hud.camera, shadows) && renderer.redraw_last_scene(&self.scene)
+        if self.cached.reusable(self.hud.camera, shadows)
+            && renderer.redraw_last_scene(self.terrain.scene())
         {
             return true;
         }
         crate::view::render(
             renderer,
             sky,
-            &mut self.scene,
+            self.terrain.scene_mut(),
             self.location,
             &self.hud.camera,
             shadows,
@@ -526,10 +398,10 @@ impl Live {
             pending.merge(controls);
         });
         self.sounds.clear();
-        let result = self
-            .thread
-            .try_take()?
-            .and_then(|sample| self.accept(sample, models, r));
+        let result = match self.thread.try_take()? {
+            Some(sample) => self.accept(sample, models, r)?,
+            None => None,
+        };
         let (camera, alpha) = self.camera.sample(Instant::now());
         self.hud.camera = camera;
         models.pose(alpha, r);
@@ -556,8 +428,6 @@ impl Drop for Live {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::architecture::{JADE, paint};
-    use roxlap_scene::GridTransform;
 
     #[test]
     fn reuse_requires_two_stable_views_and_stops_immediately_on_change() {
@@ -629,8 +499,12 @@ mod tests {
     #[test]
     fn render_mirror_reserves_the_footprint_of_the_empty_court_rubble_layer() {
         let mut play = Playground::open(crate::play::Location::Temple).unwrap();
-        let mirror = mirror(&mut play.scene, play.works.rubble_grids());
+        let (_, mirror) = play
+            .scene
+            .terrain_mirror(play.works.rubble_grids())
+            .unwrap();
         let (id, grid) = mirror
+            .scene()
             .grids()
             .find(|(id, _)| play.works.is_rubble(*id))
             .unwrap();
@@ -640,160 +514,6 @@ mod tests {
             grid.gpu_residency_hint,
             play.scene.grid(id).unwrap().gpu_residency_hint
         );
-    }
-
-    #[test]
-    fn rubble_and_terrain_share_one_render_grid_through_edits_and_eviction() {
-        let mut scene = Scene::new();
-        let base = scene.add_grid(GridTransform::identity());
-        let pile = scene.add_grid(GridTransform::identity());
-        let layers = Some((base, pile));
-        let p = IVec3::new(-3, 4, 91);
-        let rock = paint(0xbd_61_22);
-        let leaf = paint(JADE);
-        scene
-            .grid_mut(base)
-            .unwrap()
-            .set_rect(p, p + IVec3::Z * 5, Some(rock));
-        scene
-            .grid_mut(pile)
-            .unwrap()
-            .set_voxel(p - IVec3::Z, Some(leaf));
-        let mut view = mirror(&mut scene, layers);
-        assert!(view.grid(pile).unwrap().chunks.is_empty());
-        assert_eq!(
-            view.grid(base).unwrap().voxel_color(p - IVec3::Z),
-            Some(leaf)
-        );
-        assert_eq!(view.grid(base).unwrap().voxel_color(p), Some(rock));
-        assert!(!scene.grid(base).unwrap().voxel_solid(p - IVec3::Z));
-        assert!(terrain(&mut scene, layers).is_empty());
-        scene.grid_mut(base).unwrap().set_voxel(p, None);
-        scene
-            .grid_mut(pile)
-            .unwrap()
-            .set_voxel(p - IVec3::Z * 4, Some(leaf));
-        let changes = terrain(&mut scene, layers);
-        assert_eq!(changes.len(), 1);
-        assert!(matches!(changes[0].extent,DirtyExtent::Bbox(a,b) if a.z<=87 && b.z>=91));
-        for change in changes {
-            change.install(&mut view);
-        }
-        let g = view.grid(base).unwrap();
-        assert!(!g.voxel_solid(p));
-        assert_eq!(g.voxel_color(p - IVec3::Z * 4), Some(leaf));
-        assert!(!g.voxel_solid(p - IVec3::Z * 3));
-        assert!(g.voxel_solid(p + IVec3::Z));
-        for id in [pile, base] {
-            let at = IVec3::NEG_X;
-            let g = scene.grid_mut(id).unwrap();
-            g.chunks.remove(&at).unwrap();
-            g.bump_chunk_version(at);
-            for change in terrain(&mut scene, layers) {
-                change.install(&mut view);
-            }
-            assert!(!view.grid(base).unwrap().voxel_solid(p - IVec3::Z));
-            assert_eq!(
-                view.grid(base).unwrap().voxel_solid(p + IVec3::Z),
-                id == pile
-            );
-        }
-    }
-
-    #[test]
-    fn rubble_only_chunks_stay_visible_after_the_base_streams_out() {
-        let mut scene = Scene::new();
-        let base = scene.add_grid(GridTransform::identity());
-        let pile = scene.add_grid(GridTransform::identity());
-        let layers = Some((base, pile));
-        let p = IVec3::new(1, 2, 3);
-        scene
-            .grid_mut(pile)
-            .unwrap()
-            .set_voxel(p, Some(paint(JADE)));
-        let mut view = mirror(&mut scene, layers);
-        assert!(view.grid(base).unwrap().voxel_solid(p));
-        scene
-            .grid_mut(base)
-            .unwrap()
-            .set_voxel(p + IVec3::Z, Some(paint(0xa6_b1_92)));
-        scene
-            .grid_mut(pile)
-            .unwrap()
-            .bump_chunk_version(IVec3::ZERO);
-        let changes = terrain(&mut scene, layers);
-        assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].extent, DirtyExtent::Full);
-        for change in changes {
-            change.install(&mut view);
-        }
-        assert!(view.grid(base).unwrap().voxel_solid(p + IVec3::Z));
-        let g = scene.grid_mut(base).unwrap();
-        g.chunks.remove(&IVec3::ZERO);
-        g.bump_chunk_version(IVec3::ZERO);
-        for change in terrain(&mut scene, layers) {
-            change.install(&mut view);
-        }
-        let g = view.grid(base).unwrap();
-        assert_eq!(g.voxel_color(p), Some(paint(JADE)));
-        assert!(!g.voxel_solid(p + IVec3::Z));
-    }
-
-    #[test]
-    fn dirty_chunks_are_consumed_once_with_the_accumulated_bounds() {
-        let mut scene = Scene::new();
-        let id = scene.add_grid(GridTransform::identity());
-        let a = IVec3::new(1, 2, 3);
-        let b = a + IVec3::X * 9;
-        let grid = scene.grid_mut(id).unwrap();
-        grid.set_voxel(a, Some(paint(JADE)));
-        grid.set_voxel(-a, Some(paint(JADE)));
-        let mut render = mirror(&mut scene, None);
-        let copy = render.grid_mut(id).unwrap();
-        assert!(copy.voxel_solid(a) && copy.voxel_solid(-a));
-        assert_eq!(copy.take_chunk_dirty(IVec3::ZERO), Some(DirtyExtent::Full));
-        assert!(terrain(&mut scene, None).is_empty());
-
-        let grid = scene.grid_mut(id).unwrap();
-        grid.set_voxel(a, None);
-        grid.set_voxel(b, Some(paint(JADE)));
-        assert!(copy.voxel_solid(a) && !copy.voxel_solid(b));
-        let mut updates = terrain(&mut scene, None);
-        assert_eq!(updates.len(), 1);
-        assert!(terrain(&mut scene, None).is_empty());
-        updates.pop().unwrap().install(&mut render);
-        let copy = render.grid_mut(id).unwrap();
-        assert!(!copy.voxel_solid(a) && copy.voxel_solid(b) && copy.voxel_solid(-a));
-        assert_eq!(
-            copy.take_chunk_dirty(IVec3::ZERO),
-            Some(DirtyExtent::Bbox(a - 1, b + 1))
-        );
-    }
-
-    #[test]
-    fn a_streamed_chunk_leaves_the_render_mirror_and_can_return_at_the_same_key() {
-        let mut scene = Scene::new();
-        let id = scene.add_grid(GridTransform::identity());
-        let at = IVec3::new(1, 2, 3);
-        scene.grid_mut(id).unwrap().set_voxel(at, Some(paint(JADE)));
-        let mut render = mirror(&mut scene, None);
-        let grid = scene.grid_mut(id).unwrap();
-        let data = grid.chunks.remove(&IVec3::ZERO).unwrap();
-        grid.bump_chunk_version(IVec3::ZERO);
-        for update in terrain(&mut scene, None) {
-            update.install(&mut render);
-        }
-        assert_eq!(render.grid(id).unwrap().chunk_count(), 0);
-        let grid = scene.grid_mut(id).unwrap();
-        grid.chunks.insert(IVec3::ZERO, data);
-        grid.bump_chunk_version(IVec3::ZERO);
-        for update in terrain(&mut scene, None) {
-            update.install(&mut render);
-        }
-        let g = render.grid(id).unwrap();
-        assert_eq!(g.voxel_color(at), Some(paint(JADE)));
-        assert!(g.chunk_version(IVec3::ZERO) >= 3);
-        assert!(terrain(&mut scene, None).is_empty());
     }
 
     #[test]
@@ -822,11 +542,7 @@ mod tests {
 
     #[test]
     fn commands_keep_their_aim_and_order_and_blur_stops_motion() {
-        let mut sim = World {
-            save: None,
-            play: Playground::open(Location::Foundry).unwrap(),
-            controls: Controls::default(),
-        };
+        let (mut sim, _) = World::new(Playground::open(Location::Foundry).unwrap()).unwrap();
         let old = Aim::read(&sim.play);
         let after = Aim {
             yaw: 0.9,
@@ -863,11 +579,7 @@ mod tests {
     #[test]
     fn walking_and_jumping_keep_wall_time_when_the_world_slows_down() {
         fn travel(hz: u32) -> [DVec3; 10] {
-            let mut sim = World {
-                save: None,
-                play: Playground::open(Location::Foundry).unwrap(),
-                controls: Controls::default(),
-            };
+            let (mut sim, _) = World::new(Playground::open(Location::Foundry).unwrap()).unwrap();
             let until = Instant::now() + Duration::from_secs(8);
             let step = |sim: &mut World, missed| {
                 while !sim
@@ -910,11 +622,7 @@ mod tests {
 
     #[test]
     fn run_across_the_landing_while_the_temple_collapses() {
-        let mut sim = World {
-            save: None,
-            play: Playground::open(Location::Temple).unwrap(),
-            controls: Controls::default(),
-        };
+        let (mut sim, _) = World::new(Playground::open(Location::Temple).unwrap()).unwrap();
         sim.play.cut(crate::props::cascade::Cut::Collapse);
         let start = Instant::now();
         while sim.play.works.fragments() < 15 {
