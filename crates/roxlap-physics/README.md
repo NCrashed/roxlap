@@ -1300,8 +1300,15 @@ The courtyard and Helios pack loose fragments of up to 8,192 cells,
 including timber and mixtures of materials. Each completed physics tick
 checks up to 32 props in rotation, projects up to three fragments within
 one 8,192-cell budget and installs at most one. A failed fit waits at least
-two seconds of simulation. An unchanged pose, cell count and terrain skip
-the expensive projection until something changes.
+two seconds of simulation. When the terrain fit fails, unchanged poses,
+cell counts and terrain revisions let Foundry skip further projections.
+
+A candidate can fit the ground but intrude into a neighbouring body after
+rounding. It then keeps its pose and can rest on tracked supports. Once
+the two-second cooldown expires, moving or removing the obstacle allows a
+retry even if both grids are unchanged. After ten seconds Foundry rechecks
+a stationary obstacle too, since its shape may have been edited in place.
+Dense piles can retain more individual bodies than sparse piles.
 
 After the eruption, Helios gives distant debris a chance to finish falling.
 Two seconds after the wave passes, it starts up to six visits to groups
@@ -1434,7 +1441,9 @@ fragments you offer to the layer.
    `layer.try_settle` or `layer.try_pack`. The predicate selects fixed foundation cells in
    grid-local coordinates, with +Z pointing down. On `Ok(true)` the body
    is gone. Retire the corresponding prop and render instance. On
-   `Ok(false)` keep the body and its usual streaming policy.
+   `Ok(false)` keep the body and its usual streaming policy. For a retry
+   queue, `try_pack_detailed` returns `RubbleOutcome::Merged`, `Rejected`
+   or `Occupied(body_id)`. The last case identifies a blocking neighbour.
 4. If `layer.policy().allow_lift`, raycast against the scene and pass
    the hit voxel to `layer.lift` only if the grid matches. Otherwise
    `lift` returns `Ok(None)`. The
@@ -1447,6 +1456,13 @@ above 65,536 cells. An accepted deposit must be face-connected and cannot
 overwrite existing terrain. Colours and material IDs survive later cuts,
 including buried cells. Deposits and their support contacts stay resident
 until you enable streaming.
+
+Both methods check the **final** cells after any rotation and vertical
+correction, before removing the source. They test nearby shapes against
+individual cell interiors, including sleeping and suspended bodies.
+Flush contacts and solver tolerance are allowed. A simplified neighbour
+uses its shared full-resolution boxes for this check, so restoring contact
+detail cannot put a previously omitted tip inside the new deposit.
 
 - `try_settle` requires a sleeping dynamic body or tracked static rest.
   It samples the centres of destination cells at the chosen pose and
@@ -1468,7 +1484,9 @@ For irregular pages it tries both horizontal orders and keeps the smaller
 cover, preserving openings and the original order on ties. The same
 routine applies to moving voxel parts and static pages. With
 `PhysicsWorld::with_paged_terrain`, a deposit patches affected 16³ pages
-in installed chunks. New chunks use the usual asynchronous load path.
+in installed chunks. Adding cells to an existing page preserves the
+collider handle used to track resting supports. Cutting the page
+invalidates those supports. New chunks use the usual asynchronous load path.
 
 #### Streaming settled rubble
 

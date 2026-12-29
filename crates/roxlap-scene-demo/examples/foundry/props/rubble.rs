@@ -3,7 +3,8 @@
 use super::{Kind, Works, cascade::on_ground};
 use glam::DVec3;
 use roxlap_physics::{
-    Anchor, BodyId, PhysicsWorld, RubbleLayer, RubblePolicy, TerrainChipping, TerrainPiece,
+    Anchor, BodyId, PhysicsWorld, RubbleLayer, RubbleOutcome, RubblePolicy, TerrainChipping,
+    TerrainPiece,
 };
 use roxlap_scene::{GridId, GridTransform, RayHit, Scene};
 use std::{
@@ -70,11 +71,37 @@ struct Stamp {
     revisions: [u64; 2],
 }
 
+struct Deferred {
+    retry: u64,
+    stamp: Stamp,
+    blocker: Option<(BodyId, DVec3, glam::DQuat)>,
+}
+
+impl Deferred {
+    fn unchanged(&self, tick: u64, stamp: &Stamp, world: &PhysicsWorld) -> bool {
+        if tick < self.retry {
+            return true;
+        }
+        if *stamp != self.stamp {
+            return false;
+        }
+        let Some((id, position, rotation)) = self.blocker else {
+            return true;
+        };
+        // A shape can be edited in place. Recheck even a stationary
+        // obstacle after ten seconds, within the usual projection budget.
+        tick < self.retry + 4 * RETRY
+            && world
+                .body(id)
+                .is_some_and(|b| b.position == position && b.rotation == rotation)
+    }
+}
+
 #[derive(Default)]
 struct Candidates {
     cursor: usize,
     tick: u64,
-    deferred: HashMap<BodyId, (u64, Stamp)>,
+    deferred: HashMap<BodyId, Deferred>,
 }
 
 impl Candidates {
@@ -85,10 +112,33 @@ impl Candidates {
         }
     }
 
-    fn deferred(&self, id: BodyId, stamp: &Stamp) -> bool {
-        self.deferred
-            .get(&id)
-            .is_some_and(|(until, last)| self.tick < *until || stamp == last)
+    fn defer(
+        &mut self,
+        id: BodyId,
+        stamp: Stamp,
+        outcome: RubbleOutcome,
+        world: &mut PhysicsWorld,
+        supports: Option<[GridId; 2]>,
+    ) {
+        let blocker = match outcome {
+            RubbleOutcome::Occupied(other) => {
+                // A supported fit with no room to merge can rest at the
+                // original pose. Lost support or an impact still wakes it.
+                if let Some(grids) = supports {
+                    world.rest_debris(id, |grid, _| grids.contains(&grid));
+                }
+                world.body(other).map(|b| (other, b.position, b.rotation))
+            }
+            _ => None,
+        };
+        self.deferred.insert(
+            id,
+            Deferred {
+                retry: self.tick + RETRY,
+                stamp,
+                blocker,
+            },
+        );
     }
 
     fn probe(
@@ -112,7 +162,11 @@ impl Candidates {
             cells,
             revisions,
         };
-        (!self.deferred(prop.id, &stamp)).then_some(stamp)
+        let waiting = self
+            .deferred
+            .get(&prop.id)
+            .is_some_and(|d| d.unchanged(self.tick, &stamp, world));
+        (!waiting).then_some(stamp)
     }
 }
 
@@ -391,18 +445,20 @@ impl Works {
                 scan.cursor = index;
                 break;
             }
-            if pile.layer.try_pack(
+            let outcome = pile.layer.try_pack_detailed(
                 world,
                 scene,
                 &mut chips.materials,
                 &prop.debris(),
                 pile.ground,
-            )? {
+            )?;
+            if outcome == RubbleOutcome::Merged {
                 self.props.swap_remove(index);
                 scan.cursor = index;
                 break;
             }
-            scan.deferred.insert(prop.id, (scan.tick + RETRY, stamp));
+            let supports = (!self.exact_debris).then_some([pile.base, pile.layer.grid()]);
+            scan.defer(prop.id, stamp, outcome, world, supports);
             cells += count;
             tries += 1;
             if tries == ATTEMPTS {
@@ -531,9 +587,14 @@ mod tests {
         assert_eq!(anchors.len(), 1);
     }
 
-    #[test]
-    fn mixed_fragments_settle_behind_awake_props_in_one_tick() {
-        let mut world = PhysicsWorld::with_paged_terrain(Config::default()).unwrap();
+    fn stone_court() -> (
+        roxlap_scene::Scene,
+        PhysicsWorld,
+        super::Works,
+        roxlap_physics::TerrainChipping,
+        roxlap_scene::GridId,
+    ) {
+        let world = PhysicsWorld::with_paged_terrain(Config::default()).unwrap();
         let mut scene = roxlap_scene::Scene::new();
         let base = scene.add_grid(GridTransform::identity());
         scene.grid_mut(base).unwrap().set_rect(
@@ -551,7 +612,63 @@ mod tests {
                 crate::play::DEBRIS_STREAM,
             )
             .unwrap();
-        let mut chips = roxlap_physics::TerrainChipping::default();
+        let chips = roxlap_physics::TerrainChipping::default();
+        (scene, world, works, chips, base)
+    }
+
+    #[test]
+    fn occupied_stone_can_rest_on_its_support_until_the_neighbour_leaves() {
+        let (mut scene, mut world, mut works, mut chips, _) = stone_court();
+        let pos = IVec3::new(0, 0, 8);
+        let id = works.drop_test_stone(&mut world, pos);
+        let anchor = Anchor {
+            center: pos.as_dvec3(),
+            radius: 30.,
+        };
+        for _ in 0..180 {
+            while !world.step(&scene, &[anchor]).unwrap().advanced {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            if works
+                .rubble
+                .as_ref()
+                .unwrap()
+                .layer
+                .ready_to_pack(&world, id)
+            {
+                break;
+            }
+        }
+        assert!(!world.body(id).unwrap().sleeping);
+        let blocker = world
+            .spawn(roxlap_physics::Body::ball([0.5, 0.5, 8.5].into(), 0.25, 1.))
+            .unwrap();
+        works
+            .update_rubble(&mut world, &mut scene, &mut chips)
+            .unwrap();
+        assert_eq!(works.rubble_count(), 0);
+        assert!(world.resting_debris(id));
+        let retry = works.rubble.as_ref().unwrap().candidates.deferred[&id].retry;
+        for _ in 0..=super::RETRY {
+            works
+                .update_rubble(&mut world, &mut scene, &mut chips)
+                .unwrap();
+        }
+        assert_eq!(
+            works.rubble.as_ref().unwrap().candidates.deferred[&id].retry,
+            retry
+        );
+        assert!(world.remove(blocker));
+        works
+            .update_rubble(&mut world, &mut scene, &mut chips)
+            .unwrap();
+        assert!(world.body(id).is_none());
+        assert_eq!(works.rubble_count(), 1);
+    }
+
+    #[test]
+    fn mixed_fragments_settle_behind_awake_props_in_one_tick() {
+        let (mut scene, mut world, mut works, mut chips, base) = stone_court();
         for x in 0..8 {
             works.drop_test_stone(&mut world, IVec3::new(x * 8, 0, -300));
         }
@@ -587,14 +704,14 @@ mod tests {
         works
             .update_rubble(&mut world, &mut scene, &mut chips)
             .unwrap();
-        let retry = works.rubble.as_ref().unwrap().candidates.deferred[&id].0;
+        let retry = works.rubble.as_ref().unwrap().candidates.deferred[&id].retry;
         for _ in 0..=super::RETRY {
             works
                 .update_rubble(&mut world, &mut scene, &mut chips)
                 .unwrap();
         }
         assert_eq!(
-            works.rubble.as_ref().unwrap().candidates.deferred[&id].0,
+            works.rubble.as_ref().unwrap().candidates.deferred[&id].retry,
             retry
         );
         scene.grid_mut(base).unwrap().set_rect(
@@ -602,6 +719,22 @@ mod tests {
             [8, 8, 13].into(),
             Some(paint(0x84_b1_ad)),
         );
+        // A body can leave the destination without changing the original
+        // sleeper's pose or either terrain revision.
+        let blocker = world
+            .spawn(roxlap_physics::Body::ball([0.5, 0.5, 8.5].into(), 0.25, 1.))
+            .unwrap();
+        works
+            .update_rubble(&mut world, &mut scene, &mut chips)
+            .unwrap();
+        assert_eq!(works.rubble_count(), 0);
+        assert!(world.remove(blocker));
+        for _ in 1..super::RETRY {
+            works
+                .update_rubble(&mut world, &mut scene, &mut chips)
+                .unwrap();
+            assert_eq!(works.rubble_count(), 0);
+        }
         works
             .update_rubble(&mut world, &mut scene, &mut chips)
             .unwrap();
