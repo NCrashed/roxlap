@@ -90,6 +90,13 @@ impl PhysicsWorld {
             && b.angvel().length_squared() <= 0.04
     }
 
+    pub(crate) fn quiet_on(&self, id: BodyId, base: GridId, layer: GridId) -> bool {
+        self.quiet(id)
+            && self
+                .rest_supports(id, |grid, _| grid == base || grid == layer)
+                .is_some()
+    }
+
     /// After a solved tick, make a nearly motionless free stone part of a
     /// reversible pile. The predicate admits terrain by grid and lower corner
     /// of its collision page (whole chunk if not using paged terrain).

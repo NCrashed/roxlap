@@ -52,6 +52,18 @@ fn column(v: TerrainVoxel) -> ColumnSpan {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    Exact,
+    Pack,
+}
+
+enum Contact {
+    Overlap,
+    Air,
+    Supported(Vec<IVec3>),
+}
+
 #[derive(Clone)]
 struct Stone {
     cells: Vec<IVec3>,
@@ -88,39 +100,82 @@ impl Stone {
     fn fit(
         base: &Grid,
         layer: &Grid,
+        voxels: &mut [TerrainVoxel],
+        policy: Solidity,
+        support: impl Fn(IVec3) -> bool,
+        mode: Placement,
+    ) -> Option<Self> {
+        if let Some(passable) = policy.passable
+            && voxels.iter().any(|v| passable(v.color))
+        {
+            return None;
+        }
+        let limit = if mode == Placement::Pack { 2 } else { 0 };
+        let (dz, feet) = Self::surface(base, layer, voxels, policy, support, limit)?;
+        let cells: Vec<_> = voxels
+            .iter_mut()
+            .map(|v| {
+                v.at.z += dz;
+                v.at
+            })
+            .collect();
+        (mode == Placement::Pack || connected(&cells)).then(|| Self::new(cells, feet))
+    }
+
+    fn surface(
+        base: &Grid,
+        layer: &Grid,
         voxels: &[TerrainVoxel],
         policy: Solidity,
         support: impl Fn(IVec3) -> bool,
-    ) -> Option<Self> {
-        let mut cells = Vec::with_capacity(voxels.len());
-        let mut feet = Vec::new();
-        for voxel in voxels {
-            let at = voxel.at;
-            if !Self::vacant(base, layer, voxel, policy) {
-                return None;
-            }
-            cells.push(at);
-            let below = at + IVec3::Z;
-            if plan::blocks(layer, below, policy)
-                || (support(below) && plan::blocks(base, below, policy))
-            {
-                feet.push(below);
+        limit: i32,
+    ) -> Option<(i32, Vec<IVec3>)> {
+        let mut dz = 0;
+        // Walk only towards the first clear surface. Never jump through
+        // an obstacle to reach another floor or move an object sideways.
+        loop {
+            let points = voxels.iter().map(|v| v.at + IVec3::Z * dz);
+            match Self::contact(base, layer, points, policy, &support)? {
+                Contact::Overlap if dz <= 0 && dz > -limit => dz -= 1,
+                Contact::Air if dz >= 0 && dz < limit => dz += 1,
+                Contact::Supported(feet) => return Some((dz, feet)),
+                _ => return None,
             }
         }
-        if feet.is_empty() || !connected(&cells) {
-            return None;
-        }
-        Some(Self::new(cells, feet))
     }
 
-    fn vacant(base: &Grid, layer: &Grid, voxel: &TerrainVoxel, policy: Solidity) -> bool {
-        let at = voxel.at;
+    fn contact(
+        base: &Grid,
+        layer: &Grid,
+        points: impl Iterator<Item = IVec3> + Clone,
+        policy: Solidity,
+        support: &impl Fn(IVec3) -> bool,
+    ) -> Option<Contact> {
+        if points.clone().any(|p| Self::reserved(base, p)) {
+            return None;
+        }
+        if points
+            .clone()
+            .any(|p| base.voxel_solid(p) || layer.voxel_solid(p))
+        {
+            return Some(Contact::Overlap);
+        }
+        let feet: Vec<_> = points
+            .map(|p| p + IVec3::Z)
+            .filter(|&p| {
+                plan::blocks(layer, p, policy) || (plan::blocks(base, p, policy) && support(p))
+            })
+            .collect();
+        Some(if feet.is_empty() {
+            Contact::Air
+        } else {
+            Contact::Supported(feet)
+        })
+    }
+
+    fn reserved(base: &Grid, at: IVec3) -> bool {
         let (chunk, local) = voxel_split(at);
-        local.z != CHUNK_SIZE_Z - 1
-            && !policy.passable.is_some_and(|pass| pass(voxel.color))
-            && base.archived_chunk(chunk).is_none()
-            && !base.voxel_solid(at)
-            && !layer.voxel_solid(at)
+        local.z == CHUNK_SIZE_Z - 1 || base.archived_chunk(chunk).is_some()
     }
 
     fn disturbed(&self, base: &Grid, layer: &Grid, edited: bool, policy: Solidity) -> bool {
@@ -151,10 +206,8 @@ fn layer_remove(layer: &mut Grid, at: IVec3) {
 }
 
 impl PhysicsWorld {
-    fn can_merge(&self, id: crate::BodyId, pose: crate::BodyState) -> bool {
-        pose.sleeping
-            && !pose.suspended
-            && (self.sim.bodies[id.0].is_dynamic() || self.resting_debris(id))
+    fn free_fragment(&self, id: crate::BodyId) -> bool {
+        id.0 != self.fixed
             && !self.attached(id)
             && self
                 .fractures
@@ -209,6 +262,12 @@ impl RubbleLayer {
         self.stones.len()
     }
 
+    /// Number of voxels in resident stones, excluding archived deposits.
+    #[must_use]
+    pub fn voxel_count(&self) -> usize {
+        self.stones.iter().map(|s| s.cells.len()).sum()
+    }
+
     /// Whether this layer has no resident stones.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -260,12 +319,72 @@ impl RubbleLayer {
         fragment: &Debris<'_, T>,
         support: impl Fn(IVec3) -> bool,
     ) -> io::Result<bool> {
+        self.deposit(world, scene, materials, fragment, support, Placement::Exact)
+    }
+
+    /// Check the body's motion, contacts and attachments without scanning its
+    /// voxels. Call after a solved tick. [`Self::try_pack`] rechecks eligibility
+    /// and requires actual solid support at the new voxel positions.
+    #[must_use]
+    pub fn ready_to_pack(&self, world: &PhysicsWorld, id: crate::BodyId) -> bool {
+        world
+            .body(id)
+            .is_some_and(|pose| self.eligible(world, id, pose, Placement::Pack))
+    }
+
+    fn eligible(
+        &self,
+        world: &PhysicsWorld,
+        id: crate::BodyId,
+        pose: crate::BodyState,
+        mode: Placement,
+    ) -> bool {
+        let stable = match mode {
+            Placement::Exact => {
+                pose.sleeping && (world.sim.bodies[id.0].is_dynamic() || world.resting_debris(id))
+            }
+            Placement::Pack => pose.sleeping || world.quiet_on(id, self.base, self.grid),
+        };
+        stable && !pose.suspended && world.free_fragment(id)
+    }
+
+    /// Like [`Self::try_settle`], also accept a sleeping fragment parked by
+    /// [`crate::DebrisStream`] or a quiet body with sustained low velocity and
+    /// a solved supporting contact. Close a vertical gap or penetration of
+    /// at most two grid cells. Each source voxel, including its material,
+    /// is placed once in a face-connected deposit. If a centre cannot be
+    /// matched within two cells before vertical adjustment, refuse the
+    /// whole fragment. Use only for debris, on stable ground. A
+    /// successful deposit is still separately pickable and reversible.
+    ///
+    /// # Errors
+    /// As for [`Self::try_settle`].
+    pub fn try_pack<T>(
+        &mut self,
+        world: &mut PhysicsWorld,
+        scene: &mut Scene,
+        materials: &mut TerrainMaterials,
+        fragment: &Debris<'_, T>,
+        support: impl Fn(IVec3) -> bool,
+    ) -> io::Result<bool> {
+        self.deposit(world, scene, materials, fragment, support, Placement::Pack)
+    }
+
+    fn deposit<T>(
+        &mut self,
+        world: &mut PhysicsWorld,
+        scene: &mut Scene,
+        materials: &mut TerrainMaterials,
+        fragment: &Debris<'_, T>,
+        support: impl Fn(IVec3) -> bool,
+        mode: Placement,
+    ) -> io::Result<bool> {
         fragment.validate()?;
         let id = fragment.body;
         let pose = world
             .body(id)
             .ok_or_else(|| invalid("expired rubble body"))?;
-        if !world.can_merge(id, pose) {
+        if !self.eligible(world, id, pose, mode) {
             return Ok(false);
         }
         let (base, layer) = self.grids(scene, materials)?;
@@ -273,10 +392,17 @@ impl RubbleLayer {
         {
             return Ok(false);
         }
-        let Some(voxels) = projection::project(fragment, pose, layer.transform) else {
+        let Some(mut voxels) = projection::project(fragment, pose, layer.transform, mode) else {
             return Ok(false);
         };
-        let Some(stone) = Stone::fit(base, layer, &voxels, world.terrain.policy, support) else {
+        let Some(stone) = Stone::fit(
+            base,
+            layer,
+            &mut voxels,
+            world.terrain.policy,
+            support,
+            mode,
+        ) else {
             return Ok(false);
         };
         if self
