@@ -75,6 +75,8 @@ mod options;
 mod particles;
 mod picking;
 mod prepared_sprite;
+mod resolution;
+pub use resolution::DynamicResolution;
 mod sprites;
 
 pub use aerial::aerial_color;
