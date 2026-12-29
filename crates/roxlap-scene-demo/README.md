@@ -21,10 +21,29 @@ covers controls, saves, destruction and profiling.
 | The same brush on terrain and moving objects | [`VoxelHit`](../roxlap-scene/src/brush.rs) from a terrain ray or `VoxelShape::pick` | [Ground selection](examples/foundry/quarry.rs) and [prop editing](examples/foundry/edit.rs) |
 | Editing an object without replacing its whole model | [`VoxelSource`](../roxlap-scene/src/voxel_source.rs), [`VoxelTiles`](../roxlap-render/src/tiles.rs) and [`TiledSprites`](../roxlap-render/src/tiles/instances.rs) | [Strokes](examples/foundry/edit.rs) and [render updates](examples/foundry/props/presentation.rs) |
 | Pulling a body by a picked corner | [`PhysicsWorld::pin_at`, `move_pin` and `joint_points`](../roxlap-physics/src/joint.rs) | [Grab and release](examples/foundry/play.rs) |
+| Camera motion and frame cues | [`tour::Pose`, `ease` and `cues`](../roxlap-render/src/tour.rs) | [Workshop script](examples/foundry/tours.rs) and [festival shots](examples/foundry/props/city/arena.rs) |
+| Adaptive destruction detail | [`SimulationBudget`](../roxlap-physics/src/budget.rs) | [Fragment limits and overrides](examples/foundry/props/budget.rs) |
+| Verlet joints on moving voxel shapes | [`MovingSupports` and `JointContacts`](../roxlap-physics/src/supports.rs) | [Skeleton and friction](examples/foundry/props/city/people/ragdoll.rs) |
+| Finishing piles outside the player radius | [`SettlingPass` and `SettlingConfig`](../roxlap-physics/src/settling.rs) | [Debris filter and extra anchor](examples/foundry/props/rubble.rs) |
+| Recovering an audio output after device loss | [`output::Output` and `DeviceWorker`](../roxlap-audio/src/output.rs) | [Playback and the scene sound bank](examples/foundry/sound.rs) |
 | Automatic internal resolution | [`DynamicResolution`](../roxlap-render/src/resolution.rs) | [Presets](examples/foundry/quality.rs) and [frame timing](examples/foundry/main.rs) |
 | Material sounds from solver contacts | [`impact::Thresholds` and `impact::Bank`](../roxlap-audio/src/impact.rs) | [Surface mapping](examples/foundry/props/city/contacts.rs) and [playback](examples/foundry/sound/city.rs) |
 | Native MP4 clips with optional game audio | [`roxlap_capture::Recorder`](../roxlap-capture/src/lib.rs) | [F10 notifications and paths](examples/foundry/recorder.rs) and [frame loop](examples/foundry/main.rs) |
 | Settled fragments that become editable terrain | [`RubbleLayer::pack_next` and `RubbleBudget`](../roxlap-physics/README.md#integrating-a-pile) | [Placement rules](examples/foundry/props/rubble.rs) |
+
+### Keeping simulation and presentation independent
+
+Feed one completed tick's elapsed time to `SimulationBudget::observe`.
+The default four pressure levels let a game choose cheaper work when the
+simulation runs late. Foundry changes fragment thresholds and preserves
+the fixed time step. Call `SettlingPass::start` after a collapse. Each tick,
+pass eligible body states lazily to `advance` and append `anchor()` to the
+next step's normal anchors while it returns `Some`.
+
+For one-way contacts, clear `MovingSupports` once per tick and add the
+before and after poses of each moving shape. Build contacts once per
+skeleton and reuse them through all constraint iterations. The game
+defines joint radii, maximum travel, bones and friction.
 
 ### Presenting a changing world
 
@@ -97,6 +116,15 @@ Add `roxlap-capture` to a native game and put FFmpeg with `libx264` on
 `PATH`. Keep one `Recorder` in the window state. Choose the output size
 once. Changes to the renderer's resolution are letterboxed to fit the clip.
 
+For a custom audio backend enable `roxlap-audio/capture` and
+`roxlap-capture/audio`. Split `MixTap::new()` into the device tap and host
+control. In each output callback call `tap.buffer(sample_rate)` and push
+the final stereo pairs into that writer before sample conversion.
+Use `control.capture()` inside `recorder.toggle(|| ...)` to attach the
+reader via `options.with_audio(mix)`. The callback never waits for FFmpeg.
+If a screenshot needs the renderer's one readback slot, skip requesting a
+video frame on that draw.
+
 ```rust
 let mut options = RecordingOptions::new("clips", (1280, 720));
 options.prefix = "replay".into();
@@ -112,8 +140,9 @@ draw_and_present(renderer);
 recorder.submit_frame(renderer);
 ```
 
-With the `audio` feature, call `options.with_audio(mix)` before starting,
-using a fresh `mix` from `KiraAudio::capture_mix()`. The tap records the game
+For Kira enable both `roxlap-audio/kira` and `roxlap-capture/audio`. Call
+`options.with_audio(mix)` before starting with a fresh reader from
+`KiraAudio::capture_mix()`. The tap records the game
 mix without microphone or system audio. A silent recording needs no audio
 device. The capture slot belongs to the recorder between the two frame calls.
 Call `recorder.stop()` on the second key press and keep polling until the
