@@ -84,9 +84,7 @@ pub(crate) fn configure(grid: GridId) -> TerrainChipping {
     chips.limits.loose = crate::quarry::MAX_LOOSE;
     chips.limits.search = 2 * chips.limits.loose;
     let map = &mut chips.materials;
-    map.set_interior(SANDSTONE, paint(0xef_af_74));
-    map.set_interior(GRANITE, paint(0x91_b9_be));
-    map.set_interior(TIMBER, paint(0xc0_81_47));
+    super::interiors::configure(map, 0xef_af_74, 0x91_b9_be);
     for (x, id) in [(WEST, SANDSTONE), (EAST, GRANITE)] {
         map.paint(
             grid,

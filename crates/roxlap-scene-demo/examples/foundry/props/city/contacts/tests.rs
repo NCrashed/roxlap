@@ -48,7 +48,7 @@ fn stone(
     material: u8,
     kg: f64,
 ) -> BodyId {
-    let mut stone = Volume::new([2; 3], 1., kg, |grid| {
+    let mut stone = Volume::new([2; 3], 1., kg, None, |grid| {
         grid.set_rect(
             PIVOT - IVec3::splat(2),
             PIVOT + IVec3::ONE,

@@ -79,13 +79,17 @@ fn snapshot(g: &Grid, stone: Sandstone) -> Vec<(IVec3, MasonryMaterial)> {
     cells
 }
 
-fn notch(g: &mut Grid) {
+fn notch(g: &mut Grid, grid: GridId, chips: &TerrainChipping) {
     let cells: Vec<_> = (133..=137)
         .flat_map(|z| (-3..=3).flat_map(move |y| [X - 3, X - 2].map(|x| IVec3::new(x, y, z))))
         .filter(|&p| g.voxel_solid(p))
         .collect();
     if !cells.is_empty() {
-        g.carve_cells_with_colfunc(&cells, |_| crate::architecture::paint(0xb9_67_43));
+        g.carve_cells_with_colfunc(&cells, |p| {
+            chips
+                .materials
+                .interior_at(grid, p, crate::architecture::paint(0xb9_67_43))
+        });
     }
 }
 
@@ -216,12 +220,7 @@ impl Arcade {
         let mut chips = TerrainChipping::default();
         chips.limits.loose = crate::quarry::MAX_LOOSE;
         chips.limits.search = 4 * chips.limits.loose;
-        chips
-            .materials
-            .set_interior(SANDSTONE, crate::architecture::paint(0xef_af_74));
-        chips
-            .materials
-            .set_interior(GRANITE, crate::architecture::paint(0x91_b9_be));
+        super::interiors::configure(&mut chips.materials, 0xef_af_74, 0x91_b9_be);
         for (start, end) in [(87, CAP - 1), (CAP, BASE)] {
             chips.materials.paint(
                 grid,
@@ -424,7 +423,7 @@ impl Arcade {
     ) -> io::Result<()> {
         if trigger {
             match self.patches[0].site {
-                Site::Aqueduct(_) => notch(scene.grid_mut(self.grid).unwrap()),
+                Site::Aqueduct(_) => notch(scene.grid_mut(self.grid).unwrap(), self.grid, chips),
                 // Retain a press while an earlier edit is being analysed.
                 Site::Temple(_) => self.request_cut(temple::Cut::Brackets),
             }

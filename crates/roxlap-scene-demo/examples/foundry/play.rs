@@ -498,8 +498,9 @@ impl Playground {
             }
             Some(Selection::Ground(id, hit, _)) if !add => {
                 let grid = self.scene.grid_mut(id).unwrap();
+                let quarry = crate::quarry::Quarry::new(id, &self.chips.materials);
                 if self.works.is_rubble(id) {
-                    return Ok(!crate::quarry::cut(grid, hit, self.brush).is_empty());
+                    return Ok(!quarry.cut(grid, hit, self.brush).is_empty());
                 }
                 // The course solver detaches marked temple and city masonry.
                 // Other terrain keeps the ordinary island search.
@@ -508,9 +509,10 @@ impl Playground {
                 {
                     Ok(self
                         .works
-                        .carve_masonry(&mut self.world, grid, hit, self.brush))
+                        .carve_masonry(&mut self.world, grid, quarry, hit, self.brush))
                 } else {
-                    self.works.carve(&mut self.world, grid, hit, self.brush)
+                    self.works
+                        .carve(&mut self.world, grid, quarry, hit, self.brush)
                 }
             }
             _ => Ok(false),
@@ -748,7 +750,13 @@ impl Playground {
             self.walker,
         )?;
         if let (Some(city), Some(hit)) = (&mut self.city, impact) {
-            city.terrain_hit(&mut self.world, &mut self.scene, &mut self.works, hit)?;
+            city.terrain_hit(
+                &mut self.world,
+                &mut self.scene,
+                &mut self.works,
+                &self.chips.materials,
+                hit,
+            )?;
         }
         Ok(())
     }
@@ -762,9 +770,15 @@ impl Playground {
                 &mut self.world,
                 &mut self.works,
                 &mut self.scene,
+                &self.chips.materials,
                 self.impacts.terrain(),
             )?;
-            city.commands(&mut self.world, &mut self.scene, blast);
+            city.commands(
+                &mut self.world,
+                &mut self.scene,
+                &self.chips.materials,
+                blast,
+            );
             city.step(
                 &mut self.world,
                 &mut self.scene,

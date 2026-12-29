@@ -116,7 +116,7 @@ impl<'a> Flight<'a> {
 fn the_threshold_speed_counts_and_a_turning_beam_can_hit_with_its_tip() {
     use crate::architecture::paint;
     use glam::{DQuat, IVec3};
-    let beam = Volume::new([10, 1, 1], 1., 12., |g| {
+    let beam = Volume::new([10, 1, 1], 1., 12., None, |g| {
         g.set_rect(
             PIVOT - IVec3::X * 10,
             PIVOT + IVec3::X * 10,

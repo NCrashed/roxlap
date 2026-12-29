@@ -1520,6 +1520,58 @@ The authored graph takes linear time in members and bearings with no
 per-tick allocation or world scan. It models vertical load sharing.
 The host supplies capacities and decides which geometry to release.
 
+## Volumetric textures on cuts
+
+Press **V** in Foundry and cut into a plank between its straps. Slice
+across a trunk, a stone wall and the volcanic island in Helios. A fresh
+face samples the same field as the piece that came out of it. Drag the
+piece away and cut again. The grain moves with the piece.
+
+Use a procedural field for continuous strata, or repeat an authored block
+of colours. X varies fastest in a tile, then Y, then Z. Negative positions
+wrap in every direction. A tile with a zero extent, overflowing volume or
+the wrong colour count returns `None`.
+
+```rust
+use glam::{IVec3, UVec3};
+use roxlap_physics::{TerrainMaterials, VoxelVolume};
+use roxlap_scene::{Grid, GridId, Texture3D, VoxColor};
+
+fn sandstone(map: &mut TerrainMaterials, id: GridId, prop: &Grid) -> VoxelVolume {
+    let stone = 2;
+    let light = VoxColor::rgb(223, 181, 126);
+    let dark = VoxColor::rgb(183, 142, 98);
+    let layers = Texture3D::tiled(UVec3::new(1, 1, 4), [light, light, dark, light])
+        .expect("one colour per cell");
+    map.set_default(id, stone);
+    map.set_interior(stone, layers.clone());
+
+    // A single block of the same physical material with diagonal bedding.
+    let veins = Texture3D::from_fn(move |p| {
+        if (p.x + 2 * p.z).rem_euclid(9) == 0 { dark } else { light }
+    });
+    map.paint_textured(id, IVec3::splat(-12), IVec3::splat(12), stone, veins);
+    VoxelVolume::from_grid_with_interior(prop, &layers)
+}
+```
+
+- `set_interior` accepts a `VoxColor` or a `Texture3D`. Material textures use
+  signed grid coordinates across every chunk. For `paint_textured`, zero is
+  the minimum corner of the entire box. The last painted box wins, including
+  a plain `paint` that restores the material texture.
+- Terrain keeps its sparse VXL storage. Impacts and demolition workers sample
+  buried cells as needed. Authored surface colours and deposited rubble take
+  priority. For a custom brush use
+  `grid.carve_cells_with_colfunc(&cut, |p| map.interior_at(id, p, face))`.
+- Importing a prop bakes the field into its existing solid cells. Their
+  colours survive recentering, splitting and saving. Existing saved cells
+  retain their colours. Recreate terrain assignments when loading the scene.
+  Keep samplers deterministic and safe to call concurrently. A clone shares
+  the tile or callback with the original.
+
+See [the Foundry materials](../roxlap-scene-demo/examples/foundry/props/interiors.rs)
+for wood rings, mineral veins and staggered stone courses.
+
 ## Chipping static terrain
 
 `Impacts::terrain()` identifies the struck grid, chunk, grid-local cell and

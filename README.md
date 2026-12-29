@@ -66,7 +66,9 @@ the falling rocks back towards the forum and watch a pyroclastic surge
 sweep down the avenue. Walls shelter the street behind them. Arches
 let the pressure through, and exposed piers can snap together. Aim at
 one building and press **B** to undermine it. Add `--scripted-collapse`
-for the original full-city demolition.
+for the original full-city demolition. Press **V** and carve into a wall
+or a tree to see [volumetric materials](crates/roxlap-physics/README.md#volumetric-textures-on-cuts)
+on the cut and inside the loose pieces.
 
 Walk down the avenue to hear the stallholders at the market. Follow the
 cypresses to the Colosseum or start at its gate with `--colosseum --fresh`.

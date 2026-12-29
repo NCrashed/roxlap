@@ -67,9 +67,37 @@ pub(crate) fn slope_at(dx: i32, y: i32) -> (i32, u32) {
     (z as i32, rock)
 }
 
+const EXTENT: i32 = 202;
+
+pub(super) fn cone_interior(id: roxlap_scene::GridId, map: &mut roxlap_physics::TerrainMaterials) {
+    use glam::IVec3;
+    let lo = IVec3::new(VENT.x as i32 - EXTENT, -EXTENT, -128);
+    let hi = IVec3::new(VENT.x as i32 + EXTENT, EXTENT, 228);
+    let texture = roxlap_scene::Texture3D::from_fn(move |local| {
+        let p = lo + local;
+        let dx = p.x - VENT.x as i32;
+        let (top, _) = slope_at(dx, p.y);
+        if top > 208 || p.z < top {
+            return crate::props::interiors::soil(p);
+        }
+        let n = grain(dx + 3 * p.z, p.y - p.z);
+        let fault = (dx - 2 * p.y
+            + p.z.div_euclid(3)
+            + (grain(dx.div_euclid(6), p.y.div_euclid(5)) % 3) as i32)
+            .rem_euclid(31);
+        let base = match fault {
+            0 if p.z > top + 3 => 0xe9_48_0b,
+            0..=2 => 0x66_2e_29,
+            _ => 0x2d_23_30,
+        };
+        paint(base + (n % 20) * 0x01_01_01)
+    });
+    map.paint_textured(id, lo, hi, super::SOIL, texture);
+}
+
 pub(super) fn island(cols: &mut Vec<ColumnSpan>) {
-    for dx in -202..=202 {
-        for y in -202..=202 {
+    for dx in -EXTENT..=EXTENT {
+        for y in -EXTENT..=EXTENT {
             let (z, rock) = slope_at(dx, y);
             if z > 208 {
                 continue;
@@ -113,9 +141,11 @@ fn launch(world: &mut PhysicsWorld, works: &mut Works, index: usize) -> io::Resu
         .as_dvec3();
     let v = (to - VENT) / seconds - DVec3::Z * (0.5 * 9.81 * SCALE * seconds);
     let radius = 9 + index as u32 % 3;
-    let mut rock = Volume::new([12; 3], 1., 140., |g| {
+    let texture =
+        roxlap_scene::Texture3D::from_fn(move |p| paint(basalt(p.x, p.y, p.z, index as i32)));
+    let mut rock = Volume::new([12; 3], 1., 140., Some(&texture), |g| {
         g.set_sphere_with_colfunc(PIVOT, radius, SpanOp::Insert, |x, y, z| {
-            paint(basalt(x, y, z, index as i32))
+            texture.sample(glam::IVec3::new(x, y, z))
         });
     })?;
     // This prop appears after registration. Publish its initial sprite pages.
@@ -167,6 +197,7 @@ impl City {
         world: &mut PhysicsWorld,
         works: &mut Works,
         scene: &mut Scene,
+        materials: &super::TerrainMaterials,
         hits: &[TerrainImpact],
     ) -> io::Result<()> {
         let Some(t) = self.wave else { return Ok(()) };
@@ -178,7 +209,7 @@ impl City {
                 prop.kind = Kind::DEBRIS;
                 self.sounds
                     .push(crate::sound::city::Cue::collapse(hit.cell.as_dvec3()));
-                self.crater(world, scene, hit);
+                self.crater(world, scene, materials, hit);
             } else if t >= 720 {
                 prop.kind = Kind::DEBRIS;
             }
@@ -186,7 +217,13 @@ impl City {
         Ok(())
     }
 
-    fn crater(&mut self, world: &mut PhysicsWorld, scene: &mut Scene, hit: &TerrainImpact) {
+    fn crater(
+        &mut self,
+        world: &mut PhysicsWorld,
+        scene: &mut Scene,
+        materials: &super::TerrainMaterials,
+        hit: &TerrainImpact,
+    ) {
         if hit.grid != self.grid || hit.speed < 3. {
             return;
         }
@@ -210,7 +247,9 @@ impl City {
                 }
             }
         }
-        world.carve_cells(scene, self.grid, &cells, |_| paint(0xdf_b5_7e));
+        world.carve_cells(scene, self.grid, &cells, |p| {
+            materials.interior_at(self.grid, p, paint(0xdf_b5_7e))
+        });
         self.district.wake(self.buildings[i]);
         self.settling[i] = 180;
     }
@@ -225,6 +264,10 @@ fn city_bomb_publishes_a_solid_sprite_and_starts_above_the_vent() {
     assert_eq!(start.position, VENT);
     assert!(start.velocity.x > 0. && start.velocity.z < 0.);
     let rock = &mut works.props[0].volume;
+    assert_eq!(
+        rock.grid.voxel_color(PIVOT),
+        Some(paint(basalt(32, 32, 32, 0)))
+    );
     let pages = rock
         .tiles
         .publish(&rock.grid, roxlap_render::Backend::Gpu)

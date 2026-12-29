@@ -70,56 +70,78 @@ fn island(g: &Grid, seed: IVec3, fixed: impl Fn(IVec3) -> bool) -> (Vec<IVec3>, 
     (cells, true)
 }
 
-fn extract(g: &mut Grid, cells: &[IVec3]) -> (IVec3, VoxelVolume) {
-    let origin = cells[0];
-    let mut v = VoxelVolume::default();
-    for &p in cells {
-        let color = g.voxel_color(p).unwrap_or(VoxColor::BEDROCK_FALLBACK);
-        v.set_voxel(PIVOT + p - origin, Some(color));
+/// Material lookup for the source grid, before recentering a loose island.
+#[derive(Clone, Copy)]
+pub struct Quarry<'a> {
+    id: GridId,
+    materials: &'a roxlap_physics::TerrainMaterials,
+}
+
+impl<'a> Quarry<'a> {
+    pub fn new(id: GridId, materials: &'a roxlap_physics::TerrainMaterials) -> Self {
+        Self { id, materials }
     }
-    g.carve_cells_with_colfunc(cells, |_| VoxColor::BEDROCK_FALLBACK);
-    (origin, v)
-}
 
-/// Recheck one surviving component after an external terrain edit.
-pub fn release(
-    g: &mut Grid,
-    seed: IVec3,
-    anchor: impl Fn(IVec3) -> bool,
-) -> Option<(IVec3, VoxelVolume)> {
-    if !g.voxel_solid(seed) || anchor(seed) {
-        return None;
+    fn extract(self, g: &mut Grid, cells: &[IVec3]) -> (IVec3, VoxelVolume) {
+        let origin = cells[0];
+        let mut v = VoxelVolume::default();
+        for &p in cells {
+            let color = g.voxel_color(p).unwrap_or_else(|| {
+                self.materials
+                    .interior_at(self.id, p, VoxColor::BEDROCK_FALLBACK)
+            });
+            let local = PIVOT + p - origin;
+            v.set_voxel(local, Some(color));
+            v.set_material(local, self.materials.at(self.id, p));
+        }
+        g.carve_cells_with_colfunc(cells, |p| {
+            self.materials
+                .interior_at(self.id, p, VoxColor::BEDROCK_FALLBACK)
+        });
+        (origin, v)
     }
-    let (cells, loose) = island(g, seed, anchor);
-    loose.then(|| extract(g, &cells))
-}
 
-pub fn cut(g: &mut Grid, hit: VoxelHit, radius: i32) -> Vec<IVec3> {
-    let removed: Vec<_> = brush(hit, false, radius)
-        .filter(|&p| g.voxel_solid(p))
-        .collect();
-    let face = g
-        .voxel_color(hit.cell)
-        .unwrap_or(VoxColor::BEDROCK_FALLBACK);
-    g.carve_cells_with_colfunc(&removed, |_| face);
-    removed
-}
+    /// Recheck one surviving component after an external terrain edit.
+    pub fn release(
+        self,
+        g: &mut Grid,
+        seed: IVec3,
+        anchor: impl Fn(IVec3) -> bool,
+    ) -> Option<(IVec3, VoxelVolume)> {
+        if !g.voxel_solid(seed) || anchor(seed) {
+            return None;
+        }
+        let (cells, loose) = island(g, seed, anchor);
+        loose.then(|| self.extract(g, &cells))
+    }
 
-pub fn carve(g: &mut Grid, hit: VoxelHit, radius: i32) -> Vec<(IVec3, VoxelVolume)> {
-    let removed = cut(g, hit, radius);
-    let mut fixed = HashSet::new();
-    let mut debris = Vec::new();
-    for seed in removed.into_iter().flat_map(|p| FACES.map(|d| p + d)) {
-        if !fixed.contains(&seed) && g.voxel_solid(seed) {
-            let (cells, loose) = island(g, seed, |p| fixed.contains(&p));
-            if loose {
-                debris.push(extract(g, &cells));
-            } else {
-                fixed.extend(cells);
+    pub fn cut(self, g: &mut Grid, hit: VoxelHit, radius: i32) -> Vec<IVec3> {
+        let removed: Vec<_> = brush(hit, false, radius)
+            .filter(|&p| g.voxel_solid(p))
+            .collect();
+        let face = g
+            .voxel_color(hit.cell)
+            .unwrap_or(VoxColor::BEDROCK_FALLBACK);
+        g.carve_cells_with_colfunc(&removed, |p| self.materials.interior_at(self.id, p, face));
+        removed
+    }
+
+    pub fn carve(self, g: &mut Grid, hit: VoxelHit, radius: i32) -> Vec<(IVec3, VoxelVolume)> {
+        let removed = self.cut(g, hit, radius);
+        let mut fixed = HashSet::new();
+        let mut debris = Vec::new();
+        for seed in removed.into_iter().flat_map(|p| FACES.map(|d| p + d)) {
+            if !fixed.contains(&seed) && g.voxel_solid(seed) {
+                let (cells, loose) = island(g, seed, |p| fixed.contains(&p));
+                if loose {
+                    debris.push(self.extract(g, &cells));
+                } else {
+                    fixed.extend(cells);
+                }
             }
         }
+        debris
     }
-    debris
 }
 
 #[cfg(test)]
@@ -157,12 +179,15 @@ mod tests {
     #[test]
     fn only_a_surviving_unanchored_seed_can_fall() {
         let mut g = Grid::new(GridTransform::identity());
+        let id = roxlap_scene::Scene::new().add_grid(g.transform);
+        let materials = roxlap_physics::TerrainMaterials::default();
+        let quarry = Quarry::new(id, &materials);
         let seed = IVec3::new(1, 0, 10);
-        assert!(release(&mut g, seed, |_| false).is_none());
+        assert!(quarry.release(&mut g, seed, |_| false).is_none());
         g.set_voxel(seed, Some(paint(JADE)));
-        assert!(release(&mut g, seed, |p| p == seed).is_none());
+        assert!(quarry.release(&mut g, seed, |p| p == seed).is_none());
         assert!(g.voxel_solid(seed));
-        assert!(release(&mut g, seed, |_| false).is_some());
+        assert!(quarry.release(&mut g, seed, |_| false).is_some());
         assert!(!g.voxel_solid(seed));
     }
 
@@ -181,11 +206,50 @@ mod tests {
     }
 
     #[test]
+    fn brush_and_rebased_island_use_the_same_source_coordinates() {
+        let mut scene = roxlap_scene::Scene::new();
+        let id = scene.add_grid(GridTransform::identity());
+        let g = scene.grid_mut(id).unwrap();
+        let mut materials = roxlap_physics::TerrainMaterials::default();
+        materials.set_default(id, 4);
+        let shade = |p: IVec3| VoxColor::rgb(120, p.x as u8, p.z as u8);
+        materials.set_interior(4, roxlap_scene::Texture3D::from_fn(shade));
+        let q = Quarry::new(id, &materials);
+        let at = IVec3::new(9, 8, 7);
+        g.set_rect(
+            at - IVec3::new(2, 2, 0),
+            at + IVec3::new(2, 2, 5),
+            Some(paint(JADE)),
+        );
+        q.cut(
+            g,
+            VoxelHit {
+                cell: at,
+                normal: IVec3::NEG_Z,
+                distance: 0.,
+            },
+            0,
+        );
+        let fresh = at + IVec3::Z;
+        assert_eq!(g.voxel_color(fresh), Some(shade(fresh)));
+        let (origin, mut v) = q.release(g, fresh, |_| false).unwrap();
+        for p in [fresh, fresh + IVec3::Z] {
+            let local = PIVOT + p - origin;
+            assert_eq!(v.voxel_color(local), Some(shade(p)));
+            assert_eq!(v.material(local), Some(4));
+            assert!(v.set_voxel(local, None));
+        }
+    }
+
+    #[test]
     fn extraction_batches_columns_without_erasing_the_gap() {
         let mut g = Grid::new(GridTransform::identity());
+        let id = roxlap_scene::Scene::new().add_grid(g.transform);
+        let materials = roxlap_physics::TerrainMaterials::default();
+        let quarry = Quarry::new(id, &materials);
         g.set_rect(IVec3::ZERO, IVec3::splat(3), Some(paint(JADE)));
         let version = g.chunk_version(IVec3::ZERO);
-        extract(&mut g, &[IVec3::ZERO, IVec3::Z, IVec3::Z * 3]);
+        quarry.extract(&mut g, &[IVec3::ZERO, IVec3::Z, IVec3::Z * 3]);
         assert_eq!(g.chunk_version(IVec3::ZERO) - version, 1);
         assert!(g.voxel_solid(IVec3::Z * 2));
         assert!(!g.voxel_solid(IVec3::Z));
@@ -194,6 +258,9 @@ mod tests {
     #[test]
     fn cutting_splits_at_chunk_seams_without_joining_corners_or_losing_colour() {
         let mut g = Grid::new(GridTransform::identity());
+        let id = roxlap_scene::Scene::new().add_grid(g.transform);
+        let materials = roxlap_physics::TerrainMaterials::default();
+        let quarry = Quarry::new(id, &materials);
         let p = IVec3::new(0, -1, 255);
         let hit = VoxelHit {
             cell: p,
@@ -202,7 +269,7 @@ mod tests {
         };
         g.set_rect(p - IVec3::X, p + IVec3::X, Some(paint(JADE)));
         g.set_rect(p + IVec3::Z, p + 2 * IVec3::Z, Some(paint(JADE)));
-        let mut parts = carve(&mut g, hit, 0);
+        let mut parts = quarry.carve(&mut g, hit, 0);
         parts.sort_by_key(|(_, v)| v.cells().len());
         assert_eq!(parts.len(), 3);
         assert_eq!(parts[2].1.cells().len(), 2);
@@ -212,6 +279,6 @@ mod tests {
                 assert!(!g.voxel_solid(root + p - PIVOT));
             }
         }
-        assert!(carve(&mut g, hit, 0).is_empty());
+        assert!(quarry.carve(&mut g, hit, 0).is_empty());
     }
 }

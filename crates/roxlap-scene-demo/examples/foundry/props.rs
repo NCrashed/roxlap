@@ -15,6 +15,7 @@ pub(crate) mod cascade;
 pub(crate) mod city;
 mod contact;
 mod demolition;
+mod interiors;
 mod presentation;
 pub use presentation::{Drawing, Models};
 mod rubble;
@@ -306,7 +307,13 @@ impl Works {
             world.set_damping(id, 0., 1.6)?;
         }
         let scale = if kind == Kind::BELL { BELL_SCALE } else { 1. };
-        let mut volume = Volume::new(kind.half, scale, body.mass, paint_grid)?;
+        let mut volume = Volume::new(
+            kind.half,
+            scale,
+            body.mass,
+            interiors::prop(kind).as_ref(),
+            paint_grid,
+        )?;
         if let Some(material) = kind.fracture_material() {
             volume.grid.fill_material(material);
         }
@@ -578,13 +585,14 @@ impl Works {
         &mut self,
         world: &mut PhysicsWorld,
         grid: &mut Grid,
+        quarry: crate::quarry::Quarry,
         hit: roxlap_physics::VoxelHit,
         radius: i32,
     ) -> io::Result<bool> {
         if !grid.voxel_solid(hit.cell) {
             return Ok(false);
         }
-        for (origin, cells) in crate::quarry::carve(grid, hit, radius) {
+        for (origin, cells) in quarry.carve(grid, hit, radius) {
             let volume = Volume::debris(cells, grid.transform.voxel_world_size)?;
             self.detach(world, grid.transform, origin, volume, DVec3::ZERO)?;
         }
@@ -817,7 +825,17 @@ mod tests {
                 normal: IVec3::NEG_Z,
                 distance: 0.,
             };
-            assert!(works.carve(&mut world, grid, hit, 2).unwrap());
+            assert!(
+                works
+                    .carve(
+                        &mut world,
+                        grid,
+                        crate::quarry::Quarry::new(grid_id, &Default::default()),
+                        hit,
+                        2
+                    )
+                    .unwrap()
+            );
         }
         let debris = works.bodies(Kind::DEBRIS);
         assert_eq!(debris.len(), 1);
@@ -842,7 +860,17 @@ mod tests {
             normal: IVec3::NEG_Z,
             distance: 0.,
         };
-        assert!(works.carve(&mut world, grid, hit, 0).unwrap());
+        assert!(
+            works
+                .carve(
+                    &mut world,
+                    grid,
+                    crate::quarry::Quarry::new(grid_id, &Default::default()),
+                    hit,
+                    0
+                )
+                .unwrap()
+        );
         world
             .apply_impulse_at(frame, DVec3::X * 2200., PIN)
             .unwrap();
@@ -887,6 +915,7 @@ mod tests {
         let mut works = Works::default();
         works.hang_bell(&mut world).unwrap();
         let mut grid = Grid::new(GridTransform::identity());
+        let grid_id = roxlap_scene::Scene::new().add_grid(grid.transform);
         let cell = PIN.as_ivec3();
         grid.set_rect(cell - IVec3::X, cell + IVec3::X, Some(paint(IRON)));
         let hit = VoxelHit {
@@ -894,7 +923,17 @@ mod tests {
             normal: IVec3::Z,
             distance: 0.,
         };
-        assert!(works.carve(&mut world, &mut grid, hit, 0).unwrap());
+        assert!(
+            works
+                .carve(
+                    &mut world,
+                    &mut grid,
+                    crate::quarry::Quarry::new(grid_id, &Default::default()),
+                    hit,
+                    0
+                )
+                .unwrap()
+        );
         assert_eq!(works.bodies(Kind::DEBRIS).len(), 2);
         assert!(world.joint_attachments(works.cables[0]).is_none());
         assert!(world.joint_attachments(works.bell.unwrap()).is_some());
@@ -928,7 +967,17 @@ mod tests {
                     normal: IVec3::NEG_Z,
                     distance: 0.,
                 };
-                assert!(works.carve(&mut world, grid, hit, 0).unwrap());
+                assert!(
+                    works
+                        .carve(
+                            &mut world,
+                            grid,
+                            crate::quarry::Quarry::new(grid_id, &Default::default()),
+                            hit,
+                            0
+                        )
+                        .unwrap()
+                );
             }
         }
         assert!(!grid.voxel_solid(IVec3::new(-54, -22, 122)));
@@ -998,6 +1047,18 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn deck_has_wood_grain_under_the_surface_and_iron_in_the_straps() {
+        let mut world = PhysicsWorld::new(Config::default()).unwrap();
+        let mut works = Works::default();
+        works.bridge(&mut world).unwrap();
+        let board = works.props.iter().find(|p| p.kind == Kind::DECK).unwrap();
+        let color = |x, y| board.volume.grid.voxel_color(IVec3::new(x, y, 31)).unwrap();
+        assert_eq!(color(32, 16), paint(IRON));
+        assert_ne!(color(32, 24), paint(0xd0_83_48));
+        assert_ne!(color(32, 24), color(33, 24));
     }
 
     #[test]

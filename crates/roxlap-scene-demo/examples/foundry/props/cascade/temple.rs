@@ -11,10 +11,7 @@ use super::{
     Arcade, Bearing, FractureAction, GRANITE, GRANITE_BLOCK, Grid, Masonry, MasonryMaterial,
     PhysicsWorld, SANDSTONE, STONE, Scene, TerrainChipping, Works,
 };
-use crate::{
-    architecture::paint,
-    props::{Kind, OnCut, weight_mesh},
-};
+use crate::props::{Kind, OnCut, weight_mesh};
 use glam::{DVec3, IVec3};
 use roxlap_physics::Body;
 use std::io;
@@ -324,10 +321,11 @@ impl Works {
         &mut self,
         world: &mut PhysicsWorld,
         grid: &mut Grid,
+        quarry: crate::quarry::Quarry,
         hit: roxlap_physics::VoxelHit,
         radius: i32,
     ) -> bool {
-        let cells = crate::quarry::cut(grid, hit, radius);
+        let cells = quarry.cut(grid, hit, radius);
         self.release_mounts(world, grid);
         !cells.is_empty()
     }
@@ -402,8 +400,7 @@ impl Arcade {
         let (grid, g) = scene.grids().next().unwrap();
         let mut chips = TerrainChipping::default();
         chips.limits.loose = 0;
-        chips.materials.set_interior(GRANITE, paint(0x84_b1_ad));
-        chips.materials.set_interior(SANDSTONE, paint(0xd2_81_47));
+        crate::props::interiors::configure(&mut chips.materials, 0xd2_81_47, 0x84_b1_ad);
         chips.materials.paint(grid, PAVING[0], PAVING[1], SANDSTONE);
         chips.materials.paint(grid, SUBSOIL[0], SUBSOIL[1], GRANITE);
         frame::parts(|lo, hi, id, _| chips.materials.paint(grid, lo, hi, id));

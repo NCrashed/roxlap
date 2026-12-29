@@ -69,11 +69,15 @@ impl Volume {
         half: [u32; 3],
         scale: f64,
         mass: f64,
+        texture: Option<&roxlap_scene::Texture3D>,
         paint_grid: impl FnOnce(&mut Grid),
     ) -> io::Result<Self> {
         let mut grid = Grid::new(GridTransform::identity());
         paint_grid(&mut grid);
-        let grid = VoxelVolume::from_grid(&grid);
+        let grid = match texture {
+            Some(t) => VoxelVolume::from_grid_with_interior(&grid, t),
+            None => VoxelVolume::from_grid(&grid),
+        };
         let shape = grid
             .bake(PIVOT.as_dvec3(), scale)?
             .ok_or_else(|| io::Error::other("empty prop"))?;
@@ -220,7 +224,7 @@ mod tests {
         body.rotation = glam::DQuat::from_rotation_x(0.7);
         let id = world.spawn(body).unwrap();
         let pose = world.body(id).unwrap();
-        let mut volume = Volume::new([2, 3, 4], 0.5, 2., |g| {
+        let mut volume = Volume::new([2, 3, 4], 0.5, 2., None, |g| {
             g.set_voxel(PIVOT, Some(paint(EMBER)));
         })
         .unwrap();
@@ -291,7 +295,7 @@ mod tests {
     fn brush_can_keep_building_past_the_old_reserve_in_all_six_directions() {
         let mut world = PhysicsWorld::new(Config::default()).unwrap();
         let id = world.spawn(Body::ball(DVec3::ZERO, 1., 2.)).unwrap();
-        let mut volume = Volume::new([1; 3], 1., 2., |g| {
+        let mut volume = Volume::new([1; 3], 1., 2., None, |g| {
             g.set_rect(PIVOT - IVec3::ONE, PIVOT, Some(paint(EMBER)));
         })
         .unwrap();

@@ -1,4 +1,5 @@
 use super::*;
+use crate::architecture::paint;
 
 fn frame(g: &Grid) -> Masonry {
     Masonry::solve(
@@ -244,7 +245,13 @@ fn cutting_through_a_flight_releases_its_upper_end_only() {
                 normal: IVec3::NEG_Y,
                 distance: 1.,
             };
-            assert!(works.carve_masonry(&mut world, g, hit, 3));
+            assert!(works.carve_masonry(
+                &mut world,
+                g,
+                crate::quarry::Quarry::new(id, &Default::default()),
+                hit,
+                3
+            ));
         }
     }
     let cut = frame(g);

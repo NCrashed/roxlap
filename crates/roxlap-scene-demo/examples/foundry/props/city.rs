@@ -32,7 +32,7 @@ use plan::{Design, Mason, OLD_TOWN, PLOTS};
 use roxlap_core::Camera;
 use roxlap_physics::{
     Anchor, Destruction, DestructionBudget, Fallen, MasonryMaterial, PhysicsWorld, StructureConfig,
-    StructureId, TerrainChipping, TerrainLoad,
+    StructureId, TerrainChipping, TerrainLoad, TerrainMaterials,
     checkpoint::{Reader, Writer},
 };
 use roxlap_scene::{GridId, GridTransform, Scene};
@@ -54,10 +54,13 @@ pub(crate) fn build() -> io::Result<(Scene, TerrainChipping, Works)> {
     let mut chips = TerrainChipping::default();
     chips.limits.loose = 0;
     chips.materials.set_default(grid, SOIL);
-    chips.materials.set_interior(SOIL, paint(0xb4_8a_64_u32));
-    chips.materials.set_interior(SANDSTONE, paint(0xdf_b5_7e));
-    chips.materials.set_interior(GRANITE, paint(0xda_c6_a5));
-    chips.materials.set_interior(TIMBER, paint(0xc0_81_47));
+    super::interiors::configure(&mut chips.materials, 0xdf_b5_7e, 0xda_c6_a5);
+    chips.materials.set_interior(
+        SOIL,
+        roxlap_scene::Texture3D::from_fn(super::interiors::soil),
+    );
+    eruption::cone_interior(grid, &mut chips.materials);
+    trees::interiors(grid, &mut chips.materials);
     chips.materials.set_interior(CERAMIC, paint(0xcc_68_3c));
     chips.materials.set_interior(GLASS, paint(0x7d_dc_cf));
     for plot in PLOTS {
@@ -262,12 +265,18 @@ impl City {
         world: &mut PhysicsWorld,
         scene: &mut Scene,
         works: &mut Works,
+        materials: &TerrainMaterials,
         hit: roxlap_physics::TerrainImpact,
     ) -> io::Result<()> {
         self.wake_hit(hit.grid, hit.cell);
         if hit.grid == self.grid {
-            self.trees
-                .hit(world, scene.grid_mut(self.grid).unwrap(), works, hit)?;
+            self.trees.hit(
+                world,
+                scene.grid_mut(self.grid).unwrap(),
+                works,
+                materials,
+                hit,
+            )?;
         }
         Ok(())
     }
@@ -311,7 +320,13 @@ impl City {
         remaining
     }
 
-    fn undermine(&mut self, world: &mut PhysicsWorld, scene: &mut Scene, index: usize) {
+    fn undermine(
+        &mut self,
+        world: &mut PhysicsWorld,
+        scene: &mut Scene,
+        materials: &TerrainMaterials,
+        index: usize,
+    ) {
         let plot = PLOTS[index];
         let [lo, hi] = plot.bounds().map(|p| p.with_z(plot.cut_level()));
         let g = scene.grid(self.grid).unwrap();
@@ -319,14 +334,22 @@ impl City {
             .flat_map(|x| (lo.y..=hi.y).map(move |y| IVec3::new(x, y, lo.z)))
             .filter(|&p| g.voxel_solid(p))
             .collect();
-        world.carve_cells(scene, self.grid, &cells, |_| paint(0xdf_b5_7e));
+        world.carve_cells(scene, self.grid, &cells, |p| {
+            materials.interior_at(self.grid, p, paint(0xdf_b5_7e))
+        });
         self.shock[index] = 120;
         self.district.wake(self.buildings[index]);
     }
 
-    pub fn commands(&mut self, world: &mut PhysicsWorld, scene: &mut Scene, blast: Option<Camera>) {
+    pub fn commands(
+        &mut self,
+        world: &mut PhysicsWorld,
+        scene: &mut Scene,
+        materials: &TerrainMaterials,
+        blast: Option<Camera>,
+    ) {
         if let Some(index) = blast.and_then(|cam| self.target(scene, cam)) {
-            self.undermine(world, scene, index);
+            self.undermine(world, scene, materials, index);
         }
         // Cue lists are drained per published snapshot. Headless runs can
         // advance indefinitely without a consumer.
@@ -347,7 +370,7 @@ impl City {
             if self.front.is_none() {
                 for (i, plot) in PLOTS.into_iter().enumerate() {
                     if arrival(plot) == t {
-                        self.undermine(world, scene, i);
+                        self.undermine(world, scene, materials, i);
                     }
                 }
             }
@@ -567,6 +590,23 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn city_rock_soil_masonry_and_trunks_have_distinct_interiors() {
+        let (scene, chips, _) = build().unwrap();
+        let id = scene.grids().next().unwrap().0;
+        let inside = |p| chips.materials.interior_at(id, p, paint(0xff00ff));
+        let cone = IVec3::new(VENT.x as i32, 0, 50);
+        let earth = IVec3::new(-34, 30, 190);
+        assert_ne!(inside(cone), inside(earth));
+        assert_ne!(inside(earth), inside(earth + IVec3::Z * 7));
+        let trunk = IVec3::new(-209, 57, height(-209, 57) - 4);
+        assert_eq!(chips.materials.at(id, trunk), SOIL);
+        let wood = inside(trunk).rgb_part().0;
+        assert!(wood >> 16 > 130 && (wood & 255) < 100);
+        let wall = PLOTS[0].at(0, 0, 30);
+        assert_ne!(inside(wall), inside(wall + IVec3::Z * 5));
+    }
+
+    #[test]
     fn city_houses_have_stone_mosaics_and_furniture_clear_of_doors() {
         let (scene, chips, _) = build().unwrap();
         let (id, grid) = scene.grids().next().unwrap();
@@ -597,16 +637,16 @@ mod tests {
     #[test]
     fn city_front_removes_the_tree_without_carving_its_terrace() {
         let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
-        let (mut scene, _, _) = build().unwrap();
+        let (mut scene, chips, _) = build().unwrap();
         let mut city = City::register(&scene).unwrap();
         let foot = IVec3::new(-209, 57, height(-209, 57));
         let crown = foot - IVec3::Z * 21;
         let next = IVec3::new(-192, 94, height(-192, 94) - 21);
         let tick = eruption::SURGE + (foot.as_dvec3() - VENT).truncate().length().round() as usize;
         city.wave = Some(tick - 1);
-        city.commands(&mut world, &mut scene, None);
+        city.commands(&mut world, &mut scene, &chips.materials, None);
         assert!(scene.grid(city.grid).unwrap().voxel_solid(crown));
-        city.commands(&mut world, &mut scene, None);
+        city.commands(&mut world, &mut scene, &chips.materials, None);
         let g = scene.grid(city.grid).unwrap();
         assert!(!g.voxel_solid(crown));
         assert!(g.voxel_solid(foot) && g.voxel_solid(next));
@@ -614,7 +654,7 @@ mod tests {
 
     #[test]
     fn city_pressure_wave_does_not_cut_a_hidden_foundation_on_arrival() {
-        let (mut scene, _, _) = build().unwrap();
+        let (mut scene, chips, _) = build().unwrap();
         let mut city = City::register(&scene).unwrap();
         let mut world = PhysicsWorld::new(Config::default()).unwrap();
         let plot = PLOTS[4];
@@ -622,7 +662,7 @@ mod tests {
         assert!(scene.grid(city.grid).unwrap().voxel_solid(pier));
         city.collapse();
         city.wave = Some(arrival(plot));
-        city.commands(&mut world, &mut scene, None);
+        city.commands(&mut world, &mut scene, &chips.materials, None);
         assert!(scene.grid(city.grid).unwrap().voxel_solid(pier));
         assert_eq!(city.shock[4], 0);
     }
@@ -633,10 +673,11 @@ mod tests {
         let mut scene = Scene::new();
         scene.add_grid(GridTransform::identity());
         let mut city = City::register(&scene).unwrap();
+        let chips = TerrainChipping::default();
         city.start_eruption(true);
         for tick in 0..END {
             assert_eq!(city.wave, Some(tick));
-            city.commands(&mut world, &mut scene, None);
+            city.commands(&mut world, &mut scene, &chips.materials, None);
             for (plot, shock) in PLOTS.into_iter().zip(city.shock) {
                 assert_eq!(shock > 0, arrival(plot) == tick);
             }
@@ -814,7 +855,7 @@ mod tests {
     #[test]
     fn city_arena_blast_only_severs_the_aimed_quarter() {
         let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
-        let (mut scene, _, _) = build().unwrap();
+        let (mut scene, chips, _) = build().unwrap();
         let mut city = City::register(&scene).unwrap();
         let camera = Camera::from_yaw_pitch([104., 157., 104.], std::f64::consts::FRAC_PI_2, 0.);
         let index = city.target(&scene, camera).unwrap();
@@ -822,7 +863,7 @@ mod tests {
         let piers = [IVec3::new(104, 228, 119), IVec3::new(73, 228, 119)];
         let stands = |scene: &Scene| piers.map(|p| scene.grid(city.grid).unwrap().voxel_solid(p));
         assert_eq!(stands(&scene), [true, true]);
-        city.commands(&mut world, &mut scene, Some(camera));
+        city.commands(&mut world, &mut scene, &chips.materials, Some(camera));
         assert_eq!(
             piers.map(|p| scene.grid(city.grid).unwrap().voxel_solid(p)),
             [false, true]
@@ -832,7 +873,7 @@ mod tests {
     #[test]
     fn city_entries_fit_the_walker_and_the_blast_only_hits_the_target() {
         let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
-        let (mut scene, _, _) = build().unwrap();
+        let (mut scene, chips, _) = build().unwrap();
         let mut city = City::register(&scene).unwrap();
         let grid = scene.grid(city.grid).unwrap();
         for p in PLOTS {
@@ -863,7 +904,7 @@ mod tests {
         let first = PLOTS[4].at(-20, 13, 3);
         let other = PLOTS[5].at(-20, 13, 3);
         assert!(grid.voxel_solid(first) && grid.voxel_solid(other));
-        city.commands(&mut world, &mut scene, Some(cam));
+        city.commands(&mut world, &mut scene, &chips.materials, Some(cam));
         let g = scene.grid(city.grid).unwrap();
         assert!(!g.voxel_solid(first) && g.voxel_solid(other));
     }
