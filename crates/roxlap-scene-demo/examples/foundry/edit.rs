@@ -18,23 +18,6 @@ pub struct Target {
     pub corners: [DVec3; 4],
 }
 
-fn face_axes(normal: IVec3) -> (IVec3, IVec3) {
-    let a = if normal.x == 0 { IVec3::X } else { IVec3::Y };
-    (a, normal.cross(a))
-}
-
-pub fn outline(hit: VoxelHit, radius: i32) -> [DVec3; 4] {
-    let (u, v) = face_axes(hit.normal);
-    let center = hit.cell.as_dvec3() + DVec3::splat(0.5) + hit.normal.as_dvec3() * 0.5;
-    [-u - v, u - v, u + v, -u + v].map(|d| center + d.as_dvec3() * (f64::from(radius) + 0.5))
-}
-
-pub fn brush(hit: VoxelHit, add: bool, radius: i32) -> impl Iterator<Item = IVec3> {
-    let (u, v) = face_axes(hit.normal);
-    let center = if add { hit.cell + hit.normal } else { hit.cell };
-    (-radius..=radius).flat_map(move |i| (-radius..=radius).map(move |j| center + u * i + v * j))
-}
-
 pub struct Volume {
     pub grid: VoxelVolume,
     half: [u32; 3],
@@ -93,7 +76,8 @@ impl Volume {
     }
 
     pub fn target(&self, body: BodyId, pose: BodyState, hit: VoxelHit, radius: i32) -> Target {
-        let corners = outline(hit, radius)
+        let corners = hit
+            .outline(radius)
             .map(|p| pose.position + pose.rotation * ((p - PIVOT.as_dvec3()) * self.scale));
         Target { body, hit, corners }
     }
@@ -125,9 +109,19 @@ impl Volume {
         add: bool,
         radius: i32,
     ) -> io::Result<Option<Vec<(BodyId, Self)>>> {
-        let changes: Vec<_> = brush(target.hit, add, radius)
-            .filter(|&p| self.grid.voxel_solid(p) != add)
-            .collect();
+        let changes: Vec<_> = if add {
+            target
+                .hit
+                .adjacent_cells(radius)
+                .filter(|&p| !self.grid.voxel_solid(p))
+                .collect()
+        } else {
+            target
+                .hit
+                .face_cells(radius)
+                .filter(|&p| self.grid.voxel_solid(p))
+                .collect()
+        };
         // Keep the last piece of a mechanism alive for its joints.
         if changes.is_empty() || (!add && changes.len() >= self.shape.count() as usize) {
             return Ok(None);
@@ -269,9 +263,12 @@ mod tests {
             let half = IVec3::splat(16);
             let pos = (half + normal).as_uvec3();
             assert!(grown.ylen[pos.x as usize][pos.y as usize] > 0);
-            let (u, v) = face_axes(normal);
+            let [a, b, _, d] = at.corners;
+            assert!(((a - center).length() - 0.75 * 2f64.sqrt()).abs() < 1e-8);
             assert!(
-                at.corners[0].distance(center - pose.rotation * ((u + v).as_dvec3() * 0.75)) < 1e-8
+                (b - a)
+                    .cross(d - a)
+                    .abs_diff_eq(pose.rotation * normal.as_dvec3() * 2.25, 1e-8)
             );
             assert!(volume.edit(&mut world, at, true, 1).unwrap().is_none());
             let mut top = at;

@@ -1,8 +1,8 @@
 //! A cut can isolate small solid islands even across a terrain chunk boundary.
-use crate::edit::{PIVOT, Target, brush, outline};
+use crate::edit::{PIVOT, Target};
 use glam::{DVec3, IVec3};
-use roxlap_physics::{VoxelHit, VoxelVolume};
-use roxlap_scene::{Grid, GridId, GridTransform, RayHit, VoxColor};
+use roxlap_physics::VoxelVolume;
+use roxlap_scene::{Grid, GridId, GridTransform, RayHit, VoxColor, VoxelHit};
 use std::collections::HashSet;
 
 #[derive(Clone, Copy)]
@@ -13,19 +13,9 @@ pub enum Selection {
 
 impl Selection {
     pub fn ground(ray: RayHit, dir: DVec3, transform: GridTransform, radius: i32) -> Self {
-        let local = transform.world_to_local(ray.world);
-        let offset = local - ray.voxel.as_dvec3() - DVec3::splat(0.5);
-        // Step back along the ray so grazing a parallel grid plane cannot win a tie.
-        let axis = (offset - transform.world_dir_to_local(dir) * 1e-7)
-            .abs()
-            .max_position();
-        let normal = IVec3::AXES[axis] * offset[axis].signum() as i32;
-        let hit = VoxelHit {
-            cell: ray.voxel,
-            normal,
-            distance: ray.t,
-        };
-        let corners = outline(hit, radius)
+        let hit = VoxelHit::from_ray(ray, dir, transform);
+        let corners = hit
+            .outline(radius)
             .map(|p| transform.origin + transform.rotation * (p * transform.voxel_world_size));
         Self::Ground(ray.grid, hit, corners)
     }
@@ -116,7 +106,8 @@ impl<'a> Quarry<'a> {
     }
 
     pub fn cut(self, g: &mut Grid, hit: VoxelHit, radius: i32) -> Vec<IVec3> {
-        let removed: Vec<_> = brush(hit, false, radius)
+        let removed: Vec<_> = hit
+            .face_cells(radius)
             .filter(|&p| g.voxel_solid(p))
             .collect();
         let face = g

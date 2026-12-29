@@ -39,6 +39,7 @@
 pub mod addr;
 pub mod archive;
 pub mod billboard;
+mod brush;
 pub mod cavegen;
 /// Character controller (stage CC) — a walking body over the scene;
 /// see `docs/porting/PORTING-CONTROLLER.md`.
@@ -74,6 +75,7 @@ use serde::{Deserialize, Serialize};
 
 pub use addr::{GridLocalPos, grid_local_to_world, voxel_global, voxel_split, world_to_grid_local};
 pub use billboard::{BillboardCache, BillboardSnapshot, canonical_viewpoints};
+pub use brush::VoxelHit;
 pub use character::{CharacterBody, CharacterDef, MoveMode, WalkInput};
 pub use chunks::{BakeLight, BakeMode};
 pub use collide::{Solidity, box_overlaps_solid, grid_box_overlaps_solid, point_overlaps_solid};

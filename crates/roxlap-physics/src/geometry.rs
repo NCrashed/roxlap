@@ -14,7 +14,7 @@ use roxlap_core::{
     world_query::{Cube, getcube},
 };
 use roxlap_formats::vxl::Vxl;
-use roxlap_scene::{CHUNK_SIZE_Z, Solidity, VoxColor};
+use roxlap_scene::{CHUNK_SIZE_Z, Solidity, VoxColor, VoxelHit};
 
 #[derive(Clone, Copy, Debug)]
 struct Block {
@@ -204,17 +204,6 @@ pub struct VoxelShape {
     pub(crate) pivot: DVec3,
     pub(crate) scale: f64,
     count: u32,
-}
-
-/// Surface hit in the source volume's local voxel coordinates.
-#[derive(Debug, Clone, Copy)]
-pub struct VoxelHit {
-    /// Occupied cell to remove.
-    pub cell: IVec3,
-    /// Outward local face normal. Add this to `cell` to build on the face.
-    pub normal: IVec3,
-    /// Distance from the ray origin in world units.
-    pub distance: f64,
 }
 
 impl VoxelShape {
