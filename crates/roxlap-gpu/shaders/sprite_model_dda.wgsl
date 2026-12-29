@@ -249,33 +249,106 @@ fn sprite_color(inst: Instance, inst_idx: u32, m: ModelMeta, vidx: u32, mm: Mat,
     return c * (channels(inst.tint) / 255.0);
 }
 
-// The nearest solid voxel, or with `layers` the nearest opaque one and the
-// translucent layers before it.
+// The first sweep only finds the nearest solid cell. On a translucent ray
+// subsequent sweeps also collect layers and find the nearest opaque cell.
 struct SpriteHit {
     hit: bool,
     t: f32,
     inst_idx: u32,
     cell: vec3<i32>,
-    normal: vec3<f32>, // of the face, in the model's frame
-    rgb: vec3<f32>,
-    trans: f32,
-    layer_end: f32, // 0 without layers
+    normal: vec3<f32>,
 };
 
-fn march_instance(inst_idx: u32, ray_dir: vec3<f32>, limit: f32, layers: bool) -> SpriteHit {
+// Sweep changes of medium and surfaces in world depth order. Keep the
+// nearest few events locally. Overflow continues on the same ray after
+// the last consumed event, including when a whole batch is coplanar.
+const BATCH = 8u;
+struct Event {
+    t: f32,
+    mode: u32,
+    light: vec4<f32>, // weighted RGB and weight
+};
+struct Events {
+    at: f32, // resume depth
+    skip: u32, // events already consumed at that depth
+    count: u32,
+    more: bool,
+    items: array<Event, BATCH>,
+};
+
+fn insert_event(q: ptr<function, Events>, e: Event) {
+    if (e.t < (*q).at) { return; }
+    if (e.t == (*q).at && (*q).skip != 0u) {
+        (*q).skip--;
+        return;
+    }
+    var i = (*q).count;
+    if (i == BATCH) {
+        (*q).more = true;
+        i--;
+        if (e.t >= (*q).items[i].t) { return; }
+    } else {
+        (*q).count++;
+    }
+    // Stable on ties, so a replay skips exactly the consumed events.
+    while (i > 0u && e.t < (*q).items[i - 1u].t) {
+        (*q).items[i] = (*q).items[i - 1u];
+        i--;
+    }
+    (*q).items[i] = e;
+}
+
+struct Blend {
+    rgb: vec3<f32>,
+    trans: f32,
+    surface: vec4<f32>,
+    through: f32,
+    medium: vec4<f32>,
+    active_media: i32,
+};
+
+// Apply coincident skins together, then integrate the active media up to
+// the next surface or volume boundary, which can be inside another voxel.
+fn advance(b: ptr<function, Blend>, distance: f32) {
+    if ((*b).surface.a > 0.0) {
+        let scale = (1.0 - (*b).through) / (*b).surface.a;
+        (*b).rgb += (*b).trans * scale * (*b).surface.rgb;
+        (*b).trans *= (*b).through;
+        (*b).through = 1.0;
+        (*b).surface = vec4<f32>(0.0);
+    }
+    if ((*b).medium.a > 0.0) {
+        let through = exp2(-(*b).medium.a * distance);
+        (*b).rgb += (*b).trans * ((1.0 - through) / (*b).medium.a) * (*b).medium.rgb;
+        (*b).trans *= through;
+    }
+}
+
+fn accept(b: ptr<function, Blend>, e: Event) {
+    if (e.mode == 3u) {
+        (*b).active_media += select(-1, 1, e.light.a > 0.0);
+        (*b).medium += e.light;
+        if ((*b).active_media == 0) { (*b).medium = vec4<f32>(0.0); }
+    } else if (e.mode == 2u) {
+        (*b).rgb += (*b).trans * e.light.rgb;
+    } else {
+        (*b).surface += e.light;
+        (*b).through *= 1.0 - e.light.a;
+    }
+}
+
+fn march_instance(inst_idx: u32, ray_dir: vec3<f32>, limit: f32, layers: bool,
+                  s: ptr<function, Events>) -> SpriteHit {
     var res: SpriteHit;
     res.t = limit;
     res.inst_idx = inst_idx;
-    res.trans = 1.0;
     let inst = instances[inst_idx];
     let m = models[inst.model_id];
     var r = model_ray(inst, m, u.cam_pos, ray_dir, limit);
     if (!r.hits_box) { return res; }
     let voxels_per_t = length(r.dir);
-
     var prev_solid = false;
     var prev_mat = 0u;
-
     for (var i: u32 = 0u; i < model_steps(m); i++) {
         if (r.t >= limit) { break; }
         let solid_here = model_solid(m, r.cell);
@@ -297,29 +370,31 @@ fn march_instance(inst_idx: u32, ray_dir: vec3<f32>, limit: f32, layers: bool) -
                 res.normal = normal;
                 break;
             }
-            // Layers behind dense ones don't show, but an opaque voxel there
-            // still ends the volumetric light.
-            if (res.trans >= 1.0 / 256.0 && (mm.mode == 3u || !prev_solid || mat_id != prev_mat)) {
-                var a = clamp(mm.alpha * inst.alpha_mul, 0.0, 1.0);
-                // A surface at the same distance hides the layer.
-                res.layer_end = r.t * 1.000001 + 1e-30; // above 0 at 0
-                if (mm.mode == 3u) {
-                    // Volumetric (Beer-Lambert): opacity grows with the ray's
-                    // path through the voxel, in voxels.
-                    let t_exit = min(r.t_max.x, min(r.t_max.y, r.t_max.z));
-                    res.layer_end = t_exit;
-                    a = 1.0 - pow(1.0 - a, max(min(t_exit, limit) - r.t, 0.0) * voxels_per_t);
+            // Replaying the run from its start keeps a continuous skin
+            // from becoming a new surface after each cut.
+            let volume = mm.mode == 3u;
+            let leave = min(r.t_max.x, min(r.t_max.y, r.t_max.z));
+            let visible = select(r.t >= (*s).at && (!prev_solid || mat_id != prev_mat),
+                                 leave > r.t && leave >= (*s).at, volume);
+            let a = clamp(mm.alpha * inst.alpha_mul, 0.0, 1.0);
+            if (visible && a > 0.0) {
+                if ((*s).count == BATCH && r.t >= (*s).items[BATCH - 1u].t) {
+                    // Still find opaque cells for depth and scattering.
+                    (*s).more = true;
+                } else {
+                    var color = sprite_color(inst, inst_idx, m, vidx, mm, r.cell, normal, r.t, ray_dir);
+                    if (volume) {
+                        color = apply_fog(color, r.t, ray_dir, u.cam_pos.z);
+                        let density = -log2(max(1.0 - a, 1e-30)) * voxels_per_t;
+                        let v = vec4<f32>(color, 1.0) * density;
+                        insert_event(s, Event(r.t, mm.mode, v));
+                        insert_event(s, Event(leave, mm.mode, -v));
+                    } else {
+                        insert_event(s, Event(r.t, mm.mode, vec4<f32>(color, 1.0) * a));
+                    }
                 }
-                var color = sprite_color(inst, inst_idx, m, vidx, mm, r.cell, normal, r.t, ray_dir);
-                // A volume has no depth write. Its contribution must fade
-                // into the same air as the opaque surface behind it.
-                if (mm.mode == 3u) {
-                    color = apply_fog(color, r.t, ray_dir, u.cam_pos.z);
-                }
-                res.rgb += res.trans * a * color;
-                if (mm.mode != 2u) { res.trans *= 1.0 - a; } // a glow hides nothing
-                prev_mat = mat_id;
             }
+            prev_mat = mat_id;
         }
         prev_solid = solid_here;
         if (!model_step(&r)) { break; }
@@ -352,10 +427,11 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Find the nearest voxel of all sprites, and light only that one. Unless
     // it is translucent, nothing is in front of it.
     let terrain_t = bitcast<f32>(depth_buffer[pix]);
+    var events: Events;
     var best: SpriteHit;
     best.t = terrain_t;
     for (var k: u32 = 0u; k < count; k = k + 1u) {
-        let h = march_instance(tile_instances[offset + k], ray_dir, best.t, false);
+        let h = march_instance(tile_instances[offset + k], ray_dir, best.t, false, &events);
         if (h.hit) { best = h; }
     }
     if (!best.hit) { return; }
@@ -368,27 +444,41 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
         mm = materials[voxel_material(m, vidx, inst.material)];
     }
 
-    // Sprites blend in the order of the tile, whatever their distance.
-    var layers = vec3<f32>(0.0);
-    var trans = 1.0;
+    var layers: Blend;
+    layers.trans = 1.0;
+    layers.through = 1.0;
     if (mm.mode != 0u) {
+        var cursor = 0.0;
+        var skip = 0u;
         best.hit = false;
         best.t = terrain_t;
-        // An opaque voxel can turn out to be in front of an earlier sprite's
-        // layers. Then march again, with its distance known.
-        for (var attempt = 0u; attempt < 2u; attempt++) {
-            var layer_end = 0.0;
-            layers = vec3<f32>(0.0);
-            trans = 1.0;
-            for (var k: u32 = 0u; k < count; k = k + 1u) {
-                let h = march_instance(tile_instances[offset + k], ray_dir, best.t, true);
-                layers = h.rgb + h.trans * layers;
-                trans *= h.trans;
-                layer_end = max(layer_end, h.layer_end);
+        loop {
+            events.at = cursor;
+            events.skip = skip;
+            events.count = 0u;
+            events.more = false;
+            for (var k = 0u; k < count; k++) {
+                let h = march_instance(tile_instances[offset + k], ray_dir, best.t, true, &events);
                 if (h.hit) { best = h; }
             }
-            if (layer_end <= best.t) { break; }
+            var i = 0u;
+            while (i < events.count) {
+                let e = events.items[i];
+                if (e.t >= best.t) { break; }
+                if (e.t > cursor) {
+                    advance(&layers, e.t - cursor);
+                    cursor = e.t;
+                    skip = 0u;
+                }
+                accept(&layers, e);
+                skip++;
+                i++;
+            }
+            // The first layered sweep establishes the opaque depth. Later sweeps
+            // only need to recover light the nearer events let through.
+            if (!events.more || i < events.count || i == 0u || layers.trans < 1e-8) { break; }
         }
+        advance(&layers, best.t - cursor);
         if (best.hit) {
             inst = instances[best.inst_idx];
             m = models[inst.model_id];
@@ -405,7 +495,7 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else {
         comp = unpack4x8unorm(output[pix]).rgb;
     }
-    comp = layers + trans * comp;
+    comp = layers.rgb + layers.trans * comp;
 
     // Transparent-only pixels leave the terrain depth to the volume pass.
     let opaque_t = select(u.volume_distance, best.t, opaque);

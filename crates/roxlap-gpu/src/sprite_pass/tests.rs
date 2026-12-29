@@ -60,6 +60,7 @@ fn sample_lit(
         ));
         let mut instance = SpriteInstance::new(id, SpriteInstanceTransform::from_sprite(sprite));
         instance.material = sprite.material;
+        instance.alpha_mul = sprite.alpha_mul;
         instances.push(instance);
     }
     let mut reg = SpriteRegistryResident::upload(device, &models, &instances);
@@ -84,6 +85,7 @@ fn sample_lit(
     let mut palette = MaterialTable::default();
     palette.set(1, Material::alpha_blend(128));
     palette.set(2, Material::volumetric(128));
+    palette.set(3, Material::additive(128));
     let palette = Palette::from(&palette);
     let mut uni = SpriteModelUniform {
         cam_right: f.right,
@@ -407,4 +409,112 @@ fn terrain_shadows_sprites_unless_fog_hides_it() {
     assert_eq!(red(&disabled_fog_mask(), 2), 0, "no fog");
     assert_eq!(red(&fog(0xbf), 2), 0, "the roof is in sight");
     assert_eq!(red(&fog(0), 2), lit, "the roof was never seen");
+}
+
+#[test]
+fn translucent_sprites_follow_the_ray_in_either_submission_order() {
+    let Some((gpu, pass)) = sprite_pass() else {
+        return;
+    };
+    let pane = |ink, y| {
+        let mut sprite = Sprite::axis_aligned(Kv6::solid_cube(2, ink), [0., y, 0.]);
+        sprite.material = 1;
+        sprite
+    };
+    let near = pane(RED, 5.);
+    let far = pane(BLUE, 12.);
+    let draw = |objects: &[&Sprite]| sample(&gpu, &pass, objects, 100., None);
+    let orders = [draw(&[&near, &far]), draw(&[&far, &near])];
+    assert_eq!(orders, [[128, 0, 64, 255]; 2]);
+    // The two sides of a single hollow bell straddle another sprite.
+    // No ordering of whole instances can produce red, blue, red.
+    let mut shell = Sprite::axis_aligned(
+        Kv6::from_fn(2, 12, 2, |_, y, _| (y == 0 || y == 11).then_some(RED)),
+        [0., 12., 0.],
+    );
+    shell.material_map.push((RED.rgb_part(), 1));
+    for objects in [[&shell, &far], [&far, &shell]] {
+        assert_eq!(draw(&objects), [160, 0, 64, 255]);
+    }
+    let wall = Sprite::axis_aligned(Kv6::solid_cube(2, GLASS), [0., 15., 0.]);
+    for objects in [[&shell, &far, &wall], [&wall, &far, &shell]] {
+        assert_eq!(draw(&objects), [128, 63, 64, 36]);
+    }
+
+    // A front pane attenuates water and light behind it. A pane cutting
+    // through one volume voxel only filters the rear part of that voxel.
+    let mut water = pane(BLUE, 12.);
+    water.material = 2;
+    let mut glow = pane(BLUE, 12.);
+    glow.material = 3;
+    let middle = pane(RED, 12.5);
+    for (front, back, expected) in [
+        (&near, &water, [128, 0, 95, 255]),
+        (&near, &glow, [128, 0, 64, 255]),
+        (&middle, &water, [90, 0, 133, 255]),
+    ] {
+        for objects in [[front, back], [back, front]] {
+            assert_eq!(draw(&objects), expected);
+        }
+    }
+}
+
+#[test]
+fn coincident_and_interleaved_sprites_keep_their_combined_opacity() {
+    let Some((gpu, pass)) = sprite_pass() else {
+        return;
+    };
+    let skin = |ink, y, alpha_mul| {
+        let mut sprite = Sprite::axis_aligned(Kv6::solid_cube(2, ink), [0., y, 0.]);
+        sprite.material = 1;
+        sprite.alpha_mul = alpha_mul;
+        sprite
+    };
+    let draw = |objects: &[&Sprite]| sample(&gpu, &pass, objects, 100., None);
+    let a = skin(RED, 7., 255);
+    let b = skin(BLUE, 7., 255);
+    assert_eq!(draw(&[&a, &b]), [96, 0, 96, 255]);
+    assert_eq!(draw(&[&b, &a]), draw(&[&a, &b]));
+
+    // A coplanar group and the interior of a volume can both cross the
+    // storage boundary. Neither may lose nor double-count an event.
+    let pale = skin(RED, 7., 32);
+    let alpha = 128.0_f32 * 32.0 / (255.0 * 255.0);
+    let visible = |n| (255.0 * (1.0 - (1.0 - alpha).powi(n))).round() as u8;
+    assert_eq!(draw(&[&pale; 27]), [visible(27), 0, 0, 255]);
+    let mut mist = skin(RED, 18., 32);
+    mist.material = 2;
+    mist.kv6 = Kv6::from_fn_keep_interior(2, 20, 2, |_, _, _| Some(RED), |_| true);
+    assert_eq!(draw(&[&mist]), [visible(20), 0, 0, 255]);
+    let mut blue_mist = skin(BLUE, 7., 255);
+    blue_mist.material = 2;
+    let mut red_mist = skin(RED, 7., 255);
+    red_mist.material = 2;
+    for order in [[&red_mist, &blue_mist], [&blue_mist, &red_mist]] {
+        assert_eq!(draw(&order), [120, 0, 120, 255]);
+        // Only half of the first voxel lies before the terrain.
+        assert_eq!(sample(&gpu, &pass, &order, 6.5, None), [64, 0, 64, 255]);
+    }
+
+    // Keep all 16 layers visible. A small fixed stack would lose the
+    // rear panes, and a pivot sort puts all sides of one shell together.
+    let mut shells = Vec::new();
+    for i in 0..8 {
+        let mut shell = skin(RED, 20., 32);
+        let width = 4 + 2 * i;
+        let ink = if i % 2 == 0 { RED } else { BLUE };
+        shell.kv6 = Kv6::from_fn(2, width, 2, |_, y, _| {
+            (y == 0 || y + 1 == width).then_some(ink)
+        });
+        shells.push(shell);
+    }
+    let mut refs: Vec<_> = shells.iter().collect();
+    let result = draw(&refs);
+    refs.reverse();
+    assert_eq!(draw(&refs), result);
+    let mut expected = [0.0_f32; 3];
+    for i in (0..8).rev().chain(0..8) {
+        expected[i % 2 * 2] += alpha * (1.0 - expected.iter().sum::<f32>());
+    }
+    assert_eq!(result[..3], expected.map(|c| (c * 255.).round() as u8));
 }
