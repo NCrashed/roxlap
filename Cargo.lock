@@ -2800,6 +2800,7 @@ dependencies = [
  "kira",
  "mint",
  "roxlap-formats",
+ "roxlap-physics",
  "roxlap-scene",
  "rtrb",
 ]

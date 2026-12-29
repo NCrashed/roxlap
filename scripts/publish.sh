@@ -35,7 +35,7 @@ ORDER=(
     roxlap-gpu     # formats
     roxlap-scene   # cavegen, core, formats
     roxlap-physics # scene, core, formats
-    roxlap-audio   # scene
+    roxlap-audio   # scene, optional physics
     roxlap-cli     # formats, scene
     roxlap-render  # core, formats, gpu, scene
     roxlap-capture # render, optional audio

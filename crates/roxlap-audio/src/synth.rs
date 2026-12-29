@@ -8,6 +8,9 @@
 //! kira backend also accepts encoded files via its own loaders).
 
 pub mod contact;
+pub(crate) mod masonry;
+mod resonator;
+pub use resonator::{Formant, finish_one_shot};
 pub mod stone;
 #[cfg(test)]
 mod test_support;

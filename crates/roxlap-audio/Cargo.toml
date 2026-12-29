@@ -18,6 +18,7 @@ categories = ["game-development", "multimedia::audio"]
 # — the trait boundary `AudioOut` keeps the backend swappable; see
 # docs/porting/PORTING-AUDIO.md.
 [dependencies]
+roxlap-physics = { path = "../roxlap-physics", version = "0.33", optional = true }
 roxlap-scene = { path = "../roxlap-scene", version = "0.33" }
 # AU2.0 — colour→material classification for per-material absorption
 # (the same `material_for_color` map the renderer + debris system use).
@@ -36,6 +37,8 @@ mint = { version = "0.5", optional = true }
 rtrb = { version = "0.4.1", optional = true }
 
 [features]
+# Read contacts from the optional rigid-body simulation.
+physics = ["dep:roxlap-physics"]
 # The kira 0.12 playback backend (native; needs an audio device — on
 # Linux, ALSA headers at build time via pkg-config, see flake.nix).
 kira = ["dep:kira", "dep:mint", "glam/mint-05", "dep:rtrb"]
@@ -44,6 +47,10 @@ kira = ["dep:kira", "dep:mint", "glam/mint-05", "dep:rtrb"]
 # `cargo run -p roxlap-audio --features kira --example audio_probe`
 [[example]]
 name = "audio_probe"
+required-features = ["kira"]
+
+[[example]]
+name = "material_impacts"
 required-features = ["kira"]
 
 [lints]

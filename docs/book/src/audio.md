@@ -156,6 +156,61 @@ face is colour-less — paint what you want classified (the example's
 booth is built from painted slabs, not carved out). Empty tables keep
 the exact pre-AU2 arithmetic, bit for bit.
 
+## Collisions and breaking masonry
+
+A wall can muffle a sound and make one of its own. The `impact` module
+chooses a voice from both surfaces at the instant they meet. Try the same
+piece of wood on paving and on soil, then compare pottery and glass on a
+wooden floor. This short example needs an output device.
+
+```sh
+cargo run --release -p roxlap-audio --features kira --example material_impacts
+```
+
+Build the bank once during loading. The callback can also store the
+`SoundBuffer` directly for an offline mix. Use `Bank::from_fn` to supply
+your own handles for each effect and take.
+
+```rust,no_run,noplayground
+{{#include ../../../crates/roxlap-audio/examples/material_impacts.rs:bank}}
+```
+
+Start a fresh `Strongest` for each simulation tick. Offer every contact
+with its closing speed in metres per second and normal impulse in N·s.
+The closure resolves surfaces only if the impact can still win. Here
+`piece` and `floor` are `Surface` values and the piece weighs 2 kg.
+
+```rust,no_run,noplayground
+{{#include ../../../crates/roxlap-audio/examples/material_impacts.rs:contact}}
+```
+
+For two moving bodies use `Contact::between((a, mass_a), (b, mass_b), at)`.
+It computes their reduced mass. `Thresholds` sets the speed, energy and
+mass boundaries. Use `Thresholds::projectile` for a hard projectile and
+`Cue::collapse(at)` when the structure gives way.
+
+With the optional `physics` feature, call `Thresholds::cues` immediately
+after `PhysicsWorld::step_with_impacts`, before fracture or terrain edits.
+Supply a body lookup returning a surface and mass in kilograms, plus a
+terrain lookup using the grid and cell. The adapter handles mirrored
+contacts and local coordinates. Its result has separate `projectile` and
+`landing` fields. You can also pass it directly to `play_frame`.
+
+Call `play_frame` once with all cues since the last frame. Only the loudest
+landing at the listener competes for the landing slot. A collapse briefly
+masks landings. Projectile hits have a separate interval. The bank rotates
+variations only when a sound plays. `bank.reset()` clears clocks and take
+indices after a load.
+
+```rust,no_run,noplayground
+{{#include ../../../crates/roxlap-audio/examples/material_impacts.rs:play}}
+```
+
+The example uses metres and a clear path. For a scaled scene set
+`bank.mix.units_per_meter` and convert positions to metres when sending
+them to the backend. Replace `clear` with `source_acoustics` for occlusion.
+You can tune the voice intervals and audibility floor in `bank.mix`.
+
 ## Doppler
 
 Motion bends pitch. `doppler_factor` is pure math over positions and

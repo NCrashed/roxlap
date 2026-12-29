@@ -20,6 +20,9 @@
 //! Everything here is pure and deterministic — the jitter fan is a
 //! fixed ring, not RNG — so tests pin exact values and hosts can call
 //! it from any thread.
+//!
+//! For collision and destruction sounds use [`impact`]. Its optional
+//! `physics` feature reads solver contacts, independently of `kira`.
 
 use glam::{DMat3, DQuat, DVec3};
 use roxlap_formats::material::material_for_color;
@@ -28,6 +31,7 @@ use roxlap_scene::{Rgb, VoxColor};
 mod backend;
 mod cavity;
 mod doppler;
+pub mod impact;
 #[cfg(feature = "kira")]
 mod kira_out;
 mod occlusion;
