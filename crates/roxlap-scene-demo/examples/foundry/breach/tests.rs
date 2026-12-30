@@ -592,3 +592,43 @@ fn saving_a_completed_live_impact_applies_it_once_before_the_body_snapshot() {
     loaded.save_world(&mut world).unwrap();
     assert_eq!(world.body(body).unwrap().velocity, velocity);
 }
+
+#[test]
+fn the_winding_gallery_fills_the_well_then_overflows_behind_an_intact_dam() {
+    let (mut scene, id) = platform();
+    let mut basin = Basin::new(&scene, None).unwrap();
+    let initial = basin.state().total;
+    basin.cut_gallery(&mut scene);
+    // Plug one elbow with a full cell. The well must stay completely dry.
+    let bend = layout::origin([14, 8, 13]);
+    let grid = scene.grid_mut(id).unwrap();
+    block(grid, bend, bend.map(|v| v + layout::SIZE - 1), 0xff_ff_ff);
+    // Keep the rim flush with the edge of the last excavated cell.
+    let rim = glam::IVec3::from(layout::origin([13, 15, 10]));
+    assert!(grid.voxel_solid(rim));
+    assert!(!grid.voxel_solid(rim - glam::IVec3::X));
+    let well = glam::DVec3::from_array(layout::origin([10, 16, 11]).map(f64::from)) + 2.;
+    for _ in 0..180 {
+        basin.advance(&scene, false).unwrap();
+    }
+    assert!(basin.sample(well).is_none());
+    assert_eq!(basin.state().total, initial);
+    basin.cut_gallery(&mut scene);
+    for _ in 0..100 {
+        basin.advance(&scene, false).unwrap();
+    }
+    let level = basin.sample(well).unwrap().surface_z;
+    assert!((160.0..168.0).contains(&level), "{level}");
+    assert_eq!(basin.state().floor, 0);
+    let checkpoint = basin.save().unwrap();
+    let mut restored = Basin::new(&scene, Some(&checkpoint)).unwrap();
+    for _ in 0..320 {
+        basin.advance(&scene, false).unwrap();
+        restored.advance(&scene, false).unwrap();
+        assert_eq!(restored.state(), basin.state());
+        assert_eq!(basin.state().total, initial);
+    }
+    assert!(basin.state().floor > 0);
+    assert_eq!(basin.state().airborne, 0);
+    assert_eq!(restored.save().unwrap(), basin.save().unwrap());
+}

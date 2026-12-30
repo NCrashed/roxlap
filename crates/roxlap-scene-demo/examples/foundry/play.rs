@@ -38,8 +38,14 @@ pub struct Controls {
     pub right: f64,
     pub jump: bool,
     pub release: bool,
-    pub demolish: bool,
+    pub terrain: TerrainActions,
     pub push: f64,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct TerrainActions {
+    pub demolish: bool,
+    pub open_gallery: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -408,7 +414,7 @@ impl Playground {
             Experiment::Colonnade => self.cut(Cut::Column),
             Experiment::Gate => self.cut(Cut::Gate),
             Experiment::Collapse => self.cut(Cut::Collapse),
-            Experiment::Default => input.demolish = true,
+            Experiment::Default => input.terrain.demolish = true,
         }
     }
 
@@ -924,8 +930,12 @@ impl Playground {
 
     // Capture the surviving fragments and the new openings in the same tick.
     fn step_damage_and_water(&mut self, input: &mut Controls, live: bool) -> io::Result<()> {
-        self.resolve_damage(std::mem::take(&mut input.demolish))?;
+        let actions = std::mem::take(&mut input.terrain);
+        self.resolve_damage(actions.demolish)?;
         if let Some(w) = &mut self.water {
+            if actions.open_gallery {
+                w.cut_gallery(&mut self.scene);
+            }
             w.advance_world(&self.scene, live, &mut self.world, self.works.buoyant())?;
         }
         Ok(())

@@ -709,17 +709,26 @@ the 0.5 ms presentation target. The filter leaves simulation mass unchanged.
    mode runs independently. [Sun Dam](#sun-dam-measurements) couples a
    Foundry collapse to pressure jets from a finite reservoir. The host
    supplies the horizontal jet paths. The lower court discovers straight
-   submerged passages. Dynamic masonry and wooden cargo now sample
+   and winding submerged passages. Dynamic masonry and wooden cargo sample
    the current and buoyancy, displace water and intercept jets. Continuous
    momentum exchange and room atmospheres remain open.
 
-### Deferred Sun Dam work
+### Sun Dam follow-up
 
-- [ ] **Pressure around bends.** Extend automatic passage discovery beyond
-  straight runs. Start with an unmarked L-shaped cut and then a winding
-  passage across a page boundary. Compare the final levels with an authored
-  pipe, check that a closed face or a dry crest stops pressure, and repeat
-  after a save and reload. Local spreading already turns corners.
+- [x] **Pressure around bends.** Press **U** to cut a well and a supply
+  channel with two turns beneath the intact dam. Only the terrain changes.
+  The [survey](../../crates/roxlap-fluids/src/flow/passage.rs) follows
+  single-file horizontal tunnels from shaft to shaft. Straight routes
+  keep their priority. The two-port solver handles priming, head loss
+  along the complete route and the state of each valve.
+  [Tests](../../crates/roxlap-fluids/src/flow/passage/tests.rs) compare
+  each tick with an authored pipe, including three bends across four
+  pages. A closed face, an unloaded page or a dry crest prevents flow
+  through the passage. Saving as the well fills and restoring the same
+  terrain reproduces the overflow and the final fluid checkpoint.
+- [ ] **Wider tunnels and automatic junctions.** The bend survey stops
+  when several exits are possible. Use marked pressure networks for
+  branches. The ordinary local sweep still spreads into open rooms.
 - [ ] **Openings smaller than a 4×4×4 cell.** A single remaining solid
   voxel currently seals an entire fluid cell. Derive connected face openings
   and available volume from the terrain inside the cell. Test an offset

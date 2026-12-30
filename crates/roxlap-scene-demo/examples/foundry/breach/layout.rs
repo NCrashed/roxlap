@@ -121,3 +121,23 @@ fn panel(g: &mut Grid, a: i32, b: i32) {
         },
     );
 }
+
+/// A well in the paving and a buried supply from the cistern. Only
+/// excavate terrain here. The normal survey must find both turns.
+pub(super) fn cut_gallery(g: &mut Grid) {
+    for (lo, hi) in [
+        ([19, 8, SILL], [19, 8, 13]),
+        ([14, 8, 13], [18, 8, 13]),
+        ([14, 9, 13], [14, 16, 13]),
+        ([10, 16, 13], [13, 16, 13]),
+        ([10, 16, 12], [10, 16, 12]),
+        ([8, 15, 10], [12, 17, 11]),
+        ([9, 14, 10], [11, 18, 11]),
+    ] {
+        g.set_rect(
+            origin(lo).into(),
+            origin(hi).map(|v| v + SIZE - 1).into(),
+            None,
+        );
+    }
+}

@@ -157,6 +157,10 @@ fn worker(world: FluidWorld, mut driver: Driver) -> io::Result<FlowWorker<Comman
 }
 
 impl Basin {
+    pub fn cut_gallery(&self, scene: &mut Scene) {
+        layout::cut_gallery(scene.grid_mut(self.stone.grid).unwrap());
+    }
+
     pub fn new(scene: &Scene, record: Option<&(bool, Vec<u8>)>) -> io::Result<Self> {
         let (id, grid) = scene.grids().next().unwrap();
         let phase = record.is_some_and(|(phase, _)| *phase);

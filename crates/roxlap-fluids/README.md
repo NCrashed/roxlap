@@ -372,6 +372,10 @@ cargo run --release -p roxlap-scene-demo --example foundry -- --breach --fresh
 
 ![Sun Dam spilling through broken piers into the courtyard](../../docs/gallery/breach.png)
 
+- **U** cuts a well in the courtyard and a buried channel with two
+  right-angle turns. Try it before breaking the dam. Look down at the
+  centre of the paving. After the channel fills, the water rises from
+  the shaft and spills over the rim. **R** restores the original terrain.
 - **B** undermines the central pier. The notch alone leaves the courtyard
   dry. Water escapes when a through-hole opens in the damaged masonry.
 - Watch the crate in the reservoir descend and the three in the courtyard
@@ -434,11 +438,18 @@ the old bounds and preserves the remaining supply.
 
 Sun Dam calls [`FluidWorld::rebuild_pipes`](src/flow/passage.rs) on load
 and after cuts that can affect the lower galleries. This replaces the
-world's two-port pipes with straight, roofed passages between open shafts.
-Pass the cells to survey, including the complete covered part of each
-route. The first disjoint route wins at a crossing. Use
-[`add_pressure_network`](#junction) for branches. The survey
-preserves these networks.
+world's two-port pipes with covered horizontal passages between open
+shafts. Include every covered cell in the survey. The shafts can be
+outside it. A one-cell-wide tunnel can turn any number of times on the
+same level, including across resident page boundaries. Diagonals do not
+connect. After a residency change, repeat the survey.
+
+Straight passages keep priority at intersections. Each covered cell of
+a winding route needs exactly two open horizontal neighbours. For
+branches or bypasses, mark the risers with [`add_pressure_network`](#junction).
+The survey preserves these networks. Gates and displaced solids can block
+flow on an existing route without a new survey. The solver fills deficits
+along the actual path before it equalises the two water levels.
 
 The [current field](../roxlap-scene-demo/examples/foundry/breach/current.rs)
 uses local face transfers from the same worker tick as the surface.

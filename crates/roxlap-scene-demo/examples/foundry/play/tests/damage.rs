@@ -96,7 +96,7 @@ fn demolition_drops_all_eight_supports_and_preserves_the_bell() {
         p.works.set_debris_budget(slots);
         let mut c = Controls::default();
         run(&mut p, &mut c, 120);
-        c.demolish = true;
+        c.terrain.demolish = true;
         run(&mut p, &mut c, 1);
         assert!(p.works.bodies(Kind::DEBRIS).is_empty());
         let start = std::time::Instant::now();

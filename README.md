@@ -135,6 +135,9 @@ wooden crates and carries them across the courtyard as stone chips sink.
 Falling blocks displace water and divert the stream. A jet hitting the
 edge of a crate can spin it around. Use **V** and the left mouse button
 to cut a hole near the base. Watch the jet shorten as the reservoir drains.
+For a quieter experiment, press **R** to reset and **U** to dig a well.
+Water travels around two underground bends and rises through the paving
+while all seven piers stay intact.
 
 ## What is Voxlap?
 

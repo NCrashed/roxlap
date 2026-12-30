@@ -83,7 +83,8 @@ impl Controls {
             KeyCode::KeyQ => self.push = -1.,
             KeyCode::Space => self.jump = true,
             KeyCode::KeyF => self.release = true,
-            KeyCode::KeyB => self.demolish = true,
+            KeyCode::KeyB => self.terrain.demolish = true,
+            KeyCode::KeyU => self.terrain.open_gallery = true,
             _ => return false,
         }
         true
@@ -834,14 +835,16 @@ fn startup_resolution_respects_the_backend_and_explicit_native_mode() {
 fn blast_input_is_independent_of_movement_and_reset() {
     let mut input = Controls::default();
     assert!(!input.action(KeyCode::KeyR));
+    assert!(input.action(KeyCode::KeyU));
+    assert!(input.terrain.open_gallery && !input.terrain.demolish);
     assert!(input.action(KeyCode::KeyB));
-    assert!(input.demolish && !input.release);
+    assert!(input.terrain.demolish && !input.release);
     assert!(input.action(KeyCode::KeyF));
     assert!(input.action(KeyCode::Space));
     assert!(input.action(KeyCode::KeyQ));
     assert!(input.push < 0.);
     assert!(input.action(KeyCode::KeyE));
-    assert!(input.push > 0. && input.jump && input.release && input.demolish);
+    assert!(input.push > 0. && input.jump && input.release && input.terrain.demolish);
 }
 
 #[test]

@@ -199,7 +199,10 @@ fn city_blast_from_the_lookout_keeps_the_far_temple_falling() {
         "intact town must use only the player anchor"
     );
     let mut c = Controls {
-        demolish: true,
+        terrain: crate::play::TerrainActions {
+            demolish: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let start = std::time::Instant::now();

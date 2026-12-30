@@ -331,7 +331,7 @@ fn falling_slab_loads_the_next_gallery_on_impact_even_after_chipping() {
     let mut p = Playground::open(Location::Temple).unwrap();
     let mut c = Controls::default();
     run(&mut p, &mut c, 120);
-    c.demolish = true;
+    c.terrain.demolish = true;
     let mut peak = 0_f64;
     court_steps(&mut p, &mut c, 160, |arcade, works| {
         if works.secondary_hits() > 0 {
@@ -356,7 +356,7 @@ fn temple_waits_for_a_real_landing_before_breaking_the_lower_gallery() {
     run(&mut p, &mut c, 180);
     assert_eq!(p.arcade.as_ref().unwrap().standing(), 3);
     assert_eq!(p.works.fragments(), 0);
-    c.demolish = true;
+    c.terrain.demolish = true;
     let mut detached = false;
     court_steps(&mut p, &mut c, 600, |arcade, works| {
         detached |= arcade.standing() == 2 && works.secondary_hits() == 0;
@@ -380,7 +380,7 @@ fn temple_catching_the_deck_stops_the_cascade() {
         Some(architecture::paint(architecture::IRON)),
     );
     // The key press coincides with the asynchronous platform edit.
-    c.demolish = true;
+    c.terrain.demolish = true;
     court_steps(&mut p, &mut c, 320, |_, _| false);
     let arcade = p.arcade.as_ref().unwrap();
     assert_eq!(arcade.standing(), 2);
@@ -424,7 +424,7 @@ fn cascade_notch_breaks_only_after_overload_then_drops_every_span() {
     let standing = |p: &Playground| p.arcade.as_ref().unwrap().standing();
     assert_eq!(standing(&p), 7);
     assert_eq!(p.works.fragments(), 0);
-    c.demolish = true;
+    c.terrain.demolish = true;
     run(&mut p, &mut c, 1);
     assert_eq!(standing(&p), 7);
     let mut stages = vec![7];
@@ -745,4 +745,31 @@ fn breach_floating_crates_settle_even_when_another_one_splashes_down() {
             assert_eq!(p.water.as_ref().unwrap().state().total, initial);
         }
     }
+}
+
+#[test]
+fn breach_well_continues_filling_after_a_saved_game_is_loaded() {
+    let mut p = Playground::open(Location::Breach).unwrap();
+    let mut controls = Controls {
+        terrain: crate::play::TerrainActions {
+            open_gallery: true,
+            ..Default::default()
+        },
+        ..Controls::default()
+    };
+    run(&mut p, &mut controls, 120);
+    assert!(!controls.terrain.open_gallery);
+    let rising = p.water.as_ref().unwrap().state();
+    assert!(rising.released > 0 && rising.floor == 0);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("well.rxsave");
+    p.save(&path).unwrap();
+    let mut loaded = Playground::load(Location::Breach, &path).unwrap();
+    assert_eq!(loaded.water.as_ref().unwrap().state(), rising);
+    run(&mut loaded, &mut controls, 240);
+    let flood = loaded.water.as_ref().unwrap().state();
+    assert!(flood.floor > 0);
+    assert_eq!(flood.total, rising.total);
+    assert_eq!(loaded.arcade.unwrap().standing(), 7);
 }

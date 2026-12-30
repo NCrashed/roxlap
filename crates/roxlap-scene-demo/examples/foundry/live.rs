@@ -134,7 +134,8 @@ impl Controls {
         self.right = next.right;
         self.jump |= next.jump;
         self.release |= next.release;
-        self.demolish |= next.demolish;
+        self.terrain.demolish |= next.terrain.demolish;
+        self.terrain.open_gallery |= next.terrain.open_gallery;
         if next.push != 0. {
             self.push = next.push;
         }
@@ -522,16 +523,25 @@ mod tests {
         input.merge(Controls {
             jump: true,
             release: true,
+            terrain: crate::play::TerrainActions {
+                open_gallery: true,
+                ..Default::default()
+            },
             forward: 1.,
             push: -1.,
             ..Controls::default()
         });
         input.merge(Controls {
-            demolish: true,
+            terrain: crate::play::TerrainActions {
+                demolish: true,
+                ..Default::default()
+            },
             right: -1.,
             ..Controls::default()
         });
-        assert!(input.jump && input.release && input.demolish);
+        assert!(
+            input.jump && input.release && input.terrain.demolish && input.terrain.open_gallery
+        );
         assert_eq!((input.forward, input.right, input.push), (0., -1., -1.));
         input.merge(Controls {
             push: 1.,
