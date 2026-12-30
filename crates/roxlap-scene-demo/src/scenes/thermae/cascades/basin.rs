@@ -1,6 +1,10 @@
 //! A finite catchment. Elevations count cells upwards from the lower pool.
-use roxlap_fluids::flow::{FULL, FluidWorld, Species};
+use roxlap_fluids::flow::{FULL, FluidWorld, Species, water_load};
 
+pub const STORE: i32 = -25;
+pub const DOOR: std::ops::RangeInclusive<i32> = 7..=12;
+pub const STRENGTH: f64 = 45_000.;
+pub const CELL_METRES: f64 = 0.5;
 pub const EDGE: i32 = 14;
 pub const BACK: i32 = -18;
 pub const DAM: i32 = -9;
@@ -38,20 +42,30 @@ fn cell(x: i32, y: i32, h: i32) -> [i32; 3] {
 }
 
 pub fn columns() -> impl Iterator<Item = (i32, i32)> {
-    (BACK..=FRONT).flat_map(|y| (-EDGE..=EDGE).map(move |x| (x, y)))
+    (BACK..=FRONT).flat_map(|y| (left(y)..=EDGE).map(move |x| (x, y)))
 }
 
-const WIDTH: usize = (2 * EDGE + 1) as usize;
+fn left(y: i32) -> i32 {
+    if y >= 6 { STORE } else { -EDGE }
+}
+
+pub fn contains(x: i32, y: i32) -> bool {
+    (BACK..=FRONT).contains(&y) && (left(y)..=EDGE).contains(&x)
+}
+
+const WIDTH: usize = (EDGE - STORE + 1) as usize;
 const LENGTH: usize = (FRONT - BACK + 1) as usize;
 fn index(x: i32, y: i32) -> usize {
-    (y - BACK) as usize * WIDTH + (x + EDGE) as usize
+    (y - BACK) as usize * WIDTH + (x - STORE) as usize
 }
 
 pub struct Basin {
-    current: [f32; WIDTH * LENGTH],
+    current: [[f32; 2]; WIDTH * LENGTH],
     amounts: [u32; WIDTH * LENGTH],
     world: FluidWorld,
-    floor: [i32; WIDTH],
+    floor: [i32; (2 * EDGE + 1) as usize],
+    pub breached: bool,
+    pub braced: bool,
     pub pump: bool,
 }
 impl Default for Basin {
@@ -62,21 +76,49 @@ impl Default for Basin {
             for h in bed(x, y)..TOP {
                 let p = cell(x, y, h);
                 world.set_open(p, true);
-                if (y < DAM && h < 20) || (y >= 6 && h == 0) {
+                if (y < DAM && h < 20) || (x >= -EDGE && y >= 6 && h == 0) {
                     amounts[index(x, y)] += world.add(p, Species::Water, FULL);
                 }
             }
         }
+        // The entire seam starts closed, including the two jambs.
+        for y in 6..=FRONT {
+            gate(&mut world, y, false);
+        }
         Self {
             world,
+            breached: false,
+            braced: false,
             amounts,
             floor: std::array::from_fn(|i| bed(i as i32 - EDGE, DAM)),
             pump: false,
-            current: [0.; WIDTH * LENGTH],
+            current: [[0.; 2]; WIDTH * LENGTH],
         }
     }
 }
+fn gate(world: &mut FluidWorld, y: i32, open: bool) {
+    for h in 0..TOP {
+        let changed = world.set_gate(cell(-EDGE, y, h), cell(-EDGE - 1, y, h), open);
+        debug_assert!(changed);
+    }
+}
+
 impl Basin {
+    pub fn thrust(&self) -> f64 {
+        DOOR.map(|y| {
+            let head = |x| f64::from(self.depth(x, y)) * CELL_METRES;
+            water_load(CELL_METRES, 9. * CELL_METRES, head(-EDGE), head(-EDGE - 1)).force
+        })
+        .sum()
+    }
+    fn check_door(&mut self, force: f64) {
+        if !self.breached && !self.braced && force > STRENGTH {
+            for y in DOOR {
+                gate(&mut self.world, y, true);
+            }
+            self.breached = true;
+        }
+    }
     pub fn tick(&mut self) {
         if self.pump {
             for y in 6..=FRONT {
@@ -85,18 +127,21 @@ impl Basin {
                 }
             }
         }
-        // Smooth the alternating face sweeps over a few ticks. Only the
-        // display reads this meter, never the transport rule.
-        for f in &mut self.current {
+        // Signed face flux, in cells per tick, filtered over alternating sweeps.
+        for f in self.current.as_flattened_mut() {
             *f *= 0.75;
         }
         self.world.tick_with_flow(|[x, y, _], [u, v, _], n| {
             self.amounts[index(x, y)] -= n;
             self.amounts[index(u, v)] += n;
+            let f = 0.25 * n as f32 / FULL as f32;
             if y != v {
-                self.current[index(x, y.min(v))] += 0.25 * (v - y) as f32 * n as f32 / FULL as f32;
+                self.current[index(x, y.min(v))][1] += (v - y) as f32 * f;
+            } else if x != u {
+                self.current[index(x.min(u), y)][0] += (u - x) as f32 * f;
             }
         });
+        self.check_door(self.thrust());
     }
     fn return_water(&mut self, x: i32, y: i32) {
         let n = self.amount(x, y, 1).min(FULL / 24);
@@ -131,7 +176,21 @@ impl Basin {
         self.amounts[index(x, y)] as f32 / FULL as f32
     }
     pub fn current(&self, x: i32, y: i32) -> f32 {
-        self.current[index(x, y)].max(0.)
+        self.current[index(x, y)][1].max(0.)
+    }
+    pub fn flow(&self, x: i32, y: i32) -> [f32; 2] {
+        let at = |u, v| {
+            if contains(u, v) {
+                self.current[index(u, v)]
+            } else {
+                [0.; 2]
+            }
+        };
+        let [a, b] = at(x, y);
+        [
+            f32::midpoint(a, at(x - 1, y)[0]),
+            f32::midpoint(b, at(x, y - 1)[1]),
+        ]
     }
     pub fn water(&self) -> u64 {
         self.world.inventory().water
@@ -249,5 +308,68 @@ mod tests {
         }
         assert!(b.stored() > before);
         assert_eq!(b.world.inventory(), initial);
+    }
+
+    #[test]
+    fn gate_rating_uses_the_west_waterline_and_the_full_panel_height() {
+        let mut b = Basin::default();
+        assert_eq!(b.thrust(), 3_678.75);
+        b.amounts[index(-EDGE, 7)] = 10 * FULL;
+        // A 0.5 m strip under 5 m of water, capped at the 4.5 m lintel.
+        let expected = 9810. * 0.5 * (4.5 * (5. - 2.25) + 5. * 0.125);
+        assert_eq!(b.thrust(), expected);
+        b.check_door(STRENGTH);
+        assert!(!b.breached);
+        b.check_door(expected);
+        assert!(b.breached);
+    }
+    #[test]
+    fn gate_current_uses_signed_lateral_flux() {
+        let mut b = Basin::default();
+        let corner = cell(EDGE, FRONT, 0);
+        b.world.set_gate(corner, cell(EDGE, FRONT - 1, 0), false);
+        b.world.take(corner, Species::Water, FULL);
+        b.amounts[index(EDGE, FRONT)] = 0;
+        b.tick();
+        assert_eq!(b.flow(EDGE, FRONT), [0.0625, 0.]);
+    }
+
+    #[test]
+    fn spillways_alone_cannot_burst_the_doors() {
+        let mut b = Basin::default();
+        for _ in 0..900 {
+            b.tick();
+        }
+        assert!(!b.breached);
+        assert!(b.thrust() > 0.);
+        assert_eq!(b.depth(STORE, 10), 0.);
+    }
+    #[test]
+    fn braces_hold_until_released_then_a_real_current_floods_the_store() {
+        let mut b = Basin::default();
+        let initial = b.water();
+        b.braced = true;
+        for x in -12..=12 {
+            b.expose(x, |_| false);
+        }
+        for _ in 0..240 {
+            b.tick();
+        }
+        assert!(!b.breached);
+        assert!(b.thrust() > STRENGTH);
+        assert_eq!(b.depth(STORE, 10), 0.);
+        b.braced = false;
+        b.tick();
+        assert!(b.breached);
+        for _ in 0..12 {
+            b.tick();
+        }
+        assert!(b.flow(-EDGE - 1, 10)[0] < 0.);
+        assert!(b.depth(-EDGE - 1, 10) > 0.);
+        for _ in 0..120 {
+            b.tick();
+        }
+        assert!(b.depth(STORE, 10) > 2.);
+        assert_eq!(b.water(), initial);
     }
 }

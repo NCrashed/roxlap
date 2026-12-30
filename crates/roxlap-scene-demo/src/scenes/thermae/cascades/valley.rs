@@ -22,6 +22,7 @@ pub fn build() -> Scene {
         terrace(g, x, y);
     }
     wall(g);
+    super::store::build(g);
     sanctuary(g);
     for side in [-1, 1] {
         let axle = side * 78;
@@ -218,7 +219,7 @@ fn banks(g: &mut Grid) {
         for x in [24, 72, 120] {
             banner(g, side * x, -143, 157);
         }
-        villa(g, side * 159, 62, 81);
+        villa(g, if side > 0 { 159 } else { -179 }, 62, 81);
     }
     block(g, [-88, end, -24], [88, end + 7, 49], SAND);
     for h in [40, 49] {

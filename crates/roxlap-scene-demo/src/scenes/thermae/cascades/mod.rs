@@ -1,6 +1,9 @@
 //! Cascades — breach a hilltop reservoir above a terraced sanctuary.
 mod basin;
+mod cargo;
 mod effects;
+mod freight;
+mod store;
 mod surface;
 mod valley;
 mod wheel;
@@ -31,6 +34,8 @@ pub struct Cascades {
 struct Valley {
     scene: Scene,
     basin: Basin,
+    cargo: cargo::Cargo,
+    freight: freight::Freight,
     water: Water,
     effects: Effects,
     wheels: [wheel::Wheel; 2],
@@ -46,7 +51,8 @@ fn camera(index: usize) -> CameraPose {
         1 => ([-120., 131., 24.], [5., -42., 94.]),
         2 => ([24., 73., 99.], [53., 6., 138.]),
         3 => ([0., 70., -159.], [0., -13., 125.]),
-        _ => ([74., 226., -78.], [0., -15., 105.]),
+        4 => ([-59., 98., 13.], [-114., 54., 158.]),
+        _ => ([65., 236., -96.], [-12., -5., 113.]),
     };
     let d = glam::DVec3::from_array(focus) - glam::DVec3::from_array(pos);
     CameraPose {
@@ -62,6 +68,8 @@ impl Valley {
         let basin = Basin::default();
         Self {
             scene,
+            cargo: cargo::Cargo::new(),
+            freight: freight::Freight::new(r),
             water: Water::new(r),
             effects: Effects::new(r),
             wheels: wheel::Wheel::pair(r),
@@ -73,6 +81,39 @@ impl Valley {
             basin,
         }
     }
+    fn interact(&mut self, key: KeyCode, r: &mut SceneRenderer) {
+        match key {
+            KeyCode::KeyU => self.basin.pump = !self.basin.pump,
+            KeyCode::KeyG => self.toggle_brace(r),
+            KeyCode::KeyB => {
+                self.cargo.drop_crates();
+                self.drawn = None;
+            }
+            _ => self.breach(key),
+        }
+    }
+    fn toggle_brace(&mut self, r: &mut SceneRenderer) {
+        if !self.basin.breached {
+            self.basin.braced = !self.basin.braced;
+            self.freight.set_braces(r, self.basin.braced);
+        }
+    }
+
+    fn gate_readout(&self) -> String {
+        let b = &self.basin;
+        if b.breached {
+            let depth = f64::from(b.depth(-20, 10)) * basin::CELL_METRES;
+            format!("GATE OPEN   Store depth {depth:.2} m    B Cargo   F Store")
+        } else {
+            let latch = if b.braced { "BRACED" } else { "SHUT" };
+            format!(
+                "GATE {latch}  {:3.0} / {:.0} kN   G Brace   B Cargo   F Store",
+                b.thrust() / 1000.,
+                basin::STRENGTH / 1000.
+            )
+        }
+    }
+
     fn cut(&mut self, x: i32, h: i32) {
         let grid = self.scene.grids().next().unwrap().0;
         let n = valley::cut(self.scene.grid_mut(grid).unwrap(), &mut self.basin, x, h);
@@ -110,7 +151,7 @@ impl Valley {
             _ => {}
         }
     }
-    fn step(&mut self) {
+    fn advance_water(&mut self) {
         if let Some(start) = self.burst {
             match self.tick.checked_sub(start) {
                 Some(0) => self.break_bay(BAYS[1]),
@@ -128,16 +169,31 @@ impl Valley {
             wheel.step(&self.basin);
         }
         debug_assert_eq!(self.total, self.basin.water());
+    }
+    fn step(&mut self) -> bool {
+        if self.cargo.ready() {
+            self.advance_water();
+        }
+        if !self.cargo.advance(&self.basin, &mut self.scene) {
+            return false;
+        }
         self.effects
             .particles
             .update_with_scene(FluidWorld::STEP, &self.scene);
+        self.cargo.splashes(&self.basin, |x, y, h| {
+            for _ in 0..10 {
+                self.effects.splash(x, y, h);
+            }
+        });
         self.tick += 1;
+        true
     }
     fn present(&mut self, r: &mut SceneRenderer) {
         if self.drawn != Some(self.tick) {
             self.water
                 .draw(r, &self.basin, &mut self.effects, self.tick);
             self.effects.particles.sync(r);
+            self.freight.draw(&self.cargo, r);
             for wheel in &self.wheels {
                 wheel.draw(r);
             }
@@ -151,23 +207,23 @@ impl Cascades {
         let mut scene = self.live.take().unwrap().scene;
         let grid = scene.grids().next().unwrap().0;
         valley::wall(scene.grid_mut(grid).unwrap());
+        store::door(scene.grid_mut(grid).unwrap(), true);
         self.live = Some(Valley::new(scene, ctx.renderer));
         self.remaining = 0.;
-        self.view = 0;
+        self.set_view(ctx, 0);
         self.paused = false;
-        *ctx.cam = CameraRig::from_pose(camera(0));
+    }
+    fn set_view(&mut self, ctx: &mut SceneCtx, index: usize) {
+        self.view = index;
+        *ctx.cam = CameraRig::from_pose(camera(index));
     }
     fn key(&mut self, ctx: &mut SceneCtx, key: KeyCode) {
-        let v = self.live.as_mut().unwrap();
         match key {
-            KeyCode::KeyU => v.basin.pump = !v.basin.pump,
             KeyCode::KeyP => self.paused = !self.paused,
             KeyCode::KeyR => self.reset(ctx),
-            KeyCode::KeyC => {
-                self.view = (self.view + 1) % 4;
-                *ctx.cam = CameraRig::from_pose(camera(self.view));
-            }
-            _ => v.breach(key),
+            KeyCode::KeyC => self.set_view(ctx, (self.view + 1) % 5),
+            KeyCode::KeyF => self.set_view(ctx, if self.view == 4 { 0 } else { 4 }),
+            _ => self.live.as_mut().unwrap().interact(key, ctx.renderer),
         }
     }
 }
@@ -190,7 +246,10 @@ impl DemoScene for Cascades {
         let mut valley = Valley::new(valley::build(), ctx.renderer);
         let mode = std::env::var("ROXLAP_CASCADES").unwrap_or_default();
         // One 30 Hz tick per rendered frame for offline gallery captures.
-        self.frame_step = mode == "take";
+        self.frame_step = matches!(mode.as_str(), "take" | "store");
+        if mode == "store" {
+            self.set_view(ctx, 4);
+        }
         if self.frame_step || mode == "burst" {
             valley.burst = Some(45);
         }
@@ -223,7 +282,10 @@ impl DemoScene for Cascades {
                 dt.min(0.2)
             };
             while self.remaining >= FluidWorld::STEP {
-                v.step();
+                if !v.step() {
+                    self.remaining = FluidWorld::STEP;
+                    break;
+                }
                 self.remaining -= FluidWorld::STEP;
             }
         }
@@ -280,12 +342,15 @@ impl DemoScene for Cascades {
             v.reserve as f64 / f64::from(FULL),
             v.total as f64 / f64::from(FULL)
         );
+        let load = v.gate_readout();
+        let gauge = header.translate(vec2(0., 34.) * scale);
         let strip = Rect::from_center_size(
             area.center_bottom() - vec2(0., 24. * scale),
             vec2(724., 32.) * scale,
         );
         for (rect, s, color) in [
             (header, title.as_str(), Color::from_rgb(125, 238, 238)),
+            (gauge, load.as_str(), Color::from_rgb(255, 195, 118)),
             (strip, self.controls(), Color::from_rgb(255, 235, 191)),
         ] {
             p.rect_filled(rect, 5., dark);
