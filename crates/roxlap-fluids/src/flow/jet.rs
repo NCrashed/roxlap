@@ -124,6 +124,14 @@ impl WaterJet {
         [self.0.previous, self.0.position]
     }
 
+    /// Stop a parcel intercepted between ticks by a moving obstacle.
+    /// Call before closing its current cell. Like [Self::advance], this
+    /// deposits water and heat and retains any excess at rest for retry.
+    pub fn land(&mut self, w: &mut FluidWorld) {
+        self.0.gravity = 0.;
+        self.advance(w);
+    }
+
     /// Fly one fixed tick. Check each crossed face, including gates and
     /// page edges. On impact return as much as fits. Retain the remainder
     /// at rest and retry each tick. Remove the parcel once water reaches zero.

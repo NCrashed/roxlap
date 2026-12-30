@@ -210,3 +210,25 @@ fn jet_meets_the_top_of_a_partial_pool_and_waits_at_an_unloaded_page() {
     skim.advance(&mut w);
     assert_eq!(skim.water(), 0);
 }
+
+#[test]
+fn intercepted_jet_deposits_here_and_retries_the_hot_remainder_at_rest() {
+    let mut w = nozzle(4);
+    let mut jet = w.launch_jet(&PATH, G).unwrap();
+    jet.advance(&mut w);
+    let at = jet.segment()[1];
+    let dose = jet.water();
+    w.add(PATH[2], Species::Water, FULL - 1);
+    let initial = w.inventory().water + u64::from(dose);
+    let heat = w.total_energy() + jet.energy();
+    jet.land(&mut w);
+    assert_eq!(jet.segment(), [at; 2]);
+    assert_eq!(jet.water(), dose - 1);
+    assert_eq!(w.total_energy() + jet.energy(), heat);
+    w.take(PATH[2], Species::Water, dose);
+    let remaining = w.total_energy() + jet.energy();
+    jet.advance(&mut w);
+    assert_eq!(jet.water(), 0);
+    assert_eq!(w.inventory().water + u64::from(dose), initial);
+    assert_eq!(w.total_energy(), remaining);
+}
