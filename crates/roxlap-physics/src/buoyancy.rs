@@ -3,6 +3,7 @@
 use crate::{Anchor, BodyId, DT, PhysicsWorld, Scene, io, raw, rp, vec};
 use glam::{DQuat, DVec3};
 use std::collections::HashSet;
+mod parcel;
 mod voxels;
 pub use voxels::BuoyantVoxels;
 

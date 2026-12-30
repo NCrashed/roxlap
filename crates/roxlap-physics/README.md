@@ -2140,6 +2140,15 @@ Water impulses precede the impact snapshot and last for one successful
 step. A sleeping body wakes when lift exceeds its weight or horizontal
 water force exceeds 5% of its weight. The caller owns water displacement.
 
+For a discrete water impact, call `strike_with_parcel(body, point, velocity, mass)`
+once when a free jet strikes a solid. Supply the world-space contact point,
+the incident normal velocity in world units/s and the water mass in kg.
+The solver uses the velocity at the contact, including rotation, and the
+effective mass along the impact direction. An off-centre strike transfers
+both linear and angular momentum. A separating body receives no push.
+[Sun Dam](../roxlap-fluids/README.md#sun-dam) shows the unit conversions
+and the order of water and rigid-body updates.
+
 ## Joints and picking
 
 `PhysicsWorld::connect` takes two `Attachment` values and a `Joint`.
