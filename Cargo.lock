@@ -2886,6 +2886,13 @@ dependencies = [
 [[package]]
 name = "roxlap-fluids"
 version = "0.34.0"
+dependencies = [
+ "bincode",
+ "miniz_oxide 0.9.1",
+ "roxlap-scene",
+ "serde",
+ "tempfile",
+]
 
 [[package]]
 name = "roxlap-formats"

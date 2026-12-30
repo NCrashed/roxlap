@@ -29,7 +29,7 @@ env_logger = "0.11"
 glam = { workspace = true }
 png = "0.18"
 roxlap-core = { path = "../roxlap-core", version = "0.34" }
-roxlap-fluids = { path = "../roxlap-fluids" }
+roxlap-fluids = { path = "../roxlap-fluids", features = ["scene"] }
 roxlap-physics = { path = "../roxlap-physics" }
 roxlap-formats = { path = "../roxlap-formats", version = "0.34" }
 # RF: unified CPU/GPU renderer facade. Owns presentation + the

@@ -1,0 +1,399 @@
+//! One compressed record at a time, including when saving a cold world.
+use super::{FULL, Fill, FluidPage, FluidWorld, Inventory, LEN, Pos, terrain::origin};
+use bincode::Options;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    fs::File,
+    io::{self, BufReader, Read, Write},
+    path::Path,
+    sync::Arc,
+};
+use tempfile::{NamedTempFile, TempPath};
+
+const MAGIC: &[u8; 8] = b"RXFLOW\0\x01";
+const HEADER: usize = 16 << 20;
+const PAGE: usize = 64 << 10;
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid fluid checkpoint")
+}
+
+fn write<T: Serialize>(out: &mut impl Write, limit: usize, record: &T) -> io::Result<()> {
+    let raw = bincode::options()
+        .with_limit(limit as u64)
+        .serialize(record)
+        .map_err(|_| invalid())?;
+    let packed = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 1);
+    out.write_all(&(packed.len() as u32).to_le_bytes())?;
+    out.write_all(&packed)
+}
+
+fn read<T: DeserializeOwned>(input: &mut impl Read, limit: usize) -> io::Result<T> {
+    let mut bytes = [0; 4];
+    input.read_exact(&mut bytes)?;
+    let len = u32::from_le_bytes(bytes) as usize;
+    if len > limit * 2 {
+        return Err(invalid());
+    }
+    let mut packed = vec![0; len];
+    input.read_exact(&mut packed)?;
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&packed, limit)
+        .map_err(|_| invalid())?;
+    bincode::options()
+        .with_limit(limit as u64)
+        .reject_trailing_bytes()
+        .deserialize(&raw)
+        .map_err(|_| invalid())
+}
+
+#[derive(Serialize, Deserialize)]
+struct Header {
+    grid: u64,
+    checkpoint: u64,
+    terrain: Vec<u8>,
+    tick: u64,
+    pipes: Vec<Vec<Pos>>,
+    live: u64,
+    cold: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Record {
+    key: Pos,
+    revision: Option<(u64, u64)>,
+    open: Vec<u64>,
+    gates: Option<Box<[u8]>>,
+    cells: Option<Box<[Fill]>>,
+    quiet: u8,
+}
+
+impl From<&FluidPage> for Record {
+    fn from(p: &FluidPage) -> Self {
+        Self {
+            key: p.key,
+            revision: p.revision,
+            open: p.open.to_vec(),
+            gates: p.gates.clone(),
+            cells: p.cells.clone(),
+            quiet: p.quiet,
+        }
+    }
+}
+
+fn valid(f: Fill) -> bool {
+    u64::from(f.water) + u64::from(f.steam) + u64::from(f.smoke) <= u64::from(FULL)
+}
+
+impl Record {
+    fn page(self) -> io::Result<FluidPage> {
+        origin(self.key)?;
+        if self.quiet > 2
+            || self
+                .gates
+                .as_ref()
+                .is_some_and(|g| g.len() != LEN || g.iter().any(|&v| v > 7))
+        {
+            return Err(invalid());
+        }
+        let page = FluidPage {
+            key: self.key,
+            revision: self.revision,
+            open: self.open.try_into().map_err(|_| invalid())?,
+            cells: self.cells,
+            gates: self.gates,
+            quiet: self.quiet,
+        };
+        page.check_contents()?;
+        Ok(page)
+    }
+}
+
+impl FluidPage {
+    fn check_contents(&self) -> io::Result<()> {
+        if let Some(cells) = &self.cells {
+            if cells.len() != LEN {
+                return Err(invalid());
+            }
+            for (i, &f) in cells.iter().enumerate() {
+                if !valid(f) || (f != Fill::default() && !self.contains(i)) {
+                    return Err(invalid());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Cloned worlds may share an immutable, closed temporary file. The last
+/// reference unlinks it. No descriptor or 16³ cell slab stays pinned.
+#[derive(Clone)]
+pub(super) struct Cold {
+    file: Arc<TempPath>,
+    inventory: Inventory,
+}
+
+impl Cold {
+    fn store(page: &FluidPage, cache: Option<&Path>) -> io::Result<Self> {
+        let mut file = match cache {
+            Some(dir) => NamedTempFile::new_in(dir)?,
+            None => NamedTempFile::new()?,
+        };
+        write(&mut file, PAGE, &Record::from(page))?;
+        file.flush()?;
+        Ok(Self {
+            file: Arc::new(file.into_temp_path()),
+            inventory: page.inventory(),
+        })
+    }
+    pub(super) fn read(&self, key: Pos) -> io::Result<FluidPage> {
+        let page = read::<Record>(&mut File::open(&*self.file)?, PAGE)?.page()?;
+        if page.key != key || page.inventory() != self.inventory {
+            return Err(invalid());
+        }
+        Ok(page)
+    }
+}
+
+impl FluidWorld {
+    /// Pick a scratch directory on disk for future evictions. By default
+    /// the OS temp directory is used. Scratch files are not save games.
+    pub fn set_cache_dir(&mut self, dir: impl AsRef<Path>) {
+        self.cache = Some(dir.as_ref().into());
+    }
+
+    /// Number of disk-resident pages.
+    #[must_use]
+    pub fn parked_pages(&self) -> usize {
+        self.parked.len()
+    }
+
+    /// Audit live and frozen contents without reading cold files.
+    #[must_use]
+    pub fn total_inventory(&self) -> Inventory {
+        let mut total = self.inventory();
+        for p in self.parked.values() {
+            total.water += p.inventory.water;
+            total.steam += p.inventory.steam;
+            total.smoke += p.inventory.smoke;
+        }
+        total
+    }
+
+    /// Spill the page at **page coordinates**, sealing every incident face.
+    ///
+    /// # Errors
+    /// If scratch storage fails the original page stays in memory.
+    pub fn park(&mut self, key: Pos) -> io::Result<bool> {
+        let Some(page) = self.pages.get(&key) else {
+            return Ok(false);
+        };
+        let cold = Cold::store(page, self.cache.as_deref())?;
+        self.parked.insert(key, cold);
+        self.evict(origin(key)?);
+        Ok(true)
+    }
+
+    /// Resume unchanged terrain at page coordinates. For edited terrain
+    /// use [`Self::install`] instead to recheck occupancy before opening.
+    ///
+    /// # Errors
+    /// Returns disk and record errors without discarding the cold page.
+    pub fn unpark(&mut self, key: Pos) -> io::Result<bool> {
+        let Some(cold) = self.parked.get(&key) else {
+            return Ok(false);
+        };
+        let page = cold.read(key)?;
+        self.parked.remove(&key);
+        self.pages.insert(key, page);
+        self.wake(key);
+        Ok(true)
+    }
+
+    /// Atomically replace one versioned checkpoint at a tick boundary.
+    /// The caller can bundle a small terrain edit log or reference an
+    /// external terrain checkpoint by ID. Header including pipes ≤16 MiB.
+    ///
+    /// # Errors
+    /// Reports invalid records, header limits and disk failures.
+    pub fn checkpoint(
+        &self,
+        path: impl AsRef<Path>,
+        checkpoint: u64,
+        terrain: &[u8],
+    ) -> io::Result<()> {
+        let path = path.as_ref();
+        let mut file = NamedTempFile::new_in(parent(path))?;
+        self.write_world(file.as_file_mut(), checkpoint, terrain)?;
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    fn write_world(&self, file: &mut File, checkpoint: u64, terrain: &[u8]) -> io::Result<()> {
+        file.write_all(MAGIC)?;
+        let header = Header {
+            grid: self.grid,
+            checkpoint,
+            terrain: terrain.to_vec(),
+            tick: self.tick,
+            pipes: self.pipes.clone(),
+            live: self.pages.len() as u64,
+            cold: self.parked.len() as u64,
+        };
+        write(file, HEADER, &header)?;
+        for page in self.pages.values() {
+            write(file, PAGE, &Record::from(page))?;
+        }
+        for (&key, cold) in &self.parked {
+            write(file, PAGE, &Record::from(&cold.read(key)?))?;
+        }
+        Ok(())
+    }
+
+    /// Rebuild in isolation. Returns the new owner and its terrain attachment.
+    /// Temporary files for cold pages are created alongside the checkpoint.
+    ///
+    /// # Errors
+    /// Rejects mismatched grid or checkpoint ID, corrupt records and I/O errors.
+    pub fn load(path: impl AsRef<Path>, grid: u64, checkpoint: u64) -> io::Result<(Self, Vec<u8>)> {
+        let path = path.as_ref();
+        let mut input = BufReader::new(File::open(path)?);
+        let header = Header::read(&mut input, grid, checkpoint)?;
+        let mut w = Self::for_grid(grid);
+        w.set_cache_dir(parent(path));
+        w.tick = header.tick;
+        for path in header.pipes {
+            if !w.add_pipe(&path) {
+                return Err(invalid());
+            }
+        }
+        w.read_pages(&mut input, header.live, true)?;
+        w.read_pages(&mut input, header.cold, false)?;
+        if input.read(&mut [0])? != 0 {
+            return Err(invalid());
+        }
+        Ok((w, header.terrain))
+    }
+
+    fn read_pages(&mut self, input: &mut impl Read, n: u64, live: bool) -> io::Result<()> {
+        for _ in 0..n {
+            let page = read::<Record>(input, PAGE)?.page()?;
+            let key = page.key;
+            if self.pages.contains_key(&key) || self.parked.contains_key(&key) {
+                return Err(invalid());
+            }
+            if live {
+                if page.quiet < 2 {
+                    self.awake.insert(key);
+                }
+                self.pages.insert(key, page);
+            } else {
+                self.parked
+                    .insert(key, Cold::store(&page, self.cache.as_deref())?);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Header {
+    fn read(input: &mut impl Read, grid: u64, checkpoint: u64) -> io::Result<Self> {
+        let mut magic = [0; 8];
+        input.read_exact(&mut magic)?;
+        if &magic != MAGIC {
+            return Err(invalid());
+        }
+        let header: Header = read(input, HEADER)?;
+        if (header.grid, header.checkpoint) != (grid, checkpoint) {
+            return Err(invalid());
+        }
+        Ok(header)
+    }
+}
+
+fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn validate_page_shape_capacity_sleep_and_valve_bits() {
+        let mut p = FluidPage::new([0; 3]);
+        p.quiet = 2;
+        p.open = [u64::MAX; 64];
+        p.gates = Some(vec![7; LEN].into_boxed_slice());
+        p.put(
+            32,
+            Fill {
+                water: FULL - 5,
+                steam: 3,
+                smoke: 2,
+            },
+        );
+        let record = || Record::from(&p);
+        assert!(record().page().is_ok());
+        let mut bad = record();
+        bad.quiet = 3;
+        assert!(bad.page().is_err());
+        let mut bad = record();
+        bad.gates.as_mut().unwrap()[0] = 8;
+        assert!(bad.page().is_err());
+        let mut bad = record();
+        bad.gates = Some(Box::new([]));
+        assert!(bad.page().is_err());
+        let mut bad = record();
+        bad.cells.as_mut().unwrap()[32].smoke += 1;
+        assert!(bad.page().is_err());
+        let mut bad = record();
+        bad.open[0] = 0;
+        assert!(bad.page().is_err());
+        let mut bad = record();
+        bad.cells = Some(Box::new([]));
+        assert!(bad.page().is_err());
+    }
+
+    #[test]
+    fn replay_rejects_duplicate_pages_and_preserves_sleep() {
+        let p = FluidPage {
+            quiet: 2,
+            ..FluidPage::new([2; 3])
+        };
+        let mut bytes = Vec::new();
+        write(&mut bytes, PAGE, &Record::from(&p)).unwrap();
+        let mut w = FluidWorld::default();
+        w.read_pages(&mut &bytes[..], 1, true).unwrap();
+        assert!(w.awake.is_empty());
+        assert!(w.read_pages(&mut &bytes[..], 1, false).is_err());
+        let mut w = FluidWorld::default();
+        w.read_pages(&mut &bytes[..], 1, false).unwrap();
+        assert!(w.read_pages(&mut &bytes[..], 1, true).is_err());
+        let mut cold = w.parked.remove(&p.key).unwrap();
+        assert!(cold.read([3; 3]).is_err());
+        cold.inventory.water = 1;
+        assert!(cold.read(p.key).is_err());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_records_reject_oversized_input_and_compress_empty_space() {
+    let mut encoded = Vec::new();
+    let raw: Vec<u8> = (0..119).collect();
+    write(&mut encoded, 128, &raw).unwrap();
+    assert_eq!(read::<Vec<u8>>(&mut &encoded[..], 128).unwrap(), raw);
+    assert!(write(&mut Vec::new(), 32, &raw).is_err());
+    let mut empty = Vec::new();
+    write(&mut empty, PAGE, &vec![0u8; 4096]).unwrap();
+    assert!(empty.len() < 512);
+    assert!(read::<Vec<u8>>(&mut &empty[..], 512).is_err());
+    let oversized = ([0xff; 4]).as_slice();
+    assert_eq!(
+        read::<u32>(&mut &*oversized, 128).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(parent(Path::new("estuary.rxf")), Path::new("."));
+}

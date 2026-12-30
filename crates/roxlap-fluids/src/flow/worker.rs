@@ -195,3 +195,25 @@ impl FluidWorld {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn worker_waits_for_permission_before_spending_the_next_slice() {
+        let mut world = FluidWorld::default();
+        world.set_open([0; 3], true);
+        let mut worker = FlowWorker::spawn(world, NonZeroUsize::MIN, |_, ()| (true, ())).unwrap();
+        worker.submit(()).unwrap();
+        let event = worker.events.recv().unwrap();
+        assert!(matches!(event, Event::More));
+        assert!(matches!(
+            worker
+                .events
+                .recv_timeout(std::time::Duration::from_millis(20)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(worker.receive(event).unwrap().is_none());
+        assert_eq!(worker.wait().unwrap().tick, 1);
+    }
+}

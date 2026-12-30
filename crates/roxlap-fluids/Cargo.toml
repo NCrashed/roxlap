@@ -11,3 +11,13 @@ publish = false
 
 [lints]
 workspace = true
+
+[features]
+scene = ["dep:roxlap-scene"]
+
+[dependencies]
+bincode = "1"
+serde.workspace = true
+miniz_oxide.workspace = true
+tempfile = { version = "3.27", default-features = false }
+roxlap-scene = { path = "../roxlap-scene", optional = true }

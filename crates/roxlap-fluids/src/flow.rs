@@ -3,6 +3,9 @@
 //! capacity. Phase changes are commands from an external heat owner.
 
 use std::collections::{BTreeMap, BTreeSet};
+mod checkpoint;
+mod terrain;
+pub use terrain::TerrainPage;
 mod flux;
 mod pipe;
 mod sweep;
@@ -21,7 +24,7 @@ const LEN: usize = 4096;
 const STRIDE: [usize; 3] = [1, 16, 256];
 
 /// Conserved fields. Unoccupied volume is implicit ambient air.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Fill {
     /// Liquid water in quanta.
     pub water: u32,
@@ -99,6 +102,7 @@ pub struct FluidPage {
     gates: Option<Box<[u8]>>,
     cells: Option<Box<[Fill]>>,
     quiet: u8,
+    revision: Option<(u64, u64)>,
 }
 
 impl FluidPage {
@@ -109,6 +113,7 @@ impl FluidPage {
             gates: None,
             cells: None,
             quiet: 0,
+            revision: None,
         }
     }
     fn contains(&self, i: usize) -> bool {
@@ -158,6 +163,9 @@ pub struct FluidWorld {
     awake: BTreeSet<Pos>,
     pipes: Vec<Vec<Pos>>,
     tick: u64,
+    grid: u64,
+    parked: BTreeMap<Pos, checkpoint::Cold>,
+    cache: Option<std::path::PathBuf>,
     // Opt in only with a delta consumer. Standalone worlds do not accumulate edits.
     dirty: Option<BTreeSet<Pos>>,
 }
@@ -188,6 +196,9 @@ impl FluidWorld {
     /// Opening a cell in unknown space creates an otherwise sealed page.
     pub fn set_open(&mut self, p: Pos, open: bool) -> bool {
         let (key, i) = address(p);
+        if self.parked.contains_key(&key) {
+            return false;
+        }
         if !open && !self.pages.contains_key(&key) {
             return true;
         }
@@ -292,7 +303,7 @@ impl FluidWorld {
     /// Returns the page intact if its original address is occupied.
     pub fn restore(&mut self, page: FluidPage) -> Result<(), Box<FluidPage>> {
         let key = page.key;
-        if self.pages.contains_key(&key) {
+        if self.pages.contains_key(&key) || self.parked.contains_key(&key) {
             return Err(Box::new(page));
         }
         self.pages.insert(key, page);
@@ -348,3 +359,6 @@ pub fn water_load(width: f64, height: f64, head_a: f64, head_b: f64) -> WaterLoa
 
 #[cfg(test)]
 mod worker_tests;
+
+#[cfg(test)]
+mod stream_tests;
