@@ -242,6 +242,7 @@ impl Host {
             Box::new(crate::scenes::thermae::Thermae::default()),
             Box::new(crate::scenes::thermae::cascades::Cascades::default()),
             Box::new(crate::scenes::thermae::estuary::Estuary::default()),
+            Box::new(crate::scenes::thermae::ballast::Ballast::default()),
             Box::new(EmptyScene::new()),
         ];
         // PS.4 — optional initial scene by menu name (case-insensitive),

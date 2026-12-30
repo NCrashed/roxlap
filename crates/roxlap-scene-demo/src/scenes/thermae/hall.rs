@@ -222,7 +222,7 @@ fn vessels(g: &mut Grid) {
     }
 }
 
-pub fn build() -> Scene {
+pub(super) fn courtyard() -> Scene {
     let mut scene = Scene::new();
     let id = scene.add_grid(GridTransform::identity());
     let g = scene.grid_mut(id).unwrap();
@@ -234,7 +234,13 @@ pub fn build() -> Scene {
     );
     landscape(g);
     arcade(g);
-    pedestal(g);
+    scene
+}
+
+pub fn build() -> Scene {
+    let mut scene = courtyard();
+    let id = scene.grids().next().unwrap().0;
+    pedestal(scene.grid_mut(id).unwrap());
     scene
 }
 

@@ -1,4 +1,5 @@
 //! Thermal machines and hydraulic experiments in a Roman seaside bathhouse.
+pub mod ballast;
 mod bath;
 mod beam;
 pub mod cascades;
