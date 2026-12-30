@@ -119,6 +119,11 @@ columns in cell heights. **Vapour** counts cell equivalents of steam.
 including the pipe and falling drops. It stays at 189. Smoke has its own
 source and exhaust. **Faces** counts open pairs visited on the last tick.
 
+Look through the side of the cistern or fly into the chimney. Water,
+steam and smoke absorb light along the visible path through the fluid.
+Only the top of each connected vertical stretch of water has a bright
+surface. To watch it recede as the water boils, press **R**, then **H**.
+
 ## Using the flow kernel
 
 ```rust

@@ -53,6 +53,25 @@ check the finite pump, phase budgets, exhaust and return of condensate.
   and local temperature are outside this model. The Newcomen pump still
   uses its own thermodynamic cycle.
 
+### Drawing adjacent volumes
+
+[Thermae](../../crates/roxlap-scene-demo/src/scenes/thermae/works.rs)
+uses a filled one-voxel sprite scaled to fit each wet span or gas cell.
+Assign a `Material::volumetric` material and call
+`renderer.set_sprite_instance_volume_units(id, VolumeUnits::World)`.
+This makes the material opacity apply over one world unit. With equal
+colour and density, splitting a box along the ray preserves the total
+absorption. The default `VolumeUnits::Model` measures distance in local
+voxels, preserving the appearance of existing scaled models.
+
+For a uniform medium, use full-bright lighting and disable hard shadows on
+the parcels. This keeps lighting on internal faces from revealing the grid.
+The bench sums water within each uninterrupted wet span before adding one
+surface. A dry gap leaves separate drops. Steam and smoke keep their own
+concentration in each cell, including along the depth of the tank. The
+renderer integrates these piecewise constant densities without smoothing
+the simulation fields.
+
 ### Measure the combined solver
 
 ```sh

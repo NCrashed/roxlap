@@ -6,12 +6,13 @@ use super::{
 };
 use roxlap_fluids::flow::FULL;
 use roxlap_render::{
-    DynSpriteTransform as Pose, Material, SceneRenderer, SpriteInstanceId as Part, SpriteModelId,
+    BillboardLighting, DynSpriteTransform as Pose, Material, SceneRenderer, ShadowFlags,
+    SpriteInstanceId as Part, SpriteModelId, VolumeUnits,
 };
 use roxlap_scene::Grid;
 use winit::keyboard::KeyCode;
 
-const TRANSLUCENT: u8 = 3;
+const MEDIUM: u8 = 3;
 const BASE: i32 = 17;
 const STONE: u32 = 0xed_c5_8b;
 const RED: u32 = 0x9c_40_29;
@@ -93,6 +94,7 @@ fn flue(g: &mut Grid) {
 
 struct Pool {
     model: SpriteModelId,
+    volume: bool,
     live: Vec<Part>,
     used: usize,
 }
@@ -101,22 +103,43 @@ impl Pool {
     fn new(r: &mut SceneRenderer, size: [u32; 3], color: u32) -> Self {
         Self {
             model: r.add_sprite_model(&model(size, |_, _, _| Some(color))),
+            volume: false,
             live: Vec::new(),
             used: 0,
         }
     }
+    // A single scaled voxel is a filled box. It contributes exactly one
+    // entry and exit, independent of the height of the water column.
+    fn medium(r: &mut SceneRenderer, color: u32) -> Self {
+        Self {
+            volume: true,
+            ..Self::new(r, [1; 3], color)
+        }
+    }
+
     fn put(&mut self, r: &mut SceneRenderer, xf: Pose, alpha: u8) {
         if self.used == self.live.len() {
             let id = r.add_sprite_instance_posed(self.model, xf).unwrap();
-            if alpha != 255 {
-                r.set_sprite_instance_material(id, TRANSLUCENT);
+            // Neither the interior faces nor the edges between two surface
+            // patches should create hard shadows or have a side normal.
+            r.set_sprite_instance_shadow_flags(
+                id,
+                ShadowFlags {
+                    casts: false,
+                    receives: false,
+                },
+            );
+            r.set_sprite_instance_lighting(id, BillboardLighting::FullBright);
+            if self.volume {
+                r.set_sprite_instance_material(id, MEDIUM);
+                r.set_sprite_instance_volume_units(id, VolumeUnits::World);
             }
             self.live.push(id);
         } else {
             r.set_sprite_instance_transform(self.live[self.used], xf);
         }
         let id = self.live[self.used];
-        if alpha != 255 {
+        if self.volume {
             r.set_sprite_instance_alpha(id, alpha);
         }
         self.used += 1;
@@ -149,6 +172,8 @@ fn slab(x: i32, y: i32, bottom: f32, height: f32) -> Pose {
         BASE as f32 + bottom + height * 0.5,
         0.,
     );
+    xf.right[0] = 4.;
+    xf.up[1] = 4.;
     xf.forward[2] = height;
     xf
 }
@@ -157,16 +182,31 @@ fn slab(x: i32, y: i32, bottom: f32, height: f32) -> Pose {
 // Keep the footprint of a puddle or a full liquid column unchanged.
 fn droplet(x: i32, y: i32, base: f32, height: f32) -> Pose {
     let span = (4. * height).sqrt();
-    let width = (height / span).sqrt();
+    let width = 4. * (height / span).sqrt();
     let mut xf = slab(x, y, base + (4. - span) * 0.5, span);
     xf.right[0] = width;
     xf.up[1] = width;
     xf
 }
 
+fn gas(
+    r: &mut SceneRenderer,
+    pool: &mut Pool,
+    x: i32,
+    y: i32,
+    base: f32,
+    amount: u32,
+    strength: f32,
+) {
+    if amount > 16 {
+        let opacity = strength * (amount as f32 / FULL as f32).sqrt();
+        pool.put(r, slab(x, y, base, 4.), opacity as u8);
+    }
+}
+
 impl Works {
     pub fn install(r: &mut SceneRenderer) -> Self {
-        r.define_material(TRANSLUCENT, Material::alpha_blend(210));
+        r.define_material(MEDIUM, Material::volumetric(48));
         let door = model([2, 16, 36], |_, _, z| {
             Some(if z % 5 == 0 { GOLD } else { 0x9d_47_28 })
         });
@@ -176,10 +216,10 @@ impl Works {
         });
         Self {
             bath: Bath::default(),
-            water: Pool::new(r, [4, 4, 1], 0x10_93_cd),
-            foam: Pool::new(r, [4, 4, 1], 0x56_e5_ed),
-            mist: Pool::new(r, [4, 10, 4], 0xe8_fc_ff),
-            smoke: Pool::new(r, [4, 10, 4], 0x002a_2232),
+            water: Pool::medium(r, 0x08_8c_c6),
+            foam: Pool::new(r, [1; 3], 0x56_e5_ed),
+            mist: Pool::medium(r, 0xe8_fc_ff),
+            smoke: Pool::medium(r, 0x002a_2232),
             fire: Pool::new(r, [2, 5, 1], 0xff_92_17),
             sluice: spawn(r, &door, Pose::default()),
             wheel: spawn(r, &handle, Pose::default()),
@@ -244,21 +284,8 @@ impl Works {
 
     fn rebuild(&mut self, r: &mut SceneRenderer) {
         for x in -18..=18 {
-            let mut gas = [0u32; TOP as usize];
             for y in -1..=1 {
-                self.column(r, x, y, &mut gas);
-            }
-            let pool = if (5..=9).contains(&x) {
-                &mut self.smoke
-            } else {
-                &mut self.mist
-            };
-            for (i, n) in gas.into_iter().enumerate() {
-                if n > 64 {
-                    let density = (n as f32 / (3 * FULL) as f32).sqrt();
-                    let xf = pose((4 * x) as f32, 13., (BASE + 2) as f32 + 4. * i as f32, 0.);
-                    pool.put(r, xf, (185. * density) as u8);
-                }
+                self.column(r, x, y);
             }
         }
         for pool in [
@@ -277,34 +304,41 @@ impl Works {
             self.water.put(r, droplet(x, y, start, height), 195);
             return;
         }
-        let cap = height.min(0.65);
+        let cap = height.min(0.35);
         if height > cap {
-            self.water.put(r, slab(x, y, start, height - cap), 158);
+            self.water.put(r, slab(x, y, start, height - cap), 194);
         }
         self.foam.put(r, slab(x, y, end - cap, cap), 255);
     }
 
-    fn column(&mut self, r: &mut SceneRenderer, x: i32, y: i32, gas: &mut [u32]) {
-        let mut start = 0.;
-        let mut end = 0.;
-        for h in 1..=TOP + 1 {
-            let f = self.bath.world.sample(cell(x, y, h)).unwrap_or_default();
-            if h <= TOP {
-                gas[(h - 1) as usize] += f.steam + f.smoke;
-            }
-            let base = ((h - 1) * 4) as f32;
-            if end > start && (f.water < 128 || end < base - 0.05) {
-                self.liquid(r, x, y, start, end);
-                start = base;
-                end = base;
-            }
-            if f.water >= 128 {
-                if start == end {
-                    start = base;
-                }
-                end = base + 4. * f.water as f32 / FULL as f32;
-            }
+    fn column(&mut self, r: &mut SceneRenderer, x: i32, y: i32) {
+        let column: [_; TOP as usize] = std::array::from_fn(|i| {
+            let f = self
+                .bath
+                .world
+                .sample(cell(x, y, i as i32 + 1))
+                .unwrap_or_default();
+            let base = i as f32 * 4.;
+            gas(r, &mut self.mist, x, y, base, f.steam, 136.);
+            gas(r, &mut self.smoke, x, y, base, f.smoke, 240.);
+            f.water
+        });
+        water_spans(&column, |start, end| self.liquid(r, x, y, start, end));
+    }
+}
+
+// Boiling leaves traces of gas between wet layers. Sum the actual water
+// before drawing the free surface. A dry gap still separates falling drops.
+fn water_spans(column: &[u32], mut emit: impl FnMut(f32, f32)) {
+    let wet = |n: u32| n >= 128;
+    let mut bottom = 0;
+    for run in column.chunk_by(|&a, &b| wet(a) == wet(b)) {
+        if wet(run[0]) {
+            let start = (bottom * 4) as f32;
+            let height = 4. * run.iter().sum::<u32>() as f32 / FULL as f32;
+            emit(start, start + height);
         }
+        bottom += run.len();
     }
 }
 
@@ -313,13 +347,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn one_free_surface_per_wet_run_even_during_boiling() {
+        let mut bath = Bath {
+            fire: true,
+            ..Bath::default()
+        };
+        for _ in 0..90 {
+            bath.tick();
+        }
+        let water: Vec<_> = (1..=TOP)
+            .map(|h| bath.world.sample(cell(-17, 0, h)).unwrap_or_default().water)
+            .collect();
+        let mut spans = Vec::new();
+        water_spans(&water, |a, b| spans.push((a, b)));
+        assert_eq!(spans, [(32., 32. + bath.level(-17) as f32 * 4.)]);
+        spans.clear();
+        water_spans(&[FULL / 2, FULL, 0, FULL / 4], |a, b| spans.push((a, b)));
+        assert_eq!(spans, [(0., 6.), (12., 13.)]);
+        spans.clear();
+        water_spans(&[127, 128, 128, 0], |a, b| spans.push((a, b)));
+        assert_eq!(spans, [(4., 4. + 1. / 64.)]);
+    }
+
+    #[test]
+    fn neighbouring_parcels_touch_and_share_one_world_scale() {
+        let a = slab(-2, 0, 3., 15.);
+        let b = slab(-1, 1, 18., 2.);
+        assert_eq!(a.right[0], b.pos[0] - a.pos[0]);
+        assert_eq!(b.up[1], b.pos[1] - a.pos[1]);
+        assert_eq!(a.pos[2] - a.forward[2] / 2., b.pos[2] + b.forward[2] / 2.);
+    }
+
+    #[test]
     fn falling_condensate_fits_inside_the_cell_at_its_original_volume() {
         for height in [4. * 128. / FULL as f32, 0.1, 0.75, 2., 3.9] {
             let xf = droplet(-7, 0, 40., height);
+            assert_eq!(xf.pos, pose(-28., 13., (BASE + 42) as f32, 0.).pos);
             let span = xf.forward[2];
             assert!(span > height && span <= 4.);
-            assert!(xf.right[0] < 1. && xf.up[1] < 1.);
-            assert!((xf.right[0] * xf.up[1] * span - height).abs() < 1e-5);
+            assert!(xf.right[0] < 4. && xf.up[1] < 4.);
+            assert!((xf.right[0] * xf.up[1] * span - 16. * height).abs() < 1e-5);
         }
     }
 }

@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   16³ pages. Author a pressure channel between two pools and control
   its valves. In Thermae, press **5** to flood the steps, pump the water
   back up, condense steam and vent the chimney.
+- `VolumeUnits::World` for volumetric sprite instances on CPU and GPU.
+  Thermae uses it to keep water, steam and smoke continuous across
+  adjacent cells. Boiling water has one surface per wet span.
 
 ## [0.34.0] — 2026-12-30
 
