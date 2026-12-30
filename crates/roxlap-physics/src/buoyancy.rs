@@ -1,0 +1,189 @@
+//! Sample a water surface at a rotating box's displaced volume. Nothing
+//! here owns the water grid or assumes a particular fluid solver.
+use crate::{Anchor, BodyId, DT, PhysicsWorld, Scene, io, raw, rp, vec};
+use glam::{DQuat, DVec3};
+use std::collections::HashSet;
+
+/// A vertical span in +Z-down world coordinates at the requested XY.
+/// A sampler can select a span by Z for stacked pools.
+#[derive(Clone, Copy, Debug)]
+pub struct WaterColumn {
+    /// Top of the water in world units.
+    pub surface_z: f64,
+    /// Lower boundary in world units.
+    pub bed_z: f64,
+    /// Local current in world units per second.
+    pub velocity: DVec3,
+    /// Liquid density in kilograms per cubic metre.
+    pub density: f64,
+    /// Drag rate (inverse seconds) for a fully submerged body.
+    pub drag: f64,
+}
+
+impl WaterColumn {
+    /// Fresh water with a drag rate of 6 per second.
+    #[must_use]
+    pub fn new(surface_z: f64, bed_z: f64, velocity: DVec3) -> Self {
+        Self {
+            surface_z,
+            bed_z,
+            velocity,
+            density: 1000.,
+            drag: 6.,
+        }
+    }
+
+    fn valid(self) -> bool {
+        self.velocity.is_finite()
+            && self.surface_z.is_finite()
+            && self.bed_z.is_finite()
+            && crate::positive(self.density)
+            && self.drag.is_finite()
+            && self.drag >= 0.
+    }
+
+    fn fraction(self, z: f64, r: f64) -> f64 {
+        let hi = (z + r).min(self.bed_z);
+        let lo = (z - r).max(self.surface_z);
+        (hi - lo).max(0.) / (2. * r)
+    }
+}
+
+// One load for the whole body. All points see the same pre-step velocity.
+#[derive(Default)]
+struct Load {
+    linear: DVec3,
+    torque: DVec3,
+}
+impl Load {
+    fn apply(self, body: &mut rp::RigidBody) {
+        if self.linear.is_finite() && self.torque.is_finite() {
+            body.add_force(raw(self.linear), true);
+            body.add_torque(raw(self.torque), true);
+        }
+    }
+}
+
+struct Sample<'a> {
+    body: &'a rp::RigidBody,
+    gravity: DVec3,
+    volume: f64,
+    radius: f64,
+}
+
+impl Sample<'_> {
+    fn add(&self, load: &mut Load, point: DVec3, water: WaterColumn) {
+        if !water.valid() {
+            return;
+        }
+        let wet = water.fraction(point.z, self.radius);
+        if wet == 0. {
+            return;
+        }
+        let lift = -self.gravity * (water.density * self.volume);
+        let relative = water.velocity - vec(self.body.velocity_at_point(raw(point)));
+        let drag = relative * (self.body.mass() * (1. - (-water.drag * DT).exp()) / (27. * DT));
+        let force = (lift + drag) * wet;
+        load.linear += force;
+        load.torque += (point - vec(self.body.center_of_mass())).cross(force);
+    }
+}
+
+fn probes() -> impl Iterator<Item = DVec3> {
+    let offsets = [-1., 0., 1.];
+    offsets.into_iter().flat_map(move |x| {
+        offsets
+            .into_iter()
+            .flat_map(move |y| offsets.into_iter().map(move |z| DVec3::new(x, y, z)))
+    })
+}
+
+fn load(
+    body: &rp::RigidBody,
+    half: DVec3,
+    scale: f64,
+    gravity: DVec3,
+    water: &mut impl FnMut(DVec3) -> Option<WaterColumn>,
+) -> Load {
+    let rotation = DQuat::from_array(body.rotation().to_array());
+    let cell = half * (2. / 3.);
+    let sample = Sample {
+        body,
+        gravity,
+        volume: (cell / scale).element_product(),
+        // Match the projected variance of a rotated sample with a vertical interval.
+        radius: ((rotation.inverse() * DVec3::Z) * cell).length() * 0.5,
+    };
+    let mut load = Load::default();
+    for offset in probes() {
+        let point = vec(body.translation()) + rotation * (offset * cell);
+        if let Some(column) = water(point) {
+            sample.add(&mut load, point, column);
+        }
+    }
+    load
+}
+
+impl PhysicsWorld {
+    /// Step like [Self::step], sampling water only when the step will advance.
+    /// Each selected dynamic cuboid receives lift, drag and torque from 27
+    /// subsamples. Return `None` for dry space. The surface is read-only.
+    /// Skips expired, suspended, duplicate and non-box bodies.
+    ///
+    /// # Errors
+    /// As for [Self::step].
+    pub fn step_with_buoyancy(
+        &mut self,
+        scene: &Scene,
+        anchors: &[Anchor],
+        boxes: &[BodyId],
+        mut water: impl FnMut(DVec3) -> Option<WaterColumn>,
+    ) -> io::Result<crate::Step> {
+        let step = self.prepare_step(scene, anchors)?;
+        if step.advanced {
+            let mut seen = HashSet::with_capacity(boxes.len());
+            for &id in boxes {
+                if seen.insert(id) {
+                    self.float_box(id, &mut water);
+                }
+            }
+            self.sim.step();
+            // The public API otherwise uses impulses. Rapier retains user
+            // forces until cleared, including on the next dry step.
+            for id in seen {
+                if let Some(b) = self.sim.bodies.get_mut(id.0) {
+                    b.reset_forces(false);
+                    b.reset_torques(false);
+                }
+            }
+        }
+        Ok(step)
+    }
+
+    fn float_box(&mut self, id: BodyId, water: &mut impl FnMut(DVec3) -> Option<WaterColumn>) {
+        let Some(body) = self.sim.bodies.get_mut(id.0) else {
+            return;
+        };
+        if !body.is_enabled() || !body.is_dynamic() {
+            return;
+        }
+        let &[handle] = body.colliders() else {
+            return;
+        };
+        let Some(shape) = self.sim.colliders[handle].shape().as_cuboid() else {
+            return;
+        };
+        let scale = self.sim.integration_parameters.length_unit;
+        load(
+            body,
+            vec(shape.half_extents),
+            scale,
+            vec(self.sim.gravity),
+            water,
+        )
+        .apply(body);
+    }
+}
+
+#[cfg(test)]
+mod tests;

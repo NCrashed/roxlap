@@ -473,3 +473,18 @@ fn observed_water_moves_reconstruct_each_cell_including_page_seams() {
     }
     assert_eq!(crossed, [true; 3]);
 }
+
+#[test]
+fn gate_load_integrates_both_waterlines_and_caps_wetted_height() {
+    let flooded = water_load(2., 3., 4., 1.);
+    assert_eq!(flooded.moment, 173_310.);
+    assert_eq!(water_load(2., 3., 1., 4.).moment, -flooded.moment);
+    assert_eq!(water_load(2., 3., 2., 2.).moment, 0.);
+    // Triangle below one waterline, trapezoid when the lintel is submerged.
+    assert_eq!(water_load(2., 3., 2., 0.).force, 39_240.);
+    assert_eq!(water_load(2., 3., 4., 1.).force, 137_340.);
+    assert_eq!(water_load(2., 3., 1., 4.).force, -137_340.);
+    assert_eq!(water_load(2., 3., 4., 4.).force, 0.);
+    assert_eq!(water_load(2., 3., -1., -2.).force, 0.);
+    assert_eq!(water_load(0., 3., 2., 1.).force, 0.);
+}

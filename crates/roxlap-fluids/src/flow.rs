@@ -282,3 +282,35 @@ impl FluidWorld {
             })
     }
 }
+
+/// Resultant force and moment on a vertical rectangular panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WaterLoad {
+    /// Newtons, positive from side A to B.
+    pub force: f64,
+    /// Newton-metres about the bottom edge, with the same sign convention.
+    /// Divide by nonzero force for the centre of pressure above the sill.
+    pub moment: f64,
+}
+
+/// Integrate hydrostatic pressure on both sides of a vertical rectangle.
+/// All lengths are metres. Heads measure water levels above its sill.
+/// Uses fresh water at 1,000 kg/m³ and gravity of 9.81 m/s². Sum loads
+/// on strips with the same sill for a nonuniform waterline.
+#[must_use]
+pub fn water_load(width: f64, height: f64, head_a: f64, head_b: f64) -> WaterLoad {
+    let side = |head: f64| {
+        let wet = head.min(height).max(0.);
+        let weight = 9810. * width.max(0.) * wet;
+        WaterLoad {
+            force: weight * (head - 0.5 * wet),
+            moment: weight * wet * (head * 0.5 - wet / 3.),
+        }
+    };
+    let a = side(head_a);
+    let b = side(head_b);
+    WaterLoad {
+        force: a.force - b.force,
+        moment: a.moment - b.moment,
+    }
+}
