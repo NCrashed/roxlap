@@ -1,10 +1,12 @@
 //! Thermal machines and hydraulic experiments in a Roman seaside bathhouse.
 mod bath;
 mod beam;
+pub mod cascades;
 mod hall;
 mod instruments;
 mod parts;
 mod plant;
+mod pool;
 mod works;
 
 use crate::scene_api::{
