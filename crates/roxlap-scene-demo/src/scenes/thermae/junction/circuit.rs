@@ -24,8 +24,8 @@ pub fn bed() -> impl Iterator<Item = Pos> {
         )
 }
 
-fn columns([x, y, _]: Pos) -> impl Iterator<Item = Pos> {
-    (-1..=1).flat_map(move |i| (-1..=1).map(move |j| [x + i, y + j, -1]))
+fn columns([x, y, _]: Pos) -> impl Iterator<Item = [i32; 2]> {
+    (-1..=1).flat_map(move |i| (-1..=1).map(move |j| [x + i, y + j]))
 }
 
 pub struct Circuit {
@@ -42,7 +42,7 @@ impl Default for Circuit {
             world.add(p, Species::Water, FULL);
         }
         for (tap, level) in TAPS.into_iter().zip([12, 2, 2]) {
-            for [x, y, _] in columns(tap) {
+            for [x, y] in columns(tap) {
                 for h in 1..=HEIGHT {
                     world.set_open([x, y, -h], true);
                     if h <= level {
@@ -74,10 +74,13 @@ impl Circuit {
     }
     pub fn levels(&self) -> [f64; 3] {
         TAPS.map(|tap| {
-            columns(tap)
-                .map(|p| self.world.depth(p).unwrap())
-                .sum::<f64>()
-                / 9.
+            // The pump can leave a partly filled layer below a full one.
+            // Hydrostatic head stops there, but the gauge counts all water.
+            let water: u32 = columns(tap)
+                .flat_map(|[x, y]| (1..=HEIGHT).map(move |h| [x, y, -h]))
+                .map(|p| self.world.sample(p).unwrap().water)
+                .sum();
+            f64::from(water) / (9. * f64::from(FULL))
         })
     }
     pub fn flux(&self, a: Pos, b: Pos) -> i64 {

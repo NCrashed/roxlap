@@ -121,3 +121,19 @@ fn each_pump_draws_only_from_its_own_intake() {
     c.step();
     assert_eq!(c.returned, [FULL / 8, 0]);
 }
+
+#[test]
+fn the_surface_follows_net_volume_even_when_the_pumps_leave_gaps() {
+    let mut c = Circuit::default();
+    let mut side = [18 * i64::from(FULL); 2];
+    for _ in 0..450 {
+        c.step();
+        let levels = c.levels();
+        for (i, volume) in side.iter_mut().enumerate() {
+            let [a, b] = VALVES[i];
+            *volume += c.flux(a, b) - i64::from(c.returned[i]);
+            assert_eq!(levels[i + 1], *volume as f64 / (9. * f64::from(FULL)));
+        }
+        assert!((levels.iter().sum::<f64>() - 16.).abs() < 1e-12);
+    }
+}
