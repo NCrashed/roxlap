@@ -235,6 +235,8 @@ scene's start pose.
 | **Picking**    | Top-down `view_ray` / `pick` (screen→world): a ground-plane cursor + left-click drops a marker at the picked surface voxel. |
 | **Primitives** | Depth-tested debug-line gizmos (`draw_lines`) + a 2D reference quad (`draw_images`); left-click runs the `pick_image` eyedropper. |
 | [**Thermae**](../roxlap-fluids/README.md) | `1` heat · `2` coast · `3` freeze · `4` steam pump (`I` spray, `L` load) · `B` brake or lock · [`5` water](../roxlap-fluids/README.md#water-and-steam) (`G` sluice, `V` valve, `U` pump, `C` cool, `F` flue) · `H` fire · `P` pause · `R` reset. |
+| [**Cascades**](../roxlap-fluids/README.md#cascades) | Breach the dam with `X`, brace the store with `G` and follow floating crates with `F`. |
+| [**Estuary**](../roxlap-fluids/README.md#estuary) | Dig or build with the mouse, breach the lock with `X`, travel with `C`, pause with `P`, save or load with `F5` / `F9`, reset with `R`. |
 | **Empty**      | A blank world (sky only) — the minimal `DemoScene`.                                         |
 
 Each scene's specific controls show in the on-screen HUD (`F1`).

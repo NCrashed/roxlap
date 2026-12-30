@@ -113,6 +113,11 @@ Remove the braces with **G** while the water is high. You can also
 ROXLAP_GPU=1 ROXLAP_SCENE=Cascades cargo run --release -p roxlap-scene-demo
 ```
 
+In [**Estuary**](crates/roxlap-fluids/README.md#estuary), dig your own
+channel through the banks, travel downstream with **C** and save the
+terrain and water together with **F5**. Set `ROXLAP_SCENE=Estuary` in
+the command above or select it from the Tab menu.
+
 ## What is Voxlap?
 
 Voxlap is the voxel rendering engine [Ken Silverman](http://advsys.net/ken/)

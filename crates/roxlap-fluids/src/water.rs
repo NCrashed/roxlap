@@ -1,5 +1,5 @@
 //! Low-pressure saturation data sampled from NISTIR 5078, table 1.
-//! https://www.nist.gov/system/files/documents/srd/NISTIR5078-Tab1.pdf
+//! <https://www.nist.gov/system/files/documents/srd/NISTIR5078-Tab1.pdf>
 
 /// Saturated liquid and vapour at a common water partial pressure.
 #[derive(Clone, Copy, Debug)]

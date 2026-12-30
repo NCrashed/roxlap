@@ -193,6 +193,85 @@ assert_eq!(load.force, 39_240.);
 assert!((load.moment / load.force - 2. / 3.).abs() < 1e-9);
 ```
 
+## Estuary
+
+[Estuary](../roxlap-scene-demo/src/scenes/thermae/estuary) is an editable lock
+on the boundary between two terrain chunks. Its reservoir is finite. Each
+water cell occupies one terrain voxel. Terrain stays resident in this small
+example while the moving fluid window spans at most 22 pages of 16³ cells.
+
+```sh
+ROXLAP_GPU=1 ROXLAP_SCENE=Estuary cargo run --release -p roxlap-scene-demo
+```
+
+1. Aim at the copper gate. Click once to grab the pointer. Left-click to
+   dig and right-click to build. You can dig in the bed and banks as well
+   as the gate. Building inside liquid or gas rejects the entire brush.
+2. **X** cuts the centre of the gate and returns to the lock camera.
+   **C** cycles downstream, to the far bridge and back. Fly freely with
+   the usual movement keys. The HUD shows the live and parked page counts.
+   Flow pauses at an unloaded edge and resumes when both sides return.
+3. **P** pauses transport. Edits and streaming still work. Try **F5** at
+   the far bridge, **R** to rebuild the lock, then **F9** to recover the
+   cut and the water. A reset leaves the file alone. After restarting the
+   demo, press **F9** to resume at the current camera.
+
+Set `ROXLAP_ESTUARY_SAVE` to choose a file. The default on Linux is
+`$XDG_DATA_HOME/roxlap/estuary.rxf` or `~/.local/share/roxlap/estuary.rxf`.
+The demo prints its path on entry. `ROXLAP_ESTUARY=burst` starts with
+the gate open. With `ROXLAP_ESTUARY_PROFILE=1`, each `profile` line reports
+the completed tick, changed page count, worker slices and microseconds
+spent updating the water sprites on the render thread.
+
+### Streaming a grid
+
+Enable the `scene` feature of `roxlap-fluids` for the
+[Grid adapter](src/flow/terrain.rs). Use one `FluidWorld::for_grid(id)`
+per upright domain and a persistent game ID. Before advancing, call
+`follow_grid(&grid, generation, &wanted)` on the owner. The keys are
+**page coordinates**. Map each signed voxel coordinate with
+`div_euclid(SIDE)`. Missing and unopened archive chunks seal the boundary.
+Edits refresh masks by chunk version. Advance the generation when
+replacing or remounting terrain whose version counter can restart.
+
+If a different thread owns terrain, send immutable `TerrainPage::capture`
+masks instead. Its predicate receives global cell coordinates and returns
+true for open space. Use `install` and `retain_pages` at a tick boundary.
+A rejected page keeps its old contents. A multi-page update may have
+applied earlier pages. Stop transport and reconcile the edit before
+retrying. The [example](../roxlap-scene-demo/src/scenes/thermae/estuary/region.rs)
+checks the entire brush before writing terrain.
+
+[FlowWorker](src/flow/worker.rs) accepts one command batch at a time through
+`submit`. Retain a refused batch. Its callback applies commands and chooses
+whether to advance by one tick. Poll once per frame to grant another work
+slice or receive a complete ordered delta. Apply every delta in order with
+`FlowFrame::apply_to` or process `reset` and the page replacements directly.
+Use `spawn_projected` to publish a smaller view per page, as Estuary does
+with [wet column runs](../roxlap-scene-demo/src/scenes/thermae/estuary/water.rs).
+The budget counts solver passes, borders, bookkeeping visits, authored
+pressure paths and projections. A single pipe, projection or application
+callback can take variable time. `wait` drains the work for tests or shutdown.
+
+`park` and `unpark` take page coordinates. Each cold page occupies a
+compressed temporary file and a small in-memory index entry. Choose a
+scratch directory with `set_cache_dir`. By default this uses the system
+temporary directory, which can be a RAM disk. `inventory` counts resident
+pages, `total_inventory` includes the cold set. `evict` and `restore`
+remain available for caller-managed storage. The former takes **a cell
+in the page**.
+
+[Checkpoints](src/flow/checkpoint.rs) replace the file atomically and
+include cold pages, valves, pipes, all three species, sleep state and tick.
+`checkpoint(path, checkpoint_id, terrain_bytes)` can attach a small terrain
+snapshot or edit log. The header including pipes is limited to 16 MiB
+before compression. For larger terrain, pass an empty attachment and use
+the ID of a separately committed terrain snapshot. Load with
+`FluidWorld::load(path, grid_id, checkpoint_id)`. Validate the returned
+attachment and refresh residency before swapping owners. Restoring cold
+pages needs scratch space next to the file. The application owns pending
+commands, camera state and external heat sources.
+
 ## Using the flow kernel
 
 ```rust
@@ -251,7 +330,7 @@ supply explicit phase budgets. They do not model local temperatures or
 the density of real steam. The sea remains scenery.
 
 ```sh
-cargo test -p roxlap-fluids
+cargo test -p roxlap-fluids --features scene
 cargo run --release -p roxlap-fluids --example flow_bench
 cargo test -p roxlap-scene-demo --bin roxlap-scene-demo thermae
 ```

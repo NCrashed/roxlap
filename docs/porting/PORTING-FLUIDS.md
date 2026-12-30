@@ -3,8 +3,9 @@
 Design study, 2026-12-30. Baseline [Roxlap 0.34.0](../../CHANGELOG.md)
 at `973225f`. The [standalone experiment](fluids/main.rs) runs on the CPU.
 The [flow kernel](../../crates/roxlap-fluids/src/flow.rs) powers the
-[Thermae water bench](../../crates/roxlap-fluids/README.md#water-and-steam)
-and the [Cascades dam](../../crates/roxlap-fluids/README.md#cascades).
+[Thermae water bench](../../crates/roxlap-fluids/README.md#water-and-steam),
+the [Cascades dam](../../crates/roxlap-fluids/README.md#cascades)
+and the [Estuary canal](../../crates/roxlap-fluids/README.md#estuary).
 The **Engine proposal** below describes the wider streaming,
 thermal and scheduling design. The current kernel owns its own pages and
 does not change scene save fields.
@@ -44,10 +45,21 @@ check the finite pump, phase budgets, exhaust and return of condensate.
   the four widths below first reach the quarter-cell threshold after
   **17, 20, 38 and 136 ticks** respectively. The table retains the original
   dense probe results for comparison.
-- **Residency.** `evict` seals the missing page and returns its contents.
-  `restore` reinstates it at the same address. Clone the world between
-  ticks for in-memory replay. The demo has no automatic terrain adapter,
-  disk checkpoint, network discovery or background scheduler yet.
+- **Scheduling.** [FlowWorker](../../crates/roxlap-fluids/src/flow/worker.rs)
+  accepts one batch at a time. It yields between bounded units without
+  changing sweep order and publishes only completed deltas. Estuary runs
+  at up to 30 Hz, with 120 units per allowance and two ticks of clock debt
+  at most. Each changed page projects to wet runs on the worker. The reader
+  stitches the surface to its neighbours. Commands, including disk I/O,
+  run at tick boundaries outside the solver budget.
+- **Terrain and residency.** [Versioned masks](../../crates/roxlap-fluids/src/flow/terrain.rs)
+  follow resident chunks without faulting archived terrain. Excavation
+  opens flow paths. A solid brush cannot bury water, vapour or smoke.
+  The Estuary camera selects at most 22 fluid pages over resident terrain.
+  Unloaded edges seal until their neighbours return. Cold pages and their
+  inventories stay part of the world. [F5 and F9](../../crates/roxlap-fluids/src/flow/checkpoint.rs)
+  save and restore the whole domain with a terrain attachment. Incremental
+  checkpoint deltas and automatic pipe network discovery remain open.
 - **Heat.** Evaporation and condensation convert equal quanta in place.
   The caller supplies the conversion budget. The bench conserves 189 cell
   equivalents of water across both phases. Gas density, compression work
@@ -434,6 +446,28 @@ cap in the open-air demo cannot model oxygen, vacuum or decompression.
   100 FPS a frame has 10 ms for everything. Verify with a moving camera
   and warm and cold pages. Report any missed target before raising caps.
 
+### Estuary measurements
+
+The [release test](../../crates/roxlap-scene-demo/src/scenes/thermae/estuary/tests.rs)
+opens the lock and runs 240 worker requests, skipping the first ten for
+timings. It then parks the upstream pages and checks that every wet run
+of a downstream page returns unchanged while paused.
+
+```sh
+cargo test --release -p roxlap-scene-demo --bin roxlap-scene-demo streamed_breach -- --nocapture
+ROXLAP_GPU=1 ROXLAP_SCENE=Estuary ROXLAP_ESTUARY=burst ROXLAP_RENDER_RES=640x360 ROXLAP_ESTUARY_PROFILE=1 cargo run --release -p roxlap-scene-demo
+```
+
+On the development laptop on 2026-12-30, three isolated runs gave
+1.72–1.99 ms p95 from submit through blocking drain, including per-page
+projection. A concurrent run reached 2.54 ms. The drain grants each slice
+immediately. A real frame loop can take several frames to retire a tick.
+In a separate fixed-camera Vulkan run on the RTX 3070 Laptop with shadows,
+225 updates after warmup took 0.312/0.445/0.508 ms p50/p95/p99 on the
+render thread for water sprites alone. These numbers exclude GPU execution,
+cold travel and save latency. Stress during a structural collapse still
+needs its own measurement.
+
 ### API sketch and delivery order
 
 | Boundary | Proposed operations | Contract |
@@ -444,14 +478,14 @@ cap in the open-air demo cannot model oxygen, vacuum or decompression.
 | Reader | `sample`, `submerged_depth`, `stats` | Read-only snapshots with a tick number |
 | Persistence | `checkpoint`, `restore` | Terrain revision, conserved fields, frontier and command sequence |
 
-1. **Headless kernel.** The single-owner version and sparse regression
-   tests are in place. Add bounded worker scheduling and deterministic
-   replay across different work budgets.
-2. **Playable bathhouse.** The cistern, sluice, two pools, pump and
-   instruments run with reusable sprites. Cascades opens cells during a
-   breach and checks water balance. Next support arbitrary terrain edits,
-   stream pages and replay a checkpoint. Measure presentation updates,
-   tick age and mass balance.
+1. **Headless kernel.** The worker and synchronous kernel share a sweep.
+   Tests compare pressure, water, gas and replies across work budgets,
+   repeat commands at the same tick and restore both live and cold pages.
+2. **Playable water.** Thermae circulates water and vapour. Cascades
+   couples the flood to cargo and a breakable door. Estuary edits real
+   terrain and streams fluid pages during travel. Next test two-way
+   displacement by moving bodies, starting with a sealed tank and a
+   floating crate. Track rejected volume and wake both sides of each edit.
 3. **Steam room.** The furnace, cold roof and flue run on explicit phase
    budgets. Add sensible heat and a finite heat ledger, then test
    save/reload mid-condensation.
