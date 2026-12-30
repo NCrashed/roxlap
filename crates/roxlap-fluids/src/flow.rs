@@ -15,6 +15,7 @@ mod flux;
 mod jet;
 pub use jet::WaterJet;
 mod network;
+mod passage;
 mod pipe;
 mod sweep;
 mod worker;

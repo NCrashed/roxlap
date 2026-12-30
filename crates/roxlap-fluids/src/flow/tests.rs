@@ -582,3 +582,64 @@ fn free_fall_can_be_disabled_and_does_not_pin_smoke() {
         assert_eq!(f.water == 0, enabled);
     }
 }
+
+#[test]
+fn survey_finds_a_submerged_cut_and_retires_it_when_the_roof_is_removed() {
+    let (mut w, path) = tube(5);
+    for &p in &path {
+        w.add(p, Species::Water, FULL);
+    }
+    let top = [-16, 0, -1];
+    let far = [-12, 0, -1];
+    w.add(top, Species::Water, FULL);
+    assert_eq!(w.rebuild_pipes(path.iter().copied().rev()), 1);
+    let initial = w.inventory();
+    assert_eq!(w.tick().pressure, u64::from(FULL / 2));
+    assert_eq!(wet(&w, far), FULL / 2);
+    assert_eq!(w.inventory(), initial);
+    for x in -15..-12 {
+        w.set_open([x, 0, -1], true);
+    }
+    assert_eq!(w.rebuild_pipes(path.iter().copied()), 0);
+    assert!(w.add_pipe(&path));
+}
+
+#[test]
+fn survey_needs_two_risers_and_a_complete_route() {
+    let mut w = FluidWorld::default();
+    let path = (13..=19).map(|y| [0, y, 4]).collect::<Vec<_>>();
+    for &p in &path {
+        w.set_open(p, true);
+    }
+    w.set_open([0, 13, 3], true);
+    assert_eq!(w.rebuild_pipes(path.clone()), 0);
+    w.set_open([0, 19, 3], true);
+    w.set_open(path[2], false);
+    assert_eq!(w.rebuild_pipes(path.clone()), 0);
+    w.set_open(path[2], true);
+    assert_eq!(w.rebuild_pipes(path.clone()), 1);
+    assert!(w.set_gate(path[2], path[3], false));
+    for &p in &path {
+        w.add(p, Species::Water, FULL);
+    }
+    w.add([0, 13, 3], Species::Water, FULL);
+    assert_eq!(w.tick().pressure, 0);
+    w.set_gate(path[2], path[3], true);
+    assert!(w.tick().pressure > 0);
+}
+
+#[test]
+fn survey_does_not_invent_roofs_on_unloaded_pages() {
+    // At z=0 the centre roof would have to live on a missing page.
+    let mut w = FluidWorld::default();
+    let path: Vec<_> = (15..=32).map(|x| [x, 0, 0]).collect();
+    for &p in &path {
+        w.set_open(p, true);
+    }
+    for x in [15, 32] {
+        w.set_open([x, 0, -1], true);
+    }
+    assert_eq!(w.rebuild_pipes(path.iter().copied()), 0);
+    w.set_open([17, 1, -1], true);
+    assert_eq!(w.rebuild_pipes(path), 1);
+}
