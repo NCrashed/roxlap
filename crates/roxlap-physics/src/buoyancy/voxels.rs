@@ -79,8 +79,8 @@ impl PhysicsWorld {
         solids: impl IntoIterator<Item = BuoyantVoxels<'a>>,
         mut water: impl FnMut(DVec3) -> Option<WaterColumn>,
     ) -> io::Result<Step> {
-        self.step_collecting(scene, anchors, out, |world| {
-            let mut seen = HashSet::new();
+        let mut seen = HashSet::new();
+        let step = self.step_collecting(scene, anchors, out, |world| {
             let gravity = vec(world.sim.gravity);
             for solid in solids {
                 if !crate::positive(solid.density) || !seen.insert(solid.body) {
@@ -90,9 +90,13 @@ impl PhysicsWorld {
                     && body.is_enabled()
                     && body.is_dynamic()
                 {
-                    solid.load(body, gravity, &mut water).impulse(body, gravity);
+                    solid
+                        .load(body, gravity, &mut water)
+                        .apply_to_fragment(body, gravity);
                 }
             }
-        })
+        })?;
+        self.clear_buoyancy(seen);
+        Ok(step)
     }
 }

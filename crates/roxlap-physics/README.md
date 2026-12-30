@@ -2103,6 +2103,11 @@ fn current() -> std::io::Result<()> {
 Retry a blocked step with the same water state. Samples and forces are
 applied only when the step advances. Each active box has 27 rotating
 samples. Their immersion determines lift, relative drag and torque.
+For both boxes and voxel fragments, probes crossing the waterline also
+damp vertical motion relative to the water. The rate depends on how
+quickly lift changes with immersion. Set `WaterColumn::drag` to zero
+to disable both kinds of damping.
+
 The solver converts volume to cubic metres using `Config::units_per_meter`.
 This method accepts single cuboids. The water field is read-only.
 [Cascades](../roxlap-scene-demo/src/scenes/thermae/cascades/cargo.rs)
@@ -2136,9 +2141,11 @@ Each merged box contributes up to 27 probes weighted by occupied volume.
 The shape retains holes even with a coarse collision proxy. At each probe
 the solver applies buoyancy and drag relative to local body velocity.
 Set `WaterColumn::density` to zero for a free jet that supplies drag alone.
-Water impulses precede the impact snapshot and last for one successful
-step. A sleeping body wakes when lift exceeds its weight or horizontal
-water force exceeds 5% of its weight. The caller owns water displacement.
+The impact snapshot captures the incoming velocity. Water forces act
+alongside gravity throughout the solver substeps and are cleared after
+each successful step. A sleeping body wakes when lift exceeds its weight
+or horizontal water force exceeds 5% of its weight. The caller owns water
+displacement.
 
 For a discrete water impact, call `strike_with_parcel(body, point, velocity, mass)`
 once when a free jet strikes a solid. Supply the world-space contact point,

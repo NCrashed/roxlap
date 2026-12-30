@@ -328,14 +328,14 @@ fn resting_debris_ignores_neutral_lift_and_ripples_at_the_wake_threshold() {
         (DVec3::X * 2., DVec3::NAN),
         (DVec3::new(0., 0., f64::NEG_INFINITY), DVec3::ZERO),
     ] {
-        Load { linear, torque }.impulse(b, gravity);
+        Load { linear, torque }.apply_to_fragment(b, gravity);
         assert!(b.is_sleeping());
     }
     Load {
         linear: DVec3::X * 1.01,
         torque: DVec3::ZERO,
     }
-    .impulse(b, gravity);
+    .apply_to_fragment(b, gravity);
     assert!(!b.is_sleeping());
 }
 
@@ -348,4 +348,71 @@ fn an_airborne_stream_drags_cargo_down_without_hydrostatic_lift() {
         .unwrap();
     let v = w.body(id).unwrap().velocity;
     assert!(v.z > 9.81 * DT && v.x < 0., "{v:?}");
+}
+
+#[test]
+fn neutral_voxel_lift_balances_gravity_throughout_the_step() {
+    let mut w = PhysicsWorld::new(Config::default()).unwrap();
+    let (body, shape) = fragment(&mut w, &[-1, 0, 1]);
+    let beam = BuoyantVoxels {
+        body,
+        shape: &shape,
+        density: 500.,
+    };
+    let mut out = crate::Impacts::default();
+    let scene = Scene::new();
+    for _ in 0..60 {
+        w.step_with_voxel_buoyancy(&scene, &REGION, &mut out, [beam], |_| Some(water()))
+            .unwrap();
+        let state = w.body(body).unwrap();
+        assert!(state.position.length() < 1e-8, "{state:?}");
+        assert!(state.velocity.length() < 1e-8, "{state:?}");
+    }
+}
+
+#[test]
+fn heave_damping_opposes_only_surface_motion_and_respects_drag_limits() {
+    // A one-cubic-metre sample four metres tall displaces 250 kg per
+    // metre of draft. At 98.1 kg the natural frequency is 5 rad/s.
+    let (w, id) = body(1., 98.1);
+    let b = &w.sim.bodies[id.0];
+    let gravity = DVec3::Z * 9.81;
+    let sample = Sample {
+        body: b,
+        gravity,
+        volume: 1.,
+        weight: 1.,
+        radius: 2.,
+    };
+    let vertical = |surface, drag, velocity| {
+        let mut column = WaterColumn::new(surface, 8., DVec3::Z * velocity);
+        column.drag = drag;
+        let mut load = Load::default();
+        sample.add(&mut load, DVec3::Z * 4., column);
+        (load.linear.z + 1000. * gravity.z * column.fraction(4., 2.)) * DT / b.mass()
+    };
+    assert_eq!(vertical(4., 0., 1.), 0.);
+    assert_eq!(vertical(6., 6., 1.), 0.);
+    let drag = 1. - (-6. * DT).exp();
+    assert!((vertical(2., 6., 1.) - drag).abs() < 1e-10);
+    // At 10% draft, critical damping acts on the speed left after drag.
+    let response = vertical(5.6, 6., 1.);
+    let expected = 1. - (1. - 0.1 * drag) * (-10. * DT).exp();
+    assert!((response - expected).abs() < 1e-10);
+    assert!((response + vertical(5.6, 6., -1.)).abs() < 1e-10);
+    assert!(vertical(2.2, 1000., 1.) <= 1.);
+}
+
+#[test]
+fn the_water_load_wakes_a_box_but_clearing_it_after_sleep_does_not() {
+    let (mut w, id) = body(1., 250.);
+    w.sim.bodies[id.0].sleep();
+    w.float_box(id, &mut |p| (p.x > 0.).then(water));
+    assert!(!w.body(id).unwrap().sleeping);
+    w.sim.bodies[id.0].sleep();
+    w.clear_buoyancy(HashSet::from([id]));
+    let b = &w.sim.bodies[id.0];
+    assert!(b.is_sleeping());
+    assert_eq!(b.user_force(), rp::Vector::ZERO);
+    assert_eq!(b.user_torque(), rp::Vector::ZERO);
 }

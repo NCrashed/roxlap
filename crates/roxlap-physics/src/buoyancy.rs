@@ -20,7 +20,8 @@ pub struct WaterColumn {
     /// Effective density in kilograms per cubic metre. Use zero for
     /// free-falling streams that transfer drag without hydrostatic lift.
     pub density: f64,
-    /// Drag rate (inverse seconds) for a fully submerged body.
+    /// Drag rate (inverse seconds) for a fully submerged body. Zero also
+    /// disables vertical damping at the free surface.
     pub drag: f64,
 }
 
@@ -61,10 +62,7 @@ struct Load {
     torque: DVec3,
 }
 impl Load {
-    fn impulse(self, body: &mut rp::RigidBody, gravity: DVec3) {
-        if !self.linear.is_finite() || !self.torque.is_finite() {
-            return;
-        }
+    fn apply_to_fragment(self, body: &mut rp::RigidBody, gravity: DVec3) {
         // A resting stone can support the remaining weight on the bed.
         // Only a current or net upward lift should wake it.
         let wake = self.linear.z < -gravity.z * body.mass()
@@ -72,14 +70,15 @@ impl Load {
         if body.is_sleeping() && !wake {
             return;
         }
-        body.apply_impulse(raw(self.linear * DT), wake);
-        body.apply_torque_impulse(raw(self.torque * DT), wake);
+        // Balance gravity during each solver substep. A single impulse
+        // changes position even when the final velocity is exactly zero.
+        self.apply(body, wake);
     }
 
-    fn apply(self, body: &mut rp::RigidBody) {
+    fn apply(self, body: &mut rp::RigidBody, wake: bool) {
         if self.linear.is_finite() && self.torque.is_finite() {
-            body.add_force(raw(self.linear), true);
-            body.add_torque(raw(self.torque), true);
+            body.add_force(raw(self.linear), wake);
+            body.add_torque(raw(self.torque), wake);
         }
     }
 }
@@ -103,9 +102,18 @@ impl Sample<'_> {
         }
         let lift = -self.gravity * (water.density * self.volume);
         let relative = water.velocity - vec(self.body.velocity_at_point(raw(point)));
-        let drag =
-            relative * (self.body.mass() * self.weight * (1. - (-water.drag * DT).exp()) / DT);
-        let force = (lift + drag) * wet;
+        let mass = self.body.mass() * self.weight;
+        let drag = wet * (1. - (-water.drag * DT).exp());
+        let mut fraction = DVec3::splat(drag);
+        // Shallow hulls have little wetted drag. At the waterline the
+        // change in lift per unit depth is a spring stiffness. Dampen
+        // only the remaining normal speed, never reverse it.
+        if water.drag > 0. && (point.z - water.surface_z).abs() < self.radius {
+            let stiffness = -lift.z / (2. * self.radius);
+            let rate = 2. * (stiffness / mass).sqrt();
+            fraction.z += (1. - drag) * (1. - (-rate * DT).exp());
+        }
+        let force = lift * wet + relative * fraction * (mass / DT);
         load.linear += force;
         load.torque += (point - vec(self.body.center_of_mass())).cross(force);
     }
@@ -171,16 +179,19 @@ impl PhysicsWorld {
                 }
             }
             self.sim.step();
-            // The public API otherwise uses impulses. Rapier retains user
-            // forces until cleared, including on the next dry step.
-            for id in seen {
-                if let Some(b) = self.sim.bodies.get_mut(id.0) {
-                    b.reset_forces(false);
-                    b.reset_torques(false);
-                }
-            }
+            self.clear_buoyancy(seen);
         }
         Ok(step)
+    }
+
+    // Rapier retains user forces until cleared, including on dry steps.
+    fn clear_buoyancy(&mut self, bodies: HashSet<BodyId>) {
+        for id in bodies {
+            if let Some(b) = self.sim.bodies.get_mut(id.0) {
+                b.reset_forces(false);
+                b.reset_torques(false);
+            }
+        }
     }
 
     fn float_box(&mut self, id: BodyId, water: &mut impl FnMut(DVec3) -> Option<WaterColumn>) {
@@ -204,7 +215,7 @@ impl PhysicsWorld {
             vec(self.sim.gravity),
             water,
         )
-        .apply(body);
+        .apply(body, true);
     }
 }
 
