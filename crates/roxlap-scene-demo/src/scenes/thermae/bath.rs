@@ -1,8 +1,17 @@
 //! A finite cistern, seven steps, two basins and a separate smoke flue.
 //! Coordinates in this module use height above the bottom of the U.
-use roxlap_fluids::flow::{FULL, FlowStats, FluidWorld, Inventory, Pos, Species};
+use roxlap_fluids::flow::{FULL, FlowStats, FluidWorld, HeatStore, Inventory, Pos, Species};
+mod checkpoint;
 #[cfg(test)]
 mod tests;
+
+const GRID: u64 = 0x4241_5448;
+const HOT_CAPACITY: u32 = FULL * 700;
+const COLD_CAPACITY: u32 = FULL * 512;
+const SMOKE_RATE: u32 = FULL / 6;
+const RAIN_RATE: u32 = FULL / 12;
+const HOT_START: u32 = 220;
+const INITIAL_ENERGY: u64 = HOT_CAPACITY as u64 * (HOT_START - 20) as u64;
 
 pub const WATER: u64 = 7 * 3 * 9 * FULL as u64;
 pub const TOP: i32 = 20;
@@ -19,6 +28,7 @@ pub const fn floor(x: i32) -> i32 {
     }
 }
 
+#[derive(Clone)]
 pub struct Bath {
     pub world: FluidWorld,
     pub stats: FlowStats,
@@ -26,6 +36,9 @@ pub struct Bath {
     pub pump: bool,
     pub fire: bool,
     pub cool: bool,
+    pub hot: HeatStore,
+    pub roof: HeatStore,
+    pub vent_heat: u64,
     pub drops: u64,
     pub exhaust: u64,
     pub revision: u64,
@@ -50,7 +63,7 @@ fn gallery(w: &mut FluidWorld, y: i32) {
 
 impl Default for Bath {
     fn default() -> Self {
-        let mut world = FluidWorld::default();
+        let mut world = FluidWorld::for_grid(GRID);
         for y in -1..=1 {
             gallery(&mut world, y);
         }
@@ -66,6 +79,9 @@ impl Default for Bath {
             fire: false,
             pump: false,
             cool: false,
+            hot: HeatStore::at(HOT_CAPACITY, HOT_START).unwrap(),
+            roof: HeatStore::at(COLD_CAPACITY, 20).unwrap(),
+            vent_heat: 0,
             drops: 0,
             exhaust: 0,
             revision: 0,
@@ -127,30 +143,40 @@ impl Bath {
         f64::from(column) / f64::from(FULL)
     }
 
-    // Heat and cold plate budgets are specified in latent quanta per tick.
+    pub fn energy(&self) -> u64 {
+        (self.world.total_energy() + self.hot.energy() + self.roof.energy())
+            .saturating_add(self.vent_heat)
+    }
+    pub fn burning(&self) -> bool {
+        self.fire && self.hot.temperature_c() > 100.
+    }
     fn firebox(&mut self, y: i32) {
         for x in -18..=-12 {
-            self.world.evaporate(cell(x, y, 9), FULL / 48);
+            let at = cell(x, y, 9);
+            self.world.contact(at, &mut self.hot, 12 * FULL);
+            self.world.boil(at, FULL / 48);
         }
-        self.world.add(cell(7, y, 5), Species::Smoke, FULL / 6);
+        let flue = cell(7, y, 5);
+        self.world.add(flue, Species::Smoke, SMOKE_RATE);
+        self.world.contact(flue, &mut self.hot, 8 * FULL);
     }
 
     fn collect(&mut self, y: i32) {
         for x in -11..=-4 {
-            self.drops += u64::from(self.world.condense(cell(x, y, TOP), FULL / 12));
+            let at = cell(x, y, TOP);
+            self.world.contact(at, &mut self.roof, 16 * FULL);
+            self.drops += u64::from(self.world.condense_into(at, &mut self.roof, RAIN_RATE));
         }
     }
 
     fn recirculate(&mut self, y: i32) {
-        let intake = cell(17, y, 1);
-        let n = self.world.take(intake, Species::Water, FULL / 4);
-        let delivered = self.world.add(cell(-17, y, TOP), Species::Water, n);
-        self.world.add(intake, Species::Water, n - delivered);
+        self.world
+            .transfer(cell(17, y, 1), cell(-17, y, TOP), Species::Water, FULL / 4);
     }
 
     pub fn tick(&mut self) {
         for y in -1..=1 {
-            if self.fire {
+            if self.burning() {
                 self.firebox(y);
             }
             if self.cool {
@@ -160,7 +186,9 @@ impl Bath {
                 self.recirculate(y);
             }
             for x in 5..=9 {
-                self.exhaust += u64::from(self.world.take(cell(x, y, TOP), Species::Smoke, FULL));
+                let (smoke, heat) = self.world.withdraw(cell(x, y, TOP), Species::Smoke, FULL);
+                self.exhaust += u64::from(smoke);
+                self.vent_heat += heat;
             }
         }
         self.stats = self.world.tick();
@@ -168,6 +196,7 @@ impl Bath {
             self.inventory = self.world.inventory();
             self.revision += 1;
             debug_assert_eq!(self.water_total(), WATER);
+            debug_assert_eq!(self.energy(), INITIAL_ENERGY);
         }
     }
 }

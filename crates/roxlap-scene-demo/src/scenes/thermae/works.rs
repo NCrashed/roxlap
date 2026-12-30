@@ -1,4 +1,5 @@
 //! Cutaway masonry and reusable sprites for the hydraulic experiment.
+mod history;
 use super::{
     bath::{Bath, TOP, cell, floor},
     hall::{BRASS, COPPER, GOLD, IRON, TEAL, block, drum},
@@ -8,6 +9,7 @@ use super::{
 use roxlap_fluids::flow::FULL;
 use roxlap_render::{DynSpriteTransform as Pose, SceneRenderer, SpriteInstanceId as Part};
 use roxlap_scene::Grid;
+use std::time::{Duration, Instant};
 use winit::keyboard::KeyCode;
 
 const WATER: u8 = 3;
@@ -99,10 +101,13 @@ pub struct Works {
     mist: Pool,
     smoke: Pool,
     fire: Pool,
+    plates: Pool,
+    notice: Option<(Instant, &'static str)>,
     sluice: Part,
     wheel: Part,
     damper: Part,
-    drawn: Option<u64>,
+    history: history::History,
+    drawn: Option<(u64, Option<u64>)>,
 }
 
 fn slab(x: i32, y: i32, bottom: f32, height: f32) -> Pose {
@@ -136,6 +141,34 @@ fn gas(r: &mut SceneRenderer, pool: &mut Pool, x: i32, y: i32, base: f32, amount
     }
 }
 
+// The front edge of the stove fades as the charge is spent. The fins
+// change from turquoise to amber as their latent heat capacity runs out.
+fn indicators(r: &mut SceneRenderer, parts: &mut Pool, b: &Bath) {
+    use roxlap_render::Rgb;
+    let heat = ((b.hot.temperature_c() - 100.) / 120.).clamp(0., 1.);
+    let warm = ((b.roof.temperature_c() - 20.) / 70.).clamp(0., 1.);
+    if b.burning() {
+        let mut edge = pose(-60., 24., 47., 0.);
+        edge.right[0] = 27.;
+        edge.forward[2] = 2.;
+        let id = parts.put(r, edge, 255);
+        r.set_sprite_instance_tint(id, Rgb(0x00ff_0016 | (((60. + 130. * heat) as u32) << 8)));
+    }
+    if b.cool {
+        let red = (50. + 205. * warm) as u32;
+        let blue = (250. - 190. * warm) as u32;
+        let tint = Rgb((red << 16) | 0x00_bf_00 | blue);
+        for x in (-44..=-16).step_by(4) {
+            let mut fin = pose(x as f32 + 1., 25., 97., 0.);
+            fin.right[0] = 2.;
+            fin.forward[2] = 5.;
+            let id = parts.put(r, fin, 255);
+            r.set_sprite_instance_tint(id, tint);
+        }
+    }
+    parts.finish(r);
+}
+
 impl Works {
     pub fn install(r: &mut SceneRenderer) -> Self {
         let door = model([2, 16, 36], |_, _, z| {
@@ -151,6 +184,8 @@ impl Works {
             foam: Pool::new(r, [1; 3], 0x56_e5_ed),
             mist: Pool::medium(r, 0xe8_fc_ff, STEAM, 72),
             smoke: Pool::medium(r, 0x002a_2232, SMOKE, 106),
+            notice: None,
+            plates: Pool::new(r, [1; 3], 0xff_ff_ff),
             fire: Pool::new(r, [2, 5, 1], 0xff_92_17),
             sluice: spawn(r, &door, Pose::default()),
             wheel: spawn(r, &handle, Pose::default()),
@@ -159,6 +194,7 @@ impl Works {
                 &model([21, 14, 2], |_, _, _| Some(IRON)),
                 Pose::default(),
             ),
+            history: history::History::default(),
             drawn: None,
         }
     }
@@ -176,9 +212,41 @@ impl Works {
         }
     }
 
+    pub fn checkpoint(&mut self, load: bool) -> bool {
+        let path = super::save_path("ROXLAP_THERMAE_SAVE", "thermae.rxf");
+        let result = if load {
+            Bath::load(&path).map(|bath| {
+                self.history = history::History::restored(&bath);
+                self.bath = bath;
+                self.drawn = None;
+                "Loaded"
+            })
+        } else {
+            self.bath.save(&path).map(|()| "Saved")
+        };
+        let restored = load && result.is_ok();
+        let status = result.unwrap_or_else(|error| {
+            eprintln!("Thermae {} — {error}", path.display());
+            if load { "Load failed" } else { "Save failed" }
+        });
+        self.notice = Some((Instant::now(), status));
+        restored
+    }
+    pub fn notice(&self) -> Option<&'static str> {
+        self.notice
+            .filter(|(t, _)| t.elapsed() < Duration::from_secs(3))
+            .map(|(_, text)| text)
+    }
     pub fn reset(&mut self) {
+        self.notice = None;
         self.bath = Bath::default();
+        self.history = history::History::default();
         self.drawn = None;
+    }
+
+    pub fn tick(&mut self) {
+        self.history.capture(&self.bath);
+        self.bath.tick();
     }
 
     pub fn update(&mut self, r: &mut SceneRenderer, t: f32) {
@@ -198,7 +266,7 @@ impl Works {
             self.damper,
             pose(28., if b.flue() { -4. } else { 13. }, 77., 0.),
         );
-        if b.fire {
+        if b.burning() {
             for i in 0..9 {
                 let h = 6. + 3. * (i as f32 * 3.7 + t * 12.).sin();
                 let mut xf = pose((20 + 2 * i) as f32, 13., 32. + h / 2., 0.);
@@ -207,8 +275,10 @@ impl Works {
             }
         }
         self.fire.finish(r);
-        if self.drawn != Some(b.revision) {
-            self.drawn = Some(b.revision);
+        indicators(r, &mut self.plates, b);
+        let revisions = (b.revision, self.history.revision);
+        if self.drawn != Some(revisions) {
+            self.drawn = Some(revisions);
             self.rebuild(r);
         }
     }
@@ -243,20 +313,16 @@ impl Works {
     }
 
     fn column(&mut self, r: &mut SceneRenderer, x: i32, y: i32) {
-        let column: [_; TOP as usize] = std::array::from_fn(|i| {
-            let f = self
-                .bath
-                .world
-                .sample(cell(x, y, i as i32 + 1))
-                .unwrap_or_default();
+        let column = self.history.column(&self.bath, x, y);
+        for (i, layer) in column.iter().enumerate() {
             let base = i as f32 * 4.;
-            gas(r, &mut self.mist, x, y, base, f.steam);
-            gas(r, &mut self.smoke, x, y, base, f.smoke);
-            f.water
-        });
-        water_spans(&column, 4., 128, |start, end| {
-            self.liquid(r, x, y, start, end);
-        });
+            gas(r, &mut self.mist, x, y, base, layer.steam);
+            gas(r, &mut self.smoke, x, y, base, layer.smoke);
+            if layer.water > 0 {
+                let height = 4. * layer.water as f32 / FULL as f32;
+                self.liquid(r, x, y, base, base + height);
+            }
+        }
     }
 }
 
@@ -268,13 +334,18 @@ pub(super) fn water_spans(
     minimum: u32,
     mut emit: impl FnMut(f32, f32),
 ) {
+    wet_runs(column, minimum, |bottom, volume| {
+        let start = bottom as f32 * scale;
+        emit(start, start + scale * volume as f32 / FULL as f32);
+    });
+}
+
+fn wet_runs(column: &[u32], minimum: u32, mut emit: impl FnMut(usize, u32)) {
     let wet = |n: u32| n >= minimum;
     let mut bottom = 0;
     for run in column.chunk_by(|&a, &b| wet(a) == wet(b)) {
         if wet(run[0]) {
-            let start = bottom as f32 * scale;
-            let height = scale * run.iter().sum::<u32>() as f32 / FULL as f32;
-            emit(start, start + height);
+            emit(bottom, run.iter().sum());
         }
         bottom += run.len();
     }

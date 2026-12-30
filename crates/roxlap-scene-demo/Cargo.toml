@@ -21,6 +21,8 @@ name = "foundry"
 test = true
 
 [dependencies]
+serde.workspace = true
+bincode = "1"
 # QE.2b - roxlap-render reports diagnostics (GPU-init fallback, light
 # budget demotion) through the `log` facade; env_logger surfaces them
 # on stderr like the pre-QE.2 eprintln!s did (RUST_LOG adjusts
@@ -68,5 +70,4 @@ workspace = true
 [dev-dependencies]
 roxlap-audio = { path = "../roxlap-audio", features = ["physics"] }
 roxlap-capture = { path = "../roxlap-capture" }
-serde.workspace = true
 tempfile = { version = "3.27", default-features = false }

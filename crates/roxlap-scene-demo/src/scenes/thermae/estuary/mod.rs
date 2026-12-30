@@ -10,7 +10,7 @@ use region::{Action, Change, FAR, HOME, Region};
 use roxlap_fluids::flow::{FlowWorker, FluidWorld};
 use roxlap_render::SceneRenderer;
 use roxlap_scene::TerrainMirror;
-use std::{collections::VecDeque, io, num::NonZeroUsize, path::PathBuf};
+use std::{collections::VecDeque, io, num::NonZeroUsize};
 use water::Water;
 use winit::{event::MouseButton, keyboard::KeyCode};
 
@@ -23,20 +23,6 @@ fn camera(index: usize) -> CameraPose {
     super::cascades::look_at(pos, [pos[0] - 25., 16., 152.])
 }
 
-fn save_path() -> PathBuf {
-    let var = |name| {
-        std::env::var_os(name)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-    };
-    var("ROXLAP_ESTUARY_SAVE").unwrap_or_else(|| {
-        var("XDG_DATA_HOME")
-            .or_else(|| var("LOCALAPPDATA"))
-            .or_else(|| var("HOME").map(|p| p.join(".local/share")))
-            .unwrap_or_else(std::env::temp_dir)
-            .join("roxlap/estuary.rxf")
-    })
-}
 struct Request {
     cam: [f64; 3],
     action: Action,
@@ -58,7 +44,7 @@ struct Live {
 
 impl Live {
     fn new(r: &mut SceneRenderer) -> io::Result<Self> {
-        let path = save_path();
+        let path = super::save_path("ROXLAP_ESTUARY_SAVE", "estuary.rxf");
         eprintln!("Estuary checkpoint {}", path.display());
         let (mut owner, w, mirror) = Region::start(path)?;
         let worker = FlowWorker::spawn_projected(

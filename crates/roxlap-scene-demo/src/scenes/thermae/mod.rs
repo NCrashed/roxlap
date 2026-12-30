@@ -21,6 +21,23 @@ use roxlap_render::{Backend, DirectionalLight, LightRig, PointLight};
 use roxlap_scene::Scene;
 use winit::keyboard::KeyCode;
 
+fn save_path(variable: &str, file: &str) -> std::path::PathBuf {
+    use std::path::PathBuf;
+    let var = |name| {
+        std::env::var_os(name)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    };
+    var(variable).unwrap_or_else(|| {
+        var("XDG_DATA_HOME")
+            .or_else(|| var("LOCALAPPDATA"))
+            .or_else(|| var("HOME").map(|p| p.join(".local/share")))
+            .unwrap_or_else(std::env::temp_dir)
+            .join("roxlap")
+            .join(file)
+    })
+}
+
 #[derive(Default)]
 struct Steam {
     pump: Newcomen,
@@ -87,7 +104,7 @@ impl Thermae {
 
     fn firing(&self) -> bool {
         if let Some(b) = self.bath() {
-            return b.fire;
+            return b.burning();
         }
         self.steam
             .as_ref()
@@ -126,7 +143,14 @@ impl Thermae {
 
     fn control(&mut self, key: KeyCode) {
         if let Some(Equipment::Water(w)) = &mut self.parts {
-            w.control(key);
+            if matches!(key, KeyCode::F5 | KeyCode::F9) {
+                if w.checkpoint(key == KeyCode::F9) {
+                    self.elapsed = w.bath.world.tick_number() as f64 * FluidWorld::STEP;
+                    self.remaining = 0.;
+                }
+            } else {
+                w.control(key);
+            }
         } else if let Some(steam) = &mut self.steam {
             steam.control(key);
         } else if key == KeyCode::KeyB {
@@ -212,7 +236,7 @@ impl Thermae {
         };
         while self.remaining >= step {
             if let Some(Equipment::Water(w)) = &mut self.parts {
-                w.bath.tick();
+                w.tick();
             } else if let Some(steam) = &mut self.steam {
                 steam.step();
             } else {
@@ -230,7 +254,7 @@ impl DemoScene for Thermae {
     }
     fn controls(&self) -> &'static str {
         if self.bath().is_some() {
-            "G Gate  V Valve  U Pump  H Fire  C Cool  F Flue  P Pause  R Reset  1 Exit"
+            "G Gate  V Valve  U Pump  H Fire  C Cool  F Flue  P Pause  R Reset  F5/F9 Save/Load"
         } else if self.steam.is_some() {
             "1 Stirling  5 Water  H Fire  I Spray  L Load  B Lock  P Pause  R Reset"
         } else {
@@ -249,8 +273,13 @@ impl DemoScene for Thermae {
         self.hall = Some(hall::build());
         let preset = std::env::var("ROXLAP_THERMAE").unwrap_or_default();
         let flood = preset.eq_ignore_ascii_case("flood");
-        if flood || preset.eq_ignore_ascii_case("water") {
+        let room = preset.eq_ignore_ascii_case("steamroom");
+        if room || flood || preset.eq_ignore_ascii_case("water") {
             self.water(ctx, flood);
+            if room && let Some(Equipment::Water(w)) = &mut self.parts {
+                w.bath.fire = true;
+                w.bath.cool = true;
+            }
         } else {
             self.steam = preset.eq_ignore_ascii_case("steam").then(Steam::default);
             self.install(ctx);

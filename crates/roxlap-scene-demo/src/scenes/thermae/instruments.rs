@@ -1,7 +1,7 @@
 //! Keep the moving linkages visible between the two readouts.
 use super::{
     DemoScene, Phase, Steam, Thermae,
-    bath::{Bath, LEFT, RIGHT},
+    bath::{Bath, LEFT, RIGHT, cell},
     plant::{Bench, MELT, Mode},
 };
 use egui::{Align2, Color32 as Color, FontId, Id, LayerId, Order, Rect, pos2, vec2};
@@ -81,14 +81,17 @@ fn pump_state(s: &Steam) -> (&'static str, Color, String) {
     let p = &s.pump;
     let valve = |on| if on { "on" } else { "off" };
     let status = format!("H {}  I {}", valve(p.firing), valve(p.spraying));
-    let state = match p.phase() {
+    (if p.held { "LOCKED" } else { phase_name(s) }, AQUA, status)
+}
+
+fn phase_name(s: &Steam) -> &'static str {
+    match s.pump.phase() {
         Phase::Boiler => "BOILER",
         Phase::Return => "RETURN",
         Phase::Inject => "INJECT",
         Phase::Power if s.stalled => "STALL",
         Phase::Power => "PUMP",
-    };
-    (if p.held { "LOCKED" } else { state }, AQUA, status)
+    }
 }
 
 fn water(b: &Bath) -> Meters {
@@ -111,19 +114,28 @@ fn water(b: &Bath) -> Meters {
     ]
 }
 
+fn water_state(b: &Bath) -> (&'static str, Color, String) {
+    let valve = |v| if v { "+" } else { "-" };
+    let state = format!(
+        "G{} V{} U{} H{} C{} F{}",
+        valve(b.gate()),
+        valve(b.valve()),
+        valve(b.pump),
+        valve(b.fire),
+        valve(b.cool),
+        valve(b.flue())
+    );
+    let mode = if b.fire && !b.burning() {
+        "SPENT"
+    } else {
+        "WATER"
+    };
+    (mode, AQUA, state)
+}
+
 fn header(scene: &Thermae) -> (&'static str, Color, String) {
     if let Some(b) = scene.bath() {
-        let valve = |v| if v { "+" } else { "-" };
-        let state = format!(
-            "G{} V{} U{} H{} C{} F{}",
-            valve(b.gate()),
-            valve(b.valve()),
-            valve(b.pump),
-            valve(b.fire),
-            valve(b.cool),
-            valve(b.flue())
-        );
-        return ("WATER", AQUA, state);
+        return water_state(b);
     }
     if let Some(s) = &scene.steam {
         return pump_state(s);
@@ -168,6 +180,41 @@ pub fn paint(ctx: &egui::Context, scene: &Thermae, fps: f64) {
         &format!("{fps:.0} fps  TAB Menu"),
     );
     text(x + 290. * scale, y, 13., tint, &performance);
+    if let Some(super::Equipment::Water(w)) = &scene.parts {
+        let strip = header.translate(vec2(0., 34.) * scale);
+        p.rect_filled(strip, 5., dark);
+        let b = &w.bath;
+        let water = b
+            .world
+            .temperature_c(cell(-17, 0, 9))
+            .map_or_else(|| "dry".into(), |t| format!("{t:.0}°C"));
+        let last = w.notice().map_or_else(
+            || {
+                format!(
+                    "Rain {:.1}",
+                    b.drops as f64 / f64::from(roxlap_fluids::flow::FULL)
+                )
+            },
+            str::to_owned,
+        );
+        let y = strip.center().y;
+        text(
+            x,
+            y,
+            13.,
+            BRASS,
+            &format!("Firebox {:.0}°C", b.hot.temperature_c()),
+        );
+        text(x + 117. * scale, y, 13., LIGHT, &format!("Base {water}"));
+        text(
+            x + 223. * scale,
+            y,
+            13.,
+            AQUA,
+            &format!("Fins {:.0}°C", b.roof.temperature_c()),
+        );
+        text(x + 330. * scale, y, 13., LIGHT, &last);
+    }
     let top = area.bottom() - 80. * scale;
     p.rect_filled(
         Rect::from_min_max(pos2(area.left(), top), area.max),

@@ -3003,6 +3003,7 @@ dependencies = [
 name = "roxlap-scene-demo"
 version = "0.34.0"
 dependencies = [
+ "bincode",
  "egui",
  "egui-winit",
  "env_logger",
