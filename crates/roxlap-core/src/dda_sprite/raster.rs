@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use glam::{Mat3, Vec3};
-use roxlap_formats::material::Material;
+use roxlap_formats::material::{BlendMode, Material};
 
 use super::batch::{Ray, Row};
 use super::packet::Packets;
@@ -49,9 +49,18 @@ pub(super) struct SpriteDraw<'a> {
     pub(super) shader: VoxelShader<'a>,
     pub(super) surface: Surface<'a>,
     pub(super) no_z: bool,
+    pub(super) world_volume: bool,
 }
 
 impl SpriteDraw<'_> {
+    // A surface behind the near plane is clipped. A world-space medium
+    // can surround the eye and still attenuates the entire forward segment.
+    fn layer_at(&self, ctx: &SpriteShade, idx: usize, depth: f32) -> Option<(u8, Material)> {
+        let id = self.shader.material_id(ctx, idx);
+        let m = ctx.materials.get(id);
+        (depth >= NEAR_Z || self.world_volume && m.mode == BlendMode::Volumetric).then_some((id, m))
+    }
+
     pub(super) fn draw_row(
         &self,
         faces: &mut SpriteFaces,
@@ -130,9 +139,14 @@ impl SpriteDraw<'_> {
                 if fwd_dot <= 1e-6 || walk.t * fwd_dot >= limit {
                     return false;
                 }
-                let len = (self.shader.minv * dir).length();
+                let len = if self.world_volume {
+                    dir
+                } else {
+                    self.shader.minv * dir
+                }
+                .length();
                 let Some((layers, opaque)) =
-                    cast_layers(&self.shader, ctx, faces, walk, len, fwd_dot, limit, ray)
+                    cast_layers(self, ctx, faces, walk, len, fwd_dot, limit, ray)
                 else {
                     return false;
                 };
@@ -177,9 +191,9 @@ impl SpriteDraw<'_> {
 /// already holds. `None` if nothing was added.
 ///
 /// `fwd_dot = dir · camera forward` converts the ray parameter to
-/// perpendicular depth; `dir_len` converts it to voxel units.
+/// perpendicular depth; `dir_len` converts it to the selected absorption units.
 fn cast_layers(
-    shader: &VoxelShader,
+    draw: &SpriteDraw,
     ctx: &SpriteShade,
     faces: &mut SpriteFaces,
     mut walk: GridWalk,
@@ -188,6 +202,7 @@ fn cast_layers(
     max_depth: f32,
     mut ray: Option<&mut Ray>,
 ) -> Option<(Layers, Option<(u32, f32)>)> {
+    let shader = &draw.shader;
     let dense = shader.dense;
     let alpha_mul = f32::from(ctx.alpha_mul) / 255.0;
     let mut layers = Layers::new();
@@ -198,9 +213,7 @@ fn cast_layers(
         }
         let idx = dense.idx_of(walk.cell);
         let solid = dense.occ[idx];
-        if solid && depth >= NEAR_Z {
-            let mat_id = shader.material_id(ctx, idx);
-            let m = ctx.materials.get(mat_id);
+        if solid && let Some((mat_id, m)) = draw.layer_at(ctx, idx, depth) {
             if m.is_opaque() {
                 let color = shader.color(faces, &walk, idx, m.emissive);
                 return Some((layers, Some((color, depth))));

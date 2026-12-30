@@ -139,7 +139,7 @@ pub fn pixel_ray(
     (cs.pos, dir.to_array())
 }
 
-/// Ray ↔ axis-aligned box `[lo, hi]` slab test. Returns the
+/// Ray ↔ axis-aligned box `[lo, hi)` slab test. Returns the
 /// `(t_enter, t_exit)` parameter interval along `dir` (already clamped
 /// so `t_enter >= 0`, i.e. a camera inside the box starts at `t = 0`),
 /// or `None` if the ray misses the box. `dir` need not be normalised —
@@ -155,7 +155,7 @@ pub(crate) fn intersect_aabb(
     for a in 0..3 {
         if dir[a].abs() < PARALLEL {
             // Ray parallel to this slab — must already be inside it.
-            if o[a] < lo[a] || o[a] > hi[a] {
+            if o[a] < lo[a] || o[a] >= hi[a] {
                 return None;
             }
         } else {

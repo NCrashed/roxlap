@@ -44,6 +44,9 @@ fn a_surface_at_the_near_plane_draws_once_and_loses_depth_ties() {
     let glass = palette(Material::alpha_blend(128));
     assert_eq!(frame.draw(&dense, 1.25, shade_with(&glass, 1)), 0);
     assert_eq!(frame, Frame::new(GREY, f32::INFINITY));
+    let mut at_plane = frame.clone();
+    assert!(at_plane.draw(&dense, 1.5, shade_with(&glass, 1)) > 0);
+    assert_ne!(at_plane.fb[CENTRE], GREY);
     let written = frame.draw_posed(&dense, 1.5, IDENTITY, 0, None);
     assert_eq!(frame.zb[CENTRE], 1.0);
     assert_eq!(

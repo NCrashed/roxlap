@@ -86,6 +86,16 @@ impl DynSpriteTransform {
     }
 }
 
+/// Distance over which a volumetric sprite material applies its opacity.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum VolumeUnits {
+    /// One local voxel, so scaling a model preserves its opacity.
+    #[default]
+    Model,
+    /// One world unit, so adjacent boxes can describe one continuous medium.
+    World,
+}
+
 /// How a sprite instance participates in dynamic-light shadows
 /// (QE.7b — replaces the unreadable
 /// `set_sprite_instance_shadow_flags(id, true, false)` bool pair).
@@ -414,6 +424,17 @@ impl SceneRenderer {
     /// its volume. Stale handles are ignored.
     pub fn set_sprite_instance_alpha(&mut self, id: SpriteInstanceId, alpha_mul: u8) {
         edit_instance!(self, id, s => s.alpha_mul = alpha_mul);
+    }
+
+    /// Choose how a volumetric sprite or clip measures optical depth.
+    /// This leaves opaque and surface materials unchanged. For fluid cells
+    /// use [`VolumeUnits::World`] and a filled model, e.g. one scaled voxel.
+    pub fn set_sprite_instance_volume_units(&mut self, id: SpriteInstanceId, units: VolumeUnits) {
+        use roxlap_formats::sprite::SPRITE_FLAG_VOLUME_WORLD as WORLD;
+        edit_instance!(self, id, s => match units {
+            VolumeUnits::Model => s.flags &= !WORLD,
+            VolumeUnits::World => s.flags |= WORLD,
+        });
     }
 
     /// Set sprite instance `id`'s per-instance **RGB tint**, packed

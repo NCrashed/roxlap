@@ -148,7 +148,7 @@ fn clip_to_box(origin: [f32; 3], dir: [__m256; 3], dims: [i32; 3]) -> (__m256, _
         let abs = _mm256_andnot_ps(_mm256_set1_ps(-0.0), dir[a]);
         let parallel = _mm256_cmp_ps::<_CMP_LT_OQ>(abs, _mm256_set1_ps(PARALLEL));
         // A parallel ray that starts outside never gets in.
-        if origin[a] < 0.0 || origin[a] > size {
+        if origin[a] < 0.0 || origin[a] >= size {
             misses = _mm256_or_ps(misses, parallel);
         }
         let inv = _mm256_div_ps(_mm256_set1_ps(1.0), dir[a]);
@@ -467,6 +467,32 @@ mod tests {
             hit_count > 1000,
             "too few hits to mean anything: {hit_count}"
         );
+    }
+
+    #[test]
+    fn parallel_packet_and_scalar_rays_own_only_the_lower_face() {
+        let dense = SpriteDense::from_kv6(&Kv6::solid_box(1, 4, 1, VoxColor(0x8011_2233)));
+        let mut settings = OpticastSettings::for_oracle_framebuffer(8, 8);
+        (settings.hx, settings.hy, settings.hz) = (4., 4., 4.);
+        let camera = Camera {
+            pos: [0.; 3],
+            right: [1., 0., 0.],
+            down: [0., 0., 1.],
+            forward: [0., 1., 0.],
+        };
+        let cam = camera_math::derive(&camera, 8, 8, 4., 4., 4.);
+        for (x, expected) in [(-0.5, false), (0., true), (1., false), (1.5, false)] {
+            let origin = Vec3::new(x, -2., 0.5);
+            let (_, dir) = pixel_ray(&cam, &settings, 4, 4);
+            let hit = first_solid(&dense, origin.to_array(), dir);
+            assert_eq!(hit.is_some(), expected, "scalar x={x}");
+            if let Some(packets) = Packets::new(&dense, &cam, &settings, Mat3::IDENTITY, origin) {
+                let hits = packets.cast8(0, 4);
+                assert_eq!(hits.as_ref().and_then(|h| h.get(4)), hit, "packet x={x}");
+            } else {
+                assert!(!is_x86_feature_detected!("avx2"));
+            }
+        }
     }
 
     /// Same, for a camera exactly on voxel boundaries inside the sprite.

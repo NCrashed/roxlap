@@ -38,8 +38,9 @@ pub enum BlendMode {
     /// for shells/glass), `Volumetric` weights each voxel's opacity by the
     /// ray's path length through it: the per-cell effective opacity is
     /// `1 − (1 − alpha)^seg_len` where `seg_len` is the traversed length in
-    /// voxel units. A boundary sliver contributes ≈0 (no voxel-grid dicing)
-    /// while opacity grows smoothly with depth. Occludes like `AlphaBlend`.
+    /// voxel units by default. Sprites with [`crate::sprite::SPRITE_FLAG_VOLUME_WORLD`]
+    /// use world units. A boundary sliver contributes ≈0 while opacity
+    /// grows smoothly with depth. Occludes like `AlphaBlend`.
     Volumetric = 3,
 }
 
@@ -139,8 +140,8 @@ impl Material {
     }
 
     /// A [`BlendMode::Volumetric`] (Beer–Lambert) material whose `alpha` is
-    /// the per-voxel-unit absorption — opacity accrues with the ray's path
-    /// length through filled volumes (smoke/fog/murky water).
+    /// the opacity over one voxel by default, or one world unit with
+    /// [`crate::sprite::SPRITE_FLAG_VOLUME_WORLD`].
     #[must_use]
     pub fn volumetric(alpha: u8) -> Self {
         Self {

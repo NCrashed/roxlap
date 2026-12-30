@@ -406,3 +406,57 @@ fn translucent_quads_blend_every_pixel_once() {
     colors.dedup();
     assert_eq!(colors, [0x0080_8080]);
 }
+
+#[test]
+fn world_volume_ignores_the_partition_of_a_stretched_water_column() {
+    let (mut r, _) = renderer();
+    let sky = centre(&mut r);
+    r.define_material(1, Material::volumetric(32));
+    let model = r.add_sprite_model(&Kv6::solid_cube(1, BLUE));
+    let add = |r: &mut SceneRenderer, z, depth| {
+        let mut pose = at([32., 32., z]);
+        pose.right[0] = 4.;
+        pose.up[1] = 4.;
+        pose.forward[2] = depth;
+        let id = r.add_sprite_instance_posed(model, pose).unwrap();
+        r.set_sprite_instance_material(id, 1);
+        id
+    };
+    let whole = add(&mut r, 20., 12.);
+    let local = centre(&mut r);
+    r.set_sprite_instance_volume_units(whole, VolumeUnits::World);
+    let joined = centre(&mut r);
+    assert_ne!(joined, sky);
+    assert_ne!(joined, local);
+    r.set_sprite_instance_volume_units(whole, VolumeUnits::Model);
+    assert_eq!(centre(&mut r), local);
+    assert!(r.remove_sprite_instance(whole));
+    for z in [24., 16., 20.] {
+        let id = add(&mut r, z, 4.);
+        r.set_sprite_instance_volume_units(id, VolumeUnits::World);
+    }
+    assert_eq!(centre(&mut r), joined);
+}
+
+#[test]
+fn world_volume_counts_a_parallel_ray_on_a_shared_face_once() {
+    let (mut r, _) = renderer();
+    r.define_material(1, Material::volumetric(32));
+    let model = r.add_sprite_model(&Kv6::solid_cube(1, BLUE));
+    let add = |r: &mut SceneRenderer, x, width| {
+        let mut pose = at([x, 32., 20.]);
+        pose.right[0] = width;
+        pose.up[1] = 8.;
+        pose.forward[2] = 8.;
+        let id = r.add_sprite_instance_posed(model, pose).unwrap();
+        r.set_sprite_instance_material(id, 1);
+        r.set_sprite_instance_volume_units(id, VolumeUnits::World);
+        id
+    };
+    let whole = add(&mut r, 32., 8.);
+    let joined = centre(&mut r);
+    assert!(r.remove_sprite_instance(whole));
+    add(&mut r, 30., 4.);
+    add(&mut r, 34., 4.);
+    assert_eq!(centre(&mut r), joined);
+}

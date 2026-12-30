@@ -61,6 +61,9 @@ pub const SPRITE_FLAG_LIGHT_WORLD_UP: u32 = 1 << 6;
 /// direct lighting applies. Takes precedence over
 /// [`SPRITE_FLAG_LIGHT_WORLD_UP`].
 pub const SPRITE_FLAG_LIGHT_AMBIENT_ONLY: u32 = 1 << 7;
+/// Measure volumetric absorption per world unit instead of per local voxel.
+/// A stretched parcel then has the same density as adjacent smaller parcels.
+pub const SPRITE_FLAG_VOLUME_WORLD: u32 = 1 << 8;
 
 /// The neutral (no-op) value for [`Sprite::tint`] — white, so every channel
 /// multiplies by 1.0.

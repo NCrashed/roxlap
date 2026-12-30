@@ -61,6 +61,7 @@ fn sample_lit(
         let mut instance = SpriteInstance::new(id, SpriteInstanceTransform::from_sprite(sprite));
         instance.material = sprite.material;
         instance.alpha_mul = sprite.alpha_mul;
+        instance.flags = sprite.flags;
         instances.push(instance);
     }
     let mut reg = SpriteRegistryResident::upload(device, &models, &instances);
@@ -517,4 +518,42 @@ fn coincident_and_interleaved_sprites_keep_their_combined_opacity() {
         expected[i % 2 * 2] += alpha * (1.0 - expected.iter().sum::<f32>());
     }
     assert_eq!(result[..3], expected.map(|c| (c * 255.).round() as u8));
+}
+
+#[test]
+fn world_volume_matches_split_boxes_and_stops_at_terrain() {
+    let Some((gpu, pass)) = sprite_pass() else {
+        return;
+    };
+    let water = |y, depth| {
+        let mut s = Sprite::axis_aligned(Kv6::solid_cube(1, BLUE), [0., y, 0.]);
+        s.s[0] = 4.;
+        s.h[1] = depth;
+        s.f[2] = 4.;
+        s.material = 2;
+        s.flags |= roxlap_formats::sprite::SPRITE_FLAG_VOLUME_WORLD;
+        s
+    };
+    let mut whole = water(10., 4.);
+    let a = water(9., 2.);
+    let b = water(11., 2.);
+    for (terrain, blue) in [(9., 128), (10., 192), (12., 239)] {
+        let expected = [0, 0, blue, 255];
+        assert_eq!(sample(&gpu, &pass, &[&whole], terrain, None), expected);
+        assert_eq!(sample(&gpu, &pass, &[&b, &a], terrain, None), expected);
+    }
+    let mut left = water(10., 4.);
+    let mut right = water(10., 4.);
+    left.p[0] = -2.;
+    right.p[0] = 2.;
+    assert_eq!(
+        sample(&gpu, &pass, &[&left, &right], 12., None),
+        [0, 0, 239, 255]
+    );
+    assert_eq!(
+        sample(&gpu, &pass, &[&water(0., 8.)], 12., None),
+        [0, 0, 239, 255]
+    );
+    whole.flags = 0;
+    assert_eq!(sample(&gpu, &pass, &[&whole], 12., None), [0, 0, 128, 255]);
 }

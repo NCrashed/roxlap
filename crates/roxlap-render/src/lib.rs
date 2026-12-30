@@ -108,7 +108,7 @@ pub use particles::{
 };
 pub use picking::{PickHit, Ray};
 pub use prepared_sprite::PreparedSpriteModel;
-pub use sprites::{DynSpriteTransform, ShadowFlags, SpriteInstanceDesc, SpriteSet};
+pub use sprites::{DynSpriteTransform, ShadowFlags, SpriteInstanceDesc, SpriteSet, VolumeUnits};
 
 pub use roxlap_formats::character::{Attachment, Character, MeshRef};
 pub use roxlap_formats::color::{OverlayColor, Rgb, VoxColor};

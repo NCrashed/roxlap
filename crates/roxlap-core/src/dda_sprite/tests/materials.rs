@@ -245,3 +245,44 @@ fn nested_skins_and_cut_volumes_mix_at_their_actual_depths() {
         assert_eq!(draw(&order), (0x8080_3f40, 14.));
     }
 }
+
+#[test]
+fn world_volume_uses_the_oblique_distance_to_the_occluder() {
+    let smoke = palette(Material::volumetric(40));
+    let dense = SpriteDense::from_kv6(&Kv6::solid_cube(1, COPPER));
+    let basis = [[72., 0., 0.], [0., 12., 0.], [0., 0., 8.]];
+    let mut frame = Frame::new(GREY, 37.);
+    frame.draw_posed(
+        &dense,
+        40.,
+        basis,
+        roxlap_formats::sprite::SPRITE_FLAG_VOLUME_WORLD,
+        Some(shade_with(&smoke, 1)),
+    );
+    // A three-unit perpendicular depth spans 3.75 units at slope 3/4.
+    for (offset, distance) in [(0, 3.), (24, 3.75)] {
+        let opacity = 1. - (1.0_f32 - 40. / 255.).powf(distance);
+        assert_color(
+            frame.fb[CENTRE + offset],
+            mix(GREY, COPPER.0, opacity),
+            "optical depth",
+        );
+    }
+}
+
+#[test]
+fn world_volume_at_the_eye_absorbs_only_the_forward_half() {
+    let volume = palette(Material::volumetric(40));
+    let dense = cube(1, COPPER);
+    let mut frame = Frame::new(GREY, f32::INFINITY);
+    let basis = [[8., 0., 0.], [0., 8., 0.], [0., 0., 8.]];
+    let flags = roxlap_formats::sprite::SPRITE_FLAG_VOLUME_WORLD;
+    let glass = palette(Material::alpha_blend(128));
+    frame.draw_posed(&dense, 0., basis, flags, Some(shade_with(&glass, 1)));
+    assert_eq!(frame.fb[CENTRE], GREY);
+    frame.draw_posed(&dense, 0., basis, 0, Some(shade_with(&volume, 1)));
+    assert_eq!(frame.fb[CENTRE], GREY);
+    frame.draw_posed(&dense, 0., basis, flags, Some(shade_with(&volume, 1)));
+    let opacity = 1. - (1.0_f32 - 40. / 255.).powi(4);
+    assert_color(frame.fb[CENTRE], mix(GREY, COPPER.0, opacity), "inside");
+}

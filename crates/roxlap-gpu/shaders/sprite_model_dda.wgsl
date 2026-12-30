@@ -346,7 +346,9 @@ fn march_instance(inst_idx: u32, ray_dir: vec3<f32>, limit: f32, layers: bool,
     let m = models[inst.model_id];
     var r = model_ray(inst, m, u.cam_pos, ray_dir, limit);
     if (!r.hits_box) { return res; }
-    let voxels_per_t = length(r.dir);
+    // SPRITE_FLAG_VOLUME_WORLD. The incoming world ray is normalized,
+    // while r.dir includes the inverse pose and the model voxel scale.
+    let units_per_t = select(length(r.dir), 1.0, (inst.flags & 256u) != 0u);
     var prev_solid = false;
     var prev_mat = 0u;
     for (var i: u32 = 0u; i < model_steps(m); i++) {
@@ -385,7 +387,7 @@ fn march_instance(inst_idx: u32, ray_dir: vec3<f32>, limit: f32, layers: bool,
                     var color = sprite_color(inst, inst_idx, m, vidx, mm, r.cell, normal, r.t, ray_dir);
                     if (volume) {
                         color = apply_fog(color, r.t, ray_dir, u.cam_pos.z);
-                        let density = -log2(max(1.0 - a, 1e-30)) * voxels_per_t;
+                        let density = -log2(max(1.0 - a, 1e-30)) * units_per_t;
                         let v = vec4<f32>(color, 1.0) * density;
                         insert_event(s, Event(r.t, mm.mode, v));
                         insert_event(s, Event(leave, mm.mode, -v));

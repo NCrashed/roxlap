@@ -322,6 +322,7 @@ fn project<'a>(
         },
         surface: Surface::new(dense, shade_ctx),
         no_z: flags & SPRITE_FLAG_NO_Z != 0,
+        world_volume: flags & roxlap_formats::sprite::SPRITE_FLAG_VOLUME_WORLD != 0,
     };
     let rows = ys.len();
     let cols = xs.len();

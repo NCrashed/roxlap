@@ -224,15 +224,23 @@ row before blending. Neither path sorts whole models. See
 **`BlendMode::Volumetric`** (Beer–Lambert) is the thickness-aware mode for true
 smoke/fog on *filled* volumes: it weights each voxel's opacity by the ray's
 segment length through it — per-cell effective opacity `1 - (1-a)^seg_len`
-(`seg_len` = traversed length in voxel units), so a boundary sliver contributes
+(`seg_len` = traversed length in voxel units by default), so a boundary sliver contributes
 ≈0 (no grid) while opacity grows smoothly with depth. Unlike `AlphaBlend` it is
 **per-cell, not per-span** (every traversed cell accumulates), and it occludes.
 **Landed** (post-stage follow-up) on both backends + both passes — CPU
-`cast_local_layers`/terrain `cell_walk_skip` compute `seg_len` from the cell's
+`cast_layers`/terrain `cell_walk_skip` compute `seg_len` from the cell's
 `t` span × ray length (÷ voxel size for terrain); GPU `march_instance` /
 `march_grid` mirror it. Pinned by `volumetric_thickness_deepens_opacity`
 (sprite) + `terrain_volumetric_thickness_deepens_opacity`. Per-span `AlphaBlend`
 stays the default for shell-based effects (glass/water surfaces).
+
+**Scaled parcels.** Sprites and clips default to `VolumeUnits::Model`.
+For a medium assembled from differently sized boxes, call
+`renderer.set_sprite_instance_volume_units(id, VolumeUnits::World)`.
+Both backends then measure the visible path in world units. A ray crossing
+two adjacent boxes of lengths 3 and 5 has the same transmittance as a
+single 8-unit crossing at the same density. See the [water and steam
+bench](PORTING-FLUIDS.md#drawing-adjacent-volumes) for an example.
 
 **Interior retention (kv6).** Volumetric needs the volume's *interior* voxels —
 but kv6 surface extraction (`Kv6::from_fn`, and authored `.kv6` assets) culls
