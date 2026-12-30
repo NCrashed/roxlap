@@ -176,12 +176,10 @@ impl PipelineUi {
 }
 
 pub struct Host {
-    // Field order matters for teardown: the renderer owns the wgpu
-    // surface/device, which must drop *before* the window they were created
-    // from. Rust drops fields top-to-bottom, so `renderer` is declared before
-    // `window` — this keeps the order correct even on the panic-unwind path
-    // where `exiting` (the graceful teardown) never runs.
+    // Keep the drop order of teardown() even when exiting() never runs.
+    // Both the GPU surface and the clipboard depend on the window.
     renderer: Option<SceneRenderer>,
+    egui_state: Option<egui_winit::State>,
     window: Option<Arc<Window>>,
     engine: Engine,
     cam: CameraRig,
@@ -197,7 +195,6 @@ pub struct Host {
     menu_open: bool,
     last_frame: Instant,
     egui_ctx: egui::Context,
-    egui_state: Option<egui_winit::State>,
     hud_on: bool,
     /// RP.3 — live render-pipeline settings edited by the HUD panel.
     pipe: PipelineUi,
@@ -287,6 +284,7 @@ impl Host {
 
         Self {
             renderer: None,
+            egui_state: None,
             window: None,
             engine,
             cam,
@@ -300,7 +298,6 @@ impl Host {
             menu_open: false,
             last_frame: Instant::now(),
             egui_ctx: egui::Context::default(),
-            egui_state: None,
             // Captures want clean frames — no HUD panels baked in.
             hud_on: capture_dir.is_none(),
             pipe: PipelineUi::from_env(),
@@ -591,6 +588,16 @@ impl Host {
     }
 }
 
+fn upload_sky(renderer: &mut SceneRenderer) {
+    match load_png_sky_rgba(SKY_PNG) {
+        Ok((rgba, w, h)) => {
+            renderer.set_sky_panorama(&rgba, w, h);
+            eprintln!("roxlap-render: sky panorama uploaded ({w}×{h})");
+        }
+        Err(e) => eprintln!("roxlap-render: sky decode failed ({e})"),
+    }
+}
+
 impl ApplicationHandler for Host {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         let attrs = Window::default_attributes()
@@ -655,22 +662,7 @@ impl ApplicationHandler for Host {
         };
         window.set_title(&self.title_base);
 
-        match load_png_sky_rgba(SKY_PNG) {
-            Ok((rgba, w, h)) => {
-                renderer.set_sky_panorama(&rgba, w, h);
-                eprintln!("roxlap-render: sky panorama uploaded ({w}×{h})");
-            }
-            Err(e) => eprintln!("roxlap-render: sky decode failed ({e})"),
-        }
-
-        self.egui_state = Some(egui_winit::State::new(
-            self.egui_ctx.clone(),
-            egui::ViewportId::ROOT,
-            &*window,
-            None,
-            None,
-            Some(2048),
-        ));
+        upload_sky(&mut renderer);
 
         // Enter the active scene (register its content).
         let size = (init.width.max(1), init.height.max(1));
@@ -686,6 +678,18 @@ impl ApplicationHandler for Host {
             self.scenes[self.active].enter(&mut ctx);
         }
         eprintln!("scene → {} (Tab: menu)", self.scenes[self.active].name());
+
+        // The Wayland clipboard borrows the display. Start its worker only
+        // once scene setup has succeeded, so a failed upload cannot leave
+        // the worker running while winit unwinds the event loop.
+        self.egui_state = Some(egui_winit::State::new(
+            self.egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &*window,
+            None,
+            None,
+            Some(2048),
+        ));
 
         self.renderer = Some(renderer);
         self.window = Some(window);
