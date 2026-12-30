@@ -2,10 +2,12 @@
 mod bath;
 mod beam;
 pub mod cascades;
+pub mod estuary;
 mod hall;
 mod instruments;
 mod parts;
 mod plant;
+mod pond;
 mod pool;
 mod works;
 

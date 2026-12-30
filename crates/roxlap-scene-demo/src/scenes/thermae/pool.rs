@@ -13,6 +13,14 @@ pub(super) struct Pool {
 }
 
 impl Pool {
+    pub(super) fn empty_like(&self) -> Self {
+        Self {
+            model: self.model,
+            material: self.material,
+            live: Vec::new(),
+            used: 0,
+        }
+    }
     pub(super) fn new(r: &mut SceneRenderer, size: [u32; 3], color: u32) -> Self {
         Self {
             model: r.add_sprite_model(&model(size, |_, _, _| Some(color))),

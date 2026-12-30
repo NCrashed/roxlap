@@ -7,16 +7,10 @@ use super::{
     pool::Pool,
     valley::SIZE,
 };
-use roxlap_render::{DynSpriteTransform as Pose, Material, Rgb, SceneRenderer};
+use roxlap_render::{DynSpriteTransform as Pose, SceneRenderer};
 
 const S: f32 = SIZE as f32;
-// Render thin flowing films too, fading the last few quanta into the rock.
-const MIN: f32 = 0.0005;
-
-fn coverage(amount: f32) -> f32 {
-    ((amount - MIN) / 0.003).clamp(0., 1.)
-}
-
+use super::super::pond::{MIN, Patch, Pond, coverage};
 // A glint stays at the same spot and fades in and out over about 20 ticks.
 // The cycle wraps at the same phase even after a long run.
 fn glint(x: i32, y: i32, tick: u64) -> f32 {
@@ -26,10 +20,7 @@ fn glint(x: i32, y: i32, tick: u64) -> f32 {
 }
 
 pub struct Water {
-    body: Pool,
-    skin: Pool,
-    film: Pool,
-    foam: Pool,
+    pond: Pond,
     sheets: Pool,
 }
 
@@ -39,15 +30,6 @@ fn slab(x: f32, y: f32, low: f32, high: f32) -> Pose {
     xf.up[1] = S;
     xf.forward[2] = high - low;
     xf
-}
-
-fn tint(depth: f32, phase: f32) -> Rgb {
-    let shallow = (1. / (1. + depth * 0.57)).sqrt();
-    let shift = phase.sin() * 6.;
-    let channel = |v: f32| (v + shift) as u32;
-    Rgb((channel(5. + 28. * shallow) << 16)
-        | (channel(99. + 110. * shallow) << 8)
-        | channel(164. + 50. * shallow))
 }
 
 fn wet(b: &Basin, x: i32, y: i32, ground: i32) -> Option<f32> {
@@ -79,17 +61,6 @@ fn pool_corner(b: &Basin, x: i32, y: i32, u: i32, v: i32, depth: f32) -> f32 {
     sum * S / n
 }
 
-// A plane through the four edge midpoints plus the signed corner deviation.
-struct Patch {
-    x: f32,
-    y: f32,
-    ground: f32,
-    rear: f32,
-    front: f32,
-    across: f32,
-    twist: f32,
-}
-
 impl Patch {
     fn new(b: &Basin, x: i32, y: i32, depth: f32) -> Self {
         let ground = b.bottom(x, y);
@@ -103,49 +74,11 @@ impl Patch {
                 [f32::midpoint(depth, other) * S; 2]
             }
         };
-        let [nw, ne] = row(y - 1);
-        let [sw, se] = row(y + 1);
-        let twist = ((nw - ne) - (sw - se)) * 0.25;
-        Self {
-            x: x as f32 * S,
-            y: y as f32 * S,
-            ground: ground as f32 * S,
-            rear: f32::midpoint(nw, ne),
-            front: f32::midpoint(sw, se),
-            across: f32::midpoint(nw - ne, sw - se),
-            // Leave effectively planar water and translucent films as one face.
-            twist: if twist.abs() < 0.02 { 0. } else { twist },
-        }
-    }
-
-    fn depth(&self) -> f32 {
-        f32::midpoint(self.rear, self.front)
-    }
-
-    fn height(&self) -> f32 {
-        self.ground + self.depth() - self.twist.abs()
-    }
-
-    // The upper envelope of two sheared voxels is a pair of triangles.
-    // They meet along the lower diagonal and hit all four corner heights.
-    // Extend the skins down to the single, unsplit volume underneath.
-    fn skins(&self, width: f32) -> impl Iterator<Item = Pose> {
-        let h = self.height();
-        let delta = 2. * self.twist;
-        let mut a = self.layer(h - width - delta.abs(), h);
-        let mut b = a;
-        a.right[2] += delta;
-        a.up[2] += delta.abs();
-        b.right[2] -= delta;
-        b.up[2] -= delta.abs();
-        std::iter::once(a).chain((delta != 0.).then_some(b))
-    }
-
-    fn layer(&self, lo: f32, hi: f32) -> Pose {
-        let mut p = slab(self.x, self.y, lo, hi);
-        p.right[2] = self.across;
-        p.up[2] = self.rear - self.front;
-        p
+        Self::from_corners(
+            [x as f32 * S, y as f32 * S, ground as f32 * S],
+            S,
+            [row(y - 1), row(y + 1)],
+        )
     }
 }
 
@@ -190,10 +123,7 @@ fn fall(b: &Basin, x: i32, y: i32, depth: f32) -> Option<Fall> {
 impl Water {
     pub fn new(r: &mut SceneRenderer) -> Self {
         Self {
-            body: Pool::medium(r, 0x08_77_b8, 3, 44),
-            skin: Pool::new(r, [1; 3], 0xff_ff_ff),
-            film: Pool::layered(r, 0xff_ff_ff, 5, Material::alpha_blend(255)),
-            foam: Pool::layered(r, 0xcf_ff_f8, 5, Material::alpha_blend(255)),
+            pond: Pond::new(r),
             sheets: Pool::medium(r, 0x52_db_ee, 4, 126),
         }
     }
@@ -206,7 +136,7 @@ impl Water {
             }
             let patch = Patch::new(b, x, y, depth);
             let phase = (x * 3 + y * 5) as f32 * 0.19 - tick as f32 * 0.04;
-            self.pool(r, &patch, phase, glint(x, y, tick));
+            self.pond.draw(r, &patch, phase, glint(x, y, tick));
             if let Some(f) = fall(b, x, y, depth) {
                 let seed = ((tick % 19) as i32 + x * x * 7 + y * 11 + x * 3).rem_euclid(19);
                 self.waterfall(r, &f, seed as f32 / 19.);
@@ -215,42 +145,8 @@ impl Water {
                 }
             }
         }
-        for p in [
-            &mut self.body,
-            &mut self.skin,
-            &mut self.film,
-            &mut self.foam,
-            &mut self.sheets,
-        ] {
-            p.finish(r);
-        }
-    }
-    fn pool(&mut self, r: &mut SceneRenderer, p: &Patch, phase: f32, shine: f32) {
-        let depth = p.depth();
-        let h = p.height();
-        let width = (depth * 0.1).min(0.27);
-        let low = p.ground - f32::midpoint((p.rear - p.front).abs(), p.across.abs());
-        self.body.put(r, p.layer(low, h - width), 201);
-        let opacity = coverage(depth / S);
-        // Opaque patches terminate the ray before the interior volumes.
-        let skin = if opacity < 1. {
-            &mut self.film
-        } else {
-            &mut self.skin
-        };
-        let color = tint(depth / S, phase);
-        for face in p.skins(width) {
-            let id = skin.put(r, face, (255. * opacity) as u8);
-            r.set_sprite_instance_tint(id, color);
-        }
-        if shine > 0. {
-            let mut glint = p.layer(h, h + 0.12);
-            glint.right[0] = 4.;
-            glint.up[1] = 0.7;
-            glint.right[2] *= 4. / S;
-            glint.up[2] *= 0.7 / S;
-            self.foam.put(r, glint, (205. * shine * opacity) as u8);
-        }
+        self.pond.finish(r);
+        self.sheets.finish(r);
     }
     fn waterfall(&mut self, r: &mut SceneRenderer, f: &Fall, t: f32) {
         let mut sheet = slab(f.x, f.y + 1., f.foot, f.lip);
@@ -261,7 +157,7 @@ impl Water {
         let mut edge = slab(f.x, f.y + 1.8, f.foot - 0.8, f.foot + 0.9 + f.flow);
         edge.up[1] = 3.5 + 2.5 * f.flow + 0.45 * (t * std::f32::consts::TAU).sin();
         edge.right[0] = sheet.right[0];
-        self.foam.put(r, edge, (255. * f.opacity) as u8);
+        self.pond.foam.put(r, edge, (255. * f.opacity) as u8);
         let z = f.lip - (0.03 + 0.97 * t * t) * (f.lip - f.foot);
         let mut streak = slab(
             f.x + (f.x * 1.1).sin() * 2.,
@@ -272,7 +168,9 @@ impl Water {
         streak.up[1] = 0.7;
         streak.right[0] = 0.4 + f.flow;
         let fade = (t * std::f32::consts::PI).sin();
-        self.foam.put(r, streak, (255. * f.opacity * fade) as u8);
+        self.pond
+            .foam
+            .put(r, streak, (255. * f.opacity * fade) as u8);
     }
 }
 

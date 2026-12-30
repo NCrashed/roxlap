@@ -1,0 +1,147 @@
+//! A continuous surface shared by the terraced and editable channels.
+use super::{parts::pose, pool::Pool};
+use roxlap_render::{DynSpriteTransform as Pose, Material, Rgb, SceneRenderer};
+// Render thin flowing films too, fading the last few quanta into the rock.
+pub(super) const MIN: f32 = 0.0005;
+
+pub(super) fn coverage(amount: f32) -> f32 {
+    ((amount - MIN) / 0.003).clamp(0., 1.)
+}
+
+fn tint(depth: f32, phase: f32) -> Rgb {
+    let shallow = (1. / (1. + depth * 0.57)).sqrt();
+    let shift = phase.sin() * 6.;
+    let channel = |v: f32| (v + shift) as u32;
+    Rgb((channel(5. + 28. * shallow) << 16)
+        | (channel(99. + 110. * shallow) << 8)
+        | channel(164. + 50. * shallow))
+}
+
+// A plane through the four edge midpoints plus the signed corner deviation.
+pub(super) struct Patch {
+    size: f32,
+    x: f32,
+    y: f32,
+    pub(super) ground: f32,
+    pub(super) rear: f32,
+    pub(super) front: f32,
+    across: f32,
+    twist: f32,
+}
+
+impl Patch {
+    pub(super) fn from_corners(
+        [x, y, ground]: [f32; 3],
+        size: f32,
+        [[nw, ne], [sw, se]]: [[f32; 2]; 2],
+    ) -> Self {
+        let twist = ((nw - ne) - (sw - se)) * 0.25;
+        Self {
+            x,
+            y,
+            ground,
+            size,
+            rear: f32::midpoint(nw, ne),
+            front: f32::midpoint(sw, se),
+            across: f32::midpoint(nw - ne, sw - se),
+            // Leave effectively planar water and translucent films as one face.
+            twist: if twist.abs() < 0.02 { 0. } else { twist },
+        }
+    }
+
+    fn depth(&self) -> f32 {
+        f32::midpoint(self.rear, self.front)
+    }
+
+    fn height(&self) -> f32 {
+        self.ground + self.depth() - self.twist.abs()
+    }
+
+    // The upper envelope of two sheared voxels is a pair of triangles.
+    // They meet along the lower diagonal and hit all four corner heights.
+    // Extend the skins down to the single, unsplit volume underneath.
+    pub(super) fn skins(&self, width: f32) -> impl Iterator<Item = Pose> {
+        let h = self.height();
+        let delta = 2. * self.twist;
+        let mut a = self.layer(h - width - delta.abs(), h);
+        let mut b = a;
+        a.right[2] += delta;
+        a.up[2] += delta.abs();
+        b.right[2] -= delta;
+        b.up[2] -= delta.abs();
+        std::iter::once(a).chain((delta != 0.).then_some(b))
+    }
+
+    pub(super) fn layer(&self, lo: f32, hi: f32) -> Pose {
+        let mut p = pose(self.x, self.y, f32::midpoint(lo, hi), 0.);
+        p.right[0] = self.size;
+        p.up[1] = self.size;
+        p.forward[2] = hi - lo;
+        p.right[2] = self.across;
+        p.up[2] = self.rear - self.front;
+        p
+    }
+}
+
+pub(super) struct Pond {
+    body: Pool,
+    skin: Pool,
+    film: Pool,
+    pub(super) foam: Pool,
+}
+impl Pond {
+    pub(super) fn new(r: &mut SceneRenderer) -> Self {
+        Self {
+            body: Pool::medium(r, 0x08_77_b8, 3, 44),
+            skin: Pool::new(r, [1; 3], 0xff_ff_ff),
+            film: Pool::layered(r, 0xff_ff_ff, 5, Material::alpha_blend(255)),
+            foam: Pool::layered(r, 0xcf_ff_f8, 5, Material::alpha_blend(255)),
+        }
+    }
+    pub(super) fn empty_like(&self) -> Self {
+        Self {
+            body: self.body.empty_like(),
+            skin: self.skin.empty_like(),
+            film: self.film.empty_like(),
+            foam: self.foam.empty_like(),
+        }
+    }
+    pub(super) fn finish(&mut self, r: &mut SceneRenderer) {
+        for pool in [
+            &mut self.body,
+            &mut self.skin,
+            &mut self.film,
+            &mut self.foam,
+        ] {
+            pool.finish(r);
+        }
+    }
+    pub(super) fn draw(&mut self, r: &mut SceneRenderer, p: &Patch, phase: f32, shine: f32) {
+        let depth = p.depth();
+        let h = p.height();
+        let width = (depth * 0.1).min(0.27);
+        let low = p.ground - f32::midpoint((p.rear - p.front).abs(), p.across.abs());
+        self.body.put(r, p.layer(low, h - width), 201);
+        let opacity = coverage(depth / p.size);
+        // Opaque patches terminate the ray before the interior volumes.
+        let skin = if opacity < 1. {
+            &mut self.film
+        } else {
+            &mut self.skin
+        };
+        let color = tint(depth / p.size, phase);
+        for face in p.skins(width) {
+            let id = skin.put(r, face, (255. * opacity) as u8);
+            r.set_sprite_instance_tint(id, color);
+        }
+        if shine > 0. {
+            let scale = p.size / 6.;
+            let mut glint = p.layer(h, h + 0.12 * scale);
+            glint.right[0] = 4. * scale;
+            glint.up[1] = 0.7 * scale;
+            glint.right[2] *= 4. / 6.;
+            glint.up[2] *= 0.7 / 6.;
+            self.foam.put(r, glint, (205. * shine * opacity) as u8);
+        }
+    }
+}

@@ -54,6 +54,9 @@ fn camera(index: usize) -> CameraPose {
         4 => ([-59., 98., 13.], [-114., 54., 158.]),
         _ => ([65., 236., -96.], [-12., -5., 113.]),
     };
+    look_at(pos, focus)
+}
+pub(super) fn look_at(pos: [f64; 3], focus: [f64; 3]) -> CameraPose {
     let d = glam::DVec3::from_array(focus) - glam::DVec3::from_array(pos);
     CameraPose {
         pos,
@@ -292,43 +295,10 @@ impl DemoScene for Cascades {
         v.present(ctx.renderer);
     }
     fn render(&mut self, ctx: &mut SceneCtx) {
-        let aspect = ctx.size.0 as f32 / ctx.size.1 as f32;
-        let mut settings = opticast_settings(ctx.size, ctx.scan_dist.max(680))
-            .with_fov_y(0.81_f32.max(2. * (0.62 / aspect).atan()));
-        settings.mip_scan_dist = 340;
-        let mut frame = frame_params(ctx.engine, &settings, ctx.scan_dist);
-        frame.fog_max_scan_dist = 1360;
-        let sun = DirectionalLight {
-            direction: [0.54, -0.62, 0.57],
-            color: [1., 0.92, 0.78],
-            intensity: 1.04,
-            casts_shadow: ctx.renderer.backend() == Backend::Gpu,
-        };
-        frame.lights = Some(LightRig {
-            sun: Some(sun),
-            points: &[],
-            spots: &[],
-            ambient: [0.42, 0.47, 0.54],
-            shadow_strength: 0.78,
-            shadow_bias_voxels: 1.5,
-            shadow_max_dist: 280.,
-            bands: 0,
-            shadow_tint: [0.14, 0.2, 0.31],
-        });
-        ctx.renderer.render(
-            &mut self.live.as_mut().unwrap().scene,
-            &ctx.cam.camera(),
-            &frame,
-        );
+        render_valley(ctx, &mut self.live.as_mut().unwrap().scene);
     }
     fn draw_hud(&self, ctx: &egui::Context, fps: f64) -> bool {
-        use egui::{Align2, Color32 as Color, FontId, Id, LayerId, Order, Rect, vec2};
         let v = self.live.as_ref().unwrap();
-        let area = ctx.content_rect();
-        let p = ctx.layer_painter(LayerId::new(Order::Background, Id::unique("cascades")));
-        let scale = (area.width() / 780.).clamp(0.6, 1.35);
-        let dark = Color::from_rgba_unmultiplied(11, 26, 34, 230);
-        let header = Rect::from_min_size(area.min + vec2(9., 9.), vec2(490., 31.) * scale);
         let state = if self.paused {
             "PAUSED"
         } else if v.basin.pump {
@@ -343,26 +313,63 @@ impl DemoScene for Cascades {
             v.total as f64 / f64::from(FULL)
         );
         let load = v.gate_readout();
-        let gauge = header.translate(vec2(0., 34.) * scale);
-        let strip = Rect::from_center_size(
-            area.center_bottom() - vec2(0., 24. * scale),
-            vec2(724., 32.) * scale,
-        );
-        for (rect, s, color) in [
-            (header, title.as_str(), Color::from_rgb(125, 238, 238)),
-            (gauge, load.as_str(), Color::from_rgb(255, 195, 118)),
-            (strip, self.controls(), Color::from_rgb(255, 235, 191)),
-        ] {
-            p.rect_filled(rect, 5., dark);
-            p.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                s,
-                FontId::monospace(14. * scale),
-                color,
-            );
-        }
-        p.circle_filled(area.center(), 1.7, Color::WHITE);
-        true
+        draw_panel(ctx, &title, &load, self.controls())
     }
+}
+
+pub(super) fn render_valley(ctx: &mut SceneCtx, scene: &mut Scene) {
+    let aspect = ctx.size.0 as f32 / ctx.size.1 as f32;
+    let mut settings = opticast_settings(ctx.size, ctx.scan_dist.max(680))
+        .with_fov_y(0.81_f32.max(2. * (0.62 / aspect).atan()));
+    settings.mip_scan_dist = 340;
+    let mut frame = frame_params(ctx.engine, &settings, ctx.scan_dist);
+    frame.fog_max_scan_dist = 1360;
+    let sun = DirectionalLight {
+        direction: [0.54, -0.62, 0.57],
+        color: [1., 0.92, 0.78],
+        intensity: 1.04,
+        casts_shadow: ctx.renderer.backend() == Backend::Gpu,
+    };
+    frame.lights = Some(LightRig {
+        sun: Some(sun),
+        points: &[],
+        spots: &[],
+        ambient: [0.42, 0.47, 0.54],
+        shadow_strength: 0.78,
+        shadow_bias_voxels: 1.5,
+        shadow_max_dist: 280.,
+        bands: 0,
+        shadow_tint: [0.14, 0.2, 0.31],
+    });
+    ctx.renderer.render(scene, &ctx.cam.camera(), &frame);
+}
+
+pub(super) fn draw_panel(ctx: &egui::Context, title: &str, load: &str, controls: &str) -> bool {
+    use egui::{Align2, Color32 as Color, FontId, Id, LayerId, Order, Rect, vec2};
+    let area = ctx.content_rect();
+    let p = ctx.layer_painter(LayerId::new(Order::Background, Id::unique("cascades")));
+    let scale = (area.width() / 780.).clamp(0.6, 1.35);
+    let dark = Color::from_rgba_unmultiplied(11, 26, 34, 230);
+    let header = Rect::from_min_size(area.min + vec2(9., 9.), vec2(490., 31.) * scale);
+    let gauge = header.translate(vec2(0., 34.) * scale);
+    let strip = Rect::from_center_size(
+        area.center_bottom() - vec2(0., 24. * scale),
+        vec2(724., 32.) * scale,
+    );
+    for (rect, s, color) in [
+        (header, title, Color::from_rgb(125, 238, 238)),
+        (gauge, load, Color::from_rgb(255, 195, 118)),
+        (strip, controls, Color::from_rgb(255, 235, 191)),
+    ] {
+        p.rect_filled(rect, 5., dark);
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            s,
+            FontId::monospace(14. * scale),
+            color,
+        );
+    }
+    p.circle_filled(area.center(), 1.7, Color::WHITE);
+    true
 }

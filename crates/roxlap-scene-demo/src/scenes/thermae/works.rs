@@ -254,19 +254,19 @@ impl Works {
             gas(r, &mut self.smoke, x, y, base, f.smoke);
             f.water
         });
-        water_spans(&column, |start, end| self.liquid(r, x, y, start, end));
+        water_spans(&column, 4., |start, end| self.liquid(r, x, y, start, end));
     }
 }
 
 // Boiling leaves traces of gas between wet layers. Sum the actual water
 // before drawing the free surface. A dry gap still separates falling drops.
-fn water_spans(column: &[u32], mut emit: impl FnMut(f32, f32)) {
+pub(super) fn water_spans(column: &[u32], scale: f32, mut emit: impl FnMut(f32, f32)) {
     let wet = |n: u32| n >= 128;
     let mut bottom = 0;
     for run in column.chunk_by(|&a, &b| wet(a) == wet(b)) {
         if wet(run[0]) {
-            let start = (bottom * 4) as f32;
-            let height = 4. * run.iter().sum::<u32>() as f32 / FULL as f32;
+            let start = bottom as f32 * scale;
+            let height = scale * run.iter().sum::<u32>() as f32 / FULL as f32;
             emit(start, start + height);
         }
         bottom += run.len();
@@ -290,13 +290,15 @@ mod tests {
             .map(|h| bath.world.sample(cell(-17, 0, h)).unwrap_or_default().water)
             .collect();
         let mut spans = Vec::new();
-        water_spans(&water, |a, b| spans.push((a, b)));
+        water_spans(&water, 4., |a, b| spans.push((a, b)));
         assert_eq!(spans, [(32., 32. + bath.level(-17) as f32 * 4.)]);
         spans.clear();
-        water_spans(&[FULL / 2, FULL, 0, FULL / 4], |a, b| spans.push((a, b)));
+        water_spans(&[FULL / 2, FULL, 0, FULL / 4], 4., |a, b| {
+            spans.push((a, b));
+        });
         assert_eq!(spans, [(0., 6.), (12., 13.)]);
         spans.clear();
-        water_spans(&[127, 128, 128, 0], |a, b| spans.push((a, b)));
+        water_spans(&[127, 128, 128, 0], 4., |a, b| spans.push((a, b)));
         assert_eq!(spans, [(4., 4. + 1. / 64.)]);
     }
 
