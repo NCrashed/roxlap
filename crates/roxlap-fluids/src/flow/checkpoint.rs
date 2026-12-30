@@ -91,7 +91,7 @@ impl Record {
             || self
                 .gates
                 .as_ref()
-                .is_some_and(|g| g.len() != LEN || g.iter().any(|&v| v > 7))
+                .is_some_and(|g| g.len() != LEN || g.iter().any(|&v| v > 15))
         {
             return Err(invalid());
         }
@@ -110,6 +110,13 @@ impl Record {
 
 impl FluidPage {
     fn check_contents(&self) -> io::Result<()> {
+        if self.gates.as_ref().is_some_and(|flags| {
+            flags.iter().enumerate().any(|(i, f)| {
+                f & super::displacement::SOLID != 0 && self.open[i / 64] & (1 << (i % 64)) == 0
+            })
+        }) {
+            return Err(invalid());
+        }
         if let Some(cells) = &self.cells {
             if cells.len() != LEN {
                 return Err(invalid());
@@ -340,7 +347,17 @@ mod tests {
         bad.quiet = 3;
         assert!(bad.page().is_err());
         let mut bad = record();
-        bad.gates.as_mut().unwrap()[0] = 8;
+        bad.gates.as_mut().unwrap()[0] = 15;
+        assert!(bad.page().is_ok());
+        let mut bad = record();
+        bad.gates.as_mut().unwrap()[0] = 15;
+        bad.open[0] = 0;
+        assert!(bad.page().is_err());
+        let mut bad = record();
+        bad.gates.as_mut().unwrap()[32] = 8;
+        assert!(bad.page().is_err());
+        let mut bad = record();
+        bad.gates.as_mut().unwrap()[0] = 16;
         assert!(bad.page().is_err());
         let mut bad = record();
         bad.gates = Some(Box::new([]));

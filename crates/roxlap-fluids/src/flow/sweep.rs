@@ -22,7 +22,9 @@ impl FluidPage {
                 if i / stride % 16 == 15 || self.open[j / 64] & (1 << (j % 64)) == 0 {
                     continue;
                 }
-                if self.gates.as_ref().is_some_and(|g| g[i] & (1 << axis) != 0) {
+                if self.gates.as_ref().is_some_and(|g| {
+                    (g[i] & (1 << axis)) | ((g[i] | g[j]) & super::displacement::SOLID) != 0
+                }) {
                     continue;
                 }
                 stats.faces += 1;

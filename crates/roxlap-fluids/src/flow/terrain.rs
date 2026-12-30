@@ -59,6 +59,9 @@ impl TerrainPage {
             let mut closed = before & !after;
             while closed != 0 {
                 let i = row * 64 + closed.trailing_zeros() as usize;
+                if page.solid(i) {
+                    return Err(io::Error::other("terrain would bury solid"));
+                }
                 if page.get(i) != Fill::default() {
                     return Err(io::Error::other("terrain would bury fluid"));
                 }
@@ -88,7 +91,7 @@ impl FluidWorld {
     /// topology change. A rejected patch leaves the previous page intact.
     ///
     /// # Errors
-    /// Rejects a different grid, stale revisions, disk errors or burial of fluid.
+    /// Rejects a different grid, stale revisions, disk errors or burial of fluid or a moving solid.
     pub fn install(&mut self, mask: &TerrainPage) -> io::Result<bool> {
         if self.grid != mask.grid {
             return Err(io::Error::other("wrong terrain grid"));

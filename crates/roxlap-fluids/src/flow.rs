@@ -4,6 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 mod checkpoint;
+mod displacement;
+pub use displacement::{Displacement, MoveFailure, RejectedMove};
 mod terrain;
 pub use terrain::TerrainPage;
 mod flux;
@@ -69,6 +71,14 @@ pub struct Inventory {
     pub smoke: u64,
 }
 
+impl Inventory {
+    fn include(&mut self, f: Fill) {
+        self.water += u64::from(f.water);
+        self.steam += u64::from(f.steam);
+        self.smoke += u64::from(f.smoke);
+    }
+}
+
 /// Work performed by one complete tick. An idle domain returns all zeros.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlowStats {
@@ -117,7 +127,7 @@ impl FluidPage {
         }
     }
     fn contains(&self, i: usize) -> bool {
-        self.open[i / 64] & (1 << (i % 64)) != 0
+        self.open[i / 64] & (1 << (i % 64)) != 0 && !self.solid(i)
     }
     fn permits(&self, i: usize, axis: usize) -> bool {
         self.gates.as_ref().is_none_or(|g| g[i] & (1 << axis) == 0)
@@ -147,9 +157,7 @@ impl FluidPage {
     pub fn inventory(&self) -> Inventory {
         let mut m = Inventory::default();
         for f in self.cells.as_deref().unwrap_or_default() {
-            m.water += u64::from(f.water);
-            m.steam += u64::from(f.steam);
-            m.smoke += u64::from(f.smoke);
+            m.include(*f);
         }
         m
     }
@@ -208,7 +216,7 @@ impl FluidWorld {
         self.awake.insert(key);
     }
 
-    /// Open or seal a cell. Refuses to bury any liquid or gas.
+    /// Open or seal a cell. Refuses to bury fluid or edit a moving solid.
     /// Opening a cell in unknown space creates an otherwise sealed page.
     pub fn set_open(&mut self, p: Pos, open: bool) -> bool {
         let (key, i) = address(p);
@@ -219,6 +227,9 @@ impl FluidWorld {
             return true;
         }
         let page = self.pages.entry(key).or_insert_with(|| FluidPage::new(key));
+        if page.solid(i) {
+            return false;
+        }
         if page.contains(i) == open {
             return true;
         }
@@ -378,3 +389,6 @@ mod worker_tests;
 
 #[cfg(test)]
 mod stream_tests;
+
+#[cfg(test)]
+mod displacement_tests;
