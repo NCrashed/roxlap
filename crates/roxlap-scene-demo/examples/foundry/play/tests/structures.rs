@@ -514,3 +514,125 @@ fn expect_pier_failure(p: &mut Playground, c: &mut Controls) {
     }
     panic!("damaged central pier never failed");
 }
+
+#[test]
+fn breach_follows_a_real_collapse_and_preserves_every_drop_on_reload() {
+    let mut p = Playground::open(Location::Breach).unwrap();
+    let mut controls = Controls::default();
+    let initial = p.water.as_ref().unwrap().state();
+    assert_eq!(initial.total, 1248 * u64::from(roxlap_fluids::flow::FULL));
+    run(&mut p, &mut controls, 60);
+    assert_eq!(p.water.as_ref().unwrap().state().released, 0);
+    assert_eq!(p.arcade.as_ref().unwrap().standing(), 7);
+    p.trigger_demo(&mut controls);
+    run(&mut p, &mut controls, 1);
+    assert_eq!(
+        p.water.as_ref().unwrap().state().released,
+        0,
+        "a notch alone is not a hole"
+    );
+    court_steps(&mut p, &mut controls, 360, |arcade, _| {
+        arcade.standing() < 7
+    });
+    run(&mut p, &mut controls, 120);
+    let flood = p.water.as_ref().unwrap().state();
+    assert_eq!(flood.total, initial.total);
+    assert!(flood.released > u64::from(roxlap_fluids::flow::FULL));
+    assert!(flood.floor > 0);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("breach.rxsave");
+    p.save(&path).unwrap();
+    let loaded = Playground::load(Location::Breach, &path).unwrap();
+    assert_eq!(
+        loaded.water.as_ref().unwrap().state(),
+        p.water.as_ref().unwrap().state()
+    );
+    assert_eq!(
+        loaded.water.as_ref().unwrap().surface(),
+        p.water.as_ref().unwrap().surface()
+    );
+}
+
+#[test]
+fn breach_through_a_panel_with_the_ordinary_terrain_brush() {
+    let mut p = Playground::open(Location::Breach).unwrap();
+    let mut c = Controls::default();
+    let amount = p.water.as_ref().unwrap().state().total;
+    p.world.remove(p.walker);
+    p.walker = walker(&mut p.world, DVec3::new(-115., 10., 141.)).unwrap();
+    p.pitch = 0.;
+    p.yaw = 0.;
+    assert_eq!(p.brush, 3);
+    for _ in 0..4 {
+        assert!(p.edit(false).unwrap());
+    }
+    run(&mut p, &mut c, 80);
+    let flood = p.water.as_ref().unwrap().state();
+    assert_eq!(flood.total, amount);
+    assert!(flood.floor > 0);
+    assert_eq!(p.arcade.as_ref().unwrap().standing(), 7);
+}
+
+#[test]
+fn breach_needs_a_clear_cell_and_resumes_on_the_same_half_step() {
+    let mut p = Playground::open(Location::Breach).unwrap();
+    let mut c = Controls::default();
+    let id = p.scene.grids().next().unwrap().0;
+    let carve = |p: &mut Playground, lo, hi| {
+        p.scene.grid_mut(id).unwrap().set_rect(
+            glam::IVec3::new(lo, 6, 132),
+            glam::IVec3::new(hi, 9, 135),
+            None,
+        );
+    };
+    carve(&mut p, -67, -65);
+    run(&mut p, &mut c, 31);
+    assert_eq!(p.water.as_ref().unwrap().state().released, 0);
+    carve(&mut p, -64, -64);
+    run(&mut p, &mut c, 20);
+    assert!(p.water.as_ref().unwrap().state().released > 0);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("half-step.rxsave");
+    p.save(&path).unwrap();
+    let mut loaded = Playground::load(Location::Breach, &path).unwrap();
+    for _ in 0..4 {
+        run(&mut p, &mut c, 1);
+        run(&mut loaded, &mut c, 1);
+        assert_eq!(
+            p.water.as_ref().unwrap().surface(),
+            loaded.water.as_ref().unwrap().surface()
+        );
+    }
+}
+
+#[test]
+#[ignore = "release timing of a complete water step, including terrain queries and projection"]
+fn breach_water_step_budget_during_collapse() {
+    let mut p = Playground::open(Location::Breach).unwrap();
+    let mut c = Controls::default();
+    let mut water = p.water.take().unwrap();
+    let initial = water.state().total;
+    p.trigger_demo(&mut c);
+    let mut times = Vec::new();
+    for _ in 0..300 {
+        run(&mut p, &mut c, 2);
+        let start = std::time::Instant::now();
+        water.advance(&p.scene, false).unwrap();
+        water.advance(&p.scene, false).unwrap();
+        times.push(start.elapsed());
+        assert_eq!(water.state().total, initial);
+        if p.arcade.as_ref().unwrap().pending() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+    assert!(water.state().floor > 0);
+    times.sort_unstable();
+    eprintln!(
+        "Breach 300 steps, p50 {:?}, p95 {:?}, p99 {:?}, peak {:?}, {:?}",
+        times[149],
+        times[284],
+        times[296],
+        times[299],
+        water.state()
+    );
+}

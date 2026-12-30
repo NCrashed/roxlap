@@ -38,6 +38,7 @@ impl Slots {
             Location::Foundry => "workshop.rxsave",
             Location::Temple => "temple.rxsave",
             Location::Aqueduct => "aqueduct.rxsave",
+            Location::Breach => "breach.rxsave",
         })
     }
 
@@ -45,6 +46,7 @@ impl Slots {
         [
             Location::Foundry,
             Location::Aqueduct,
+            Location::Breach,
             Location::Temple,
             Location::City,
         ]

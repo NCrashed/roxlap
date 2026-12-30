@@ -79,7 +79,11 @@ impl Playground {
         }
         self.works
             .save_pile(&mut self.world, &mut self.scene, &mut self.chips, out)?;
-        self.works.save_props(&self.world, &self.debris, out)
+        self.works.save_props(&self.world, &self.debris, out)?;
+        if let Some(w) = &mut self.water {
+            out.write(&w.save()?)?;
+        }
+        Ok(())
     }
 
     pub fn load(location: Location, path: &Path) -> io::Result<Self> {
@@ -90,6 +94,9 @@ impl Playground {
         p.works.load_pile(&mut p.scene, &mut p.chips, &mut input)?;
         p.works
             .load_props(&mut p.world, &mut p.debris, &mut input)?;
+        if location == Location::Breach {
+            p.water = Some(crate::breach::Basin::new(&p.scene, Some(&input.read()?))?);
+        }
         input.finish()?;
         p.restore_player(&header)?;
         Ok(p)

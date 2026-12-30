@@ -66,6 +66,7 @@ pub enum Location {
     Aqueduct,
     Temple,
     City,
+    Breach,
 }
 
 impl Location {
@@ -83,6 +84,7 @@ impl Location {
             "--temple" | "--colonnade" | "--gate" | "--collapse" => Some(Self::Temple),
             "--city" | "--colosseum" | "--festival" => Some(Self::City),
             "--cascade" => Some(Self::Aqueduct),
+            "--breach" => Some(Self::Breach),
             "--foundry" => Some(Self::Foundry),
             _ => None,
         })
@@ -118,6 +120,7 @@ impl Location {
         match self {
             Self::Foundry => 0.03,
             Self::Aqueduct => -0.10,
+            Self::Breach => 0.322,
             Self::Temple => -0.245,
             Self::City => 0.285,
         }
@@ -165,6 +168,9 @@ impl Experiment {
                     -0.27,
                 )
             }
+            Self::Default if location == Location::Breach => {
+                (DVec3::new(-153., -16., 112.), 0.196, location.pitch())
+            }
             Self::Default => (location.start(), 0., location.pitch()),
         }
     }
@@ -187,6 +193,7 @@ pub struct Playground {
     pub scene: Scene,
     pub arcade: Option<Arcade>,
     pub city: Option<City>,
+    pub water: Option<crate::breach::Basin>,
     world: PhysicsWorld,
     pub works: Works,
     pub walker: BodyId,
@@ -251,8 +258,12 @@ fn build_scene(
     } else if location == Location::City {
         let (scene, chips, works) = crate::props::city::build()?;
         Ok((scene, chips, works, None))
-    } else if location == Location::Aqueduct {
-        let (scene, chips, arcade) = Arcade::build()?;
+    } else if matches!(location, Location::Aqueduct | Location::Breach) {
+        let (scene, chips, arcade) = if location == Location::Breach {
+            Arcade::reservoir()?
+        } else {
+            Arcade::build()?
+        };
         Ok((scene, chips, Works::default(), Some(arcade)))
     } else {
         let scene = architecture::build();
@@ -338,6 +349,9 @@ impl Playground {
             editing: false,
             location,
             experiment,
+            water: (location == Location::Breach)
+                .then(|| crate::breach::Basin::new(&scene, None))
+                .transpose()?,
             city: (location == Location::City)
                 .then(|| City::register(&scene))
                 .transpose()?,
@@ -415,6 +429,7 @@ impl Playground {
 
     pub fn drawing(&mut self) -> crate::props::Drawing {
         let mut frame = self.works.drawing(&self.world);
+        frame.water = self.water.as_ref().map(crate::breach::Basin::surface);
         if let Some(city) = &self.city {
             frame.people = city.people.poses();
         }
@@ -843,12 +858,12 @@ impl Playground {
 
     pub fn tick(&mut self, input: &mut Controls) -> io::Result<bool> {
         // Scripted tours and regression tests must be independent of host timing.
-        self.step_world(input, 0)
+        self.step_world(input, 0, false)
     }
 
     pub fn tick_live(&mut self, input: &mut Controls, missed: u32) -> io::Result<bool> {
         let start = std::time::Instant::now();
-        let advanced = self.step_world(input, missed)?;
+        let advanced = self.step_world(input, missed, true)?;
         if advanced {
             self.works.observe_destruction_time(start.elapsed());
         }
@@ -882,7 +897,7 @@ impl Playground {
         Ok(true)
     }
 
-    fn step_world(&mut self, input: &mut Controls, missed: u32) -> io::Result<bool> {
+    fn step_world(&mut self, input: &mut Controls, missed: u32, live: bool) -> io::Result<bool> {
         if !self.prepare_step(input)? || !self.step_bodies()? {
             return Ok(false);
         }
@@ -891,6 +906,9 @@ impl Playground {
                 .catch_up_walker(&self.scene, self.walker, self.motion(input), missed)?;
         }
         self.resolve_damage(std::mem::take(&mut input.demolish))?;
+        if let Some(w) = &mut self.water {
+            w.advance(&self.scene, live)?;
+        }
         self.driven = false;
         self.respawn_if_fallen()?;
         Ok(true)

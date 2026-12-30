@@ -5,6 +5,7 @@ use roxlap_render::{
 };
 use roxlap_scene::VoxColor;
 
+/// Instances of a single model reused in submission order.
 pub struct Pool {
     model: SpriteModelId,
     material: Option<u8>,
@@ -13,6 +14,8 @@ pub struct Pool {
 }
 
 impl Pool {
+    /// Share a registered model while keeping a separate list of instances.
+    #[must_use]
     pub fn empty_like(&self) -> Self {
         Self {
             model: self.model,
@@ -21,6 +24,7 @@ impl Pool {
             used: 0,
         }
     }
+    /// Register a uniformly coloured box with dimensions in voxels.
     pub fn new(r: &mut SceneRenderer, size: [u32; 3], color: u32) -> Self {
         Self {
             model: r.add_sprite_model(&roxlap_render::Kv6::from_fn(
@@ -34,6 +38,7 @@ impl Pool {
             used: 0,
         }
     }
+    /// Register a unit box and its material in the specified palette slot.
     pub fn layered(r: &mut SceneRenderer, color: u32, id: u8, material: Material) -> Self {
         r.define_material(id, material);
         Self {
@@ -44,10 +49,12 @@ impl Pool {
 
     // A single scaled voxel is a filled box. It contributes exactly one
     // entry and exit, independent of the height of the water column.
+    /// Register a volumetric box with opacity measured per world unit.
     pub fn medium(r: &mut SceneRenderer, color: u32, material: u8, opacity: u8) -> Self {
         Self::layered(r, color, material, Material::volumetric(opacity))
     }
 
+    /// Pose the next instance, applying alpha when the pool uses a material.
     pub fn put(&mut self, r: &mut SceneRenderer, xf: Pose, alpha: u8) -> Part {
         if self.used == self.live.len() {
             let id = r.add_sprite_instance_posed(self.model, xf).unwrap();
@@ -76,6 +83,7 @@ impl Pool {
         self.used += 1;
         id
     }
+    /// Remove any unused instances and start the next update at slot zero.
     pub fn finish(&mut self, r: &mut SceneRenderer) {
         for id in self.live.drain(self.used..) {
             r.remove_sprite_instance(id);

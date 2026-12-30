@@ -1,6 +1,7 @@
 //! The Sun Foundry. Walk the suspended deck and push or pull the machinery.
 //! cargo run --release -p roxlap-scene-demo --example foundry
 mod architecture;
+mod breach;
 mod edit;
 mod input;
 mod live;
@@ -144,10 +145,12 @@ fn destination(key: KeyCode, current: play::Location) -> play::Location {
     match (key, current) {
         (KeyCode::F2, Location::Aqueduct)
         | (KeyCode::F3, Location::Temple)
-        | (KeyCode::F4, Location::City) => Location::Foundry,
+        | (KeyCode::F4, Location::City)
+        | (KeyCode::F6, Location::Breach) => Location::Foundry,
         (KeyCode::F2, _) => Location::Aqueduct,
         (KeyCode::F3, _) => Location::Temple,
         (KeyCode::F4, _) => Location::City,
+        (KeyCode::F6, _) => Location::Breach,
         _ => current,
     }
 }
@@ -353,6 +356,10 @@ impl Viewer {
     }
 
     fn bench(mut self) {
+        // Compare the same collapse with the reservoir geometry left intact.
+        if std::env::args().any(|arg| arg == "--dry") {
+            self.play.water = None;
+        }
         self.advance(180);
         if self.play.arcade.is_some() || self.play.city.is_some() {
             let experiment = self.play.experiment;
@@ -468,7 +475,7 @@ impl Viewer<Live> {
             KeyCode::F5 => self.save(),
             KeyCode::F9 => self.restore(self.play.location, true),
             KeyCode::KeyR => self.replace_playground(or_exit(Playground::open(self.play.location))),
-            KeyCode::F2 | KeyCode::F3 | KeyCode::F4 => {
+            KeyCode::F2 | KeyCode::F3 | KeyCode::F4 | KeyCode::F6 => {
                 self.restore(destination(key, self.play.location), false);
             }
             _ => self.view_key(key),
@@ -902,4 +909,13 @@ fn the_city_is_reachable_from_every_starting_scene() {
         assert_eq!(destination(KeyCode::F4, from), City);
     }
     assert_eq!(destination(KeyCode::F4, City), Foundry);
+}
+
+#[test]
+fn breach_key_toggles_the_reservoir() {
+    use play::Location::{Aqueduct, Breach, City, Foundry, Temple};
+    for from in [Aqueduct, Foundry, Temple, City] {
+        assert_eq!(destination(KeyCode::F6, from), Breach);
+    }
+    assert_eq!(destination(KeyCode::F6, Breach), Foundry);
 }

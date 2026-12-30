@@ -397,6 +397,14 @@ fn pier_gauges(pen: &egui::Painter, renderer: &SceneRenderer, p: &Hud, mint: Col
 }
 
 fn structure_title(p: &Playground, arcade: &crate::props::cascade::Arcade) -> String {
+    if let Some(w) = &p.water {
+        let s = w.state();
+        return format!(
+            "Sun Dam    •    {} piers    •    {:.1}% downstream",
+            arcade.standing(),
+            100. * s.released as f64 / s.total.max(1) as f64
+        );
+    }
     if let Some(progress) = arcade.collapse_progress() {
         let state = match (progress, arcade.pending()) {
             (100, false) => "Court in ruins    •    R  Reset".to_owned(),
@@ -549,6 +557,12 @@ fn hint(
     }
     if p.held.is_some() {
         return ("Wheel  Distance      Release LMB  Drop".into(), true);
+    }
+    if p.location == crate::play::Location::Breach {
+        return (
+            "B  Undermine     V  Cut dam     R  Reset     F6  Foundry".into(),
+            false,
+        );
     }
     if p.location == crate::play::Location::Temple {
         return (temple_hint(p.release).into(), false);

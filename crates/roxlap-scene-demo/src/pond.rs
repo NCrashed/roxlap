@@ -3,9 +3,11 @@ use crate::pool::Pool;
 /// Height reference for the demo water surfaces. Grid Z increases downwards.
 pub const FLOOR: i32 = 180;
 use roxlap_render::{DynSpriteTransform as Pose, Material, Rgb, SceneRenderer};
-// Render thin flowing films too, fading the last few quanta into the rock.
+/// Render thin flowing films too, fading the last few quanta into the rock.
 pub const MIN: f32 = 0.0005;
 
+/// Map a shallow wet film to partial surface opacity.
+#[must_use]
 pub fn coverage(amount: f32) -> f32 {
     ((amount - MIN) / 0.003).clamp(0., 1.)
 }
@@ -20,18 +22,24 @@ fn tint(depth: f32, phase: f32) -> Rgb {
 }
 
 // A plane through the four edge midpoints plus the signed corner deviation.
+/// A water column with a free surface shared by adjacent patches.
 pub struct Patch {
     size: f32,
     x: f32,
     y: f32,
+    /// Height above the reference floor at the foot of the column.
     pub ground: f32,
+    /// Depth at the midpoint of the negative Y edge.
     pub rear: f32,
+    /// Depth at the midpoint of the positive Y edge.
     pub front: f32,
     across: f32,
     twist: f32,
 }
 
 impl Patch {
+    /// Build from a bottom centre, cell width and depths in row order, all in world units.
+    #[must_use]
     pub fn from_corners(
         [x, y, ground]: [f32; 3],
         size: f32,
@@ -62,6 +70,7 @@ impl Patch {
     // The upper envelope of two sheared voxels is a pair of triangles.
     // They meet along the lower diagonal and hit all four corner heights.
     // Extend the skins down to the single, unsplit volume underneath.
+    /// Cover the volume with one or two sheared surface sprites.
     pub fn skins(&self, width: f32) -> impl Iterator<Item = Pose> {
         let h = self.height();
         let delta = 2. * self.twist;
@@ -74,6 +83,8 @@ impl Patch {
         std::iter::once(a).chain((delta != 0.).then_some(b))
     }
 
+    /// Span the patch between two heights above the reference floor.
+    #[must_use]
     pub fn layer(&self, lo: f32, hi: f32) -> Pose {
         let mut p = Pose {
             pos: [self.x, self.y, FLOOR as f32 - f32::midpoint(lo, hi)],
@@ -88,13 +99,16 @@ impl Patch {
     }
 }
 
+/// Reusable water, surface, film and foam sprites for a demo scene.
 pub struct Pond {
     body: Pool,
     skin: Pool,
     film: Pool,
+    /// Additional spray and glints sharing the film material.
     pub foam: Pool,
 }
 impl Pond {
+    /// Create the shared water models and register materials 3 and 5.
     pub fn new(r: &mut SceneRenderer) -> Self {
         Self {
             body: Pool::medium(r, 0x08_77_b8, 3, 44),
@@ -103,6 +117,8 @@ impl Pond {
             foam: Pool::layered(r, 0xcf_ff_f8, 5, Material::alpha_blend(255)),
         }
     }
+    /// Use the same models for an independently updated region.
+    #[must_use]
     pub fn empty_like(&self) -> Self {
         Self {
             body: self.body.empty_like(),
@@ -111,6 +127,7 @@ impl Pond {
             foam: self.foam.empty_like(),
         }
     }
+    /// Recycle or remove unused instances after the final patch.
     pub fn finish(&mut self, r: &mut SceneRenderer) {
         for pool in [
             &mut self.body,
@@ -121,6 +138,7 @@ impl Pond {
             pool.finish(r);
         }
     }
+    /// Submit one wet patch with a tint phase and a glint strength from zero to one.
     pub fn draw(&mut self, r: &mut SceneRenderer, p: &Patch, phase: f32, shine: f32) {
         let depth = p.depth();
         let h = p.height();

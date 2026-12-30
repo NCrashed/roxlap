@@ -1,0 +1,89 @@
+//! Cut stone ports terminate against the five middle load-bearing piers.
+//! The water grid matches the back wall and the lower courtyard exactly.
+use crate::architecture::{GOLD, IRON, JADE, TEAL, block, paint};
+use glam::IVec3;
+use roxlap_fluids::flow::Pos;
+use roxlap_scene::{Grid, SpanOp};
+
+pub(super) const SIZE: i32 = 4;
+pub(super) const DIMS: Pos = [25, 29, 10];
+const ORIGIN: Pos = [-135, -58, 120];
+pub(super) const FRONT: i32 = 15;
+const STONE: u32 = 0xd6_94_59;
+const TILE: u32 = 0x18_57_66;
+
+pub(super) fn origin(p: Pos) -> Pos {
+    std::array::from_fn(|i| ORIGIN[i] + p[i] * SIZE)
+}
+
+pub(super) fn cells() -> impl Iterator<Item = Pos> {
+    (0..DIMS[0]).flat_map(|x| (0..DIMS[1]).flat_map(move |y| (0..DIMS[2]).map(move |z| [x, y, z])))
+}
+
+pub(super) fn full(p: Pos) -> bool {
+    let [x, _, z] = origin(p);
+    x >= -67 && z < 144
+}
+
+// A chip that leaves even a thin stone membrane cannot start a flood.
+// Foundry only carves this grid. Deposited rubble has its own grid.
+pub(super) fn blocked(g: &Grid, p: Pos) -> bool {
+    let start = IVec3::from(origin(p));
+    (0..SIZE)
+        .any(|x| (0..SIZE).any(|y| (0..SIZE).any(|z| g.voxel_solid(start + IVec3::new(x, y, z)))))
+}
+
+pub fn build(g: &mut Grid) {
+    // The sill is lower than every outlet. The raised rear cistern holds
+    // six layers of water, with a one-layer lip above the waterline.
+    block(g, [-67, -58, 144], [-36, 57, 159], TILE);
+    block(g, [-35, -62, 116], [-32, 61, 159], TEAL);
+    block(g, [-35, -62, 115], [-32, 61, 116], GOLD);
+    for (a, b) in [
+        (-58, -44),
+        (-36, -24),
+        (-16, -4),
+        (4, 16),
+        (24, 36),
+        (44, 57),
+    ] {
+        panel(g, a, b);
+    }
+    for y in [-62, 58] {
+        block(g, [-67, y, 116], [-36, y + 3, 159], TEAL);
+        block(g, [-67, y, 115], [-36, y + 3, 116], GOLD);
+        block(g, [-137, y, 139], [-68, y + 3, 159], TILE);
+        block(g, [-137, y, 138], [-68, y + 3, 139], GOLD);
+    }
+    // A viewing terrace with steps down to the spillway.
+    block(g, [-160, -76, 128], [-136, 75, 159], IRON);
+    block(g, [-160, -76, 126], [-138, 75, 127], STONE);
+    block(g, [-137, -76, 126], [-136, 75, 127], GOLD);
+    for y in [-75, 63] {
+        for i in 0..17 {
+            let x = -135 + 4 * i;
+            block(g, [x, y, 128 + 2 * i], [x + 3, y + 11, 159], STONE);
+            block(g, [x, y, 128 + 2 * i], [x, y + 11, 128 + 2 * i], GOLD);
+        }
+    }
+}
+
+fn panel(g: &mut Grid, a: i32, b: i32) {
+    g.set_rect_with_colfunc(
+        IVec3::new(-67, a, 116),
+        IVec3::new(-64, b, 143),
+        SpanOp::Insert,
+        |_, y, z| {
+            let u = (y - i32::midpoint(a, b)).abs();
+            let v = (z - 130).abs();
+            paint(match (u + v, y, z) {
+                (0..=1, _, _) => JADE,
+                (2..=3, _, _) => TILE,
+                (4, _, _) | (_, _, 116 | 143) => GOLD,
+                (_, y, _) if y == a || y == b => TEAL,
+                (_, _, z) if z % 6 == 2 => 0xb3_6c_41,
+                _ => STONE,
+            })
+        },
+    );
+}

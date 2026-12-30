@@ -214,8 +214,18 @@ pub(crate) struct Arcade {
 
 impl Arcade {
     pub fn build() -> io::Result<(Scene, TerrainChipping, Self)> {
+        Self::aqueduct(masonry::build())
+    }
+
+    pub fn reservoir() -> io::Result<(Scene, TerrainChipping, Self)> {
+        let mut scene = masonry::build();
+        let id = scene.grids().next().unwrap().0;
+        crate::breach::layout::build(scene.grid_mut(id).unwrap());
+        Self::aqueduct(scene)
+    }
+
+    fn aqueduct(scene: Scene) -> io::Result<(Scene, TerrainChipping, Self)> {
         let stone = Sandstone::new()?;
-        let scene = masonry::build();
         let grid = scene.grids().next().unwrap().0;
         let mut chips = TerrainChipping::default();
         chips.limits.loose = crate::quarry::MAX_LOOSE;

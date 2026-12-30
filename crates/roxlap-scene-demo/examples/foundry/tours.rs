@@ -65,6 +65,26 @@ impl Viewer {
         }
     }
 
+    // Start high enough to see the stored water and the dry lower pool together.
+    fn breach_tour(&mut self, dir: &std::path::Path) {
+        for index in 0..360 {
+            if index == 72 {
+                self.play.trigger_demo(&mut self.screen.controls);
+            }
+            self.advance(2);
+            let t = f64::from(index) / 30.;
+            let approach = tour::ease(t, 0., 4.);
+            let follow = tour::ease(t, 4., 7.8);
+            let camera = roxlap_core::Camera::orbit(
+                1.12 - 0.84 * approach - 0.73 * follow,
+                1.13 - 0.72 * approach + 0.21 * follow,
+                131. - 49. * approach - 11. * follow,
+                [-76. - 9. * follow, 0., 121. + 5. * approach + 16. * follow],
+            );
+            self.capture_from(&dir.join(format!("{index:04}.png")), camera);
+        }
+    }
+
     // Repeatable gallery run. Drive the real walker through the same controls
     // as the window. Only successful physics steps count towards a frame.
     pub(super) fn tour(&mut self, dir: &std::path::Path) {
@@ -73,6 +93,7 @@ impl Viewer {
         match self.play.location {
             play::Location::City => self.city_tour(dir, CityRoute::select(std::env::args())),
             play::Location::Foundry => self.foundry_tour(dir),
+            play::Location::Breach => self.breach_tour(dir),
             play::Location::Temple | play::Location::Aqueduct => self.cascade_tour(dir),
         }
     }

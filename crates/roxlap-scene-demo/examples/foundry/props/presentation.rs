@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 #[derive(Default)]
 pub struct Drawing {
+    pub(crate) water: Option<std::sync::Arc<crate::breach::Surface>>,
     pub(crate) people: Vec<city::people::Pose>,
     bodies: HashMap<BodyId, (BodyState, f64)>,
     pages: HashMap<BodyId, TileDelta>,
@@ -16,6 +17,14 @@ pub struct Drawing {
 }
 
 impl Drawing {
+    fn same_water(&self, old: &Self) -> bool {
+        match (&self.water, &old.water) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     fn effects_active(&self) -> bool {
         !self.dust.is_empty() || self.shot.is_some()
     }
@@ -23,7 +32,8 @@ impl Drawing {
     // Compare both snapshots before draining page updates. A changing pair
     // also means that interpolation can move a sprite between snapshots.
     fn unchanged(&self, old: &Self) -> bool {
-        self.pages.is_empty()
+        self.same_water(old)
+            && self.pages.is_empty()
             && !self.effects_active()
             && !old.effects_active()
             && self.people == old.people
@@ -38,6 +48,7 @@ impl Drawing {
 }
 
 pub struct Models {
+    water: Option<crate::breach::WaterView>,
     costumes: city::people::costume::Costumes,
     bodies: TiledSprites<BodyId>,
     cables: HashMap<JointId, SpriteInstanceId>,
@@ -80,6 +91,7 @@ impl Works {
             assert!(bodies.attach(r, p.id, model));
         }
         Models {
+            water: None,
             costumes: city::people::costume::Costumes::default(),
             bodies,
             cables,
@@ -141,6 +153,13 @@ fn shot_model() -> roxlap_render::Kv6 {
 impl Models {
     pub fn accept(&mut self, mut frame: Drawing, r: &mut SceneRenderer) -> bool {
         let unchanged = frame.unchanged(&self.current);
+        if !frame.same_water(&self.current)
+            && let Some(s) = frame.water.as_deref()
+        {
+            self.water
+                .get_or_insert_with(|| crate::breach::WaterView::new(r))
+                .draw(r, s);
+        }
         self.bodies.retain(r, |id| frame.bodies.contains_key(&id));
         self.cables.retain(|id, instance| {
             let keep = frame.cables.contains_key(id);
