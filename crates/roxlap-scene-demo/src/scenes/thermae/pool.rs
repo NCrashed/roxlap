@@ -7,7 +7,7 @@ use roxlap_render::{
 
 pub(super) struct Pool {
     model: SpriteModelId,
-    volume: Option<u8>,
+    material: Option<u8>,
     live: Vec<Part>,
     used: usize,
 }
@@ -16,19 +16,23 @@ impl Pool {
     pub(super) fn new(r: &mut SceneRenderer, size: [u32; 3], color: u32) -> Self {
         Self {
             model: r.add_sprite_model(&model(size, |_, _, _| Some(color))),
-            volume: None,
+            material: None,
             live: Vec::new(),
             used: 0,
         }
     }
+    pub(super) fn layered(r: &mut SceneRenderer, color: u32, id: u8, material: Material) -> Self {
+        r.define_material(id, material);
+        Self {
+            material: Some(id),
+            ..Self::new(r, [1; 3], color)
+        }
+    }
+
     // A single scaled voxel is a filled box. It contributes exactly one
     // entry and exit, independent of the height of the water column.
     pub(super) fn medium(r: &mut SceneRenderer, color: u32, material: u8, opacity: u8) -> Self {
-        r.define_material(material, Material::volumetric(opacity));
-        Self {
-            volume: Some(material),
-            ..Self::new(r, [1; 3], color)
-        }
+        Self::layered(r, color, material, Material::volumetric(opacity))
     }
 
     pub(super) fn put(&mut self, r: &mut SceneRenderer, xf: Pose, alpha: u8) -> Part {
@@ -44,7 +48,7 @@ impl Pool {
                 },
             );
             r.set_sprite_instance_lighting(id, BillboardLighting::FullBright);
-            if let Some(material) = self.volume {
+            if let Some(material) = self.material {
                 r.set_sprite_instance_material(id, material);
                 r.set_sprite_instance_volume_units(id, VolumeUnits::World);
             }
@@ -53,7 +57,7 @@ impl Pool {
             r.set_sprite_instance_transform(self.live[self.used], xf);
         }
         let id = self.live[self.used];
-        if self.volume.is_some() {
+        if self.material.is_some() {
             r.set_sprite_instance_alpha(id, alpha);
         }
         self.used += 1;

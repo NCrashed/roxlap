@@ -62,6 +62,10 @@ fn index(x: i32, y: i32) -> usize {
 pub struct Basin {
     current: [[f32; 2]; WIDTH * LENGTH],
     amounts: [u32; WIDTH * LENGTH],
+    // Previous fixed step for presentation only. The alternating face order
+    // redistributes even a steady stream between odd and even ticks.
+    previous_amounts: [u32; WIDTH * LENGTH],
+    previous_flux: [f32; WIDTH * LENGTH],
     world: FluidWorld,
     floor: [i32; (2 * EDGE + 1) as usize],
     pub breached: bool,
@@ -89,6 +93,8 @@ impl Default for Basin {
             world,
             breached: false,
             braced: false,
+            previous_amounts: amounts,
+            previous_flux: [0.; WIDTH * LENGTH],
             amounts,
             floor: std::array::from_fn(|i| bed(i as i32 - EDGE, DAM)),
             pump: false,
@@ -120,6 +126,10 @@ impl Basin {
         }
     }
     pub fn tick(&mut self) {
+        self.previous_amounts = self.amounts;
+        for (prev, face) in self.previous_flux.iter_mut().zip(&self.current) {
+            *prev = face[1];
+        }
         if self.pump {
             for y in 6..=FRONT {
                 for x in -EDGE..=EDGE {
@@ -174,6 +184,19 @@ impl Basin {
     }
     pub fn depth(&self, x: i32, y: i32) -> f32 {
         self.amounts[index(x, y)] as f32 / FULL as f32
+    }
+    // Average one full sweep pair, independently of the presentation rate.
+    // Physics, pressure and the pump still read the instantaneous inventory.
+    pub fn surface_depth(&self, x: i32, y: i32) -> f32 {
+        let i = index(x, y);
+        f32::midpoint(
+            self.depth(x, y),
+            self.previous_amounts[i] as f32 / FULL as f32,
+        )
+    }
+    pub fn spill_flux(&self, x: i32, y: i32) -> f32 {
+        let i = index(x, y);
+        f32::midpoint(self.current[i][1], self.previous_flux[i])
     }
     pub fn current(&self, x: i32, y: i32) -> f32 {
         self.current[index(x, y)][1].max(0.)
@@ -370,6 +393,24 @@ mod tests {
             b.tick();
         }
         assert!(b.depth(STORE, 10) > 2.);
+        assert_eq!(b.water(), initial);
+    }
+
+    #[test]
+    fn surface_pairs_consecutive_ticks_without_changing_the_water_budget() {
+        let mut b = Basin::default();
+        let initial = b.water();
+        assert_eq!(b.surface_depth(0, BACK), 8.);
+        let (x, y) = (-1, 5);
+        let mut last = (0., 0.);
+        for _ in 0..180 {
+            b.tick();
+            let now = (b.depth(x, y), b.current(x, y));
+            assert_eq!(b.surface_depth(x, y), f32::midpoint(now.0, last.0));
+            assert_eq!(b.spill_flux(x, y), f32::midpoint(now.1, last.1));
+            last = now;
+        }
+        assert!(last.0 > 0. && last.1 > 0.);
         assert_eq!(b.water(), initial);
     }
 }
