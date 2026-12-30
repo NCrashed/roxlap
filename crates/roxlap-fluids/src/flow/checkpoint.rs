@@ -13,6 +13,9 @@ use tempfile::{NamedTempFile, TempPath};
 const LEGACY: &[u8; 8] = b"RXFLOW\0\x01";
 const MAGIC: &[u8; 8] = b"RXFLOW\0\x02";
 const NETWORKS: &[u8; 8] = b"RXFLOW\0\x03";
+// A free-fall world uses the v3 layout, including an empty route list
+// when necessary. Older readers must not resume it under different rules.
+const FREE_FALL: &[u8; 8] = b"RXFLOW\0\x04";
 const HEADER: usize = 16 << 20;
 const PAGE: usize = 96 << 10;
 
@@ -286,7 +289,9 @@ impl FluidWorld {
         checkpoint: u64,
         terrain: &[u8],
     ) -> io::Result<()> {
-        file.write_all(if self.networks.is_empty() {
+        file.write_all(if self.free_fall {
+            FREE_FALL
+        } else if self.networks.is_empty() {
             MAGIC
         } else {
             NETWORKS
@@ -301,7 +306,7 @@ impl FluidWorld {
             cold: self.parked.len() as u64,
         };
         write(file, HEADER, &header)?;
-        if !self.networks.is_empty() {
+        if self.free_fall || !self.networks.is_empty() {
             let specs: Vec<_> = self.networks.iter().map(|n| &n.spec).collect();
             write(file, HEADER, &specs)?;
         }
@@ -339,7 +344,12 @@ impl FluidWorld {
         let mut w = Self::for_grid(grid);
         w.set_cache_dir(scratch.as_ref());
         w.tick = header.tick;
-        w.load_routes(&mut input, header.pipes, version == *NETWORKS)?;
+        w.free_fall = version == *FREE_FALL;
+        w.load_routes(
+            &mut input,
+            header.pipes,
+            w.free_fall || version == *NETWORKS,
+        )?;
         let thermal = version != *LEGACY;
         w.read_pages(&mut input, header.live, true, thermal)?;
         w.read_pages(&mut input, header.cold, false, thermal)?;
@@ -402,7 +412,7 @@ impl Header {
     fn read(input: &mut impl Read, grid: u64, checkpoint: u64) -> io::Result<(Self, [u8; 8])> {
         let mut magic = [0; 8];
         input.read_exact(&mut magic)?;
-        if ![*MAGIC, *LEGACY, *NETWORKS].contains(&magic) {
+        if ![*MAGIC, *LEGACY, *NETWORKS, *FREE_FALL].contains(&magic) {
             return Err(invalid());
         }
         let header: Header = read(input, HEADER)?;

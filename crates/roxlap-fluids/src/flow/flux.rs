@@ -40,6 +40,10 @@ pub(super) fn pair(mut a: Fill, mut b: Fill, vertical: bool) -> (Fill, Fill) {
     } else {
         pour(&mut b, &mut a, gap / 2);
     }
+    tracers(a, b, vertical)
+}
+
+pub(super) fn tracers(mut a: Fill, mut b: Fill, vertical: bool) -> (Fill, Fill) {
     if a.steam | b.steam | a.smoke | b.smoke != 0 {
         (a.steam, b.steam) = exchange(a.steam, b.steam, a, b, vertical);
         (a.smoke, b.smoke) = exchange(a.smoke, b.smoke, a, b, vertical);

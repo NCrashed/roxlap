@@ -1,3 +1,4 @@
+use super::fall::{Falls, falling};
 use super::thermal::exchange;
 use super::{BTreeSet, FlowStats, FluidPage, FluidWorld, Pos, STRIDE, flux};
 
@@ -7,12 +8,14 @@ impl FluidPage {
         &mut self,
         axis: usize,
         parity: usize,
+        falls: &Falls,
         stats: &mut FlowStats,
         visit: &mut impl FnMut(Pos, Pos, u32),
     ) {
         let Some(cells) = self.cells.as_mut() else {
             return;
         };
+        let mask = falls.page(self.key);
         let stride = STRIDE[axis];
         for (row, &open) in self.open.iter().enumerate() {
             let mut bits = open & batch_mask(axis, parity, row);
@@ -25,7 +28,9 @@ impl FluidPage {
                 }
                 stats.faces += 1;
                 let before = (cells[i], cells[j]);
-                let pair = flux::pair(before.0, before.1, axis == 2);
+                let pair = contact(before, axis, |donor| {
+                    mask.is_some_and(|bits| falling(bits, [i, j][donor]))
+                });
                 let thermal = self.heat.as_mut().is_some_and(|heat| {
                     let old = [heat[i], heat[j]];
                     let next = exchange(before, pair, old);
@@ -40,6 +45,18 @@ impl FluidPage {
                 }
             }
         }
+    }
+}
+
+fn contact(
+    (a, b): (super::Fill, super::Fill),
+    axis: usize,
+    free: impl FnOnce(usize) -> bool,
+) -> (super::Fill, super::Fill) {
+    if axis != 2 && a.water.abs_diff(b.water) > 1 && free(usize::from(b.water > a.water)) {
+        flux::tracers(a, b, false)
+    } else {
+        flux::pair(a, b, axis == 2)
     }
 }
 
@@ -132,7 +149,11 @@ impl FluidWorld {
         visit: &mut impl FnMut(Pos, Pos, u32),
         work: &mut impl FnMut(),
     ) {
+        let mut falls = Falls::default();
         for axis in [2, first, 1 - first] {
+            if self.free_fall && axis == first {
+                falls.survey(self, work);
+            }
             for parity in [first, 1 - first] {
                 for key in &self.awake {
                     work();
@@ -140,7 +161,7 @@ impl FluidWorld {
                     self.pages
                         .get_mut(key)
                         .unwrap()
-                        .internal(axis, parity, stats, visit);
+                        .internal(axis, parity, &falls, stats, visit);
                     if before != stats.changed
                         && let Some(dirty) = &mut self.dirty
                     {
@@ -148,7 +169,7 @@ impl FluidWorld {
                     }
                 }
                 if parity == 1 {
-                    self.seams(axis, stats, visit, work);
+                    self.seams(axis, &falls, stats, visit, work);
                 }
             }
         }
@@ -157,6 +178,7 @@ impl FluidWorld {
     fn seams(
         &mut self,
         axis: usize,
+        falls: &Falls,
         stats: &mut FlowStats,
         visit: &mut impl FnMut(Pos, Pos, u32),
         work: &mut impl FnMut(),
@@ -174,7 +196,7 @@ impl FluidWorld {
         }
         for (left, right) in borders {
             work();
-            self.border(left, right, axis, stats, visit);
+            self.border(left, right, axis, falls, stats, visit);
         }
     }
 
@@ -183,6 +205,7 @@ impl FluidWorld {
         left: Pos,
         right: Pos,
         axis: usize,
+        falls: &Falls,
         stats: &mut FlowStats,
         visit: &mut impl FnMut(Pos, Pos, u32),
     ) {
@@ -196,7 +219,10 @@ impl FluidWorld {
             if a.contains(i) && b.contains(j) && a.permits(i, axis) {
                 stats.faces += 1;
                 let before = (a.get(i), b.get(j));
-                let after = flux::pair(before.0, before.1, axis == 2);
+                let after = contact(before, axis, |donor| {
+                    let (page, index) = [(a, i), (b, j)][donor];
+                    falls.free(self, page, index)
+                });
                 let old = [a.sensible(i), b.sensible(j)];
                 let heat = exchange(before, after, old);
                 if after != before || heat != old {

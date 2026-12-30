@@ -10,6 +10,7 @@ mod displacement;
 pub use displacement::{Displacement, MoveFailure, RejectedMove};
 mod terrain;
 pub use terrain::TerrainPage;
+mod fall;
 mod flux;
 mod network;
 mod pipe;
@@ -176,6 +177,7 @@ pub struct FluidWorld {
     awake: BTreeSet<Pos>,
     pipes: Vec<Vec<Pos>>,
     networks: Vec<network::Network>,
+    free_fall: bool,
     tick: u64,
     grid: u64,
     parked: BTreeMap<Pos, checkpoint::Cold>,
@@ -191,6 +193,7 @@ impl Clone for FluidWorld {
             awake: self.awake.clone(),
             pipes: self.pipes.clone(),
             networks: self.networks.clone(),
+            free_fall: self.free_fall,
             tick: self.tick,
             grid: self.grid,
             parked: self.parked.clone(),

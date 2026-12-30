@@ -488,3 +488,97 @@ fn gate_load_integrates_both_waterlines_and_caps_wetted_height() {
     assert_eq!(water_load(2., 3., -1., -2.).force, 0.);
     assert_eq!(water_load(0., 3., 2., 1.).force, 0.);
 }
+
+#[test]
+fn a_falling_jet_waits_for_support_before_spreading_across_a_seam() {
+    for x in [0, 1, 15] {
+        let mut w = FluidWorld::default();
+        w.set_free_fall(true);
+        for xx in x - 1..=x + 1 {
+            for z in 13..=19 {
+                w.set_open([xx, 0, z], true);
+            }
+        }
+        w.add([x, 0, 13], Species::Water, FULL);
+        let mut fall = 0;
+        for _ in 0..12 {
+            w.tick_with_flow(|a, b, n| {
+                if a[2] == b[2] {
+                    assert_eq!(a[2], 19, "spread in free fall from {a:?} to {b:?}");
+                    fall += n;
+                }
+            });
+        }
+        assert!(fall > 0);
+        assert_eq!(w.inventory().water, u64::from(FULL));
+    }
+}
+
+#[test]
+fn free_fall_respects_vertical_valves_and_survives_saving() {
+    let mut w = FluidWorld::default();
+    for x in 14..=16 {
+        for z in 15..=17 {
+            w.set_open([x, 0, z], true);
+        }
+    }
+    let top = [15, 0, 15];
+    let below = [15, 0, 16];
+    w.add(top, Species::Water, FULL);
+    w.set_free_fall(true);
+    w.set_gate(top, below, false);
+    let mut record = Vec::new();
+    w.write_checkpoint(&mut record, 0, &[]).unwrap();
+    let (mut restored, _) =
+        FluidWorld::read_checkpoint(record.as_slice(), 0, 0, std::env::temp_dir()).unwrap();
+    assert!(restored.free_fall);
+    restored.tick();
+    assert!(restored.sample(top).unwrap().water < FULL);
+    assert_eq!(restored.sample(below).unwrap().water, 0);
+    restored.set_free_fall(false);
+    assert!(!restored.free_fall);
+}
+
+#[test]
+fn free_fall_distinguishes_a_sealed_floor_from_a_drop_at_a_page_edge() {
+    // At z=15 the lower page may be absent, full, or empty.
+    for depth in [None, Some(FULL), Some(0)] {
+        let mut w = FluidWorld::default();
+        for x in 15..=16 {
+            w.set_open([x, 0, 15], true);
+        }
+        let source = [15, 0, 15];
+        let dest = [16, 0, 15];
+        let below = [15, 0, 16];
+        if let Some(n) = depth {
+            w.set_open(below, true);
+            w.add(below, Species::Water, n);
+        }
+        w.add(source, Species::Water, FULL / 2);
+        w.set_free_fall(true);
+        assert!(w.pages.values().all(|p| p.quiet == 0));
+        w.tick();
+        assert_eq!(w.sample(dest).unwrap().water > 0, depth != Some(0));
+    }
+}
+
+#[test]
+fn free_fall_can_be_disabled_and_does_not_pin_smoke() {
+    for enabled in [true, false] {
+        let mut w = FluidWorld::default();
+        let top = [15, 4, -1];
+        let src = [15, 4, 0];
+        let dst = [16, 4, 0];
+        for p in [top, src, dst, [15, 4, 1]] {
+            w.set_open(p, true);
+        }
+        w.add(top, Species::Water, FULL / 2);
+        w.add(src, Species::Smoke, FULL / 4);
+        w.set_free_fall(!enabled);
+        w.set_free_fall(enabled);
+        w.tick();
+        let f = w.sample(dst).unwrap();
+        assert!(f.smoke > 0);
+        assert_eq!(f.water == 0, enabled);
+    }
+}
