@@ -371,23 +371,44 @@ cargo run --release -p roxlap-scene-demo --example foundry -- --breach --fresh
 - **R** resets the scene. To make a smaller breach, walk up to a diamond
   between two piers, press **V**, then hold the left mouse button on it.
   The default 7×7 brush takes four passes to cut through the panel.
+  Try a low hole while the reservoir is full. A deeper outlet produces
+  a faster jet, which loses range as the water level falls.
 - **F5** saves the structure and the water together in `breach.rxsave`.
-  **F9** resumes the flood. Omit `--fresh` to resume on launch.
+  **F9** resumes the flood, including water in flight. Omit `--fresh`
+  to resume on launch.
   **F6** switches between the dam and the workshop.
 - Add `--tour /tmp/sun-dam` with a new directory to capture 360 frames
   at 30 fps. The overhead view shows the finite supply before the cut.
 
 The [basin](../roxlap-scene-demo/examples/foundry/breach.rs) holds
 1,248 full cell volumes. The HUD shows the fraction currently downstream
-of the piers. Each cell covers 4×4×4 terrain voxels. Even one remaining
-voxel keeps the cell closed. After a terrain revision, the host rechecks
-still-blocked cells and passes new openings to a worker at up to 30 Hz.
+of the piers, including jets that have crossed that line. Each cell
+covers 4×4×4 terrain voxels. Even one remaining voxel keeps the cell
+closed. After a terrain revision, the host rechecks still-blocked cells
+and passes new openings to a worker at up to 30 Hz.
 The host polls a single outstanding request. Scripts wait for each result.
 
 `FluidWorld::set_free_fall(true)` lets a supported column spill over an
 edge. Water with room to fall below it skips lateral outflow for the
 rest of that tick. Smoke, steam and heat still cross open faces. The
 extra pass is off by default. Checkpoints preserve the setting.
+
+For a pressurised outlet, call [`FluidWorld::launch_jet`](src/flow/jet.rs)
+once per fixed tick with a straight horizontal path of adjacent cells,
+from the wet inlet through the wall to the first free cell outside it.
+Gravity is in cells/s². Sun Dam uses 39.24 for its 25 cm cells. The exit
+speed is `sqrt(2gh)`, where `h` is the water height above the centre of
+the wet opening. The discharge coefficient is 0.62. Each component of
+travel is capped at one cell per tick.
+
+[Sun Dam](../roxlap-scene-demo/examples/foundry/breach/pressure.rs)
+owns the inlet gates. It opens each face before checking the path and
+closes it for the ordinary grid sweep when a jet takes the flow. A
+half-submerged or deeper outlet returns to grid flow. Advance each
+`WaterJet` once per tick, keeping it until `water()` reaches zero.
+Include its water and `energy()` in the world totals while it is outside
+the grid. Save the active list in the checkpoint attachment. Old Sun Dam
+saves have an empty attachment and resume without airborne water.
 
 This example models cuts to the original foundation within a sealed
 25×29×10 domain. Moving fragments, settled rubble and the player do

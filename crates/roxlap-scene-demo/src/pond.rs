@@ -104,7 +104,7 @@ pub struct Pond {
     body: Pool,
     skin: Pool,
     film: Pool,
-    /// Additional spray and glints sharing the film material.
+    /// Additional spray and glints with independent surface opacity.
     pub foam: Pool,
 }
 impl Pond {

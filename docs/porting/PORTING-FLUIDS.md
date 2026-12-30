@@ -559,7 +559,16 @@ for mode in --dry --intact ''; do
 done
 ```
 
-On 2026-12-30 the 300-step release test measured 0.335/0.730/0.885 ms
+With pressure jets enabled, the 300-step release test on 2026-12-30
+measured 0.626/0.962/1.177 ms p50/p95/p99 for the terrain check, worker
+round trip and projection. At every step, the grid and the jets together
+held 81,788,928 water quanta. In a separate level-outlet test with the
+same drop to the floor, raising the water column from one full layer to
+five increased discharge from 8,484 to 25,453 quanta per tick and range
+from three to nine cells. Run it with
+`cargo test --release -p roxlap-fluids jet_discharge_and_range -- --nocapture`.
+
+The earlier grid-only baseline measured 0.335/0.730/0.885 ms
 p50/p95/p99 including the terrain check, worker round trip and projection.
 It verified 81,788,928 water quanta after every step. A separate optimized
 run timed 244 water sprite updates on the presentation thread, including
@@ -573,12 +582,20 @@ the nine one-second samples. The asynchronous fracture order can vary.
 | --- | ---: | ---: | ---: |
 | Same dam collapsing without water (`--dry`) | 464 | 441 | 18.3 ms |
 | Intact dam with water (`--intact`) | 418 | 399 | 13.2 ms |
-| Pier failure and flooding | 366 | 346 | 12.5 ms |
+| Pier failure and flooding, grid-only baseline | 366 | 346 | 12.5 ms |
+| Pier failure and flooding with pressure jets | 354 | 297 | 21.9 ms |
 
 These runs cover a small resident basin. They leave cold-page travel,
 save latency, GPU upload volume and peak memory during a flood unmeasured.
 
 ### Thin films at the advancing edge
+
+The shared [water surface](../../crates/roxlap-scene-demo/src/pond.rs)
+takes its colour from depth alone. Only the glints use a spatial phase.
+For films thinner than 0.08 world units, the renderer integrates opacity
+over the distance the ray travels in water. This avoids a dark line when
+an oblique ray passes through two adjacent cells. Compare a flat pool at
+a grazing angle to isolate this effect from changes in the simulated level.
 
 The checkerboard sweep reverses order every tick. On the canal bed a
 growing film at (30, 17, 157) reaches 128, then 91, then 148, then 105
@@ -624,7 +641,8 @@ the 0.5 ms presentation target. The filter leaves simulation mass unchanged.
 4. **Networks and scale.** Junction now demonstrates branched channels,
    shared capacity and rerouting through a loop. The original two-port
    mode runs independently. [Sun Dam](#sun-dam-measurements) couples a
-   Foundry collapse to a finite reservoir. Next, extend discovery to
+   Foundry collapse to pressure jets from a finite reservoir. The host
+   supplies the horizontal outlet paths. Next, extend discovery to
    unmarked caves. Room atmospheres and buoyancy
    forces remain separate follow-ups.
 

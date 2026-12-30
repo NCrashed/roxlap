@@ -131,8 +131,8 @@ as water takes the long way around to the same tank.
 
 In [**Sun Dam**](crates/roxlap-fluids/README.md#sun-dam), press **F6** in
 Foundry and **B** to undermine the middle pier. Watch the lower courtyard
-fill as the masonry gives way. Try cutting a different outlet with **V**
-and the left mouse button.
+fill as the masonry gives way. Use **V** and the left mouse button to cut
+a hole near the base. Watch the jet shorten as the reservoir drains.
 
 ## What is Voxlap?
 
