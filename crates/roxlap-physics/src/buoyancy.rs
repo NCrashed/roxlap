@@ -1,8 +1,10 @@
-//! Sample a water surface at a rotating box's displaced volume. Nothing
+//! Sample a water surface at rotating bodies' displaced volume. Nothing
 //! here owns the water grid or assumes a particular fluid solver.
 use crate::{Anchor, BodyId, DT, PhysicsWorld, Scene, io, raw, rp, vec};
 use glam::{DQuat, DVec3};
 use std::collections::HashSet;
+mod voxels;
+pub use voxels::BuoyantVoxels;
 
 /// A vertical span in +Z-down world coordinates at the requested XY.
 /// A sampler can select a span by Z for stacked pools.
@@ -14,7 +16,8 @@ pub struct WaterColumn {
     pub bed_z: f64,
     /// Local current in world units per second.
     pub velocity: DVec3,
-    /// Liquid density in kilograms per cubic metre.
+    /// Effective density in kilograms per cubic metre. Use zero for
+    /// free-falling streams that transfer drag without hydrostatic lift.
     pub density: f64,
     /// Drag rate (inverse seconds) for a fully submerged body.
     pub drag: f64,
@@ -37,7 +40,8 @@ impl WaterColumn {
         self.velocity.is_finite()
             && self.surface_z.is_finite()
             && self.bed_z.is_finite()
-            && crate::positive(self.density)
+            && self.density.is_finite()
+            && self.density >= 0.
             && self.drag.is_finite()
             && self.drag >= 0.
     }
@@ -56,6 +60,21 @@ struct Load {
     torque: DVec3,
 }
 impl Load {
+    fn impulse(self, body: &mut rp::RigidBody, gravity: DVec3) {
+        if !self.linear.is_finite() || !self.torque.is_finite() {
+            return;
+        }
+        // A resting stone can support the remaining weight on the bed.
+        // Only a current or net upward lift should wake it.
+        let wake = self.linear.z < -gravity.z * body.mass()
+            || self.linear.truncate().length() > body.mass() * gravity.length() * 0.05;
+        if body.is_sleeping() && !wake {
+            return;
+        }
+        body.apply_impulse(raw(self.linear * DT), wake);
+        body.apply_torque_impulse(raw(self.torque * DT), wake);
+    }
+
     fn apply(self, body: &mut rp::RigidBody) {
         if self.linear.is_finite() && self.torque.is_finite() {
             body.add_force(raw(self.linear), true);
@@ -68,6 +87,7 @@ struct Sample<'a> {
     body: &'a rp::RigidBody,
     gravity: DVec3,
     volume: f64,
+    weight: f64,
     radius: f64,
 }
 
@@ -82,7 +102,8 @@ impl Sample<'_> {
         }
         let lift = -self.gravity * (water.density * self.volume);
         let relative = water.velocity - vec(self.body.velocity_at_point(raw(point)));
-        let drag = relative * (self.body.mass() * (1. - (-water.drag * DT).exp()) / (27. * DT));
+        let drag =
+            relative * (self.body.mass() * self.weight * (1. - (-water.drag * DT).exp()) / DT);
         let force = (lift + drag) * wet;
         load.linear += force;
         load.torque += (point - vec(self.body.center_of_mass())).cross(force);
@@ -111,6 +132,7 @@ fn load(
         body,
         gravity,
         volume: (cell / scale).element_product(),
+        weight: 1. / 27.,
         // Match the projected variance of a rotated sample with a vertical interval.
         radius: ((rotation.inverse() * DVec3::Z) * cell).length() * 0.5,
     };

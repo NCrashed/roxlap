@@ -68,6 +68,14 @@ fn asymmetric_immersion_rolls_the_box_and_dry_samples_do_not_push() {
         Some(WaterColumn::new(-5., -1., DVec3::X)),
         Some(WaterColumn::new(1., 2., DVec3::X)),
         Some(WaterColumn::new(0., 2., DVec3::NAN)),
+        Some(WaterColumn {
+            density: -1.,
+            ..water()
+        }),
+        Some(WaterColumn {
+            density: f64::INFINITY,
+            ..water()
+        }),
     ] {
         let (mut w, id) = body(1., 500.);
         w.step_with_buoyancy(&scene, &REGION, &[id], |_| column)
@@ -151,4 +159,193 @@ fn uniform_current_closes_the_relative_speed_gap_at_the_configured_rate() {
     let expected = 3. * (1. - (-12. * DT).exp());
     assert!((state.velocity.x - expected).abs() < 1e-9);
     assert!(state.rotation.is_near_identity());
+}
+
+fn fragment(w: &mut PhysicsWorld, cells: &[i32]) -> (BodyId, crate::VoxelShape) {
+    let mut v = crate::VoxelVolume::default();
+    for &x in cells {
+        v.set_voxel(
+            glam::IVec3::new(x, 0, 0),
+            Some(roxlap_scene::VoxColor(0x80ff_ffff)),
+        );
+    }
+    let shape = v.bake(DVec3::splat(0.5), 1.).unwrap().unwrap();
+    let id = w
+        .spawn_voxels(DVec3::ZERO, DQuat::IDENTITY, DVec3::ZERO, &shape, 0.02)
+        .unwrap();
+    (id, shape)
+}
+
+#[test]
+fn voxel_lift_uses_material_density_and_preserves_a_dry_cavity() {
+    for density in [500., 2500.] {
+        let mut w = PhysicsWorld::new(Config::default()).unwrap();
+        let (body, shape) = fragment(&mut w, &[-2, 1, 2]);
+        let piece = BuoyantVoxels {
+            body,
+            shape: &shape,
+            density,
+        };
+        let mut impacts = crate::Impacts::default();
+        let mut column = WaterColumn::new(-2., 2., DVec3::X * 2.);
+        column.drag = 4.;
+        w.step_with_voxel_buoyancy(&Scene::new(), &REGION, &mut impacts, [piece, piece], |p| {
+            assert!(p.x.abs() >= 0.5, "sampled empty space");
+            Some(column)
+        })
+        .unwrap();
+        let state = w.body(body).unwrap();
+        assert!(
+            (state.velocity.z - 9.81 * DT * (1. - 1000. / density)).abs() < 1e-8,
+            "{state:?}"
+        );
+        assert!((state.velocity.x - 2. * (1. - (-4. * DT).exp())).abs() < 1e-8);
+        assert!(state.rotation.is_near_identity());
+        w.step(&Scene::new(), &REGION).unwrap();
+        assert!((w.body(body).unwrap().velocity.z - state.velocity.z - 9.81 * DT).abs() < 1e-8);
+    }
+}
+
+#[test]
+fn one_wet_end_turns_a_voxel_beam_around_its_actual_centre() {
+    let mut w = PhysicsWorld::new(Config::default()).unwrap();
+    let (body, shape) = fragment(&mut w, &[1, 2, 3, 4, 5, 6]);
+    let piece = BuoyantVoxels {
+        body,
+        shape: &shape,
+        density: 450.,
+    };
+    w.step_with_voxel_buoyancy(
+        &Scene::new(),
+        &REGION,
+        &mut crate::Impacts::default(),
+        [piece],
+        |p| (p.x > 4.).then(water),
+    )
+    .unwrap();
+    assert!(w.body(body).unwrap().rotation.y > 0.);
+}
+
+#[test]
+fn stagnant_water_leaves_sleeping_stone_alone_but_a_flood_wakes_it() {
+    let mut w = PhysicsWorld::new(Config::default()).unwrap();
+    let (body, shape) = fragment(&mut w, &[0]);
+    let piece = BuoyantVoxels {
+        body,
+        shape: &shape,
+        density: 2300.,
+    };
+    let mut out = crate::Impacts::default();
+    let scene = Scene::new();
+    w.step(&scene, &REGION).unwrap();
+    w.sim.bodies[body.0].sleep();
+    for (velocity, sleeping) in [(0., true), (2., false)] {
+        w.step_with_voxel_buoyancy(&scene, &REGION, &mut out, [piece], |_| {
+            Some(WaterColumn::new(-1., 1., DVec3::X * velocity))
+        })
+        .unwrap();
+        assert_eq!(w.sim.bodies[body.0].is_sleeping(), sleeping);
+    }
+    w.sim.bodies[body.0].sleep();
+    let wood = BuoyantVoxels {
+        density: 400.,
+        ..piece
+    };
+    w.step_with_voxel_buoyancy(&scene, &REGION, &mut out, [wood], |_| Some(water()))
+        .unwrap();
+    assert!(w.body(body).unwrap().velocity.z < 0.);
+}
+
+#[test]
+fn floating_solid_still_reports_impacts_in_the_same_step() {
+    let mut w = PhysicsWorld::new(Config::default()).unwrap();
+    let (body, shape) = fragment(&mut w, &[0]);
+    let piece = BuoyantVoxels {
+        body,
+        shape: &shape,
+        density: 1000.,
+    };
+    let mut ball = Body::cuboid(DVec3::X * 1.1, DVec3::splat(0.5), 1.);
+    ball.velocity = DVec3::NEG_X * 5.;
+    let other = w.spawn(ball).unwrap();
+    let mut out = crate::Impacts::default();
+    for _ in 0..6 {
+        w.step_with_voxel_buoyancy(&Scene::new(), &REGION, &mut out, [piece], |_| Some(water()))
+            .unwrap();
+        if out
+            .as_slice()
+            .iter()
+            .any(|e| e.body == body && e.other == Some(other) && e.speed > 4.)
+        {
+            return;
+        }
+    }
+    panic!("missed collision");
+}
+
+#[test]
+fn scaled_beam_lifts_a_quarter_of_one_half_at_the_correct_lever_arm() {
+    let mut w = PhysicsWorld::new(Config::default()).unwrap();
+    let mut v = crate::VoxelVolume::default();
+    for x in 0..4 {
+        v.set_voxel(
+            glam::IVec3::new(x, 0, 0),
+            Some(roxlap_scene::VoxColor(0x80ff_ffff)),
+        );
+    }
+    let shape = v.bake(DVec3::new(2., 0.5, 0.5), 2.).unwrap().unwrap();
+    let body = w
+        .spawn_voxels(DVec3::ZERO, DQuat::IDENTITY, DVec3::ZERO, &shape, 0.1)
+        .unwrap();
+    let piece = BuoyantVoxels {
+        body,
+        shape: &shape,
+        density: 250.,
+    };
+    w.step_with_voxel_buoyancy(
+        &Scene::new(),
+        &REGION,
+        &mut crate::Impacts::default(),
+        [piece],
+        |p| (p.x > 0.).then(|| WaterColumn::new(0.5, 10., DVec3::ZERO)),
+    )
+    .unwrap();
+    let b = &w.sim.bodies[body.0];
+    assert!((b.linvel().z - 9.81 * DT * 0.5).abs() < 1e-8);
+    // Half the weight acting two units off-centre. Iy / m = (8² + 2²) / 12.
+    let expected = 9.81 * DT * 12. / 68.;
+    assert!((b.angvel().y - expected).abs() < 1e-8, "{:?}", b.angvel());
+}
+
+#[test]
+fn resting_debris_ignores_neutral_lift_and_ripples_at_the_wake_threshold() {
+    let (mut w, id) = body(1., 2.);
+    let b = &mut w.sim.bodies[id.0];
+    let gravity = DVec3::Z * 10.;
+    b.sleep();
+    for (linear, torque) in [
+        (DVec3::new(1., 0., -20.), DVec3::ZERO),
+        (DVec3::X * 2., DVec3::NAN),
+        (DVec3::new(0., 0., f64::NEG_INFINITY), DVec3::ZERO),
+    ] {
+        Load { linear, torque }.impulse(b, gravity);
+        assert!(b.is_sleeping());
+    }
+    Load {
+        linear: DVec3::X * 1.01,
+        torque: DVec3::ZERO,
+    }
+    .impulse(b, gravity);
+    assert!(!b.is_sleeping());
+}
+
+#[test]
+fn an_airborne_stream_drags_cargo_down_without_hydrostatic_lift() {
+    let (mut w, id) = body(1., 84.);
+    let mut stream = WaterColumn::new(-1., 1., DVec3::new(-2., 0., 1.));
+    stream.density = 0.;
+    w.step_with_buoyancy(&Scene::new(), &REGION, &[id], |_| Some(stream))
+        .unwrap();
+    let v = w.body(id).unwrap().velocity;
+    assert!(v.z > 9.81 * DT && v.x < 0., "{v:?}");
 }

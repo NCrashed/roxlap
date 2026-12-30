@@ -336,6 +336,16 @@ impl PhysicsWorld {
         anchors: &[Anchor],
         out: &mut Impacts,
     ) -> io::Result<Step> {
+        self.step_collecting(scene, anchors, out, |_| {})
+    }
+
+    pub(super) fn step_collecting(
+        &mut self,
+        scene: &Scene,
+        anchors: &[Anchor],
+        out: &mut Impacts,
+        before: impl FnOnce(&mut Self),
+    ) -> io::Result<Step> {
         out.events.clear();
         out.ground.clear();
         if let Some(loads) = &mut out.loads {
@@ -343,6 +353,7 @@ impl PhysicsWorld {
         }
         let step = self.prepare_step(scene, anchors)?;
         if step.advanced {
+            before(self);
             out.snapshot(&self.sim);
             self.sim.step();
             out.collect(self, scene);

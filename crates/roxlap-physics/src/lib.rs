@@ -20,7 +20,7 @@
 //! See the `foundry`, `physics_lab` and `newtons_cradle` examples.
 
 mod buoyancy;
-pub use buoyancy::WaterColumn;
+pub use buoyancy::{BuoyantVoxels, WaterColumn};
 mod budget;
 pub use budget::SimulationBudget;
 pub mod checkpoint;

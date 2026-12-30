@@ -2104,10 +2104,41 @@ Retry a blocked step with the same water state. Samples and forces are
 applied only when the step advances. Each active box has 27 rotating
 samples. Their immersion determines lift, relative drag and torque.
 The solver converts volume to cubic metres using `Config::units_per_meter`.
-Only single cuboids are supported. The water field is read-only.
+This method accepts single cuboids. The water field is read-only.
 [Cascades](../roxlap-scene-demo/src/scenes/thermae/cascades/cargo.rs)
 uses two physics steps per water tick and the same terrain for collisions
 and rendering.
+
+### Floating voxel fragments
+
+For editable bodies use `step_with_voxel_buoyancy` in place of
+`step_with_impacts`. Pass the current shape of each piece after splitting
+or editing. The density controls how much of the solid must be submerged
+to balance its weight, even if the game uses a lighter collision mass.
+
+```rust
+use glam::DVec3;
+use roxlap_physics::{Anchor, BodyId, BuoyantVoxels, Impacts, PhysicsWorld, Step, VoxelShape, WaterColumn};
+use roxlap_scene::Scene;
+
+fn float_wood(world: &mut PhysicsWorld, scene: &Scene, anchors: &[Anchor],
+              impacts: &mut Impacts, body: BodyId, shape: &VoxelShape)
+    -> std::io::Result<Step>
+{
+    let wood = BuoyantVoxels { body, shape, density: 420. };
+    world.step_with_voxel_buoyancy(scene, anchors, impacts, [wood], |p| {
+        (p.x < 10.).then(|| WaterColumn::new(0., 4., DVec3::X))
+    })
+}
+```
+
+Each merged box contributes up to 27 probes weighted by occupied volume.
+The shape retains holes even with a coarse collision proxy. At each probe
+the solver applies buoyancy and drag relative to local body velocity.
+Set `WaterColumn::density` to zero for a free jet that supplies drag alone.
+Water impulses precede the impact snapshot and last for one successful
+step. A sleeping body wakes when lift exceeds its weight or horizontal
+water force exceeds 5% of its weight. The caller owns water displacement.
 
 ## Joints and picking
 
