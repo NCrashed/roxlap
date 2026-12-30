@@ -221,7 +221,12 @@ fn intercepted_jet_deposits_here_and_retries_the_hot_remainder_at_rest() {
     w.add(PATH[2], Species::Water, FULL - 1);
     let initial = w.inventory().water + u64::from(dose);
     let heat = w.total_energy() + jet.energy();
-    jet.land(&mut w);
+    let hit = jet.land(&mut w).unwrap();
+    assert_eq!(hit.solid, PATH[2]);
+    assert_eq!(hit.point, at);
+    assert!((hit.velocity[0] - (2. * G * 3.5).sqrt()).abs() < 1e-8);
+    assert!((hit.velocity[2] - G * FluidWorld::STEP).abs() < 1e-8);
+    assert!(jet.land(&mut w).is_none());
     assert_eq!(jet.segment(), [at; 2]);
     assert_eq!(jet.water(), dose - 1);
     assert_eq!(w.total_energy() + jet.energy(), heat);
@@ -231,4 +236,29 @@ fn intercepted_jet_deposits_here_and_retries_the_hot_remainder_at_rest() {
     assert_eq!(jet.water(), 0);
     assert_eq!(w.inventory().water + u64::from(dose), initial);
     assert_eq!(w.total_energy(), remaining);
+}
+
+#[test]
+fn a_moving_wall_receives_normal_jet_momentum_only_once() {
+    let mut w = nozzle(4);
+    let rock = [17, 1, 0];
+    w.move_solid(&std::collections::BTreeSet::new(), &[rock].into(), 0)
+        .unwrap();
+    let mut jet = w.launch_jet(&PATH, G).unwrap();
+    let amount = jet.water();
+    assert!(jet.advance_with_impact(&mut w).is_none());
+    w.add(PATH[2], Species::Water, FULL);
+    let hit = jet.advance_with_impact(&mut w).unwrap();
+    assert_eq!(hit.solid, rock);
+    assert_eq!(hit.point[0], 17.);
+    assert_eq!(hit.point[1], 1.5);
+    assert!(hit.point[2] > 0.5 && hit.point[2] < 0.6);
+    assert_eq!(hit.water, amount);
+    assert!((hit.velocity[0] - (2. * G * 3.5).sqrt()).abs() < 1e-8);
+    assert_eq!(&hit.velocity[1..], &[0., 0.]);
+    assert_eq!(jet.water(), amount);
+    assert!(jet.advance_with_impact(&mut w).is_none());
+    w.take(PATH[2], Species::Water, amount);
+    assert!(jet.advance_with_impact(&mut w).is_none());
+    assert_eq!(jet.water(), 0);
 }

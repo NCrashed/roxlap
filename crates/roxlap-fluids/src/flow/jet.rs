@@ -11,6 +11,21 @@ pub struct WaterJet(Parcel);
 
 type Point = [f64; 3];
 
+/// First contact of a parcel with a moving solid. The parcel retains
+/// ownership of its water until it can deposit it into the grid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JetImpact {
+    /// Occupied cell at the contact.
+    pub solid: Pos,
+    /// Contact point in grid coordinates.
+    pub point: [f64; 3],
+    /// Incident velocity in cells per second, projected onto the blocked
+    /// face normal. An obstacle overtaking a parcel receives all components.
+    pub velocity: [f64; 3],
+    /// Water quanta in the parcel immediately before contact.
+    pub water: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Parcel {
     previous: Point,
@@ -127,33 +142,53 @@ impl WaterJet {
     /// Stop a parcel intercepted between ticks by a moving obstacle.
     /// Call before closing its current cell. Like [Self::advance], this
     /// deposits water and heat and retains any excess at rest for retry.
-    pub fn land(&mut self, w: &mut FluidWorld) {
-        self.0.gravity = 0.;
-        self.advance(w);
+    /// Returns the incident motion only on the first interception.
+    pub fn land(&mut self, w: &mut FluidWorld) -> Option<JetImpact> {
+        let p = &mut self.0;
+        let hit = (p.gravity > 0.).then(|| JetImpact {
+            solid: cell(p.position),
+            point: p.position,
+            velocity: p.velocity.map(|v| v / FluidWorld::STEP),
+            water: p.water,
+        });
+        p.previous = p.position;
+        p.deposit(w);
+        hit
     }
 
     /// Fly one fixed tick. Check each crossed face, including gates and
     /// page edges. On impact return as much as fits. Retain the remainder
     /// at rest and retry each tick. Remove the parcel once water reaches zero.
     pub fn advance(&mut self, w: &mut FluidWorld) {
+        self.advance_with_impact(w);
+    }
+
+    /// Like [Self::advance], reporting the first collision with a moving
+    /// solid. A parked parcel never delivers a second impulse.
+    pub fn advance_with_impact(&mut self, w: &mut FluidWorld) -> Option<JetImpact> {
         let p = &mut self.0;
         p.previous = p.position;
-        if p.gravity > 0. && p.fly(w) {
-            return;
+        let mut hit = None;
+        if p.gravity == 0. || !p.fly(w, &mut hit) {
+            p.deposit(w);
         }
-        p.gravity = 0.;
-        let at = p.landing(w);
-        let moved = w.add(at, Species::Water, p.water);
-        if moved > 0 {
-            let heat = thermal::share(p.energy, u64::from(p.water), moved);
-            w.set_heat(at, w.sensible(at) + heat);
-            p.water -= moved;
-            p.energy -= u64::from(heat);
-        }
+        hit
     }
 }
 
 impl Parcel {
+    fn deposit(&mut self, w: &mut FluidWorld) {
+        self.gravity = 0.;
+        let at = self.landing(w);
+        let moved = w.add(at, Species::Water, self.water);
+        if moved > 0 {
+            let heat = thermal::share(self.energy, u64::from(self.water), moved);
+            w.set_heat(at, w.sensible(at) + heat);
+            self.water -= moved;
+            self.energy -= u64::from(heat);
+        }
+    }
+
     // A rising pool can swallow the last segment before it is deposited.
     // Retry one layer higher per tick, never through a valve or the roof.
     fn landing(&mut self, w: &FluidWorld) -> Pos {
@@ -168,7 +203,7 @@ impl Parcel {
         }
     }
 
-    fn fly(&mut self, w: &FluidWorld) -> bool {
+    fn fly(&mut self, w: &FluidWorld, hit: &mut Option<JetImpact>) -> bool {
         let mut step = self.velocity;
         step[2] = (step[2] + 0.5 * self.gravity).min(1.);
         self.velocity[2] = (self.velocity[2] + self.gravity).min(1.);
@@ -185,6 +220,17 @@ impl Parcel {
             next[axis] += step[axis];
             let to = cell(next);
             if from != to && !w.connected(from, to) {
+                if w.is_solid(to) {
+                    let t = crossing(self.previous[axis], step[axis]);
+                    let mut velocity = [0.; 3];
+                    velocity[axis] = step[axis] / FluidWorld::STEP;
+                    *hit = Some(JetImpact {
+                        solid: to,
+                        point: std::array::from_fn(|i| self.previous[i] + step[i] * t),
+                        velocity,
+                        water: self.water,
+                    });
+                }
                 return false;
             }
             self.position = next;

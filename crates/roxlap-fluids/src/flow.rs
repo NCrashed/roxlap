@@ -13,7 +13,7 @@ pub use terrain::TerrainPage;
 mod fall;
 mod flux;
 mod jet;
-pub use jet::WaterJet;
+pub use jet::{JetImpact, WaterJet};
 mod network;
 mod passage;
 mod pipe;
