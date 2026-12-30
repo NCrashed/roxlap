@@ -157,7 +157,7 @@ impl FluidPage {
 
 /// One deterministic simulation owner. Clone at a tick boundary for an
 /// in-memory checkpoint including sweep parity, sleep and authored pipes.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct FluidWorld {
     pages: BTreeMap<Pos, FluidPage>,
     awake: BTreeSet<Pos>,
@@ -168,6 +168,22 @@ pub struct FluidWorld {
     cache: Option<std::path::PathBuf>,
     // Opt in only with a delta consumer. Standalone worlds do not accumulate edits.
     dirty: Option<BTreeSet<Pos>>,
+}
+
+impl Clone for FluidWorld {
+    fn clone(&self) -> Self {
+        Self {
+            pages: self.pages.clone(),
+            awake: self.awake.clone(),
+            pipes: self.pipes.clone(),
+            tick: self.tick,
+            grid: self.grid,
+            parked: self.parked.clone(),
+            cache: self.cache.clone(),
+            // The delta cursor belongs to one reader, never to the saved state.
+            dirty: None,
+        }
+    }
 }
 
 impl FluidWorld {

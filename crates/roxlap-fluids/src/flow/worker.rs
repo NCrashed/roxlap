@@ -8,7 +8,7 @@ use std::{
 };
 
 /// An ordered, lossless delta. A replacement world invalidates all prior pages.
-pub struct FlowFrame<R> {
+pub struct FlowFrame<R, P = FluidPage> {
     /// Completed simulation tick.
     pub tick: u64,
     /// Host-defined receipts for the input batch applied before this tick.
@@ -20,12 +20,12 @@ pub struct FlowFrame<R> {
     /// Clear the previous view before applying the replacements.
     pub reset: bool,
     /// Page coordinates and replacements. None removes a streamed-out page.
-    pub pages: Vec<(Pos, Option<FluidPage>)>,
+    pub pages: Vec<(Pos, Option<P>)>,
 }
 
-impl<R> FlowFrame<R> {
+impl<R, P> FlowFrame<R, P> {
     /// Apply to a reader-owned cache, moving the page buffers without copying.
-    pub fn apply_to(self, view: &mut BTreeMap<Pos, FluidPage>) -> R {
+    pub fn apply_to(self, view: &mut BTreeMap<Pos, P>) -> R {
         if self.reset {
             view.clear();
         }
@@ -40,9 +40,9 @@ impl<R> FlowFrame<R> {
     }
 }
 
-enum Event<R> {
+enum Event<R, P> {
     More,
-    Done(FlowFrame<R>),
+    Done(FlowFrame<R, P>),
 }
 
 /// Background owner of a fluid domain. The callback applies an input at a
@@ -51,10 +51,10 @@ enum Event<R> {
 /// pass (up to 2048 internal pairs), a border, a bookkeeping visit or an
 /// authored pressure path. Keep custom commands and individual pipes bounded.
 /// Poll from the frame loop to grant another allowance after the worker yields.
-pub struct FlowWorker<I, R> {
+pub struct FlowWorker<I, R, P = FluidPage> {
     input: Sender<I>,
     resume: Sender<()>,
-    events: Receiver<Event<R>>,
+    events: Receiver<Event<R, P>>,
     busy: bool,
 }
 
@@ -68,9 +68,27 @@ impl<I: Send + 'static, R: Send + 'static> FlowWorker<I, R> {
     /// # Errors
     /// Propagates an OS thread creation failure.
     pub fn spawn(
+        world: FluidWorld,
+        budget: NonZeroUsize,
+        apply: impl FnMut(&mut FluidWorld, I) -> (bool, R) + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::spawn_projected(world, budget, apply, FluidPage::clone)
+    }
+}
+
+impl<I: Send + 'static, R: Send + 'static, P: Send + 'static> FlowWorker<I, R, P> {
+    /// As [`FlowWorker::spawn`], but publish a custom view for each changed
+    /// page. The projection runs on the owner after the complete tick and
+    /// costs one work unit per page. Evictions arrive as `None` without
+    /// calling the projection. Keep any cross-page stitching on the reader.
+    ///
+    /// # Errors
+    /// Propagates an OS thread creation failure.
+    pub fn spawn_projected(
         mut world: FluidWorld,
         budget: NonZeroUsize,
         mut apply: impl FnMut(&mut FluidWorld, I) -> (bool, R) + Send + 'static,
+        mut project: impl FnMut(&FluidPage) -> P + Send + 'static,
     ) -> io::Result<Self> {
         // One input or permit per event. No producer can enqueue a second
         // message until the other side has consumed the preceding one.
@@ -101,7 +119,7 @@ impl<I: Send + 'static, R: Send + 'static> FlowWorker<I, R> {
                         FlowStats::default()
                     };
                     let reset = world.dirty.is_none();
-                    let pages = world.take_changes(&mut work);
+                    let pages = world.take_changes(&mut work, &mut project);
                     let frame = FlowFrame {
                         tick: world.tick,
                         reply,
@@ -142,7 +160,7 @@ impl<I: Send + 'static, R: Send + 'static> FlowWorker<I, R> {
         Ok(())
     }
 
-    fn receive(&mut self, event: Event<R>) -> io::Result<Option<FlowFrame<R>>> {
+    fn receive(&mut self, event: Event<R, P>) -> io::Result<Option<FlowFrame<R, P>>> {
         match event {
             Event::More => {
                 self.resume.send(()).map_err(|_| disconnected())?;
@@ -159,7 +177,7 @@ impl<I: Send + 'static, R: Send + 'static> FlowWorker<I, R> {
     ///
     /// # Errors
     /// Reports an unexpected worker shutdown.
-    pub fn poll(&mut self) -> io::Result<Option<FlowFrame<R>>> {
+    pub fn poll(&mut self) -> io::Result<Option<FlowFrame<R, P>>> {
         match self.events.try_recv() {
             Ok(event) => self.receive(event),
             Err(TryRecvError::Empty) => Ok(None),
@@ -171,7 +189,7 @@ impl<I: Send + 'static, R: Send + 'static> FlowWorker<I, R> {
     ///
     /// # Errors
     /// Reports a missing request or unexpected worker shutdown.
-    pub fn wait(&mut self) -> io::Result<FlowFrame<R>> {
+    pub fn wait(&mut self) -> io::Result<FlowFrame<R, P>> {
         while self.busy {
             let event = self.events.recv().map_err(|_| disconnected())?;
             if let Some(frame) = self.receive(event)? {
@@ -183,11 +201,15 @@ impl<I: Send + 'static, R: Send + 'static> FlowWorker<I, R> {
 }
 
 impl FluidWorld {
-    fn take_changes(&mut self, work: &mut impl FnMut()) -> Vec<(Pos, Option<FluidPage>)> {
+    fn take_changes<P>(
+        &mut self,
+        work: &mut impl FnMut(),
+        project: &mut impl FnMut(&FluidPage) -> P,
+    ) -> Vec<(Pos, Option<P>)> {
         let keys = self.dirty.replace(super::BTreeSet::new());
         let snapshot = |key| {
             work();
-            (key, self.pages.get(&key).cloned())
+            (key, self.pages.get(&key).map(&mut *project))
         };
         match keys {
             Some(keys) => keys.into_iter().map(snapshot).collect(),

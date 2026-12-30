@@ -75,3 +75,62 @@ fn command_batches_remove_pages_and_reset_the_reader() {
         assert_eq!(view.is_empty(), cmd == 2);
     }
 }
+
+#[test]
+fn projections_run_on_the_owner_and_only_visit_changed_pages() {
+    let mut worker = FlowWorker::spawn_projected(
+        canal(),
+        NonZeroUsize::MIN,
+        |w, drop_page| {
+            if drop_page {
+                w.evict([-1, 0, 0]);
+            }
+            (false, ())
+        },
+        |p| {
+            assert_eq!(std::thread::current().name(), Some("roxlap-fluids"));
+            p.inventory().water
+        },
+    )
+    .unwrap();
+    let mut view = BTreeMap::new();
+    worker.submit(false).unwrap();
+    let first = worker.wait().unwrap();
+    assert_eq!(first.slices, first.pages.len());
+    first.apply_to(&mut view);
+    assert_eq!(view.values().sum::<u64>(), u64::from(FULL));
+    worker.submit(false).unwrap();
+    assert!(worker.wait().unwrap().pages.is_empty());
+    worker.submit(true).unwrap();
+    let frame = worker.wait().unwrap();
+    assert_eq!(frame.pages, vec![([-1, 0, 0], None)]);
+    frame.apply_to(&mut view);
+    assert!(!view.contains_key(&[-1, 0, 0]));
+}
+
+#[test]
+fn replacing_a_live_world_with_an_earlier_clone_republishes_all_pages() {
+    let mut snapshot = None;
+    let mut worker = FlowWorker::spawn(
+        canal(),
+        NonZeroUsize::new(32).unwrap(),
+        move |w, cmd: u8| {
+            match cmd {
+                1 => {
+                    snapshot = Some(w.clone());
+                    w.evict([-1, 0, 0]);
+                }
+                2 => *w = snapshot.take().unwrap(),
+                _ => {}
+            }
+            (false, ())
+        },
+    )
+    .unwrap();
+    let mut view = BTreeMap::new();
+    for cmd in 0..=2 {
+        worker.submit(cmd).unwrap();
+        worker.wait().unwrap().apply_to(&mut view);
+        assert_eq!(view.contains_key(&[-1, 0, 0]), cmd != 1);
+    }
+}
