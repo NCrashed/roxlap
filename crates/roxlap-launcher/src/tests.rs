@@ -123,3 +123,17 @@ fn custom_menu_keeps_titles_and_maps_the_actual_presets() {
         roxlap_render::BackendPreference::RequireGpu
     );
 }
+
+#[test]
+fn gpu_attempts_follow_the_current_initialization_only() {
+    let boot = Startup::new(StartupLog::new(|_| {}), GpuLabels::default());
+    assert_eq!(boot.gpu_attempts(), 0);
+    boot.gpu(GpuInitStage::Adapter);
+    boot.gpu(GpuInitStage::Device("discrete".into()));
+    assert_eq!(boot.gpu_attempts(), 1);
+    boot.gpu(GpuInitStage::Device("integrated".into()));
+    boot.gpu(GpuInitStage::Presentation);
+    assert_eq!(boot.gpu_attempts(), 2);
+    boot.gpu(GpuInitStage::Instance);
+    assert_eq!(boot.gpu_attempts(), 0);
+}

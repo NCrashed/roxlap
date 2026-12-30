@@ -5,7 +5,10 @@ use std::{
     fs::File,
     io::{self, Write},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Instant,
 };
 
@@ -96,6 +99,7 @@ pub struct Startup {
     /// Shared with other workers and later loading phases.
     pub log: StartupLog,
     labels: GpuLabels,
+    attempts: AtomicUsize,
     #[cfg(windows)]
     pub(crate) dialog: Option<crate::windows::Worker>,
 }
@@ -107,18 +111,31 @@ impl Startup {
         Self {
             log,
             labels,
+            attempts: AtomicUsize::new(0),
             #[cfg(windows)]
             dialog: None,
         }
     }
 
+    /// Number of devices tried since the last instance was created. Hosts
+    /// can distinguish a successful retry from a normal integrated GPU start
+    /// without parsing localized status messages. Includes failed attempts.
+    #[must_use]
+    pub fn gpu_attempts(&self) -> usize {
+        self.attempts.load(Ordering::Relaxed)
+    }
+
     /// Forward the callback from `SceneRenderer::try_new_with_progress`.
     pub fn gpu(&self, stage: GpuInitStage) {
         self.report(match stage {
-            GpuInitStage::Instance => self.labels.instance,
+            GpuInitStage::Instance => {
+                self.attempts.store(0, Ordering::Relaxed);
+                self.labels.instance
+            }
             GpuInitStage::Surface => self.labels.surface,
             GpuInitStage::Adapter => self.labels.adapter,
             GpuInitStage::Device(name) => {
+                self.attempts.fetch_add(1, Ordering::Relaxed);
                 self.log.report(format_args!("adapter {name}"));
                 self.labels.device
             }
