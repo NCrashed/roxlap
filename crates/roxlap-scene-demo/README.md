@@ -238,6 +238,7 @@ scene's start pose.
 | [**Cascades**](../roxlap-fluids/README.md#cascades) | Breach the dam with `X`, brace the store with `G` and follow floating crates with `F`. |
 | [**Estuary**](../roxlap-fluids/README.md#estuary) | Dig or build with the mouse, breach the lock with `X`, travel with `C`, pause with `P`, save or load with `F5` / `F9`, reset with `R`. |
 | [**Ballast**](../roxlap-fluids/README.md#ballast) | Lower or raise the piston with `X`, drop the crate with `B`, switch views with `C`, pause with `P`, reset with `R`. |
+| [**Junction**](../roxlap-fluids/README.md#junction) | Toggle the left and right branches with `1` and `2`, the bypass with `3` and the inlet with `X`. Switch the return pumps with `U`, view with `C`, pause with `P`, reset with `R`. |
 | **Empty**      | A blank world (sky only) — the minimal `DemoScene`.                                         |
 
 Each scene's specific controls show in the on-screen HUD (`F1`).

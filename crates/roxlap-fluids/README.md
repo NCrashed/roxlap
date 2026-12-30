@@ -168,8 +168,8 @@ also holds `LATENT` (540 units per quantum). These are gameplay units.
   separately for external inputs such as `add` or `evaporate`.
 - Checkpoints include heat on resident and parked pages. Store solid
   energies in the application attachment and use `HeatStore::from_energy`
-  to reload them. The v2 reader accepts v1 pages at ambient temperature.
-  Older readers cannot open v2 files.
+  to reload them. The current reader accepts v1 pages at ambient temperature,
+  v2 thermal saves and [v3 pressure networks](#junction).
 
 ## Cascades
 
@@ -297,8 +297,8 @@ slice or receive a complete ordered delta. Apply every delta in order with
 Use `spawn_projected` to publish a smaller view per page, as Estuary does
 with [wet column runs](../roxlap-scene-demo/src/scenes/thermae/estuary/water.rs).
 The budget counts solver passes, borders, bookkeeping visits, authored
-pressure paths and projections. A single pipe, projection or application
-callback can take variable time. `wait` drains the work for tests or shutdown.
+pipes, network scans (128 cells per batch), tap searches, route reservations,
+transfers and projections. Each unit can take variable time. `wait` drains the work for tests or shutdown.
 
 `park` and `unpark` take page coordinates. Each cold page occupies a
 compressed temporary file and a small in-memory index entry. Choose a
@@ -310,6 +310,9 @@ in the page**.
 
 [Checkpoints](src/flow/checkpoint.rs) replace the file atomically and
 include cold pages, valves, pipes, all three species, sleep state and tick.
+Worlds with pressure networks write v3 with a separate record of survey
+bounds and risers. The reader rebuilds the routes from the loaded cells.
+Worlds without networks still write v2. Earlier readers cannot load v3.
 `checkpoint(path, checkpoint_id, terrain_bytes)` can attach a small terrain
 snapshot or edit log. The header including pipes is limited to 16 MiB
 before compression. For larger terrain, pass an empty attachment and use
@@ -318,6 +321,37 @@ the ID of a separately committed terrain snapshot. Load with
 attachment and refresh residency before swapping owners. Restoring cold
 pages needs scratch space next to the file. The application owns pending
 commands, camera state and external heat sources.
+
+## Junction
+
+```sh
+ROXLAP_GPU=1 ROXLAP_SCENE=Junction cargo run --release -p roxlap-scene-demo
+```
+
+![The right branch feeds both side tanks through the open bypass](../../docs/gallery/junction.png)
+
+The three tanks and the channels below them contain 194 cells of water.
+The two wheels turn as the pumps return water from the side tanks to the
+middle one. The upper readout shows mean levels from left to right.
+
+1. Press **1** to close the left branch. The left pump keeps draining its tank.
+2. Press **3** to open the bypass. The left tank now receives water through
+   the right branch. Watch the bands along the front channel move to the left.
+3. Press **2** to close the right branch, then **1** to reopen the left.
+   The bypass now carries water to the right.
+4. Press **U** to stop both pumps. With all three tanks connected, each
+   water level approaches 5⅓ cells above the channel.
+
+**X** isolates the middle tank from both branches while the pumps can
+still return water. **C** toggles the overhead view, **P** pauses and **R**
+resets. For a repeatable recording, set `ROXLAP_JUNCTION=take` to advance
+one tick per frame and operate the valves automatically for a 30 fps capture.
+
+**Flow/s** shows signed pressure flow in cell volumes per second for the
+last tick. Positive flow goes out to each tank at I and II, left to right
+at III and out of the middle tank at X. The animated bands smooth those
+measurements over several ticks. The [circuit](../roxlap-scene-demo/src/scenes/thermae/junction/circuit.rs)
+uses the same gates and finite transfers as the solver.
 
 ## Ballast
 
@@ -414,8 +448,52 @@ can hold fluid. Check the returned amount on each transfer and keep any
 unaccepted supply. `sample` returns `None` at closed or unloaded cells.
 `connected` checks a shared face in both directions. `add_pipe` accepts
 an ordered horizontal path including both bottom corners of a U. Leave
-out the path for strictly local flow. See the [working layout](../roxlap-scene-demo/src/scenes/thermae/bath.rs)
+out both pipes and networks for strictly local flow. See the
+[working layout](../roxlap-scene-demo/src/scenes/thermae/bath.rs)
 and [regression cases](src/flow/tests.rs).
+
+For a junction, open the channel and risers as ordinary fluid cells. Mark
+the bottom corner of each riser and the inclusive search rectangle once.
+The rectangle only limits pressure searches. Its walls and channels come
+from the actual cell and face masks.
+
+```rust
+use roxlap_fluids::flow::{FluidWorld, FULL, Species};
+let mut w = FluidWorld::default();
+let taps = [[0, -2, 0], [-2, 0, 0], [2, 0, 0]];
+for p in (-2..=2).map(|x| [x, 0, 0]).chain([[0, -1, 0], taps[0]]) {
+    w.set_open(p, true);
+    w.add(p, Species::Water, FULL);
+}
+for [x, y, _] in taps {
+    w.set_open([x, y, -1], true);
+}
+w.add([0, -2, -1], Species::Water, FULL);
+assert!(w.add_pressure_network([-2, -2, 0], [2, 0, 0], &taps));
+let mut stem = 0;
+let stats = w.tick_with_pressure(|a, b, q| {
+    if a == taps[0] && b == [0, -1, 0] {
+        stem += q;
+    }
+});
+assert_eq!(stem, FULL / 2);
+assert_eq!(stats.pressure, u64::from(stem));
+```
+
+`add_pressure_network` accepts 2–16 distinct taps on one horizontal layer
+of up to 1,024 cells. Survey rectangles must be disjoint in XY and must
+exclude existing pipes. Invalid registrations return `false`. A filled
+path conducts between risers according to the difference in water height
+and the path length. Closing a gate, cutting a new channel or parking a
+page changes which routes can conduct on the next active tick. Water can
+fill a dry branch from the near end. A trapped gas pocket can block it.
+
+`tick_with_pressure` advances a whole tick. Its callback meters each directed
+horizontal face on each network transfer, including priming. Sum the
+crossings of a chosen face in each direction and subtract for net flow.
+`FlowStats::pressure` counts each parcel once, including legacy pipes.
+The callback excludes legacy pipes, pumps and local redistribution.
+See the [network tests](src/flow/network_tests.rs) for more examples.
 
 `tick_with_flow` advances the same step as `tick`. Its callback receives
 each nonzero water transfer between neighbouring cells in sweep order,

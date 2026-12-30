@@ -4,8 +4,10 @@ Design study, 2026-12-30. Baseline [Roxlap 0.34.0](../../CHANGELOG.md)
 at `973225f`. The [standalone experiment](fluids/main.rs) runs on the CPU.
 The [flow kernel](../../crates/roxlap-fluids/src/flow.rs) powers the
 [Thermae water bench](../../crates/roxlap-fluids/README.md#water-and-steam),
-the [Cascades dam](../../crates/roxlap-fluids/README.md#cascades)
-and the [Estuary canal](../../crates/roxlap-fluids/README.md#estuary).
+the [Cascades dam](../../crates/roxlap-fluids/README.md#cascades),
+the [Estuary canal](../../crates/roxlap-fluids/README.md#estuary),
+the [Ballast tank](../../crates/roxlap-fluids/README.md#ballast)
+and the [Junction waterworks](../../crates/roxlap-fluids/README.md#junction).
 The **Engine proposal** below describes the wider streaming,
 thermal and scheduling design. The current kernel owns its own pages and
 does not change scene save fields.
@@ -46,6 +48,11 @@ starts with the sluice shut and both thermal contacts enabled.
   the four widths below first reach the quarter-cell threshold after
   **17, 20, 38 and 136 ticks** respectively. The table retains the original
   dense probe results for comparison.
+- **Junctions.** [Junction](../../crates/roxlap-fluids/README.md#junction)
+  uses `add_pressure_network` to mark three risers in one rectangle.
+  The solver discovers the tee and the bypass from live water and open
+  faces. The wheels use actual pump deliveries. `tick_with_pressure`
+  meters pressure crossings in either direction.
 - **Scheduling.** [FlowWorker](../../crates/roxlap-fluids/src/flow/worker.rs)
   accepts one batch at a time. It yields between bounded units without
   changing sweep order and publishes only completed deltas. Estuary runs
@@ -60,7 +67,7 @@ starts with the sluice shut and both thermal contacts enabled.
   Unloaded edges seal until their neighbours return. Cold pages and their
   inventories stay part of the world. [F5 and F9](../../crates/roxlap-fluids/src/flow/checkpoint.rs)
   save and restore the whole domain with a terrain attachment. Incremental
-  checkpoint deltas and automatic pipe network discovery remain open.
+  checkpoint deltas and discovery of unmarked 3D caves remain open.
 - **Heat.** The [thermal ledger](../../crates/roxlap-fluids/src/flow/thermal.rs)
   adds 16 KiB on the first nonzero sensible heat in a page. Water, smoke
   and steam advect energy through open faces, pipes and displacement.
@@ -389,6 +396,33 @@ overshoot for the two unit columns in the probe. For wider basins debit
 actual surface columns and recompute their heads as they empty or fill.
 Avoid treating every branch as an independent copy of the same supply.
 
+The [network solver](../../crates/roxlap-fluids/src/flow/network.rs)
+implements the bounded horizontal case. Mark 2–16 risers in a rectangle
+of at most 1,024 cells. Active networks compare the floor's open faces,
+saturation and presence of free space with the previous scan. Changes or unfinished
+priming trigger a breadth-first search from each tap. Each pair uses one
+shortest flooded path. A loop supplies a detour when a gate closes. The
+solver does not distribute one pair's demand across all parallel paths.
+
+Each local crossing and each priming transfer consumes capacity on its
+faces. The remaining offers share donor, intake and face budgets, ordered by
+head difference with rotating ties. A port can supply or receive during
+the balancing pass. It cannot spend its receipts in the same pass. The
+[regressions](../../crates/roxlap-fluids/src/flow/network_tests.rs) exercise
+a tee, a cut bypass, isolated channels, sleeping pages, gas locks, replay,
+layer boundaries and single-unit worker slices.
+
+A local release run of the [Junction circuit](../../crates/roxlap-scene-demo/src/scenes/thermae/junction/circuit.rs)
+measured the pump transfers, solver, meters and three level averages.
+Each case used six runs of 420 ticks with a 21 × 12 survey, 50 channel
+cells and three 3 × 3 reservoirs. The p95 cost was **0.090 ms** with both
+branches open, **0.090 ms** switching one valve every tick, **0.089 ms**
+during the scripted tour and **0.009 ms** at rest after 800 unpowered
+ticks. These are single-machine measurements without drawing, worker
+handoff, streaming or a collapse.
+
+The following steps describe the broader target for unmarked terrain.
+
 1. Start with **simple passages**. Discover maximal unbranched runs of
    open faces between two ports. A port touches a free surface or a
    contiguous wet column leading to one. Allow an authored route as a hint,
@@ -552,9 +586,11 @@ the 0.5 ms presentation target. The filter leaves simulation mass unchanged.
    test saves during condensation and compares the next 340 ticks and
    final checkpoint bytes with uninterrupted operation. Temperature-driven
    smoke lift and pressure-dependent phase changes remain open.
-4. **Networks and scale.** Add junctions and unmarked caves, benchmark a
-   breach during a Foundry collapse, then consider optional room atmospheres
-   and buoyancy forces. Keep the two-port mode usable on its own.
+4. **Networks and scale.** Junction now demonstrates branched channels,
+   shared capacity and rerouting through a loop. The original two-port
+   mode runs independently. Next, measure a breach during a Foundry collapse
+   and extend discovery to unmarked caves. Room atmospheres and buoyancy
+   forces remain separate follow-ups.
 
 ### Background
 

@@ -125,6 +125,10 @@ Choose [**Ballast**](crates/roxlap-fluids/README.md#ballast) for a sealed
 tank experiment. Lower the piston with **X**, switch to the side gauge with
 **C** and drop the floating crate with **B**.
 
+In [**Junction**](crates/roxlap-fluids/README.md#junction), close the left
+branch with **1** and open the bypass with **3**. Follow the moving bands
+as water takes the long way around to the same tank.
+
 ## What is Voxlap?
 
 Voxlap is the voxel rendering engine [Ken Silverman](http://advsys.net/ken/)
