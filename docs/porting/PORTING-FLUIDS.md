@@ -661,6 +661,20 @@ the 0.5 ms presentation target. The filter leaves simulation mass unchanged.
    submerged passages. Bent caves, room atmospheres and buoyancy
    forces remain separate follow-ups.
 
+### Deferred Sun Dam work
+
+- [ ] **Pressure around bends.** Extend automatic passage discovery beyond
+  straight runs. Start with an unmarked L-shaped cut and then a winding
+  passage across a page boundary. Compare the final levels with an authored
+  pipe, check that a closed face or a dry crest stops pressure, and repeat
+  after a save and reload. Local spreading already turns corners.
+- [ ] **Openings smaller than a 4×4×4 cell.** A single remaining solid
+  voxel currently seals an entire fluid cell. Derive connected face openings
+  and available volume from the terrain inside the cell. Test an offset
+  through-hole, a shallow groove, two disconnected pockets and an intact
+  one-voxel membrane. Check that widening a hole changes the flow rate and
+  that cutting a pocket underwater preserves total water.
+
 ### Background
 
 [Petri Purho's GDC talk](https://www.youtube.com/watch?v=prXuyMCgbTc)
