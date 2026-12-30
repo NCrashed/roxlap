@@ -237,6 +237,7 @@ scene's start pose.
 | [**Thermae**](../roxlap-fluids/README.md) | `1` heat · `2` coast · `3` freeze · `4` steam pump (`I` spray, `L` load) · `B` brake or lock · [`5` water](../roxlap-fluids/README.md#water-and-steam) (`G` sluice, `V` valve, `U` pump, `C` cool, `F` flue) · `H` fire · `P` pause · `R` reset. |
 | [**Cascades**](../roxlap-fluids/README.md#cascades) | Breach the dam with `X`, brace the store with `G` and follow floating crates with `F`. |
 | [**Estuary**](../roxlap-fluids/README.md#estuary) | Dig or build with the mouse, breach the lock with `X`, travel with `C`, pause with `P`, save or load with `F5` / `F9`, reset with `R`. |
+| [**Ballast**](../roxlap-fluids/README.md#ballast) | Lower or raise the piston with `X`, drop the crate with `B`, switch views with `C`, pause with `P`, reset with `R`. |
 | **Empty**      | A blank world (sky only) — the minimal `DemoScene`.                                         |
 
 Each scene's specific controls show in the on-screen HUD (`F1`).

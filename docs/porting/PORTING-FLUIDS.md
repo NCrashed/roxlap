@@ -93,7 +93,7 @@ to the terrain. Each dam cell covers
 a six-voxel cube. A cut removes masonry from the top, then opens fluid
 cells until a terrain probe finds the next solid block. Repeating the
 same cut leaves the water alone. Rebuilding the wall resets the entire
-basin. Placing solids into arbitrary wet cells remains an open problem.
+basin. Ballast tests moving solids independently of these terrain edits.
 
 The basin starts with 2,088 full cells of water uphill and 232 below.
 Each horizontal column has one floor and one free surface. The scene
@@ -130,8 +130,38 @@ limit bound thin films. Rapier samples each selected box at 27 rotating
 points, accounting for the velocity of the body at each point. Two
 successful 60 Hz steps complete each 30 Hz water tick. A pending terrain
 collider delays the next tick without accumulating forces. The door
-changes the flow grid once. Displaced volume and opposite impulses from
-moving cargo remain future work.
+changes the flow grid once. Loose cargo in Cascades samples the water
+without changing the grid.
+
+### Displacement in a sealed tank
+
+[Ballast](../../crates/roxlap-fluids/README.md#ballast) couples an upright
+24 × 10 × 16 domain to one kinematic piston and one vertically guided
+Rapier box. Cells measure 25 cm per side. The two bodies displace water
+independently. The float samples the 24 columns immediately outside its
+5 × 5 footprint. Summing liquid quanta gives a useful waterline in this
+single-basin geometry. A strict pressure head stops at the first partial
+layer, even if an unfinished redistribution leaves more liquid above it.
+The pressure solver retains its contiguous-column rule.
+
+The [placement transaction](../../crates/roxlap-fluids/src/flow/displacement.rs)
+checks the previous footprint, then groups connected wet donor cells
+across open faces. Each group launches one breadth-first search in a fixed
+neighbour order. This avoids flooding the same basin once per piston cell.
+The search can traverse the incoming slab and reach newly released cells.
+Retained solids, closed faces and non-resident space stay sealed. Destinations
+share staged capacity across groups. Only a complete plan changes the masks,
+publishes dirty pages and wakes the affected fluid. A rejected proposal
+leaves the entire old footprint and inventory intact. The search budget
+counts dequeued cells across groups, in addition to the footprint scans.
+
+The [regression](../../crates/roxlap-scene-demo/src/scenes/thermae/ballast/tests.rs)
+checks the inventory after every tick of a full stroke, reversal and drop.
+It also fills all headroom to check refusal and drains the tank for a retry.
+A cold collider can interrupt a physics pair without repeating the stroke.
+The box snaps to whole cells with hysteresis while its visible position and
+buoyancy remain continuous. This test covers volume and buoyancy feedback.
+Arbitrary rotations, swept footprints and momentum feedback remain open.
 
 ### Measure the combined solver
 
@@ -252,7 +282,7 @@ per domain, one fluid cell per voxel, +Z down. Convert scale at the
 adapter. Keep the CPU kernel independent of the scene, Rapier and GPU.
 Use signed page coordinates with Euclidean division. Independent grids
 exchange mass only through explicit ports. Arbitrarily tilted dynamic
-tanks and two-way rigid-body interaction are later work.
+tanks and momentum exchange with rigid bodies are later work.
 
 - **Terrain** supplies solid occupancy and optional face conductance for
   liquids, gas and heat separately. A grille can vent steam and hold water.
@@ -503,9 +533,9 @@ the 0.5 ms presentation target. The filter leaves simulation mass unchanged.
    repeat commands at the same tick and restore both live and cold pages.
 2. **Playable water.** Thermae circulates water and vapour. Cascades
    couples the flood to cargo and a breakable door. Estuary edits real
-   terrain and streams fluid pages during travel. Next test two-way
-   displacement by moving bodies, starting with a sealed tank and a
-   floating crate. Track rejected volume and wake both sides of each edit.
+   terrain and streams fluid pages during travel. Ballast tests two-way
+   displacement in a sealed tank with a floating crate. Rejected moves
+   report volume and work. Successful edits wake the affected pages.
 3. **Steam room.** The furnace, cold roof and flue run on explicit phase
    budgets. Add sensible heat and a finite heat ledger, then test
    save/reload mid-condensation.

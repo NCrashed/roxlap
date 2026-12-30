@@ -166,8 +166,8 @@ water supply. A cut exposes cells to the local flow solver. Only the three
 dam panels are editable. The wheels show the measured current without
 extracting energy. Spray, foam and flying stones are visual effects.
 Crates and the six released door panels are [rigid bodies](../roxlap-physics/README.md#floating-cargo).
-The intact door blocks flow. Floating cargo does not displace water or
-obstruct the solver.
+The intact door blocks flow. Cascades uses one-way buoyancy for loose
+cargo. See [Ballast](#ballast) for two-way displacement.
 
 Set `ROXLAP_CASCADES=burst` for an automatic breach after 1.5 simulated
 seconds. For an offline 30 fps sequence use `ROXLAP_CASCADES=take` with
@@ -271,6 +271,71 @@ the ID of a separately committed terrain snapshot. Load with
 attachment and refresh residency before swapping owners. Restoring cold
 pages needs scratch space next to the file. The application owns pending
 commands, camera state and external heat sources.
+
+## Ballast
+
+```sh
+ROXLAP_GPU=1 ROXLAP_SCENE=Ballast cargo run --release -p roxlap-scene-demo
+```
+
+![The same 26.25 cubic metres of water with the piston raised and lowered](../../docs/gallery/ballast.png)
+
+Press **X** to lower the copper piston. Watch the water climb the middle
+scale and lift the crate across the tank. **C** switches to a side view.
+Press **X** again to raise the piston, then **B** to lift and drop the
+same crate. **P** pauses the experiment and **R** resets it. For a scripted
+30 fps capture, set `ROXLAP_BALLAST=take`, `ROXLAP_CAPTURE=frames`,
+`ROXLAP_CAPTURE_MS=0` and `ROXLAP_CAPTURE_FRAMES=390`.
+
+The [cutaway tank](../roxlap-scene-demo/src/scenes/thermae/ballast)
+contains 26.25 m³ of water. Its front wall is invisible. The red stripe
+marks the level before inserting the crate. Each small division on the
+middle gauge is 12.5 cm. The two HUD heights are measured above the floor.
+The crate follows a vertical guide. Rapier samples water around its rim
+twice per fluid tick. Both the crate and the piston exclude fluid from the
+cells they occupy. The rest of the water has to fit in the remaining space.
+
+### Moving a solid
+
+Keep one disjoint set of occupied cells per object. Start with an empty
+set and pass an empty destination to remove the object.
+
+```rust
+use roxlap_fluids::flow::{FluidWorld, Species, FULL};
+use std::collections::BTreeSet;
+
+let mut tank = FluidWorld::default();
+let bottom = [0, 0, 1];
+let top = [0, 0, 0];
+tank.set_open(bottom, true);
+tank.set_open(top, true);
+tank.add(bottom, Species::Water, FULL);
+
+let mut occupied = BTreeSet::new();
+let proposed = BTreeSet::from([bottom]);
+let moved = tank.move_solid(&occupied, &proposed, 32).unwrap();
+occupied = proposed;
+assert_eq!(moved.displaced.water, u64::from(FULL));
+assert_eq!(tank.sample(top).unwrap().water, FULL);
+tank.move_solid(&occupied, &BTreeSet::new(), 0).unwrap();
+tank.tick();
+assert_eq!(tank.sample(bottom).unwrap().water, FULL);
+```
+
+`move_solid` scans both footprints and searches through open faces within
+a shared cell visit budget. Water, steam and smoke can enter cells released
+by the move. A closed valve, wall or missing page blocks that path. The
+operation preserves the underlying terrain and valves. On failure keep
+the old pose and footprint. `RejectedMove` reports the reason, total fill
+under the proposed new cells and work spent. Only `SearchLimit` calls for
+retrying with a larger search budget.
+
+Keep both footprints resident during the move. The page archive and
+checkpoint include the occupied bits. Save the mapping from bodies to
+footprints with the application state. Older readers reject pages with
+the new occupancy flag. The API operates on whole cells. The caller handles
+swept collisions, rotation and the conversion from rigid bodies to cells.
+The volume transfer does not model a reaction impulse or compress the gas.
 
 ## Using the flow kernel
 

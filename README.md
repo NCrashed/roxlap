@@ -118,6 +118,10 @@ channel through the banks, travel downstream with **C** and save the
 terrain and water together with **F5**. Set `ROXLAP_SCENE=Estuary` in
 the command above or select it from the Tab menu.
 
+Choose [**Ballast**](crates/roxlap-fluids/README.md#ballast) for a sealed
+tank experiment. Lower the piston with **X**, switch to the side gauge with
+**C** and drop the floating crate with **B**.
+
 ## What is Voxlap?
 
 Voxlap is the voxel rendering engine [Ken Silverman](http://advsys.net/ken/)
