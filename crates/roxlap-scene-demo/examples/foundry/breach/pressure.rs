@@ -2,14 +2,14 @@
 //! the reservoir on launch and returns to the grid at the point of impact.
 use super::{FluidWorld, Flux, WaterJet, io, layout};
 use bincode::Options;
-use roxlap_fluids::flow::FULL;
+use roxlap_fluids::flow::{FULL, JetImpact};
 use roxlap_render::DynSpriteTransform as Pose;
 
 const LIMIT: usize = 2048;
 const SIZE: f32 = layout::SIZE as f32;
-const GRAVITY: f64 = 9.81 * 16. / layout::SIZE as f64;
+const GRAVITY: f64 = 9.81 * layout::UNITS_PER_METRE / layout::SIZE as f64;
 
-pub fn step(w: &mut FluidWorld, jets: &mut Vec<WaterJet>) {
+pub fn step(w: &mut FluidWorld, jets: &mut Vec<WaterJet>) -> Vec<JetImpact> {
     // Follow the local wall thickness so the first segment starts at the
     // outer stone face. A remaining membrane still seals the path.
     for y in 0..layout::DAM_ROWS {
@@ -28,10 +28,12 @@ pub fn step(w: &mut FluidWorld, jets: &mut Vec<WaterJet>) {
             }
         }
     }
+    let mut hits = Vec::new();
     jets.retain_mut(|jet| {
-        jet.advance(w);
+        hits.extend(jet.advance_with_impact(w));
         jet.water() > 0
     });
+    hits
 }
 
 // 0xff cannot start the original bincode vector length.
@@ -57,11 +59,9 @@ pub fn save(w: &FluidWorld, jets: &[WaterJet], flow: &Flux) -> io::Result<Vec<u8
 }
 
 fn inside(jet: &WaterJet) -> bool {
-    jet.segment().into_iter().all(|p| {
-        p.into_iter()
-            .zip(layout::START.into_iter().zip(layout::END))
-            .all(|(v, (lo, hi))| (f64::from(lo)..f64::from(hi)).contains(&v))
-    })
+    jet.segment()
+        .into_iter()
+        .all(|p| layout::inside(p.map(|x| x.floor() as i32)))
 }
 
 pub fn load(bytes: &[u8]) -> io::Result<(Vec<WaterJet>, Flux)> {

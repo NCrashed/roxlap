@@ -36,7 +36,8 @@ fn a_restore_cannot_discard_water_or_open_a_parked_cell() {
     assert!(Stone::sample(id, grid, &mut world, false).is_err());
     assert_eq!(world.inventory().water, u64::from(FULL));
     assert!(world.park([0; 3]).unwrap());
-    let (advance, result) = apply(&mut world, Command::Step(vec![[0; 3]]), &mut Vec::new());
+    let (advance, result) =
+        Driver::default().apply(&mut world, Command::Step(vec![[0; 3]], vec![]));
     assert!(!advance && result.is_err());
 }
 
@@ -214,9 +215,9 @@ fn the_lower_pool_floods_excavated_rooms_on_both_sides_and_below_the_floor() {
         grid.set_rect([-99, lo, 156].into(), [-96, hi, 159].into(), None);
     }
     let rooms = [[9, -3, 9], [9, 31, 9], [9, 15, 11]];
-    let mut jets = vec![];
+    let mut driver = Driver::default();
     let mut step = |scene: &Scene, w: &mut FluidWorld| {
-        let (_, reply) = apply(w, Command::Step(walls.holes(scene)), &mut jets);
+        let (_, reply) = driver.apply(w, Command::Step(walls.holes(scene), vec![]));
         reply.unwrap();
         for _ in 0..12 {
             w.tick();
@@ -256,9 +257,9 @@ fn the_water_rises_in_a_side_room_behind_a_submerged_cut() {
     let grid = scene.grid_mut(id).unwrap();
     grid.set_rect([-99, -70, 140].into(), [-96, -67, 159].into(), None);
     grid.set_rect([-99, -66, 156].into(), [-96, -59, 159].into(), None);
-    let mut jets = vec![];
+    let mut driver = Driver::default();
     for _ in 0..120 {
-        let (_, reply) = apply(&mut w, Command::Step(walls.holes(&scene)), &mut jets);
+        let (_, reply) = driver.apply(&mut w, Command::Step(walls.holes(&scene), vec![]));
         reply.unwrap();
         w.tick();
     }
@@ -323,7 +324,7 @@ fn a_new_riser_just_above_the_sill_can_start_pressure() {
     w.add(from, Species::Water, FULL);
     survey(&mut w);
     assert_eq!(w.tick().pressure, 0);
-    let (_, reply) = apply(&mut w, Command::Step(vec![to]), &mut vec![]);
+    let (_, reply) = Driver::default().apply(&mut w, Command::Step(vec![to], vec![]));
     reply.unwrap();
     assert_eq!(w.tick().pressure, u64::from(FULL / 2));
     assert_eq!(w.sample(to).unwrap().water, FULL / 2);
@@ -433,17 +434,161 @@ fn velocity_only_updates_do_not_rebuild_the_surface_or_reuse_stale_push() {
     let at = glam::DVec3::from_array(layout::origin([20, 1, 5]).map(f64::from)) + 2.;
     let mut flux = Flux::default();
     flux.record([20, 1, 5], [21, 1, 5], FULL);
-    basin.publish(false, Vec::new(), flux, 1);
+    basin.publish(false, Vec::new(), flux, 1, &Cells::new());
     assert!(basin.sample(at).unwrap().velocity.x > 0.);
-    basin.publish(false, Vec::new(), Flux::default(), 2);
+    basin.publish(false, Vec::new(), Flux::default(), 2, &Cells::new());
     assert_eq!(basin.sample(at).unwrap().velocity, glam::DVec3::ZERO);
     assert!(Arc::ptr_eq(&surface, &basin.surface()));
     let mut world = FluidWorld::default();
     open_panel(&mut world, 0);
     let mut jets = Vec::new();
     pressure::step(&mut world, &mut jets);
-    basin.publish(false, jets, Flux::default(), 3);
+    basin.publish(false, jets, Flux::default(), 3, &Cells::new());
     assert!(basin.state().airborne > 0);
-    basin.publish(false, Vec::new(), Flux::default(), 4);
+    basin.publish(false, Vec::new(), Flux::default(), 4, &Cells::new());
     assert_eq!(basin.state().airborne, 0);
+}
+
+#[test]
+fn a_full_cistern_has_room_to_displace_water_under_the_rim() {
+    let (scene, id) = platform();
+    let mut w = FluidWorld::for_grid(DOMAIN);
+    Stone::sample(id, scene.grid(id).unwrap(), &mut w, true).unwrap();
+    let initial = w.inventory();
+    let p = [20, 10, 0];
+    w.move_solid(&Cells::new(), &[p].into(), 64).unwrap();
+    assert_eq!(w.inventory(), initial);
+    assert_eq!(w.sample([20, 10, -1]).unwrap().water, FULL);
+    assert!(w.sample([20, -1, -1]).is_none());
+    assert!(w.sample([10, 10, -1]).is_none());
+    w.move_solid(&[p].into(), &Cells::new(), 0).unwrap();
+    w.tick();
+    let record = (true, pressure::save(&w, &[], &Flux::default()).unwrap());
+    let mut resumed = Basin::new(&scene, Some(&record)).unwrap();
+    for _ in 0..10 {
+        resumed.advance(&scene, false).unwrap();
+        assert_eq!(resumed.state().total, initial.water);
+    }
+}
+
+#[test]
+fn the_wetted_perimeter_supports_a_displacing_body_without_filling_a_dry_storey() {
+    use glam::DVec3;
+    let mut field = Field::default();
+    let mut mask = Cells::new();
+    for x in 3..=5 {
+        for y in 3..=5 {
+            for z in [4, 8, 9] {
+                mask.insert([x, y, z]);
+            }
+        }
+    }
+    let runs = [
+        ([2, 4, 9], 1.5),
+        ([6, 4, 9], 1.5),
+        ([4, 2, 9], 1.5),
+        ([4, 6, 9], 1.5),
+    ];
+    field.refresh(&runs, &[], &Flux::default());
+    field.support(&mask);
+    let at = DVec3::from_array(layout::origin([4, 4, 9]).map(f64::from)) + 2.;
+    let water = field.sample(at).unwrap();
+    assert_eq!((water.surface_z, water.bed_z), (154., 160.));
+    assert!(field.sample(at - DVec3::Z * 20.).unwrap().surface_z >= 154.);
+    assert!(field.sample(at - DVec3::X * 12.).is_none());
+}
+
+#[test]
+fn a_moving_plug_raises_the_cistern_and_releases_the_same_cells_after_reload() {
+    use glam::{DQuat, DVec3, IVec3};
+    use roxlap_physics::{BodyState, VoxelVolume};
+    let (scene, _) = platform();
+    let mut basin = Basin::new(&scene, None).unwrap();
+    let total = basin.state().total;
+    let mut v = VoxelVolume::default();
+    v.set_voxel(IVec3::ZERO, Some(roxlap_scene::VoxColor(0x80ff_ffff)));
+    let shape = v.bake(DVec3::splat(0.5), 4.).unwrap().unwrap();
+    let cell = [20, 10, 2];
+    let position = DVec3::from_array(layout::origin(cell).map(f64::from)) + 2.;
+    let state = BodyState {
+        position,
+        rotation: DQuat::IDENTITY,
+        velocity: DVec3::ZERO,
+        sleeping: true,
+        suspended: false,
+    };
+    for _ in 0..3 {
+        basin
+            .advance_with_solids(&scene, false, [(dummy_body(), state, &shape)].into_iter())
+            .unwrap();
+    }
+    assert_eq!(basin.state().total, total);
+    let record = basin.save().unwrap();
+    let (world, _) =
+        FluidWorld::read_checkpoint(record.1.as_slice(), DOMAIN, 1, std::env::temp_dir()).unwrap();
+    assert!(world.is_solid(cell));
+    assert!(
+        layout::domain()
+            .filter(|p| p[2] < 0)
+            .any(|p| world.sample(p).is_some_and(|f| f.water > 0))
+    );
+    let mut copy = Basin::new(&scene, Some(&record)).unwrap();
+    assert_eq!(copy.surface(), basin.surface());
+    assert_eq!(copy.sample(position).unwrap().bed_z, 144.);
+    for _ in 0..6 {
+        basin.advance(&scene, false).unwrap();
+        copy.advance(&scene, false).unwrap();
+        assert_eq!(copy.surface(), basin.surface());
+        assert_eq!(copy.state().total, total);
+    }
+    let bytes = copy.save().unwrap().1;
+    let (world, _) =
+        FluidWorld::read_checkpoint(bytes.as_slice(), DOMAIN, 1, std::env::temp_dir()).unwrap();
+    assert!(!world.is_solid(cell));
+    assert!(world.sample(cell).unwrap().water > 0);
+}
+
+pub(super) fn dummy_body() -> BodyId {
+    PhysicsWorld::new(roxlap_physics::Config::default())
+        .unwrap()
+        .spawn(roxlap_physics::Body::ball(glam::DVec3::ZERO, 1., 1.))
+        .unwrap()
+}
+
+#[test]
+fn saving_a_completed_live_impact_applies_it_once_before_the_body_snapshot() {
+    use glam::DVec3;
+    use roxlap_physics::{Body, BuoyantVoxels, VoxelVolume};
+    let (scene, id) = platform();
+    let mut world = PhysicsWorld::new(roxlap_physics::Config::default()).unwrap();
+    let mut volume = VoxelVolume::default();
+    volume.set_voxel(glam::IVec3::ZERO, Some(roxlap_scene::VoxColor(0x80ff_ffff)));
+    let shape = volume.bake(DVec3::splat(0.5), 4.).unwrap().unwrap();
+    let position = DVec3::from_array(layout::origin([10, 10, 5]).map(f64::from)) + 2.;
+    let body = world
+        .spawn(Body::cuboid(position, DVec3::splat(2.), 50.))
+        .unwrap();
+    let mut w = FluidWorld::for_grid(DOMAIN);
+    Stone::sample(id, scene.grid(id).unwrap(), &mut w, true).unwrap();
+    let bore = [[8, 10, 5], [9, 10, 5], [10, 10, 5]];
+    w.add(bore[0], Species::Water, FULL);
+    let jet = w.launch_jet(&bore, 39.24).unwrap();
+    let record = pressure::save(&w, &[jet], &Flux::default()).unwrap();
+    let mut basin = Basin::new(&scene, Some(&(true, record))).unwrap();
+    let solid = BuoyantVoxels {
+        body,
+        shape: &shape,
+        density: 420.,
+    };
+    basin
+        .advance_world(&scene, true, &mut world, [solid].into_iter())
+        .unwrap();
+    assert_eq!(world.body(body).unwrap().velocity, DVec3::ZERO);
+    let record = basin.save_world(&mut world).unwrap();
+    let velocity = world.body(body).unwrap().velocity;
+    assert!(velocity.x > 0.);
+    basin.save_world(&mut world).unwrap();
+    let mut loaded = Basin::new(&scene, Some(&record)).unwrap();
+    loaded.save_world(&mut world).unwrap();
+    assert_eq!(world.body(body).unwrap().velocity, velocity);
 }

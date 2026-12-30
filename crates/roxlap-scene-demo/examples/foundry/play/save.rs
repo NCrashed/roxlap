@@ -77,11 +77,24 @@ impl Playground {
         if let Some(arcade) = &self.arcade {
             arcade.save_damage(out)?;
         }
+        self.save_debris_and_water(out)
+    }
+
+    fn save_debris_and_water(
+        &mut self,
+        out: &mut roxlap_physics::checkpoint::Writer,
+    ) -> io::Result<()> {
+        // Drain any last water tick before snapshotting body velocities.
+        let water = self
+            .water
+            .as_mut()
+            .map(|w| w.save_world(&mut self.world))
+            .transpose()?;
         self.works
             .save_pile(&mut self.world, &mut self.scene, &mut self.chips, out)?;
         self.works.save_props(&self.world, &self.debris, out)?;
-        if let Some(w) = &mut self.water {
-            out.write(&w.save()?)?;
+        if let Some(record) = water {
+            out.write(&record)?;
         }
         Ok(())
     }

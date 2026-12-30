@@ -5,9 +5,10 @@ use glam::IVec3;
 use roxlap_fluids::flow::Pos;
 use roxlap_scene::{Grid, SpanOp};
 
+pub(super) const UNITS_PER_METRE: f64 = 16.;
 pub(super) const SIZE: i32 = 4;
 // Include the terrace, side stairs, outer walks and six layers under
-// the paving. Each column stays within a single vertical fluid page.
+// the paving. The cistern has one extra layer across the vertical page seam.
 pub(super) const START: Pos = [-6, -5, 0];
 pub(super) const END: Pos = [26, 34, 16];
 pub(super) const SILL: i32 = 6;
@@ -49,6 +50,20 @@ pub(super) fn cells() -> impl Iterator<Item = Pos> {
 
 pub(super) fn full([x, y, z]: Pos) -> bool {
     (17..25).contains(&x) && (0..DAM_ROWS).contains(&y) && (0..SILL).contains(&z)
+}
+
+// The rear wall ends at z=116. Keep one layer of headroom inside
+// the rim so an immersed object can raise an initially full cistern.
+pub(super) fn domain() -> impl Iterator<Item = Pos> {
+    cells().chain((17..25).flat_map(|x| (0..DAM_ROWS).map(move |y| [x, y, -1])))
+}
+
+pub(super) fn inside([x, y, z]: Pos) -> bool {
+    if z == -1 {
+        return full([x, y, 0]);
+    }
+    let p = [x, y, z];
+    (0..3).all(|i| (START[i]..END[i]).contains(&p[i]))
 }
 
 // A chip that leaves even a thin stone membrane cannot start a flood.

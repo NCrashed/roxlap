@@ -3,10 +3,13 @@
 //! of the structural solver is an input to water transport.
 mod current;
 pub(crate) mod layout;
+mod obstacles;
 mod pressure;
 mod surface;
 use current::{Field, Flux};
+use obstacles::{Cells, Obstacles, Push, Solid};
 use roxlap_fluids::flow::{FULL, FlowFrame, FlowWorker, FluidWorld, Pos, Species, WaterJet};
+use roxlap_physics::{BodyId, BodyState, PhysicsWorld, VoxelShape};
 use roxlap_scene::{Grid, GridId, Scene};
 use std::{collections::BTreeMap, io, num::NonZeroUsize, sync::Arc};
 use surface::{Page, State};
@@ -15,12 +18,12 @@ pub use surface::{Surface, WaterView};
 pub(crate) const DOMAIN: u64 = 0x4655_4e44;
 enum Command {
     View(Flux),
-    Step(Vec<Pos>),
+    Step(Vec<Pos>, Vec<Solid>),
     Save(Flux),
 }
 
 enum Update {
-    Flight(Vec<WaterJet>, Flux),
+    Flight(Vec<WaterJet>, Flux, Arc<Cells>, Vec<Push>),
     Record(Vec<u8>),
 }
 type Reply = io::Result<Update>;
@@ -31,24 +34,52 @@ fn survey(w: &mut FluidWorld) {
     w.rebuild_pipes(layout::cells().filter(|p| p[2] >= layout::SILL));
 }
 
-fn apply(w: &mut FluidWorld, cmd: Command, jets: &mut Vec<WaterJet>) -> (bool, Reply) {
-    match cmd {
-        Command::View(flow) => (false, Ok(Update::Flight(jets.clone(), flow))),
-        Command::Step(holes) => {
-            let changed = holes.iter().any(|p| p[2] >= layout::SILL - 1);
-            for p in holes {
-                if !w.set_open(p, true) {
-                    return (false, Err(io::Error::other("blocked sluice cell")));
-                }
-            }
-            if changed {
-                survey(w);
-            }
-            pressure::step(w, jets);
-            (true, Ok(Update::Flight(jets.clone(), Flux::default())))
-        }
-        Command::Save(flow) => (false, pressure::save(w, jets, &flow).map(Update::Record)),
+#[derive(Default)]
+struct Driver {
+    jets: Vec<WaterJet>,
+    solids: Obstacles,
+}
+
+impl Driver {
+    fn frame(&self, flow: Flux, pushes: Vec<Push>) -> Update {
+        Update::Flight(self.jets.clone(), flow, self.solids.mask.clone(), pushes)
     }
+
+    fn apply(&mut self, w: &mut FluidWorld, cmd: Command) -> (bool, Reply) {
+        match cmd {
+            Command::View(flow) => (false, Ok(self.frame(flow, Vec::new()))),
+            Command::Step(holes, bodies) => {
+                let result = self.step(w, holes, &bodies);
+                (result.is_ok(), result)
+            }
+            Command::Save(flow) => (
+                false,
+                pressure::save(w, &self.jets, &flow).map(Update::Record),
+            ),
+        }
+    }
+
+    fn step(&mut self, w: &mut FluidWorld, holes: Vec<Pos>, bodies: &[Solid]) -> Reply {
+        if !holes.is_empty() {
+            self.solids.without_mask(w, |w| open_holes(w, holes))?;
+        }
+        let mut hits = self.solids.update(w, bodies, &mut self.jets)?;
+        hits.extend(pressure::step(w, &mut self.jets));
+        Ok(self.frame(Flux::default(), self.solids.pushes(hits)))
+    }
+}
+
+fn open_holes(w: &mut FluidWorld, holes: Vec<Pos>) -> io::Result<()> {
+    let changed = holes.iter().any(|p| p[2] >= layout::SILL - 1);
+    for p in holes {
+        if !w.set_open(p, true) {
+            return Err(io::Error::other("blocked sluice cell"));
+        }
+    }
+    if changed {
+        survey(w);
+    }
+    Ok(())
 }
 
 struct Stone {
@@ -60,7 +91,7 @@ struct Stone {
 impl Stone {
     fn sample(id: GridId, grid: &Grid, w: &mut FluidWorld, fresh: bool) -> io::Result<Self> {
         let mut solid = Vec::new();
-        for p in layout::cells() {
+        for p in layout::domain() {
             if layout::blocked(grid, p) {
                 solid.push(p);
                 if !w.set_open(p, false) {
@@ -106,21 +137,19 @@ pub struct Basin {
     phase: bool,
     flux: Flux,
     field: Field,
+    pushes: Vec<Push>,
 }
 
-fn worker(
-    world: FluidWorld,
-    mut jets: Vec<WaterJet>,
-) -> io::Result<FlowWorker<Command, Reply, Page>> {
-    // At most 3 × 4 resident pages, including the dry outer walks.
+fn worker(world: FluidWorld, mut driver: Driver) -> io::Result<FlowWorker<Command, Reply, Page>> {
+    // Twelve court pages and two pages of headroom under the rim.
     // Allow a full sweep with seams and projection in one grant.
     FlowWorker::spawn_projected_with_flow(
         world,
         NonZeroUsize::new(256).unwrap(),
-        move |w, cmd| apply(w, cmd, &mut jets),
+        move |w, cmd| driver.apply(w, cmd),
         surface::project,
         |reply, a, b, n| {
-            if let Ok(Update::Flight(_, flow)) = reply {
+            if let Ok(Update::Flight(_, flow, ..)) = reply {
                 flow.record(a, b, n);
             }
         },
@@ -139,8 +168,10 @@ impl Basin {
         };
         let (jets, flux) = pressure::load(&attachment)?;
         world.set_free_fall(true);
-        let stone = Stone::sample(id, grid, &mut world, record.is_none())?;
-        let worker = worker(world, jets)?;
+        let solids = Obstacles::restore(&world);
+        let stone =
+            solids.without_mask(&mut world, |w| Stone::sample(id, grid, w, record.is_none()))?;
+        let worker = worker(world, Driver { jets, solids })?;
         let mut this = Self {
             stone,
             worker,
@@ -148,6 +179,7 @@ impl Basin {
             surface: Arc::default(),
             phase,
             field: Field::default(),
+            pushes: Vec::new(),
             flux: Flux::default(),
         };
         this.submit(Command::View(flux))?;
@@ -165,19 +197,21 @@ impl Basin {
         let tick = frame.tick;
         match frame.apply_to(&mut self.pages)? {
             Update::Record(record) => Ok(record),
-            Update::Flight(jets, flow) => {
-                self.publish(dirty, jets, flow, tick);
+            Update::Flight(jets, flow, mask, pushes) => {
+                self.pushes.extend(pushes);
+                self.publish(dirty, jets, flow, tick, &mask);
                 Ok(Vec::new())
             }
         }
     }
-    fn publish(&mut self, dirty: bool, jets: Vec<WaterJet>, flow: Flux, tick: u64) {
+    fn publish(&mut self, dirty: bool, jets: Vec<WaterJet>, flow: Flux, tick: u64, mask: &Cells) {
         let changed = dirty || !jets.is_empty() || self.surface.has_jets();
         if changed {
             self.surface = Arc::new(Surface::collect(&self.pages, jets, tick));
         }
         if changed || self.flux != flow {
             self.surface.refresh_field(&mut self.field, &flow);
+            self.field.support(mask);
         }
         self.flux = flow;
     }
@@ -185,23 +219,68 @@ impl Basin {
         let frame = self.worker.wait()?;
         self.accept(frame)
     }
+    #[cfg(test)]
+    pub fn advance(&mut self, scene: &Scene, live: bool) -> io::Result<()> {
+        self.advance_with_solids(scene, live, std::iter::empty())
+    }
+
     /// Physics advances at 60 Hz. Keep at most one water request in flight.
     /// The live host never waits for it. Replays consume exactly one per pair.
-    pub fn advance(&mut self, scene: &Scene, live: bool) -> io::Result<()> {
+    pub fn advance_world<'a>(
+        &mut self,
+        scene: &Scene,
+        live: bool,
+        world: &mut PhysicsWorld,
+        solids: impl Iterator<Item = roxlap_physics::BuoyantVoxels<'a>>,
+    ) -> io::Result<()> {
+        let bodies = solids.filter_map(|solid| {
+            world
+                .body(solid.body)
+                .map(|state| (solid.body, state, solid.shape))
+        });
+        self.advance_with_solids(scene, live, bodies)?;
+        self.push_bodies(world)
+    }
+
+    fn advance_with_solids<'a>(
+        &mut self,
+        scene: &Scene,
+        live: bool,
+        bodies: impl Iterator<Item = (BodyId, BodyState, &'a VoxelShape)>,
+    ) -> io::Result<()> {
         if let Some(frame) = self.worker.poll()? {
             self.accept(frame)?;
         }
         self.phase = !self.phase;
         if !self.phase && !self.worker.busy() {
             let holes = self.stone.holes(scene);
-            self.submit(Command::Step(holes))?;
+            let solids = bodies
+                .filter(|(_, body, _)| !body.suspended)
+                .map(|(id, body, shape)| Solid {
+                    id,
+                    position: body.position,
+                    rotation: body.rotation,
+                    shape: shape.clone(),
+                })
+                .collect();
+            self.submit(Command::Step(holes, solids))?;
             if !live {
                 self.finish()?;
             }
         }
         Ok(())
     }
-    pub fn save(&mut self) -> io::Result<(bool, Vec<u8>)> {
+    fn push_bodies(&mut self, world: &mut PhysicsWorld) -> io::Result<()> {
+        self.pushes.drain(..).try_for_each(|push| push.apply(world))
+    }
+
+    pub fn save_world(&mut self, world: &mut PhysicsWorld) -> io::Result<(bool, Vec<u8>)> {
+        let record = self.save()?;
+        self.push_bodies(world)?;
+        Ok(record)
+    }
+
+    fn save(&mut self) -> io::Result<(bool, Vec<u8>)> {
         if self.worker.busy() {
             self.finish()?;
         }

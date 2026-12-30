@@ -916,13 +916,19 @@ impl Playground {
             self.world
                 .catch_up_walker(&self.scene, self.walker, self.motion(input), missed)?;
         }
-        self.resolve_damage(std::mem::take(&mut input.demolish))?;
-        if let Some(w) = &mut self.water {
-            w.advance(&self.scene, live)?;
-        }
+        self.step_damage_and_water(input, live)?;
         self.driven = false;
         self.respawn_if_fallen()?;
         Ok(true)
+    }
+
+    // Capture the surviving fragments and the new openings in the same tick.
+    fn step_damage_and_water(&mut self, input: &mut Controls, live: bool) -> io::Result<()> {
+        self.resolve_damage(std::mem::take(&mut input.demolish))?;
+        if let Some(w) = &mut self.water {
+            w.advance_world(&self.scene, live, &mut self.world, self.works.buoyant())?;
+        }
+        Ok(())
     }
 
     fn respawn_if_fallen(&mut self) -> io::Result<()> {

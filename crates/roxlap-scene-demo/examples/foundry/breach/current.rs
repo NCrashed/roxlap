@@ -32,8 +32,7 @@ impl Flux {
 
     pub fn valid(&self) -> bool {
         self.0.iter().all(|(p, v)| {
-            (0..3).all(|i| (START[i]..END[i]).contains(&p[i]))
-                && v.iter().all(|n| n.unsigned_abs() <= 2 * FULL)
+            super::layout::inside(*p) && v.iter().all(|n| n.unsigned_abs() <= 2 * FULL)
         })
     }
 
@@ -105,5 +104,114 @@ impl Field {
             let distance = |w: &WaterColumn| (w.surface_z - point.z).max(point.z - w.bed_z);
             distance(a).total_cmp(&distance(b))
         })
+    }
+}
+
+// Extend the measured waterline into the volume occupied by an obstacle
+// for buoyancy queries only. Never feed these spans back to the solver.
+impl Field {
+    pub fn support(&mut self, mask: &super::Cells) {
+        let spans: Vec<_> = mask
+            .iter()
+            .filter_map(|&p| {
+                let span = self.perimeter(p, mask)?;
+                Some((index(p)?, span))
+            })
+            .collect();
+        for (i, span) in spans {
+            join(&mut self.columns[i], span);
+        }
+    }
+
+    fn perimeter(&self, p: Pos, mask: &super::Cells) -> Option<WaterColumn> {
+        let top = f64::from(origin(p)[2]);
+        let bed = top + f64::from(SIZE);
+        let mut depth = 0.;
+        let mut velocity = DVec3::ZERO;
+        let mut total = 0.;
+        for (axis, sign) in [(0, 1), (0, -1), (1, 1), (1, -1)] {
+            let mut q = p;
+            while mask.contains(&q) {
+                q[axis] += sign;
+            }
+            if let Some(w) = self.wet_edge(q, top, bed) {
+                let weight = 1. / f64::from(q[axis].abs_diff(p[axis]));
+                depth += (bed - w.surface_z.max(top)) * weight;
+                velocity += w.velocity * weight;
+                total += weight;
+            }
+        }
+        (total > 0.).then(|| WaterColumn::new(bed - depth / total, bed, velocity / total))
+    }
+
+    fn wet_edge(&self, p: Pos, top: f64, bed: f64) -> Option<WaterColumn> {
+        self.columns[index(p)?]
+            .iter()
+            .copied()
+            .find(|w| w.density > 0. && w.surface_z < bed && w.bed_z > top)
+    }
+}
+
+// A large probe can straddle two layers. Join touching spans and
+// depth-average velocity, leaving jets and separated pools independent.
+fn join(column: &mut Vec<WaterColumn>, mut span: WaterColumn) {
+    column.retain(|w| {
+        if w.density == 0. || w.bed_z < span.surface_z || w.surface_z > span.bed_z {
+            return true;
+        }
+        let a = w.bed_z - w.surface_z;
+        let b = span.bed_z - span.surface_z;
+        span.velocity = (w.velocity * a + span.velocity * b) / (a + b);
+        span.surface_z = span.surface_z.min(w.surface_z);
+        span.bed_z = span.bed_z.max(w.bed_z);
+        false
+    });
+    column.push(span);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::breach::Cells;
+
+    #[test]
+    fn wet_edges_interpolate_depth_and_velocity_by_distance_on_both_axes() {
+        let p = [4, 4, 9];
+        let mask = Cells::from([p, [5, 4, 9], [4, 5, 9]]);
+        let mut f = Field::default();
+        f.refresh(&[], &[], &Flux::default());
+        for (q, depth, speed) in [
+            ([3, 4, 9], 1., DVec3::X),
+            ([6, 4, 9], 2., DVec3::Y),
+            ([4, 3, 9], 3., DVec3::NEG_Y),
+            ([4, 6, 9], 4., DVec3::X * 4.),
+        ] {
+            f.columns[index(q).unwrap()].push(WaterColumn::new(160. - depth, 160., speed));
+        }
+        let span = f.perimeter(p, &mask).unwrap();
+        assert_eq!(span.surface_z, 160. - 7. / 3.);
+        assert_eq!(span.velocity, DVec3::new(1., -1. / 6., 0.));
+        assert!(f.wet_edge([6, 4, 9], 154., 158.).is_none());
+        assert!(f.wet_edge([6, 4, 9], 160., 164.).is_none());
+        f.columns[index([6, 4, 9]).unwrap()][0].density = 0.;
+        assert!(f.wet_edge([6, 4, 9], 156., 160.).is_none());
+    }
+
+    #[test]
+    fn touching_layers_share_velocity_but_air_gaps_and_jets_stay_separate() {
+        let mut jet = WaterColumn::new(154., 156., DVec3::X);
+        jet.density = 0.;
+        let mut column = vec![
+            WaterColumn::new(140., 144., DVec3::X),
+            WaterColumn::new(156., 160., DVec3::X * 3.),
+            jet,
+            WaterColumn::new(166., 168., DVec3::ZERO),
+        ];
+        join(&mut column, WaterColumn::new(154., 156., DVec3::Y * 6.));
+        assert_eq!(column.len(), 4);
+        let last = column.last().unwrap();
+        assert_eq!((last.surface_z, last.bed_z), (154., 160.));
+        assert_eq!(last.velocity, DVec3::new(2., 2., 0.));
+        assert!(column.iter().any(|w| w.density == 0.));
     }
 }

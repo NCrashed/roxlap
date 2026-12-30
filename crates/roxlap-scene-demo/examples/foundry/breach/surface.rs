@@ -20,6 +20,7 @@ pub struct State {
 pub struct Surface {
     pub state: State,
     runs: Vec<(Pos, f32)>,
+    rim: BTreeMap<[i32; 2], f32>,
     jets: Vec<Jet>,
     flight: Vec<WaterJet>,
     tick: u64,
@@ -57,6 +58,15 @@ pub(super) fn project(page: &FluidPage) -> Page {
     let mut surface = Surface::default();
     for x in x0.max(START[0])..(x0 + SIDE).min(END[0]) {
         for y in y0.max(START[1])..(y0 + SIDE).min(END[1]) {
+            if page.key()[2] < 0 {
+                let p = [x, y, -1];
+                let n = page.sample(p).unwrap_or_default().water;
+                if n != 0 && super::layout::inside(p) {
+                    surface.state.total += u64::from(n);
+                    surface.rim.insert([x, y], n as f32 / FULL as f32);
+                }
+                continue;
+            }
             let column: [u32; END[2] as usize] = std::array::from_fn(|i| {
                 page.sample([x, y, END[2] - 1 - i as i32])
                     .unwrap_or_default()
@@ -114,10 +124,29 @@ impl Surface {
             s.state.total += p.state.total;
             s.state.released += p.state.released;
             s.state.floor += p.state.floor;
+            s.rim.extend(&p.rim);
             s.runs.extend_from_slice(&p.runs);
             s.jets.extend_from_slice(&p.jets);
         }
+        s.join_rim();
         s
+    }
+
+    fn join_rim(&mut self) {
+        if self.rim.is_empty() {
+            return;
+        }
+        // Merge across the seam only when the water reaches layer zero.
+        for &mut ([x, y, z], ref mut depth) in &mut self.runs {
+            if *depth > z as f32
+                && let Some(top) = self.rim.remove(&[x, y])
+            {
+                *depth += top;
+            }
+        }
+        for ([x, y], depth) in std::mem::take(&mut self.rim) {
+            self.runs.push(([x, y, -1], depth));
+        }
     }
 }
 
@@ -125,7 +154,7 @@ const WIDTH: usize = (END[0] - START[0]) as usize + 2;
 const ROWS: usize = (END[1] - START[1]) as usize + 2;
 const SCALE: f32 = SIZE as f32;
 fn index([x, y, z]: Pos) -> usize {
-    ((z as usize * ROWS) + (y - START[1] + 1) as usize) * WIDTH + (x - START[0] + 1) as usize
+    (((z + 1) as usize * ROWS) + (y - START[1] + 1) as usize) * WIDTH + (x - START[0] + 1) as usize
 }
 
 // Average neighbouring tops relative to the same floor once a pit
@@ -149,7 +178,7 @@ impl WaterView {
         Self {
             pond: Pond::new(r),
             jets: Pool::medium(r, 0x64_df_ff, 7, 126),
-            depth: vec![0.; WIDTH * ROWS * END[2] as usize],
+            depth: vec![0.; WIDTH * ROWS * (END[2] + 1) as usize],
         }
     }
     fn corner(&self, [x, y, z]: Pos, dx: i32, dy: i32) -> f32 {
@@ -279,7 +308,7 @@ mod tests {
             assert_eq!(surface.state.total, u64::from(FULL / 4));
             assert_eq!(surface.state.floor, 0);
             assert!(index([x - 1, y - 1, z]) < index(at));
-            assert!(index([x + 1, y + 1, at[2]]) < WIDTH * ROWS * END[2] as usize);
+            assert!(index([x + 1, y + 1, at[2]]) < WIDTH * ROWS * (END[2] + 1) as usize);
         }
     }
 
@@ -295,10 +324,10 @@ mod tests {
         w.set_open([26, 0, 9], true);
         w.add([26, 0, 9], Species::Water, FULL);
         assert_eq!(project(&w.evict([26, 0, 9]).unwrap()).state.total, 0);
-        let mut indices = vec![false; WIDTH * ROWS * END[2] as usize];
+        let mut indices = vec![false; WIDTH * ROWS * (END[2] + 1) as usize];
         for x in START[0] - 1..=END[0] {
             for y in START[1] - 1..=END[1] {
-                for z in 0..END[2] {
+                for z in -1..END[2] {
                     let slot = &mut indices[index([x, y, z])];
                     assert!(!*slot);
                     *slot = true;

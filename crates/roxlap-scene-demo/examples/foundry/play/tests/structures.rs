@@ -617,8 +617,11 @@ fn breach_water_step_budget_during_collapse() {
     for _ in 0..300 {
         run(&mut p, &mut c, 2);
         let start = std::time::Instant::now();
-        water.advance(&p.scene, false).unwrap();
-        water.advance(&p.scene, false).unwrap();
+        for _ in 0..2 {
+            water
+                .advance_world(&p.scene, false, &mut p.world, p.works.buoyant())
+                .unwrap();
+        }
         times.push(start.elapsed());
         assert_eq!(water.state().total, initial);
         if p.arcade.as_ref().unwrap().pending() {
@@ -668,7 +671,7 @@ fn breach_brush_digs_a_wet_pit_after_the_collapse() {
     run(&mut p, &mut c, 30);
     let basin = p.water.as_mut().unwrap();
     assert_eq!(basin.state().total, initial);
-    let (_, bytes) = basin.save().unwrap();
+    let (_, bytes) = basin.save_world(&mut p.world).unwrap();
     let (w, _) = FluidWorld::read_checkpoint(
         bytes.as_slice(),
         crate::breach::DOMAIN,
@@ -685,25 +688,28 @@ fn breach_current_lifts_and_carries_wood_across_the_lower_court() {
     let mut controls = Controls::default();
     let initial = p.water.as_ref().unwrap().state().total;
     run(&mut p, &mut controls, 90);
-    let cargo: Vec<_> = p
+    let (id, start) = p
         .works
         .bodies(Kind::CARGO)
         .into_iter()
         .map(|id| (id, p.world.body(id).unwrap().position))
-        .collect();
-    assert!(!cargo.is_empty());
-    p.trigger_demo(&mut controls);
-    court_steps(&mut p, &mut controls, 360, |a, _| a.standing() < 7);
+        .find(|(_, start)| start.z > 150. && start.y < 0.)
+        .unwrap();
+    // A fallen pier may shield the cargo or knock it aside. Use a
+    // fixed opening here to measure just the push of the water.
+    let foundation = p.scene.grids().next().unwrap().0;
+    p.scene.grid_mut(foundation).unwrap().set_rect(
+        glam::IVec3::new(-67, -34, 120),
+        glam::IVec3::new(-64, -27, 143),
+        None,
+    );
     let mut carried = false;
     for _ in 0..15 {
         run(&mut p, &mut controls, 30);
         assert_eq!(p.water.as_ref().unwrap().state().total, initial);
-        for &(id, start) in &cargo {
-            if let Some(b) = p.world.body(id) {
-                let d = b.position - start;
-                carried |= start.z > 150. && d.z < -0.75 && d.truncate().length() > 6.;
-            }
-        }
+        let d = p.world.body(id).unwrap().position - start;
+        carried |= d.z < -0.75 && d.x < -6.;
     }
-    assert!(carried);
+    assert_eq!(p.arcade.as_ref().unwrap().standing(), 7);
+    assert!(carried, "crate must lift and travel downstream");
 }
