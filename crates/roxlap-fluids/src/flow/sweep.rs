@@ -62,7 +62,15 @@ impl FluidWorld {
     /// for flow meters, wheels and spray. The callback runs synchronously.
     /// Authored pressure pipes, gas and external edits are excluded.
     pub fn tick_with_flow(&mut self, mut visit: impl FnMut(Pos, Pos, u32)) -> FlowStats {
-        self.run(&mut visit, &mut || {})
+        self.run(&mut visit, &mut || {}, None)
+    }
+
+    /// Advance one tick and meter horizontal pressure flow through
+    /// registered networks. Each crossing calls `visit(from,to,quanta)`.
+    /// Sum reports per face, as a parcel can cross several faces.
+    /// Local sweeps and legacy two-port pipes are excluded.
+    pub fn tick_with_pressure(&mut self, mut visit: impl FnMut(Pos, Pos, u32)) -> FlowStats {
+        self.run(&mut |_, _, _| {}, &mut || {}, Some(&mut visit))
     }
 
     // The worker can park with the cursor on its own stack. Both synchronous
@@ -71,6 +79,7 @@ impl FluidWorld {
         &mut self,
         visit: &mut impl FnMut(Pos, Pos, u32),
         work: &mut impl FnMut(),
+        pressure: Option<&mut dyn FnMut(Pos, Pos, u32)>,
     ) -> FlowStats {
         let mut stats = FlowStats::default();
         let first = self.tick as usize & 1;
@@ -82,26 +91,27 @@ impl FluidWorld {
             work();
             self.pages.get_mut(key).unwrap().quiet += 1;
         }
-        for axis in [2, first, 1 - first] {
-            for parity in [first, 1 - first] {
-                for key in &self.awake {
-                    work();
-                    let before = stats.changed;
-                    self.pages
-                        .get_mut(key)
-                        .unwrap()
-                        .internal(axis, parity, &mut stats, visit);
-                    if before != stats.changed
-                        && let Some(dirty) = &mut self.dirty
-                    {
-                        dirty.insert(*key);
+        let mut networks = std::mem::take(&mut self.networks);
+        let mut local = super::network::Ledger::new(pressure);
+        if networks.is_empty() {
+            self.local(first, &mut stats, visit, work);
+        } else {
+            self.local(
+                first,
+                &mut stats,
+                &mut |a, b, n| {
+                    visit(a, b, n);
+                    for net in &networks {
+                        net.record(&mut local, a, b, n);
                     }
-                }
-                if parity == 1 {
-                    self.seams(axis, &mut stats, visit, work);
-                }
-            }
+                },
+                work,
+            );
         }
+        for net in &mut networks {
+            stats.pressure += net.solve(self, &mut local, work);
+        }
+        self.networks = networks;
         let pipes = std::mem::take(&mut self.pipes);
         for path in &pipes {
             work();
@@ -113,6 +123,35 @@ impl FluidWorld {
             self.pages[key].quiet < 2
         });
         stats
+    }
+
+    fn local(
+        &mut self,
+        first: usize,
+        stats: &mut FlowStats,
+        visit: &mut impl FnMut(Pos, Pos, u32),
+        work: &mut impl FnMut(),
+    ) {
+        for axis in [2, first, 1 - first] {
+            for parity in [first, 1 - first] {
+                for key in &self.awake {
+                    work();
+                    let before = stats.changed;
+                    self.pages
+                        .get_mut(key)
+                        .unwrap()
+                        .internal(axis, parity, stats, visit);
+                    if before != stats.changed
+                        && let Some(dirty) = &mut self.dirty
+                    {
+                        dirty.insert(*key);
+                    }
+                }
+                if parity == 1 {
+                    self.seams(axis, stats, visit, work);
+                }
+            }
+        }
     }
 
     fn seams(

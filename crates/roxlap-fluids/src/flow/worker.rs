@@ -49,7 +49,8 @@ enum Event<R, P> {
 /// tick boundary and returns (advance one tick, receipt). In particular,
 /// saving or changing residency need not advance time. A unit is a page
 /// pass (up to 2048 internal pairs), a border, a bookkeeping visit or an
-/// authored pressure path. Keep custom commands and individual pipes bounded.
+/// authored pressure path. Networks also yield between survey batches,
+/// tap searches, priming attempts, route offers, reservations and transfers.
 /// Poll from the frame loop to grant another allowance after the worker yields.
 pub struct FlowWorker<I, R, P = FluidPage> {
     input: Sender<I>,
@@ -114,7 +115,7 @@ impl<I: Send + 'static, R: Send + 'static, P: Send + 'static> FlowWorker<I, R, P
                         left -= 1;
                     };
                     let stats = if advance {
-                        world.run(&mut |_, _, _| {}, &mut work)
+                        world.run(&mut |_, _, _| {}, &mut work, None)
                     } else {
                         FlowStats::default()
                     };

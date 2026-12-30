@@ -25,7 +25,13 @@ impl FluidWorld {
             return false;
         }
         let unique: BTreeSet<_> = path.iter().copied().collect();
-        if unique.len() != path.len() || self.pipes.iter().flatten().any(|p| unique.contains(p)) {
+        if self
+            .networks
+            .iter()
+            .any(|net| path.iter().any(|&p| net.spec.covers(p)))
+            || unique.len() != path.len()
+            || self.pipes.iter().flatten().any(|p| unique.contains(p))
+        {
             return false;
         }
         self.pipes.push(path.to_vec());
@@ -47,7 +53,7 @@ impl FluidWorld {
         Some((above + u64::from(here)) as f64 / f64::from(FULL))
     }
 
-    fn head(&self, mut p: Pos) -> u64 {
+    pub(super) fn head(&self, mut p: Pos) -> u64 {
         let mut head = 0;
         while let Some(z) = p[2].checked_sub(1) {
             let next = [p[0], p[1], z];
@@ -96,21 +102,32 @@ impl FluidWorld {
             (ends[1], ends[0])
         };
         let unit = u64::from(FULL);
-        let mut high = a.max(b);
-        let mut low = a.min(b);
+        let high = a.max(b);
+        let low = a.min(b);
         let length = width + high.div_ceil(unit) + low / unit + 1;
         let budget = allowance(gap, length, spent);
+        self.send_layers(donor, receiver, high, low, budget)
+    }
+
+    pub(super) fn send_layers(
+        &mut self,
+        donor: Pos,
+        receiver: Pos,
+        mut high: u64,
+        mut low: u64,
+        budget: u64,
+    ) -> u64 {
+        let unit = u64::from(FULL);
         // Both risers start at the same z. The destination cannot rise
         // above the measured donor surface. Finish partial layers before
         // advancing either surface, sharing one head and resistance budget.
         let mut moved = 0;
         while moved < budget {
-            let from = rise(donor, high.div_ceil(unit));
             let to = rise(receiver, low / unit + 1);
             if !self.connected([to[0], to[1], to[2] + 1], to) {
                 break;
             }
-            let n = self.send(from, to, budget - moved);
+            let n = self.draw_head(donor, high, to, budget - moved);
             if n == 0 {
                 break;
             }
@@ -126,13 +143,18 @@ impl FluidWorld {
             return 0;
         }
         let high = head.div_ceil(u64::from(FULL));
-        let from = rise(route.clone().next().unwrap(), high);
+        let donor = route.clone().next().unwrap();
         let mut spent = 0;
         for (d, p) in route.by_ref().enumerate() {
             let missing = FULL - self.sample(p).unwrap().water;
             if missing > 0 {
                 let gap = head - spent + u64::from(missing);
-                let q = self.send(from, p, allowance(gap, high + d as u64, spent));
+                let q = self.draw_head(
+                    donor,
+                    head - spent,
+                    p,
+                    allowance(gap, high + d as u64, spent),
+                );
                 spent += q;
                 if q < u64::from(missing) {
                     break;
@@ -142,12 +164,24 @@ impl FluidWorld {
         spent
     }
 
-    fn send(&mut self, from: Pos, to: Pos, q: u64) -> u64 {
-        u64::from(self.transfer(from, to, Species::Water, q as u32))
+    /// Draw at most the measured head, never the water in the gallery.
+    /// A half-cell quota can touch two donor layers at most.
+    pub(super) fn draw_head(&mut self, donor: Pos, head: u64, to: Pos, budget: u64) -> u64 {
+        let limit = budget.min(head);
+        let mut moved = 0;
+        while moved < limit {
+            let from = rise(donor, (head - moved).div_ceil(u64::from(FULL)));
+            let n = self.transfer(from, to, Species::Water, (limit - moved) as u32);
+            if n == 0 {
+                break;
+            }
+            moved += u64::from(n);
+        }
+        moved
     }
 }
 
-fn allowance(gap: u64, length: u64, spent: u64) -> u64 {
+pub(super) fn allowance(gap: u64, length: u64, spent: u64) -> u64 {
     (8 * gap)
         .div_ceil(length)
         .min(u64::from(FULL / 2))
@@ -155,7 +189,7 @@ fn allowance(gap: u64, length: u64, spent: u64) -> u64 {
         .min(gap / 2)
 }
 
-fn rise(mut p: Pos, n: u64) -> Pos {
+pub(super) fn rise(mut p: Pos, n: u64) -> Pos {
     p[2] = p[2].checked_sub_unsigned(n.try_into().unwrap()).unwrap();
     p
 }

@@ -12,6 +12,7 @@ use tempfile::{NamedTempFile, TempPath};
 
 const LEGACY: &[u8; 8] = b"RXFLOW\0\x01";
 const MAGIC: &[u8; 8] = b"RXFLOW\0\x02";
+const NETWORKS: &[u8; 8] = b"RXFLOW\0\x03";
 const HEADER: usize = 16 << 20;
 const PAGE: usize = 96 << 10;
 
@@ -259,7 +260,22 @@ impl FluidWorld {
     }
 
     fn write_world(&self, file: &mut File, checkpoint: u64, terrain: &[u8]) -> io::Result<()> {
-        file.write_all(MAGIC)?;
+        self.write_header(file, checkpoint, terrain)?;
+        for page in self.pages.values() {
+            write_page(file, page)?;
+        }
+        for (&key, cold) in &self.parked {
+            write_page(file, &cold.read(key)?)?;
+        }
+        Ok(())
+    }
+
+    fn write_header(&self, file: &mut File, checkpoint: u64, terrain: &[u8]) -> io::Result<()> {
+        file.write_all(if self.networks.is_empty() {
+            MAGIC
+        } else {
+            NETWORKS
+        })?;
         let header = Header {
             grid: self.grid,
             checkpoint,
@@ -270,11 +286,9 @@ impl FluidWorld {
             cold: self.parked.len() as u64,
         };
         write(file, HEADER, &header)?;
-        for page in self.pages.values() {
-            write_page(file, page)?;
-        }
-        for (&key, cold) in &self.parked {
-            write_page(file, &cold.read(key)?)?;
+        if !self.networks.is_empty() {
+            let specs: Vec<_> = self.networks.iter().map(|n| &n.spec).collect();
+            write(file, HEADER, &specs)?;
         }
         Ok(())
     }
@@ -287,21 +301,40 @@ impl FluidWorld {
     pub fn load(path: impl AsRef<Path>, grid: u64, checkpoint: u64) -> io::Result<(Self, Vec<u8>)> {
         let path = path.as_ref();
         let mut input = BufReader::new(File::open(path)?);
-        let (header, thermal) = Header::read(&mut input, grid, checkpoint)?;
+        let (header, version) = Header::read(&mut input, grid, checkpoint)?;
         let mut w = Self::for_grid(grid);
         w.set_cache_dir(parent(path));
         w.tick = header.tick;
-        for path in header.pipes {
-            if !w.add_pipe(&path) {
-                return Err(invalid());
-            }
-        }
+        w.load_routes(&mut input, header.pipes, version == *NETWORKS)?;
+        let thermal = version != *LEGACY;
         w.read_pages(&mut input, header.live, true, thermal)?;
         w.read_pages(&mut input, header.cold, false, thermal)?;
         if input.read(&mut [0])? != 0 {
             return Err(invalid());
         }
         Ok((w, header.terrain))
+    }
+
+    fn load_routes(
+        &mut self,
+        input: &mut impl Read,
+        pipes: Vec<Vec<Pos>>,
+        networks: bool,
+    ) -> io::Result<()> {
+        for path in pipes {
+            if !self.add_pipe(&path) {
+                return Err(invalid());
+            }
+        }
+        if networks {
+            let specs: Vec<super::network::Spec> = read(input, HEADER)?;
+            for s in specs {
+                if !self.add_pressure_network(s.min, s.max, &s.taps) {
+                    return Err(invalid());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn read_pages(
@@ -332,17 +365,17 @@ impl FluidWorld {
 }
 
 impl Header {
-    fn read(input: &mut impl Read, grid: u64, checkpoint: u64) -> io::Result<(Self, bool)> {
+    fn read(input: &mut impl Read, grid: u64, checkpoint: u64) -> io::Result<(Self, [u8; 8])> {
         let mut magic = [0; 8];
         input.read_exact(&mut magic)?;
-        if &magic != MAGIC && &magic != LEGACY {
+        if ![*MAGIC, *LEGACY, *NETWORKS].contains(&magic) {
             return Err(invalid());
         }
         let header: Header = read(input, HEADER)?;
         if (header.grid, header.checkpoint) != (grid, checkpoint) {
             return Err(invalid());
         }
-        Ok((header, &magic == MAGIC))
+        Ok((header, magic))
     }
 }
 
