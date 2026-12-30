@@ -100,8 +100,9 @@ ROXLAP_GPU=1 ROXLAP_SCENE=Thermae ROXLAP_THERMAE=flood cargo run --release -p ro
 ```
 
 Use `ROXLAP_THERMAE=water` for the closed start. **R** restores that
-state in either case. **P** pauses the experiment, **1** returns to the
-Stirling machine. In the top readout, **+** means open or powered.
+state and replenishes the firebox. **P** pauses the experiment. **1**
+returns to the Stirling machine. In the top readout, **+** means open
+or powered.
 
 1. Press **V** to close the underwater valve, then **G** to release the
    cistern. Watch the left pool rise while the right stays dry. Close **G**
@@ -123,6 +124,52 @@ Look through the side of the cistern or fly into the chimney. Water,
 steam and smoke absorb light along the visible path through the fluid.
 Only the top of each connected vertical stretch of water has a bright
 surface. To watch it recede as the water boils, press **R**, then **H**.
+
+### Steam room
+
+To watch the cistern boil with the sluice closed, run the preset below.
+You can also press **5**, **H**, **C** in Thermae.
+
+```sh
+ROXLAP_GPU=1 ROXLAP_SCENE=Thermae ROXLAP_THERMAE=steamroom cargo run --release -p roxlap-scene-demo
+```
+
+**Firebox** starts at 220 °C. Watch **Base** reach boiling point while
+the firebox cools. **Fins** warm up as they collect condensate. **Rain**
+counts cumulative cell equivalents returned to the stairs. The fins
+stop accepting latent heat at 90 °C. **SPENT** means the firebox has
+reached its 100 °C cutoff. **R** resets the experiment.
+
+**F5** writes the water bench, its controls, heat stores and counters.
+**F9** resumes the same tick, even during condensation. Override the
+default `roxlap/thermae.rxf` in the user data directory with
+`ROXLAP_THERMAE_SAVE`. A failed load leaves the current run in place.
+
+The renderer groups water into continuous spans separately for each
+simulation tick. It then averages the last two sets of spans and gas
+densities before calculating opacity. This keeps alternating sweeps
+from flashing through the tank. The meters and saves use the exact state.
+
+### Heat in the flow grid
+
+Use `roxlap_fluids::flow::HeatStore::at(capacity, celsius)` for a finite
+solid. Capacity is measured in fluid quanta. Water, steam and smoke each
+store one unit per quantum per degree above 20 °C, up to 532 °C. Steam
+also holds `LATENT` (540 units per quantum). These are gameplay units.
+
+- `FluidWorld::contact` exchanges heat with a store up to the supplied
+  energy limit or equilibrium. `temperature_c` returns the local reading.
+- `boil` spends excess heat above 100 °C. `condense_into` deposits
+  condensate in place when the fluid is at most 90 °C and the store
+  can absorb the latent heat. Both methods return converted quanta.
+- `transfer` moves mass and energy together. `withdraw` also reports
+  energy exported through a drain or vent. For a closed ledger add
+  `total_energy()`, the stores' energies and metered exports. Account
+  separately for external inputs such as `add` or `evaporate`.
+- Checkpoints include heat on resident and parked pages. Store solid
+  energies in the application attachment and use `HeatStore::from_energy`
+  to reload them. The v2 reader accepts v1 pages at ambient temperature.
+  Older readers cannot open v2 files.
 
 ## Cascades
 
@@ -390,9 +437,9 @@ refrigerator. The [water study](../../docs/porting/PORTING-FLUIDS.md)
 compares the pressure rules and describes the remaining work. The Newcomen
 pump still has a prescribed hydraulic load and its own display basin.
 The hydraulic bench uses a separate finite inventory. Steam shares cell
-capacity with water and smoke at gameplay scale. The heater and fins
-supply explicit phase budgets. They do not model local temperatures or
-the density of real steam. The sea remains scenery.
+capacity with water and smoke at gameplay scale. The grid omits expansion
+to real steam density and pressure-dependent boiling. Smoke still rises
+with a fixed bias. The sea remains scenery.
 
 ```sh
 cargo test -p roxlap-fluids --features scene

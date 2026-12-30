@@ -1,6 +1,6 @@
 //! Sparse, upright voxel domains. Coordinates are signed, +Z points down.
 //! Only explicitly opened cells admit flow. All three species share one cell
-//! capacity. Phase changes are commands from an external heat owner.
+//! capacity. Use finite heat stores or meter phase changes externally.
 
 use std::collections::{BTreeMap, BTreeSet};
 mod checkpoint;

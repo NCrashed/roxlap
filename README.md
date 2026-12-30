@@ -94,6 +94,9 @@ Press **4** to switch to a steam pump. Close the injection valve with
 Press **5** for the [hydraulic bench](crates/roxlap-fluids/README.md#water-and-steam).
 Close **V**, open **G** and flood the steps. Open **V** again to watch
 the far pool fill from below. **U** pumps the water back uphill.
+For the [steam room](crates/roxlap-fluids/README.md#steam-room), press
+**5**, **H**, **C**. Use **F5** to save while the water boils and **F9**
+to resume with the same temperatures.
 
 ```sh
 ROXLAP_GPU=1 ROXLAP_SCENE=Thermae cargo run --release -p roxlap-scene-demo

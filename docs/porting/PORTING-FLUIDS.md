@@ -25,7 +25,8 @@ Reopen **V** to fill the second pool from below. **U** pumps from the
 right pool to the cistern. **H** evaporates water and emits smoke into
 a separate chimney. **C** collects vapour on the ceiling. **F** operates
 the smoke damper. The [bench tests](../../crates/roxlap-scene-demo/src/scenes/thermae/bath/tests.rs)
-check the finite pump, phase budgets, exhaust and return of condensate.
+check the pump, exhaust and condensate. The [steam room](../../crates/roxlap-fluids/README.md#steam-room)
+starts with the sluice shut and both thermal contacts enabled.
 
 - **Storage.** `FluidWorld` uses signed 16³ pages. An open-cell mask costs
   512 bytes. The first fill allocates 48 KiB for the three fields and
@@ -60,11 +61,16 @@ check the finite pump, phase budgets, exhaust and return of condensate.
   inventories stay part of the world. [F5 and F9](../../crates/roxlap-fluids/src/flow/checkpoint.rs)
   save and restore the whole domain with a terrain attachment. Incremental
   checkpoint deltas and automatic pipe network discovery remain open.
-- **Heat.** Evaporation and condensation convert equal quanta in place.
-  The caller supplies the conversion budget. The bench conserves 189 cell
-  equivalents of water across both phases. Gas density, compression work
-  and local temperature are outside this model. The Newcomen pump still
-  uses its own thermodynamic cycle.
+- **Heat.** The [thermal ledger](../../crates/roxlap-fluids/src/flow/thermal.rs)
+  adds 16 KiB on the first nonzero sensible heat in a page. Water, smoke
+  and steam advect energy through open faces, pipes and displacement.
+  Each open pair also conducts one eighth of the equilibrium exchange,
+  rounded towards zero. Vapour holds 540 extra units per quantum.
+  Thermally driven boiling uses energy above 100 °C. Condensation requires
+  a fluid temperature at or below 90 °C and a sink with capacity left.
+  The bench conserves 189 cell equivalents of water. Its initial heat
+  equals fluid energy plus both plates and the cumulative flue export.
+  The Newcomen pump still runs its own thermodynamic cycle.
 
 ### Drawing adjacent volumes
 
@@ -82,8 +88,13 @@ the parcels. This keeps lighting on internal faces from revealing the grid.
 The bench sums water within each uninterrupted wet span before adding one
 surface. A dry gap leaves separate drops. Steam and smoke keep their own
 concentration in each cell, including along the depth of the tank. The
-renderer integrates these piecewise constant densities without smoothing
-the simulation fields.
+[display history](../../crates/roxlap-scene-demo/src/scenes/thermae/works/history.rs)
+averages each span at its base and each gas layer across two consecutive
+simulation ticks, before the opacity curve. Grouping spans first keeps
+falling drops separate from puddles. Pause retains the pair. Reset clears
+it. Loading pairs the restored tick with a one-step preview on a private
+copy so a paused tank also looks stable. Neither saves nor meters use
+the filtered values.
 
 ### Breaching a dam
 
@@ -536,9 +547,11 @@ the 0.5 ms presentation target. The filter leaves simulation mass unchanged.
    terrain and streams fluid pages during travel. Ballast tests two-way
    displacement in a sealed tank with a floating crate. Rejected moves
    report volume and work. Successful edits wake the affected pages.
-3. **Steam room.** The furnace, cold roof and flue run on explicit phase
-   budgets. Add sensible heat and a finite heat ledger, then test
-   save/reload mid-condensation.
+3. **Steam room.** The finite firebox and cooling fins exchange heat with
+   the liquid and gas. F5 and F9 preserve the thermal circuit. A replay
+   test saves during condensation and compares the next 340 ticks and
+   final checkpoint bytes with uninterrupted operation. Temperature-driven
+   smoke lift and pressure-dependent phase changes remain open.
 4. **Networks and scale.** Add junctions and unmarked caves, benchmark a
    breach during a Foundry collapse, then consider optional room atmospheres
    and buoyancy forces. Keep the two-port mode usable on its own.
