@@ -12,9 +12,9 @@ const GRAVITY: f64 = 9.81 * 16. / layout::SIZE as f64;
 pub fn step(w: &mut FluidWorld, jets: &mut Vec<WaterJet>) {
     // Follow the local wall thickness so the first segment starts at the
     // outer stone face. A remaining membrane still seals the path.
-    for y in 0..layout::DIMS[1] {
+    for y in 0..layout::DAM_ROWS {
         let length = layout::bore_length(y);
-        for z in (0..6).rev() {
+        for z in (0..layout::SILL).rev() {
             if jets.len() >= LIMIT {
                 break;
             }
@@ -50,8 +50,8 @@ pub fn save(w: &FluidWorld, jets: &[WaterJet]) -> io::Result<Vec<u8>> {
 fn inside(jet: &WaterJet) -> bool {
     jet.segment().into_iter().all(|p| {
         p.into_iter()
-            .zip(layout::DIMS)
-            .all(|(v, n)| (0.0..f64::from(n)).contains(&v))
+            .zip(layout::START.into_iter().zip(layout::END))
+            .all(|(v, (lo, hi))| (f64::from(lo)..f64::from(hi)).contains(&v))
     })
 }
 

@@ -1,12 +1,18 @@
 //! Cut stone ports terminate against the five middle load-bearing piers.
-//! The water grid matches the back wall and the lower courtyard exactly.
+//! Keep the original reservoir coordinates stable for older checkpoints.
 use crate::architecture::{GOLD, IRON, JADE, TEAL, block, paint};
 use glam::IVec3;
 use roxlap_fluids::flow::Pos;
 use roxlap_scene::{Grid, SpanOp};
 
 pub(super) const SIZE: i32 = 4;
-pub(super) const DIMS: Pos = [25, 29, 10];
+// Include the terrace, side stairs, outer walks and six layers under
+// the paving. Each column stays within a single vertical fluid page.
+pub(super) const START: Pos = [-6, -5, 0];
+pub(super) const END: Pos = [26, 34, 16];
+pub(super) const SILL: i32 = 6;
+pub(super) const COURT_FLOOR: i32 = 9;
+pub(super) const DAM_ROWS: i32 = 29;
 const ORIGIN: Pos = [-135, -58, 120];
 pub(super) const FRONT: i32 = 15;
 const STONE: u32 = 0xd6_94_59;
@@ -36,12 +42,13 @@ pub(super) fn origin(p: Pos) -> Pos {
 }
 
 pub(super) fn cells() -> impl Iterator<Item = Pos> {
-    (0..DIMS[0]).flat_map(|x| (0..DIMS[1]).flat_map(move |y| (0..DIMS[2]).map(move |z| [x, y, z])))
+    (START[0]..END[0]).flat_map(|x| {
+        (START[1]..END[1]).flat_map(move |y| (START[2]..END[2]).map(move |z| [x, y, z]))
+    })
 }
 
-pub(super) fn full(p: Pos) -> bool {
-    let [x, _, z] = origin(p);
-    x >= -67 && z < 144
+pub(super) fn full([x, y, z]: Pos) -> bool {
+    (17..25).contains(&x) && (0..DAM_ROWS).contains(&y) && (0..SILL).contains(&z)
 }
 
 // A chip that leaves even a thin stone membrane cannot start a flood.

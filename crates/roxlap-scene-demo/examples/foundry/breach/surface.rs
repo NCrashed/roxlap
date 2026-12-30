@@ -1,6 +1,6 @@
 //! Project only changed pages to wet column runs, then join the surface
 //! across page boundaries. The window receives an immutable complete sheet.
-use super::layout::{DIMS, FRONT, SIZE, origin};
+use super::layout::{COURT_FLOOR, END, FRONT, SIZE, START, origin};
 use super::{WaterJet, pressure};
 use roxlap_fluids::flow::{FULL, FluidPage, Pos, SIDE};
 use roxlap_render::{DynSpriteTransform as Pose, SceneRenderer};
@@ -55,10 +55,10 @@ impl Jet {
 pub(super) fn project(page: &FluidPage) -> Page {
     let [x0, y0, _] = page.key().map(|n| n * SIDE);
     let mut surface = Surface::default();
-    for x in x0..(x0 + SIDE).min(DIMS[0]) {
-        for y in y0..(y0 + SIDE).min(DIMS[1]) {
-            let column: [u32; DIMS[2] as usize] = std::array::from_fn(|i| {
-                page.sample([x, y, DIMS[2] - 1 - i as i32])
+    for x in x0.max(START[0])..(x0 + SIDE).min(END[0]) {
+        for y in y0.max(START[1])..(y0 + SIDE).min(END[1]) {
+            let column: [u32; END[2] as usize] = std::array::from_fn(|i| {
+                page.sample([x, y, END[2] - 1 - i as i32])
                     .unwrap_or_default()
                     .water
             });
@@ -66,10 +66,10 @@ pub(super) fn project(page: &FluidPage) -> Page {
             surface.state.total += total;
             if x < FRONT {
                 surface.state.released += total;
-                surface.state.floor += u64::from(column[0]);
+                surface.state.floor += u64::from(column[(END[2] - 1 - COURT_FLOOR) as usize]);
             }
             wet_runs(&column, 1, |i, sum| {
-                let p = [x, y, DIMS[2] - 1 - i as i32];
+                let p = [x, y, END[2] - 1 - i as i32];
                 let amount = sum as f32 / FULL as f32;
                 if i > 0 && page.sample([x, y, p[2] + 1]).is_some() {
                     let layers = column[i..].iter().take_while(|&&n| n > 0).count();
@@ -113,11 +113,22 @@ impl Surface {
     }
 }
 
-const WIDTH: usize = DIMS[0] as usize + 2;
-const ROWS: usize = DIMS[1] as usize + 2;
+const WIDTH: usize = (END[0] - START[0]) as usize + 2;
+const ROWS: usize = (END[1] - START[1]) as usize + 2;
 const SCALE: f32 = SIZE as f32;
 fn index([x, y, z]: Pos) -> usize {
-    ((z as usize * ROWS) + (y + 1) as usize) * WIDTH + (x + 1) as usize
+    ((z as usize * ROWS) + (y - START[1] + 1) as usize) * WIDTH + (x - START[0] + 1) as usize
+}
+
+// Average neighbouring tops relative to the same floor once a pit
+// fills to the rim. Keep the actual foot for the submerged geometry.
+fn datum([x, y, z]: Pos, depth: f32) -> (Pos, f32) {
+    let extra = (z - COURT_FLOOR) as f32;
+    if extra > 0. && depth - extra >= MIN {
+        ([x, y, COURT_FLOOR], depth - extra)
+    } else {
+        ([x, y, z], depth)
+    }
 }
 
 pub struct WaterView {
@@ -130,7 +141,7 @@ impl WaterView {
         Self {
             pond: Pond::new(r),
             jets: Pool::medium(r, 0x64_df_ff, 7, 126),
-            depth: vec![0.; WIDTH * ROWS * DIMS[2] as usize],
+            depth: vec![0.; WIDTH * ROWS * END[2] as usize],
         }
     }
     fn corner(&self, [x, y, z]: Pos, dx: i32, dy: i32) -> f32 {
@@ -147,6 +158,14 @@ impl WaterView {
         }
         SCALE * sum / n
     }
+    fn receiving_level(&self, x: i32, y: i32) -> Option<f32> {
+        (COURT_FLOOR..END[2]).find_map(|z| {
+            let at = [x, y, z];
+            let h = self.depth[index(at)];
+            (h >= MIN).then(|| origin(at)[2] as f32 + SCALE * (1. - h))
+        })
+    }
+
     fn streams(&mut self, r: &mut SceneRenderer, s: &Surface) {
         for jet in &s.flight {
             let Some(pose) = pressure::pose(jet) else {
@@ -154,10 +173,7 @@ impl WaterView {
             };
             self.jets.put(r, pose, 248);
             let [x, y, _] = jet.segment()[1].map(|v| v.floor() as i32);
-            let bottom = DIMS[2] - 1;
-            let h = self.depth[index([x, y, bottom])];
-            if h >= MIN {
-                let level = origin([x, y, bottom])[2] as f32 + SCALE * (1. - h);
+            if let Some(level) = self.receiving_level(x, y) {
                 pressure::foam(&mut self.pond.foam, r, pose, level, s.tick);
             }
         }
@@ -166,7 +182,8 @@ impl WaterView {
     pub fn draw(&mut self, r: &mut SceneRenderer, s: &Surface) {
         self.depth.fill(0.);
         for &(p, h) in &s.runs {
-            self.depth[index(p)] = h;
+            let (at, depth) = datum(p, h);
+            self.depth[index(at)] = depth;
         }
         for &(p, h) in &s.runs {
             if h < MIN {
@@ -176,7 +193,7 @@ impl WaterView {
             let d = SCALE * 0.5;
             // A chip or a narrow ledge can seal a whole coarse cell.
             // A film here must not look like a solid shelf in mid-air.
-            if p[2] < DIMS[2] - 1 && h < 1. {
+            if p[2] < COURT_FLOOR && h < 1. {
                 let height = SCALE * h;
                 let film = Pose {
                     pos: [x as f32 + d, y as f32 + d, (z + SIZE) as f32 - 0.5 * height],
@@ -188,7 +205,9 @@ impl WaterView {
                 continue;
             }
             let center = [x as f32 + d, y as f32 + d, (FLOOR - z - SIZE) as f32];
-            let corners = [-1, 1].map(|dy| [-1, 1].map(|dx| self.corner(p, dx, dy)));
+            let (at, _) = datum(p, h);
+            let extra = SCALE * (p[2] - at[2]) as f32;
+            let corners = [-1, 1].map(|dy| [-1, 1].map(|dx| extra + self.corner(at, dx, dy)));
             let patch = Patch::from_corners(center, SCALE, corners);
             let phase = (x * 31 + y * 73 + x * y * 7).rem_euclid(127) as f32 * 0.049;
             let shine = ((phase.cos() - 0.94) * 14.).max(0.);
@@ -228,5 +247,56 @@ mod tests {
             SCALE.powi(3) / 8.
         );
         assert_eq!(s.state.total, u64::from(FULL * 5 / 8));
+    }
+
+    #[test]
+    fn filling_a_hole_joins_the_pool_only_when_the_water_reaches_the_paving() {
+        let p = [-3, -4, 12];
+        assert_eq!(datum(p, 0.8), (p, 0.8));
+        assert_eq!(datum(p, 3.), (p, 3.));
+        assert_eq!(datum(p, 3.75), ([-3, -4, 9], 0.75));
+        assert_eq!(datum([-2, -4, 9], 0.75), ([-2, -4, 9], 0.75));
+        assert_eq!(datum([18, 7, 5], 5.), ([18, 7, 5], 5.));
+    }
+
+    #[test]
+    fn narrow_pits_beyond_the_old_boundary_are_projected_at_their_actual_depth() {
+        let mut w = FluidWorld::default();
+        for [x, y, z] in [START, [END[0] - 1, END[1] - 1, 0]] {
+            let at = [x, y, END[2] - 1];
+            w.set_open(at, true);
+            w.add(at, Species::Water, FULL / 4);
+            let surface = project(&w.evict(at).unwrap());
+            assert_eq!(surface.runs, vec![(at, 0.25)]);
+            assert_eq!(surface.state.total, u64::from(FULL / 4));
+            assert_eq!(surface.state.floor, 0);
+            assert!(index([x - 1, y - 1, z]) < index(at));
+            assert!(index([x + 1, y + 1, at[2]]) < WIDTH * ROWS * END[2] as usize);
+        }
+    }
+
+    #[test]
+    fn projection_clips_boundary_pages_and_padding_cannot_alias_a_neighbour() {
+        let mut w = FluidWorld::default();
+        for p in [[-6, -5, 9], [-7, -5, 9], [-6, -6, 9]] {
+            w.set_open(p, true);
+            w.add(p, Species::Water, FULL);
+        }
+        let page = project(&w.evict([-6, -5, 9]).unwrap());
+        assert_eq!(page.runs, vec![([-6, -5, 9], 1.)]);
+        w.set_open([26, 0, 9], true);
+        w.add([26, 0, 9], Species::Water, FULL);
+        assert_eq!(project(&w.evict([26, 0, 9]).unwrap()).state.total, 0);
+        let mut indices = vec![false; WIDTH * ROWS * END[2] as usize];
+        for x in START[0] - 1..=END[0] {
+            for y in START[1] - 1..=END[1] {
+                for z in 0..END[2] {
+                    let slot = &mut indices[index([x, y, z])];
+                    assert!(!*slot);
+                    *slot = true;
+                }
+            }
+        }
+        assert!(indices.into_iter().all(|filled| filled));
     }
 }

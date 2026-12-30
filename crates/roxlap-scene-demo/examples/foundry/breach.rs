@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, io, num::NonZeroUsize, sync::Arc};
 use surface::{Page, State};
 pub use surface::{Surface, WaterView};
 
-const DOMAIN: u64 = 0x4655_4e44;
+pub(crate) const DOMAIN: u64 = 0x4655_4e44;
 enum Command {
     View,
     Step(Vec<Pos>),
@@ -23,14 +23,24 @@ enum Update {
 }
 type Reply = io::Result<Update>;
 
+// Pressure jets own the upper dam. Only the lower court and its
+// excavations can acquire communicating passages under a low roof.
+fn survey(w: &mut FluidWorld) {
+    w.rebuild_pipes(layout::cells().filter(|p| p[2] >= layout::SILL));
+}
+
 fn apply(w: &mut FluidWorld, cmd: Command, jets: &mut Vec<WaterJet>) -> (bool, Reply) {
     match cmd {
         Command::View => (false, Ok(Update::Flight(jets.clone()))),
         Command::Step(holes) => {
+            let changed = holes.iter().any(|p| p[2] >= layout::SILL - 1);
             for p in holes {
                 if !w.set_open(p, true) {
                     return (false, Err(io::Error::other("blocked sluice cell")));
                 }
+            }
+            if changed {
+                survey(w);
             }
             pressure::step(w, jets);
             (true, Ok(Update::Flight(jets.clone())))
@@ -61,6 +71,7 @@ impl Stone {
                 }
             }
         }
+        survey(w);
         Ok(Self {
             grid: id,
             revision: grid.mutation_counter(),
@@ -106,10 +117,11 @@ impl Basin {
         let mut jets = pressure::load(&attachment)?;
         world.set_free_fall(true);
         let stone = Stone::sample(id, grid, &mut world, record.is_none())?;
-        // Four resident pages. The full sweep and projection fit one grant.
+        // At most 3 × 4 resident pages, including the dry outer walks.
+        // Allow a full sweep with seams and projection in one grant.
         let worker = FlowWorker::spawn_projected(
             world,
-            NonZeroUsize::new(128).unwrap(),
+            NonZeroUsize::new(256).unwrap(),
             move |w, cmd| apply(w, cmd, &mut jets),
             surface::project,
         )?;

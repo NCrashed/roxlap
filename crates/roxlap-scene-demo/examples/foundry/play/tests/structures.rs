@@ -636,3 +636,34 @@ fn breach_water_step_budget_during_collapse() {
         water.state()
     );
 }
+
+#[test]
+fn breach_brush_digs_a_wet_pit_after_the_collapse() {
+    use roxlap_fluids::flow::FluidWorld;
+    let mut p = Playground::open(Location::Breach).unwrap();
+    let mut c = Controls::default();
+    let initial = p.water.as_ref().unwrap().state().total;
+    p.trigger_demo(&mut c);
+    court_steps(&mut p, &mut c, 360, |arcade, _| arcade.standing() < 7);
+    run(&mut p, &mut c, 180);
+    assert!(p.water.as_ref().unwrap().state().floor > 0);
+    p.world.remove(p.walker);
+    p.walker = walker(&mut p.world, DVec3::new(-119.5, 11.5, 141.)).unwrap();
+    p.pitch = 1.5;
+    p.yaw = 0.;
+    for _ in 0..8 {
+        assert!(p.edit(false).unwrap());
+    }
+    run(&mut p, &mut c, 30);
+    let basin = p.water.as_mut().unwrap();
+    assert_eq!(basin.state().total, initial);
+    let (_, bytes) = basin.save().unwrap();
+    let (w, _) = FluidWorld::read_checkpoint(
+        bytes.as_slice(),
+        crate::breach::DOMAIN,
+        1,
+        std::env::temp_dir(),
+    )
+    .unwrap();
+    assert!(w.sample([4, 17, 11]).is_some_and(|cell| cell.water > 0));
+}
