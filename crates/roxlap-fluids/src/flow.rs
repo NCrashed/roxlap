@@ -102,6 +102,11 @@ fn address(p: Pos) -> (Pos, usize) {
     (p.map(|v| v.div_euclid(SIDE)), x + 16 * y + 256 * z)
 }
 
+fn offset(mut p: Pos, axis: usize, delta: i32) -> Option<Pos> {
+    p[axis] = p[axis].checked_add(delta)?;
+    Some(p)
+}
+
 fn edge(a: Pos, b: Pos) -> Option<(Pos, usize)> {
     let axis = (0..3).find(|&i| a[i] != b[i])?;
     let mut lo = a.min(b);

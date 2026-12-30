@@ -260,9 +260,5 @@ impl<'a> Plan<'a> {
 fn neighbours(p: Pos) -> impl Iterator<Item = Pos> {
     [(2, 1), (0, -1), (0, 1), (1, -1), (1, 1), (2, -1)]
         .into_iter()
-        .filter_map(move |(axis, d)| {
-            let mut q = p;
-            q[axis] = p[axis].checked_add(d)?;
-            Some(q)
-        })
+        .filter_map(move |(axis, d)| super::offset(p, axis, d))
 }
