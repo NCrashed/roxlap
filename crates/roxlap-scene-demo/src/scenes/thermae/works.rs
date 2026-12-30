@@ -340,16 +340,7 @@ pub(super) fn water_spans(
     });
 }
 
-fn wet_runs(column: &[u32], minimum: u32, mut emit: impl FnMut(usize, u32)) {
-    let wet = |n: u32| n >= minimum;
-    let mut bottom = 0;
-    for run in column.chunk_by(|&a, &b| wet(a) == wet(b)) {
-        if wet(run[0]) {
-            emit(bottom, run.iter().sum());
-        }
-        bottom += run.len();
-    }
-}
+use super::pond::wet_runs;
 
 #[cfg(test)]
 mod tests {

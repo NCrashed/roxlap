@@ -1,11 +1,11 @@
 //! Reuse sprite instances between snapshots of a changing fluid surface.
-use super::parts::model;
 use roxlap_render::{
     BillboardLighting, DynSpriteTransform as Pose, Material, SceneRenderer, ShadowFlags,
     SpriteInstanceId as Part, SpriteModelId, VolumeUnits,
 };
+use roxlap_scene::VoxColor;
 
-pub(super) struct Pool {
+pub struct Pool {
     model: SpriteModelId,
     material: Option<u8>,
     live: Vec<Part>,
@@ -13,7 +13,7 @@ pub(super) struct Pool {
 }
 
 impl Pool {
-    pub(super) fn empty_like(&self) -> Self {
+    pub fn empty_like(&self) -> Self {
         Self {
             model: self.model,
             material: self.material,
@@ -21,15 +21,20 @@ impl Pool {
             used: 0,
         }
     }
-    pub(super) fn new(r: &mut SceneRenderer, size: [u32; 3], color: u32) -> Self {
+    pub fn new(r: &mut SceneRenderer, size: [u32; 3], color: u32) -> Self {
         Self {
-            model: r.add_sprite_model(&model(size, |_, _, _| Some(color))),
+            model: r.add_sprite_model(&roxlap_render::Kv6::from_fn(
+                size[0],
+                size[1],
+                size[2],
+                |_, _, _| Some(VoxColor(0x8000_0000 | color)),
+            )),
             material: None,
             live: Vec::new(),
             used: 0,
         }
     }
-    pub(super) fn layered(r: &mut SceneRenderer, color: u32, id: u8, material: Material) -> Self {
+    pub fn layered(r: &mut SceneRenderer, color: u32, id: u8, material: Material) -> Self {
         r.define_material(id, material);
         Self {
             material: Some(id),
@@ -39,11 +44,11 @@ impl Pool {
 
     // A single scaled voxel is a filled box. It contributes exactly one
     // entry and exit, independent of the height of the water column.
-    pub(super) fn medium(r: &mut SceneRenderer, color: u32, material: u8, opacity: u8) -> Self {
+    pub fn medium(r: &mut SceneRenderer, color: u32, material: u8, opacity: u8) -> Self {
         Self::layered(r, color, material, Material::volumetric(opacity))
     }
 
-    pub(super) fn put(&mut self, r: &mut SceneRenderer, xf: Pose, alpha: u8) -> Part {
+    pub fn put(&mut self, r: &mut SceneRenderer, xf: Pose, alpha: u8) -> Part {
         if self.used == self.live.len() {
             let id = r.add_sprite_instance_posed(self.model, xf).unwrap();
             // Neither the interior faces nor the edges between two surface
@@ -71,7 +76,7 @@ impl Pool {
         self.used += 1;
         id
     }
-    pub(super) fn finish(&mut self, r: &mut SceneRenderer) {
+    pub fn finish(&mut self, r: &mut SceneRenderer) {
         for id in self.live.drain(self.used..) {
             r.remove_sprite_instance(id);
         }

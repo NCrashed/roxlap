@@ -61,25 +61,23 @@ fn pool_corner(b: &Basin, x: i32, y: i32, u: i32, v: i32, depth: f32) -> f32 {
     sum * S / n
 }
 
-impl Patch {
-    fn new(b: &Basin, x: i32, y: i32, depth: f32) -> Self {
-        let ground = b.bottom(x, y);
-        let row = |v| {
-            if ground == 0 {
-                // In the receiving pool the current turns towards the store.
-                [x - 1, x + 1].map(|u| pool_corner(b, x, y, u, v, depth))
-            } else {
-                // Each spillway lane must still end at its own waterfall lip.
-                let other = wet(b, x, v, ground).unwrap_or(depth);
-                [f32::midpoint(depth, other) * S; 2]
-            }
-        };
-        Self::from_corners(
-            [x as f32 * S, y as f32 * S, ground as f32 * S],
-            S,
-            [row(y - 1), row(y + 1)],
-        )
-    }
+fn water_patch(b: &Basin, x: i32, y: i32, depth: f32) -> Patch {
+    let ground = b.bottom(x, y);
+    let row = |v| {
+        if ground == 0 {
+            // In the receiving pool the current turns towards the store.
+            [x - 1, x + 1].map(|u| pool_corner(b, x, y, u, v, depth))
+        } else {
+            // Each spillway lane must still end at its own waterfall lip.
+            let other = wet(b, x, v, ground).unwrap_or(depth);
+            [f32::midpoint(depth, other) * S; 2]
+        }
+    };
+    Patch::from_corners(
+        [x as f32 * S, y as f32 * S, ground as f32 * S],
+        S,
+        [row(y - 1), row(y + 1)],
+    )
 }
 
 struct Fall {
@@ -134,7 +132,7 @@ impl Water {
             if depth < MIN {
                 continue;
             }
-            let patch = Patch::new(b, x, y, depth);
+            let patch = water_patch(b, x, y, depth);
             let phase = (x * 3 + y * 5) as f32 * 0.19 - tick as f32 * 0.04;
             self.pond.draw(r, &patch, phase, glint(x, y, tick));
             if let Some(f) = fall(b, x, y, depth) {
@@ -188,7 +186,7 @@ mod tests {
         }
         assert!(b.breached);
         let height = |x, y, u: f32, v: f32| {
-            let p = Patch::new(&b, x, y, b.surface_depth(x, y));
+            let p = water_patch(&b, x, y, b.surface_depth(x, y));
             p.skins(0.1)
                 .map(|skin| {
                     super::super::hall::FLOOR as f32 - skin.pos[2]
@@ -223,7 +221,7 @@ mod tests {
         for _ in 0..60 {
             b.tick();
         }
-        let patch = |y| Patch::new(&b, -9, y, b.surface_depth(-9, y));
+        let patch = |y| water_patch(&b, -9, y, b.surface_depth(-9, y));
         let a = patch(-7);
         let next = patch(-6);
         assert!(a.front > 0. && a.rear != a.front);

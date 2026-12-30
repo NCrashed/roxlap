@@ -9,8 +9,7 @@ mod instruments;
 pub mod junction;
 mod parts;
 mod plant;
-mod pond;
-mod pool;
+use roxlap_scene_demo::{pond, pool};
 mod works;
 
 use crate::scene_api::{

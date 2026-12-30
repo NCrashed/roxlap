@@ -2,7 +2,7 @@
 use glam::IVec3;
 use roxlap_scene::{Grid, GridTransform, Scene, SpanOp, VoxColor};
 
-pub const FLOOR: i32 = 180;
+pub use roxlap_scene_demo::pond::FLOOR;
 pub const IRON: u32 = 0x20_31_44;
 pub const BRASS: u32 = 0xe6_a2_4b;
 pub const GOLD: u32 = 0xff_db_82;
