@@ -7,7 +7,7 @@ pub const LATENT: u32 = 540;
 const AMBIENT: u32 = 20;
 const BOIL: u32 = 100 - AMBIENT;
 const DEW: u32 = 90 - AMBIENT;
-const MAX_RISE: u32 = 512;
+pub(super) const MAX_RISE: u32 = 512;
 
 impl Fill {
     pub(super) fn mass(self) -> u32 {
@@ -143,7 +143,7 @@ impl FluidWorld {
         let (key, i) = address(p);
         self.pages[&key].sensible(i)
     }
-    fn set_heat(&mut self, p: Pos, heat: u32) {
+    pub(super) fn set_heat(&mut self, p: Pos, heat: u32) {
         let (key, i) = address(p);
         let page = self.pages.get_mut(&key).unwrap();
         if page.sensible(i) == heat {

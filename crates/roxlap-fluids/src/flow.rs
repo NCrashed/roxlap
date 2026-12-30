@@ -12,6 +12,8 @@ mod terrain;
 pub use terrain::TerrainPage;
 mod fall;
 mod flux;
+mod jet;
+pub use jet::WaterJet;
 mod network;
 mod pipe;
 mod sweep;
@@ -403,3 +405,6 @@ mod thermal_tests;
 
 #[cfg(test)]
 mod network_tests;
+
+#[cfg(test)]
+mod jet_tests;
