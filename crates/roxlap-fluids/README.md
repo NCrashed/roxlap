@@ -169,7 +169,10 @@ also holds `LATENT` (540 units per quantum). These are gameplay units.
 - Checkpoints include heat on resident and parked pages. Store solid
   energies in the application attachment and use `HeatStore::from_energy`
   to reload them. The current reader accepts v1 pages at ambient temperature,
-  v2 thermal saves and [v3 pressure networks](#junction).
+  v2 thermal saves, [v3 pressure networks](#junction) and [v4 free fall](#sun-dam).
+  Use `write_checkpoint` and `read_checkpoint` to embed one complete record
+  in an application save. Give the reader an exact slice or a bounded
+  stream for that record. It rejects trailing bytes.
 
 ## Cascades
 
@@ -332,7 +335,9 @@ ROXLAP_GPU=1 ROXLAP_SCENE=Junction cargo run --release -p roxlap-scene-demo
 
 The three tanks and the channels below them contain 194 cells of water.
 The two wheels turn as the pumps return water from the side tanks to the
-middle one. The upper readout shows mean levels from left to right.
+middle one. The upper readout and surface use the same mean depth.
+They count every wet layer in the nine columns above each channel,
+including water separated from the bottom by a temporary air gap.
 
 1. Press **1** to close the left branch. The left pump keeps draining its tank.
 2. Press **3** to open the bypass. The left tank now receives water through
@@ -352,6 +357,42 @@ last tick. Positive flow goes out to each tank at I and II, left to right
 at III and out of the middle tank at X. The animated bands smooth those
 measurements over several ticks. The [circuit](../roxlap-scene-demo/src/scenes/thermae/junction/circuit.rs)
 uses the same gates and finite transfers as the solver.
+
+## Sun Dam
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --breach --fresh
+```
+
+![Sun Dam spilling through broken piers into the courtyard](../../docs/gallery/breach.png)
+
+- **B** undermines the central pier. The notch alone leaves the courtyard
+  dry. Water escapes when a through-hole opens in the damaged masonry.
+- **R** resets the scene. To make a smaller breach, walk up to a diamond
+  between two piers, press **V**, then hold the left mouse button on it.
+  The default 7×7 brush takes four passes to cut through the panel.
+- **F5** saves the structure and the water together in `breach.rxsave`.
+  **F9** resumes the flood. Omit `--fresh` to resume on launch.
+  **F6** switches between the dam and the workshop.
+- Add `--tour /tmp/sun-dam` with a new directory to capture 360 frames
+  at 30 fps. The overhead view shows the finite supply before the cut.
+
+The [basin](../roxlap-scene-demo/examples/foundry/breach.rs) holds
+1,248 full cell volumes. The HUD shows the fraction currently downstream
+of the piers. Each cell covers 4×4×4 terrain voxels. Even one remaining
+voxel keeps the cell closed. After a terrain revision, the host rechecks
+still-blocked cells and passes new openings to a worker at up to 30 Hz.
+The host polls a single outstanding request. Scripts wait for each result.
+
+`FluidWorld::set_free_fall(true)` lets a supported column spill over an
+edge. Water with room to fall below it skips lateral outflow for the
+rest of that tick. Smoke, steam and heat still cross open faces. The
+extra pass is off by default. Checkpoints preserve the setting.
+
+This example models cuts to the original foundation within a sealed
+25×29×10 domain. Moving fragments, settled rubble and the player do
+not displace water or receive forces from it. See [measurements and
+reproduction](../../docs/porting/PORTING-FLUIDS.md#sun-dam-measurements).
 
 ## Ballast
 

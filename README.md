@@ -129,6 +129,11 @@ In [**Junction**](crates/roxlap-fluids/README.md#junction), close the left
 branch with **1** and open the bypass with **3**. Follow the moving bands
 as water takes the long way around to the same tank.
 
+In [**Sun Dam**](crates/roxlap-fluids/README.md#sun-dam), press **F6** in
+Foundry and **B** to undermine the middle pier. Watch the lower courtyard
+fill as the masonry gives way. Try cutting a different outlet with **V**
+and the left mouse button.
+
 ## What is Voxlap?
 
 Voxlap is the voxel rendering engine [Ken Silverman](http://advsys.net/ken/)

@@ -6,8 +6,9 @@ The [flow kernel](../../crates/roxlap-fluids/src/flow.rs) powers the
 [Thermae water bench](../../crates/roxlap-fluids/README.md#water-and-steam),
 the [Cascades dam](../../crates/roxlap-fluids/README.md#cascades),
 the [Estuary canal](../../crates/roxlap-fluids/README.md#estuary),
-the [Ballast tank](../../crates/roxlap-fluids/README.md#ballast)
-and the [Junction waterworks](../../crates/roxlap-fluids/README.md#junction).
+the [Ballast tank](../../crates/roxlap-fluids/README.md#ballast),
+the [Junction waterworks](../../crates/roxlap-fluids/README.md#junction)
+and the [Sun Dam](../../crates/roxlap-fluids/README.md#sun-dam).
 The **Engine proposal** below describes the wider streaming,
 thermal and scheduling design. The current kernel owns its own pages and
 does not change scene save fields.
@@ -540,8 +541,42 @@ immediately. A real frame loop can take several frames to retire a tick.
 In a separate fixed-camera Vulkan run at `9709ba2` on the RTX 3070 Laptop with shadows,
 225 updates after warmup took 0.312/0.445/0.508 ms p50/p95/p99 on the
 render thread for water sprites alone. These numbers exclude GPU execution,
-cold travel and save latency. Stress during a structural collapse still
-needs its own measurement.
+cold travel and save latency.
+
+### Sun Dam measurements
+
+The [Foundry experiment](../../crates/roxlap-scene-demo/examples/foundry/breach.rs)
+keeps four resident pages. A change to the original grid only opens
+cells once every solid voxel in them has been removed. The wet columns
+are projected on the worker. The window reuses the last complete surface
+until a new one arrives. No extra fluid command is bound to the blast key.
+
+```sh
+cargo test --release -p roxlap-scene-demo --example foundry breach_water_step_budget -- --ignored --nocapture
+cargo build --release -p roxlap-scene-demo --example foundry
+for mode in --dry --intact ''; do
+  target/release/examples/foundry --breach --fresh --bench --bench-size=640x360 --bench-pan --bench-seconds=9 $mode
+done
+```
+
+On 2026-12-30 the 300-step release test measured 0.335/0.730/0.885 ms
+p50/p95/p99 including the terrain check, worker round trip and projection.
+It verified 81,788,928 water quanta after every step. A separate optimized
+run timed 244 water sprite updates on the presentation thread, including
+the first one. They took 0.079/0.127/0.168 ms p50/p95/p99 excluding GPU work.
+
+With Vulkan on the RTX 3070 Laptop, a moving camera and shadows at 640×360,
+one nine-second run per condition gave these results. FPS is the mean of
+the nine one-second samples. The asynchronous fracture order can vary.
+
+| Condition | Mean FPS | Lowest one-second FPS | Longest frame |
+| --- | ---: | ---: | ---: |
+| Same dam collapsing without water (`--dry`) | 464 | 441 | 18.3 ms |
+| Intact dam with water (`--intact`) | 418 | 399 | 13.2 ms |
+| Pier failure and flooding | 366 | 346 | 12.5 ms |
+
+These runs cover a small resident basin. They leave cold-page travel,
+save latency, GPU upload volume and peak memory during a flood unmeasured.
 
 ### Thin films at the advancing edge
 
@@ -588,8 +623,9 @@ the 0.5 ms presentation target. The filter leaves simulation mass unchanged.
    smoke lift and pressure-dependent phase changes remain open.
 4. **Networks and scale.** Junction now demonstrates branched channels,
    shared capacity and rerouting through a loop. The original two-port
-   mode runs independently. Next, measure a breach during a Foundry collapse
-   and extend discovery to unmarked caves. Room atmospheres and buoyancy
+   mode runs independently. [Sun Dam](#sun-dam-measurements) couples a
+   Foundry collapse to a finite reservoir. Next, extend discovery to
+   unmarked caves. Room atmospheres and buoyancy
    forces remain separate follow-ups.
 
 ### Background

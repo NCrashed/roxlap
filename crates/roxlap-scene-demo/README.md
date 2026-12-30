@@ -11,14 +11,16 @@ the sky.
 cargo run --release -p roxlap-scene-demo --example foundry -- --city --fresh
 ```
 
-Omit `--city` for the workshop. Use `--cascade` for the aqueduct or
-`--colonnade` for the temple. The [walkthrough](../roxlap-physics/README.md#walk-through-the-sun-foundry)
+Omit `--city` for the workshop. Use `--cascade` for the aqueduct,
+`--colonnade` for the temple or `--breach` for the [Sun Dam](../roxlap-fluids/README.md#sun-dam).
+Press **F6** to switch to the dam from any other scene. The [walkthrough](../roxlap-physics/README.md#walk-through-the-sun-foundry)
 covers controls, saves, destruction and profiling.
 
 | To build | Engine API | Where Foundry uses it |
 | --- | --- | --- |
 | A simulation on a worker thread | [`SimulationThread`](../roxlap-physics/src/simulation.rs) and [`Scene::terrain_mirror`](../roxlap-scene/src/mirror.rs) | [World and Live](examples/foundry/live.rs) |
 | The same brush on terrain and moving objects | [`VoxelHit`](../roxlap-scene/src/brush.rs) from a terrain ray or `VoxelShape::pick` | [Ground selection](examples/foundry/quarry.rs) and [prop editing](examples/foundry/edit.rs) |
+| Water released by a structural failure | [`FluidWorld::set_open` and `FlowWorker`](../roxlap-fluids/README.md#sun-dam) | [Sampling the dam and saving its water](examples/foundry/breach.rs) |
 | Detaching unsupported terrain after a cut | [`TerrainBrush::detach_neighbors` and `detach`](../roxlap-physics/src/chips/plan/brush.rs) | [Workshop cuts](examples/foundry/props.rs) and [pine roots](examples/foundry/props/city/trees.rs) |
 | Splitting an edited body while keeping the main volume | [`VoxelVolume::apply_split` and `VolumeSplit::detached_cells`](../roxlap-physics/src/geometry/fracture.rs) | [Tile invalidation and fragments](examples/foundry/edit.rs) |
 | Editing an object without replacing its whole model | [`VoxelSource`](../roxlap-scene/src/voxel_source.rs), [`VoxelTiles`](../roxlap-render/src/tiles.rs) and [`TiledSprites`](../roxlap-render/src/tiles/instances.rs) | [Strokes](examples/foundry/edit.rs) and [render updates](examples/foundry/props/presentation.rs) |

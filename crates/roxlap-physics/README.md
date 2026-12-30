@@ -20,7 +20,8 @@ cargo run --release -p roxlap-scene-demo --example foundry
 
 Press **F2** for the [Solar Aqueduct](#cascading-failure-at-the-solar-aqueduct),
 **F3** for the [Court of the Sun](#secondary-impacts-in-the-court-of-the-sun)
-or **F4** for [Helios](#helios-on-the-coast).
+**F4** for [Helios](#helios-on-the-coast) or **F6** for the
+[Sun Dam](../roxlap-fluids/README.md#sun-dam).
 Press the same key again to return to the Foundry. Switching opens the
 destination's own save, or its original scene if you have never saved there.
 **F5** saves your work. **F9** reloads it. **R** restarts the current scene
@@ -58,8 +59,8 @@ comes from the same collision world, including the 72 kg walker.
 | E, Q | Push or pull once at the point under the reticle |
 | V | Switch between handling props and cutting terrain or editing props |
 | Left / right mouse in edit mode | Carve / build one layer. Building applies to props only. Hold to repeat |
-| Wheel in edit mode | Select a 1×1, 3×3 or 5×5 brush. The aqueduct, temple and city also offer 7×7 |
-| B | Blast the Foundry supports or notch the centre pier of the aqueduct |
+| Wheel in edit mode | Select a 1×1, 3×3 or 5×5 brush. The aqueduct, dam, temple and city also offer 7×7 |
+| B | Blast the Foundry supports or notch the centre pier of the aqueduct or dam |
 | F | Release the weight in the rear courtyard |
 | F5, F9 | Save the current scene, load its last save |
 | F10 | Start or stop recording gameplay with game audio to MP4 |
@@ -114,7 +115,7 @@ the slot for the scene you are in. Closing the window or switching scenes
 does not save unsaved changes. Closing just after **F5** waits for the write.
 
 Each location has one file. Use `--foundry` for `workshop.rxsave`, `--cascade`
-for `aqueduct.rxsave`, `--temple` for `temple.rxsave` or `--city` for `city.rxsave`.
+for `aqueduct.rxsave`, `--breach` for `breach.rxsave`, `--temple` for `temple.rxsave` or `--city` for `city.rxsave`.
 The `--colonnade`, `--gate` and `--collapse` starting views share the temple file.
 Automatic resume
 keeps the saved temple preset. A scene flag selects the respawn preset
