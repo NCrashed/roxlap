@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- [Cascades](crates/roxlap-fluids/README.md#cascades) in the scene demo.
+  Cut spillways, breach a three-bay dam and recirculate the water.
+  `FluidWorld::tick_with_flow` reports local water transfers for current
+  meters, surface tracking and spray.
 - [Thermae](crates/roxlap-fluids/README.md) in the scene demo. Run an
   ideal Stirling engine under load or drive it backwards to freeze water.
   Switch to a Newcomen pump with **4**. Change the load or shut off the

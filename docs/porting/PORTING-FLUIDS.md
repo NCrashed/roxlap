@@ -2,9 +2,10 @@
 
 Design study, 2026-12-30. Baseline [Roxlap 0.34.0](../../CHANGELOG.md)
 at `973225f`. The [standalone experiment](fluids/main.rs) runs on the CPU.
-The [flow kernel](../../crates/roxlap-fluids/src/flow.rs) and
+The [flow kernel](../../crates/roxlap-fluids/src/flow.rs) powers the
 [Thermae water bench](../../crates/roxlap-fluids/README.md#water-and-steam)
-are playable. The **Engine proposal** below describes the wider streaming,
+and the [Cascades dam](../../crates/roxlap-fluids/README.md#cascades).
+The **Engine proposal** below describes the wider streaming,
 thermal and scheduling design. The current kernel owns its own pages and
 does not change scene save fields.
 
@@ -71,6 +72,28 @@ surface. A dry gap leaves separate drops. Steam and smoke keep their own
 concentration in each cell, including along the depth of the tank. The
 renderer integrates these piecewise constant densities without smoothing
 the simulation fields.
+
+### Breaching a dam
+
+[Cascades](../../crates/roxlap-scene-demo/src/scenes/thermae/cascades)
+couples a 29 × 32 × 21 catchment to the terrain. Each dam cell covers
+a six-voxel cube. A cut removes masonry from the top, then opens fluid
+cells until a terrain probe finds the next solid block. Repeating the
+same cut leaves the water alone. Rebuilding the wall resets the entire
+basin. Placing solids into arbitrary wet cells remains an open problem.
+
+The basin starts with 2,088 full cells of water uphill and 232 below.
+Each horizontal column has one floor and one free surface. The scene
+uses `tick_with_flow` to update column totals incrementally. The pump
+accounts separately for the amount accepted uphill. The tests compare
+these totals with a full grid scan during a breach and recirculation.
+
+For each downstream face the scene sums signed water transfers over
+height and smooths the result over several ticks. The two wheels and
+spray respond to that current. Surface patches share an edge along a
+terrace. At a drop, moving water draws a falling sheet down to the next
+pool. The surface approximation merges vertically separated drops in a
+column, so the bathhouse still uses separate wet spans for its cutaway.
 
 ### Measure the combined solver
 
@@ -399,9 +422,10 @@ cap in the open-air demo cannot model oxygen, vacuum or decompression.
    tests are in place. Add bounded worker scheduling and deterministic
    replay across different work budgets.
 2. **Playable bathhouse.** The cistern, sluice, two pools, pump and
-   instruments run with reusable sprites. Next connect occupancy changes
-   to terrain edits. Break a wall during flow, stream pages and replay
-   a checkpoint. Measure presentation updates, tick age and mass balance.
+   instruments run with reusable sprites. Cascades opens cells during a
+   breach and checks water balance. Next support arbitrary terrain edits,
+   stream pages and replay a checkpoint. Measure presentation updates,
+   tick age and mass balance.
 3. **Steam room.** The furnace, cold roof and flue run on explicit phase
    budgets. Add sensible heat and a finite heat ledger, then test
    save/reload mid-condensation.

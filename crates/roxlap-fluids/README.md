@@ -124,6 +124,44 @@ steam and smoke absorb light along the visible path through the fluid.
 Only the top of each connected vertical stretch of water has a bright
 surface. To watch it recede as the water boils, press **R**, then **H**.
 
+## Cascades
+
+Select **Cascades** from the Tab menu or launch the valley directly.
+
+```sh
+ROXLAP_GPU=1 ROXLAP_SCENE=Cascades cargo run --release -p roxlap-scene-demo
+```
+
+![Two streams meet below a hilltop reservoir](../../docs/gallery/cascades.gif)
+
+Two narrow spillways feed the terraces at first. Breach the left bay and
+watch the current pick up at the left wheel. As the lake empties, the
+falls subside. Switch on the pump to recirculate water. **LAKE** counts
+water behind the dam and **TOTAL** counts the whole catchment, both in
+full cells. The pump leaves the bottom layer in the lower pool.
+
+| Input | Effect |
+| --- | --- |
+| 1, 2, 3 | Break the left, middle or right bay |
+| X | Break the middle bay, then the left and right at 0.4 s intervals |
+| Left click | Capture the pointer, then click a bay to cut a vertical slot down to the crosshair |
+| U | Toggle the return pump |
+| C | Cycle through the overview, side, waterwheel and overhead cameras |
+| P, R | Pause or restore the original wall, water and camera |
+| Mouse, WASD, Space, Shift | Look around and fly, ascend or descend |
+| F1, Tab, Esc | Toggle instruments, choose a scene, release the pointer or exit |
+
+The [valley](../roxlap-scene-demo/src/scenes/thermae/cascades) has a finite
+water supply. A cut exposes cells to the local flow solver. Only the three
+dam panels are editable. The wheels show the measured current without
+extracting energy. Spray, foam and flying stones are visual effects.
+
+Set `ROXLAP_CASCADES=burst` for an automatic breach after 1.5 simulated
+seconds. For an offline 30 fps sequence use `ROXLAP_CASCADES=take` with
+`ROXLAP_CAPTURE=frames ROXLAP_CAPTURE_MS=0 ROXLAP_CAPTURE_FRAMES=240`.
+This advances one simulation tick per rendered frame. **R** restores the
+dam for manual control.
+
 ## Using the flow kernel
 
 ```rust
@@ -139,7 +177,13 @@ world.set_gate(top, bottom, false);
 world.tick();
 assert_eq!(world.depth(bottom), Some(0.0));
 world.set_gate(top, bottom, true);
-world.tick();
+let mut delivered = 0;
+world.tick_with_flow(|from, to, quanta| {
+    if from == top && to == bottom {
+        delivered += quanta;
+    }
+});
+assert_eq!(delivered, FULL);
 assert_eq!(world.depth(bottom), Some(1.0));
 ```
 
@@ -150,6 +194,11 @@ unaccepted supply. `sample` returns `None` at closed or unloaded cells.
 an ordered horizontal path including both bottom corners of a U. Leave
 out the path for strictly local flow. See the [working layout](../roxlap-scene-demo/src/scenes/thermae/bath.rs)
 and [regression cases](src/flow/tests.rs).
+
+`tick_with_flow` advances the same step as `tick`. Its callback receives
+each nonzero water transfer between neighbouring cells in sweep order,
+including page boundaries. It excludes gas, pressure pipes and external
+edits. Account for pumps and other sources separately when tracking levels.
 
 ## Scope
 

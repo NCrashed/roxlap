@@ -99,6 +99,19 @@ the far pool fill from below. **U** pumps the water back uphill.
 ROXLAP_GPU=1 ROXLAP_SCENE=Thermae cargo run --release -p roxlap-scene-demo
 ```
 
+### Cascades
+
+![The dam breaks in three stages and water pours around the island shrine](docs/gallery/cascades.gif)
+
+Press **1** to break the left bay and watch the two waterwheels. Try **R**
+then **X** to release the entire reservoir. Switch on the return pump with
+**U** or fly down to the falls with **C**. You can also
+[cut your own spillway](crates/roxlap-fluids/README.md#cascades).
+
+```sh
+ROXLAP_GPU=1 ROXLAP_SCENE=Cascades cargo run --release -p roxlap-scene-demo
+```
+
 ## What is Voxlap?
 
 Voxlap is the voxel rendering engine [Ken Silverman](http://advsys.net/ken/)
