@@ -108,7 +108,7 @@ impl GpuRenderer {
     ///
     /// # Errors
     /// Returns [`GpuInitError`] if surface creation, adapter
-    /// selection, or device request fails. Hosts treat any error as
+    /// selection, device creation or the startup transfer fails. Hosts treat any error as
     /// "fall back to the CPU path".
     pub async fn new<W>(
         window: Arc<W>,
@@ -139,9 +139,8 @@ impl GpuRenderer {
         report(GpuInitStage::Surface);
         let surface = instance.create_surface(window)?;
         report(GpuInitStage::Adapter);
-        let adapter = device::request_adapter(&instance, Some(&surface), settings).await?;
-        report(GpuInitStage::Device(device::describe(&adapter.get_info())));
-        let (device, queue) = device::request_device(&adapter).await?;
+        let (adapter, device, queue) =
+            device::open(&instance, Some(&surface), settings, &mut report).await?;
         report(GpuInitStage::Presentation);
         Ok(Self::finish_init(
             &adapter, device, queue, surface, size, settings,

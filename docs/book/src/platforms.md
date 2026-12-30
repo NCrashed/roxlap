@@ -137,10 +137,14 @@ Symptoms first — each of these has burned somebody:
   provides it, wgpu needs `libvulkan.so.1` on `LD_LIBRARY_PATH`
   (match the ELF bitness). The repo's `flake.nix` wires it up;
   `nix develop` is the easy path.
-- **Hybrid-GPU laptops (PRIME/offload)** — if the discrete GPU path
-  misbehaves (driver/compositor sync bugs present exactly this way),
-  `ROXLAP_GPU_POWER=low` steers wgpu to the integrated adapter
-  without a rebuild; `high` forces discrete.
+- **Hybrid-GPU laptops (PRIME/offload)** — native startup checks a
+  four-byte GPU round trip before uploading scene resources. A discrete
+  Vulkan device gets three seconds to open. If the preferred discrete GPU
+  fails, roxlap tries a compatible integrated GPU and logs the switch.
+  `PreferGpu` can still fall back to the CPU renderer. `RequireGpu` returns
+  a GPU initialization error if neither adapter works. These checks cover
+  startup only. To skip a faulty discrete GPU on a hybrid laptop, run
+  `ROXLAP_GPU_POWER=low ROXLAP_GPU=1 ROXLAP_SCENE=Cascades cargo run --release -p roxlap-scene-demo`.
 - **`cargo build` fails on `-lSDL3`** — only `roxlap-sdl-demo` links
   system SDL3, and it is excluded from the workspace's
   `default-members` for exactly this reason. Install the SDL3 dev

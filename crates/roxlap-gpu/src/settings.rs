@@ -13,7 +13,8 @@ pub enum GpuInitStage {
     Surface,
     /// Select a compatible adapter.
     Adapter,
-    /// Open the selected adapter, named here for diagnostic logs.
+    /// Open the named adapter. A failed discrete GPU may be followed by
+    /// another Device notification for the integrated GPU before Presentation.
     Device(String),
     /// Configure presentation and allocate the renderer’s initial resources.
     Presentation,
@@ -73,6 +74,13 @@ pub enum GpuInitError {
     /// The adapter refused the device request (e.g. the required
     /// storage-buffer limits exceed what it supports).
     RequestDevice(wgpu::RequestDeviceError),
+    /// The native device timed out or failed its first queue transfer.
+    Startup {
+        /// Selected GPU and graphics API.
+        adapter: String,
+        /// Device loss, timeout or transfer error.
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for GpuInitError {
@@ -84,6 +92,9 @@ impl std::fmt::Display for GpuInitError {
                 "no compatible adapter — does this system have a Vulkan/Metal/DX12 driver?"
             ),
             Self::RequestDevice(e) => write!(f, "request_device failed: {e}"),
+            Self::Startup { adapter, reason } => {
+                write!(f, "{adapter} failed to start ({reason})")
+            }
         }
     }
 }
@@ -93,7 +104,7 @@ impl std::error::Error for GpuInitError {
         match self {
             Self::CreateSurface(e) => Some(e),
             Self::RequestDevice(e) => Some(e),
-            Self::NoAdapter => None,
+            Self::NoAdapter | Self::Startup { .. } => None,
         }
     }
 }

@@ -18,12 +18,12 @@ pub struct HeadlessGpu {
 impl HeadlessGpu {
     /// # Errors
     /// Returns [`GpuInitError::NoAdapter`] if no compatible adapter
-    /// is present (no Vulkan/Metal/DX12 driver), or
-    /// [`GpuInitError::RequestDevice`] if device creation fails.
+    /// is present (no Vulkan/Metal/DX12 driver),
+    /// [`GpuInitError::RequestDevice`] if device creation fails, or
+    /// [`GpuInitError::Startup`] if the initial transfer fails.
     pub async fn new(settings: GpuRendererSettings) -> Result<Self, GpuInitError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = device::request_adapter(&instance, None, settings).await?;
-        let (device, queue) = device::request_device(&adapter).await?;
+        let (adapter, device, queue) = device::open(&instance, None, settings, |_| {}).await?;
         let adapter_info = device::describe(&adapter.get_info());
         Ok(Self {
             device,

@@ -3,6 +3,11 @@
 
 use crate::{GpuInitError, GpuRendererSettings, PowerPreference};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod startup;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use startup::open;
+
 /// Storage buffers per shader stage needed for GPU sprite shadows: the
 /// sprite pass binds its own 14 plus the 9 terrain buffers a shadow ray
 /// marches. Devices granting fewer draw sprites without shadows.
