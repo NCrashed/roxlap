@@ -560,7 +560,7 @@ fn hint(
     }
     if p.location == crate::play::Location::Breach {
         return (
-            "B  Undermine    U  Open well    V  Cut dam    R  Reset    F6  Foundry".into(),
+            "B  Undermine    U  Well    J  Twin wells    V  Cut    R  Reset    F6  Foundry".into(),
             false,
         );
     }

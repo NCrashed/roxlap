@@ -169,7 +169,8 @@ also holds `LATENT` (540 units per quantum). These are gameplay units.
 - Checkpoints include heat on resident and parked pages. Store solid
   energies in the application attachment and use `HeatStore::from_energy`
   to reload them. The current reader accepts v1 pages at ambient temperature,
-  v2 thermal saves, [v3 pressure networks](#junction) and [v4 free fall](#sun-dam).
+  v2 thermal saves, [v3 pressure networks](#junction), [v4 free fall and
+  v5 surveyed galleries](#sun-dam).
   Use `write_checkpoint` and `read_checkpoint` to embed one complete record
   in an application save. Give the reader an exact slice or a bounded
   stream for that record. It rejects trailing bytes.
@@ -319,9 +320,11 @@ in the page**.
 
 [Checkpoints](src/flow/checkpoint.rs) replace the file atomically and
 include cold pages, valves, pipes, all three species, sleep state and tick.
-Worlds with pressure networks write v3 with a separate record of survey
-bounds and risers. The reader rebuilds the routes from the loaded cells.
-Worlds without networks still write v2. Earlier readers cannot load v3.
+The writer selects the oldest format that can represent the world. The
+default is v2. Authored pressure networks use v3, free fall uses v4 and
+automatically discovered networks require v5. This last format saves
+the exact channel footprint, risers and free-fall setting. The reader
+rebuilds paths from the loaded cells. Older readers reject newer formats.
 `checkpoint(path, checkpoint_id, terrain_bytes)` can attach a small terrain
 snapshot or edit log. The header including pipes is limited to 16 MiB
 before compression. For larger terrain, pass an empty attachment and use
@@ -376,6 +379,10 @@ cargo run --release -p roxlap-scene-demo --example foundry -- --breach --fresh
   right-angle turns. Try it before breaking the dam. Look down at the
   centre of the paving. After the channel fills, the water rises from
   the shaft and spills over the rim. **R** restores the original terrain.
+- **J** opens both wells, either from the start or after **U**. Water from
+  three intakes shares a narrow supply channel. At the fork it can follow
+  the original route or a two-cell-wide bend to the second well. Watch
+  the two levels rise before the water spills onto the paving.
 - **B** undermines the central pier. The notch alone leaves the courtyard
   dry. Water escapes when a through-hole opens in the damaged masonry.
 - Watch the crate in the reservoir descend and the three in the courtyard
@@ -436,20 +443,27 @@ displaced water room to rise. The outer faces are sealed. The original water
 coordinates are unchanged. Loading a 25×29×10 save picks up cuts outside
 the old bounds and preserves the remaining supply.
 
-Sun Dam calls [`FluidWorld::rebuild_pipes`](src/flow/passage.rs) on load
-and after cuts that can affect the lower galleries. This replaces the
-world's two-port pipes with covered horizontal passages between open
-shafts. Include every covered cell in the survey. The shafts can be
-outside it. A one-cell-wide tunnel can turn any number of times on the
-same level, including across resident page boundaries. Diagonals do not
-connect. After a residency change, repeat the survey.
+Sun Dam calls [`FluidWorld::rebuild_passages`](src/flow/passage.rs) on load
+and after cuts that can affect the lower galleries. Supply all candidate
+cells on each survey, including after residency changes. The survey
+replaces two-port pipes and previously discovered networks. It preserves
+networks registered with [`add_pressure_network`](#junction).
 
-Straight passages keep priority at intersections. Each covered cell of
-a winding route needs exactly two open horizontal neighbours. For
-branches or bypasses, mark the risers with [`add_pressure_network`](#junction).
-The survey preserves these networks. Gates and displaced solids can block
-flow on an existing route without a new survey. The solver fills deficits
-along the actual path before it equalises the two water levels.
+On each horizontal layer, face-connected covered cells form a gallery.
+An adjacent cell with headroom counts as a shaft, even outside the survey.
+Arms can share a shaft. The search stops at open water, diagonals and
+missing pages. A simple route uses a two-port pipe. For bends with several
+lanes, loops and forks, pressure follows the surveyed footprint. Each pair
+of shafts uses one shortest flooded route. A second lane can take over
+when a gate or moving solid blocks the first. Shared faces divide their
+remaining capacity across routes. Gates and transient solids are checked
+each tick without a terrain survey.
+
+`PassageStats` reports installed `pipes` and `networks`, plus `skipped`
+components that overlap a reserved XY column or exceed the network limits
+of 16 shafts and a 1,024-cell bounding rectangle. Ordinary local flow
+continues in those cells. For the simpler survey with straight routes
+taking priority at intersections, call `rebuild_pipes` instead.
 
 The [current field](../roxlap-scene-demo/examples/foundry/breach/current.rs)
 uses local face transfers from the same worker tick as the surface.
@@ -581,8 +595,32 @@ out both pipes and networks for strictly local flow. See the
 [working layout](../roxlap-scene-demo/src/scenes/thermae/bath.rs)
 and [regression cases](src/flow/tests.rs).
 
-For a junction, open the channel and risers as ordinary fluid cells. Mark
-the bottom corner of each riser and the inclusive search rectangle once.
+For a dug channel, open the tunnel and shaft cells, then survey the floor.
+This example leaves the shaft bases outside the input. The surrounding
+closed cells on the resident page provide the roof.
+
+```rust
+use roxlap_fluids::flow::{FluidWorld, FULL, Species};
+let mut w = FluidWorld::default();
+let shafts = [[0, -2, 8], [-2, 0, 8], [2, 0, 8]];
+let floor = [[0, -1, 8], [-1, 0, 8], [0, 0, 8], [1, 0, 8]];
+for p in floor.into_iter().chain(shafts) {
+    w.set_open(p, true);
+    w.add(p, Species::Water, FULL);
+}
+for [x, y, _] in shafts {
+    w.set_open([x, y, 7], true);
+}
+w.add([0, -2, 7], Species::Water, FULL);
+assert_eq!(w.rebuild_passages(floor).networks, 1);
+assert_eq!(w.tick().pressure, u64::from(FULL / 2));
+assert_eq!(w.depth(shafts[1]), Some(1.25));
+assert_eq!(w.depth(shafts[2]), Some(1.25));
+```
+
+For a manually marked junction, open the channel and risers as ordinary
+fluid cells. Mark the bottom corner of each riser and the inclusive
+search rectangle once.
 The rectangle only limits pressure searches. Its walls and channels come
 from the actual cell and face masks.
 

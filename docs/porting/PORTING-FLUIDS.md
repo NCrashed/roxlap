@@ -398,7 +398,8 @@ actual surface columns and recompute their heads as they empty or fill.
 Avoid treating every branch as an independent copy of the same supply.
 
 The [network solver](../../crates/roxlap-fluids/src/flow/network.rs)
-implements the bounded horizontal case. Mark 2–16 risers in a rectangle
+implements the bounded horizontal case. Either mark 2–16 risers or
+discover them with `rebuild_passages`. Each network fits in a rectangle
 of at most 1,024 cells. Active networks compare the floor's open faces,
 saturation and presence of free space with the previous scan. Changes or unfinished
 priming trigger a breadth-first search from each tap. Each pair uses one
@@ -708,27 +709,36 @@ the 0.5 ms presentation target. The filter leaves simulation mass unchanged.
    shared capacity and rerouting through a loop. The original two-port
    mode runs independently. [Sun Dam](#sun-dam-measurements) couples a
    Foundry collapse to pressure jets from a finite reservoir. The host
-   supplies the horizontal jet paths. The lower court discovers straight
-   and winding submerged passages. Dynamic masonry and wooden cargo sample
-   the current and buoyancy, displace water and intercept jets. Continuous
-   momentum exchange and room atmospheres remain open.
+   supplies the horizontal jet paths. The lower court discovers straight,
+   winding and branching submerged passages. Dynamic masonry and wooden
+   cargo sample the current and buoyancy, displace water and intercept
+   jets. Continuous momentum exchange and room atmospheres remain open.
 
 ### Sun Dam follow-up
 
 - [x] **Pressure around bends.** Press **U** to cut a well and a supply
   channel with two turns beneath the intact dam. Only the terrain changes.
   The [survey](../../crates/roxlap-fluids/src/flow/passage.rs) follows
-  single-file horizontal tunnels from shaft to shaft. Straight routes
-  keep their priority. The two-port solver handles priming, head loss
-  along the complete route and the state of each valve.
+  single-file horizontal tunnels from shaft to shaft. The narrower
+  `rebuild_pipes` API gives straight routes priority. The two-port solver
+  handles priming, head loss along the route and the state of each valve.
   [Tests](../../crates/roxlap-fluids/src/flow/passage/tests.rs) compare
   each tick with an authored pipe, including three bends across four
   pages. A closed face, an unloaded page or a dry crest prevents flow
   through the passage. Saving as the well fills and restoring the same
   terrain reproduces the overflow and the final fluid checkpoint.
-- [ ] **Wider tunnels and automatic junctions.** The bend survey stops
-  when several exits are possible. Use marked pressure networks for
-  branches. The ordinary local sweep still spreads into open rooms.
+- [x] **Wider tunnels and automatic junctions.** Press **J** to cut
+  twin wells. Three deep intakes feed one narrow stem. The second branch
+  has a bend two cells wide. The survey follows covered cells, combining
+  arms at common shaft bases. A saved mask limits pressure to these cells
+  and excludes shortcuts across adjacent shafts. Tests cover a blocked
+  lane across page seams, fair sharing, overlapping bounding rectangles
+  and exact replay through overflow. The demo retains all 81,788,928
+  water quanta. One deep intake alone often spent its entire face budget
+  on gravity. The parallel intakes keep the stem supplied without raising
+  the half-cell limit. Oversized or conflicting networks keep local flow.
+  The solver selects one flooded route per pair, so widening a section
+  gives a detour without multiplying that pair's flow rate.
 - [ ] **Openings smaller than a 4×4×4 cell.** A single remaining solid
   voxel currently seals an entire fluid cell. Derive connected face openings
   and available volume from the terrain inside the cell. Test an offset

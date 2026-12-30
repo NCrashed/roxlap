@@ -84,7 +84,10 @@ impl Controls {
             KeyCode::Space => self.jump = true,
             KeyCode::KeyF => self.release = true,
             KeyCode::KeyB => self.terrain.demolish = true,
-            KeyCode::KeyU => self.terrain.open_gallery = true,
+            KeyCode::KeyU => {
+                self.terrain.gallery.get_or_insert(breach::Gallery::Well);
+            }
+            KeyCode::KeyJ => self.terrain.gallery = Some(breach::Gallery::Fork),
             _ => return false,
         }
         true
@@ -836,7 +839,10 @@ fn blast_input_is_independent_of_movement_and_reset() {
     let mut input = Controls::default();
     assert!(!input.action(KeyCode::KeyR));
     assert!(input.action(KeyCode::KeyU));
-    assert!(input.terrain.open_gallery && !input.terrain.demolish);
+    assert!(input.terrain.gallery == Some(breach::Gallery::Well) && !input.terrain.demolish);
+    assert!(input.action(KeyCode::KeyJ));
+    assert!(input.action(KeyCode::KeyU));
+    assert!(input.terrain.gallery == Some(breach::Gallery::Fork));
     assert!(input.action(KeyCode::KeyB));
     assert!(input.terrain.demolish && !input.release);
     assert!(input.action(KeyCode::KeyF));

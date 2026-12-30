@@ -598,7 +598,7 @@ fn the_winding_gallery_fills_the_well_then_overflows_behind_an_intact_dam() {
     let (mut scene, id) = platform();
     let mut basin = Basin::new(&scene, None).unwrap();
     let initial = basin.state().total;
-    basin.cut_gallery(&mut scene);
+    basin.cut_gallery(&mut scene, Gallery::Well);
     // Plug one elbow with a full cell. The well must stay completely dry.
     let bend = layout::origin([14, 8, 13]);
     let grid = scene.grid_mut(id).unwrap();
@@ -613,7 +613,7 @@ fn the_winding_gallery_fills_the_well_then_overflows_behind_an_intact_dam() {
     }
     assert!(basin.sample(well).is_none());
     assert_eq!(basin.state().total, initial);
-    basin.cut_gallery(&mut scene);
+    basin.cut_gallery(&mut scene, Gallery::Well);
     for _ in 0..100 {
         basin.advance(&scene, false).unwrap();
     }
@@ -631,4 +631,71 @@ fn the_winding_gallery_fills_the_well_then_overflows_behind_an_intact_dam() {
     assert!(basin.state().floor > 0);
     assert_eq!(basin.state().airborne, 0);
     assert_eq!(restored.save().unwrap(), basin.save().unwrap());
+}
+
+#[test]
+fn the_fork_fills_both_wells_before_surface_flow_and_survives_reload() {
+    let (mut scene, _) = platform();
+    let mut basin = Basin::new(&scene, None).unwrap();
+    let total = basin.state().total;
+    basin.cut_gallery(&mut scene, Gallery::Fork);
+    for _ in 0..340 {
+        basin.advance(&scene, false).unwrap();
+    }
+    let record = basin.save().unwrap();
+    let wells = [[10, 16, 11], [5, 4, 11]]
+        .map(|p| glam::DVec3::from_array(layout::origin(p).map(f64::from)) + 2.);
+    for well in wells {
+        let level = basin.sample(well).unwrap().surface_z;
+        assert!((160.0..168.0).contains(&level), "{level}");
+    }
+    assert_eq!(basin.state().floor, 0);
+    let mut loaded = Basin::new(&scene, Some(&record)).unwrap();
+    for _ in 0..320 {
+        basin.advance(&scene, false).unwrap();
+        loaded.advance(&scene, false).unwrap();
+        assert_eq!(loaded.state(), basin.state());
+        assert_eq!(basin.state().total, total);
+    }
+    assert!(basin.state().floor > 0);
+    assert_eq!(loaded.save().unwrap(), basin.save().unwrap());
+}
+
+#[test]
+fn the_fork_cuts_two_octagonal_wells_without_breaking_their_rims() {
+    let (mut scene, id) = platform();
+    let grid = scene.grid_mut(id).unwrap();
+    layout::cut_gallery(grid, Gallery::Fork);
+    for [x, y] in [[10, 16], [5, 4]] {
+        for dx in -3_i32..=3 {
+            for dy in -3_i32..=3 {
+                let inside = dx.abs().max(dy.abs()) <= 2 && dx.abs() + dy.abs() <= 3;
+                for z in [10, 11] {
+                    let p = [x + dx, y + dy, z];
+                    assert_eq!(layout::blocked(grid, p), !inside, "{p:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_fork_survey_includes_the_sill_and_leaves_higher_outlets_to_the_jets() {
+    for z in [layout::SILL - 1, layout::SILL] {
+        let mut w = FluidWorld::default();
+        for [x, y] in [[7, 6], [8, 6], [9, 6], [8, 7]] {
+            let p = [x, y, z];
+            w.set_open(p, true);
+            w.add(p, Species::Water, FULL);
+            if [x, y] != [8, 6] {
+                let top = [x, y, z - 1];
+                w.set_open(top, true);
+                if x == 7 {
+                    w.add(top, Species::Water, FULL);
+                }
+            }
+        }
+        survey(&mut w);
+        assert_eq!(w.tick().pressure > 0, z == layout::SILL);
+    }
 }

@@ -31,7 +31,7 @@ type Reply = io::Result<Update>;
 // Pressure jets own the upper dam. Only the lower court and its
 // excavations can acquire communicating passages under a low roof.
 fn survey(w: &mut FluidWorld) {
-    w.rebuild_pipes(layout::cells().filter(|p| p[2] >= layout::SILL));
+    w.rebuild_passages(layout::cells().filter(|p| p[2] >= layout::SILL));
 }
 
 #[derive(Default)]
@@ -129,6 +129,13 @@ impl Stone {
     }
 }
 
+// Fork includes the first well, so it wins when two inputs arrive in one step.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Gallery {
+    Well,
+    Fork,
+}
+
 pub struct Basin {
     stone: Stone,
     worker: FlowWorker<Command, Reply, Page>,
@@ -157,8 +164,8 @@ fn worker(world: FluidWorld, mut driver: Driver) -> io::Result<FlowWorker<Comman
 }
 
 impl Basin {
-    pub fn cut_gallery(&self, scene: &mut Scene) {
-        layout::cut_gallery(scene.grid_mut(self.stone.grid).unwrap());
+    pub fn cut_gallery(&self, scene: &mut Scene, gallery: Gallery) {
+        layout::cut_gallery(scene.grid_mut(self.stone.grid).unwrap(), gallery);
     }
 
     pub fn new(scene: &Scene, record: Option<&(bool, Vec<u8>)>) -> io::Result<Self> {

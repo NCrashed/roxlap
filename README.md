@@ -137,7 +137,9 @@ edge of a crate can spin it around. Use **V** and the left mouse button
 to cut a hole near the base. Watch the jet shorten as the reservoir drains.
 For a quieter experiment, press **R** to reset and **U** to dig a well.
 Water travels around two underground bends and rises through the paving
-while all seven piers stay intact.
+while all seven piers stay intact. Press **J** to open twin wells.
+A single buried channel splits into two arms, one with a wide bend.
+Watch both wells fill from below before the water spills across the court.
 
 ## What is Voxlap?
 

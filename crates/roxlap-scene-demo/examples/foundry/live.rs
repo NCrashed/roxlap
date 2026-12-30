@@ -135,7 +135,7 @@ impl Controls {
         self.jump |= next.jump;
         self.release |= next.release;
         self.terrain.demolish |= next.terrain.demolish;
-        self.terrain.open_gallery |= next.terrain.open_gallery;
+        self.terrain.gallery = self.terrain.gallery.max(next.terrain.gallery);
         if next.push != 0. {
             self.push = next.push;
         }
@@ -524,7 +524,7 @@ mod tests {
             jump: true,
             release: true,
             terrain: crate::play::TerrainActions {
-                open_gallery: true,
+                gallery: Some(crate::breach::Gallery::Fork),
                 ..Default::default()
             },
             forward: 1.,
@@ -540,7 +540,10 @@ mod tests {
             ..Controls::default()
         });
         assert!(
-            input.jump && input.release && input.terrain.demolish && input.terrain.open_gallery
+            input.jump
+                && input.release
+                && input.terrain.demolish
+                && input.terrain.gallery == Some(crate::breach::Gallery::Fork)
         );
         assert_eq!((input.forward, input.right, input.push), (0., -1., -1.));
         input.merge(Controls {

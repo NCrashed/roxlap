@@ -122,22 +122,36 @@ fn panel(g: &mut Grid, a: i32, b: i32) {
     );
 }
 
-/// A well in the paving and a buried supply from the cistern. Only
-/// excavate terrain here. The normal survey must find both turns.
-pub(super) fn cut_gallery(g: &mut Grid) {
-    for (lo, hi) in [
-        ([19, 8, SILL], [19, 8, 13]),
-        ([14, 8, 13], [18, 8, 13]),
-        ([14, 9, 13], [14, 16, 13]),
-        ([10, 16, 13], [13, 16, 13]),
-        ([10, 16, 12], [10, 16, 12]),
-        ([8, 15, 10], [12, 17, 11]),
-        ([9, 14, 10], [11, 18, 11]),
-    ] {
-        g.set_rect(
-            origin(lo).into(),
-            origin(hi).map(|v| v + SIZE - 1).into(),
-            None,
-        );
+fn excavate(g: &mut Grid, lo: Pos, hi: Pos) {
+    g.set_rect(
+        origin(lo).into(),
+        origin(hi).map(|v| v + SIZE - 1).into(),
+        None,
+    );
+}
+
+fn well(g: &mut Grid, x: i32, y: i32) {
+    excavate(g, [x, y, 12], [x, y, 12]);
+    excavate(g, [x - 2, y - 1, 10], [x + 2, y + 1, 11]);
+    excavate(g, [x - 1, y - 2, 10], [x + 1, y + 2, 11]);
+}
+
+/// Dig only stone. The survey discovers the inlet, elbows and outlets.
+pub(super) fn cut_gallery(g: &mut Grid, gallery: super::Gallery) {
+    excavate(g, [19, 8, SILL], [19, 8, 13]);
+    excavate(g, [14, 8, 13], [18, 8, 13]);
+    excavate(g, [14, 9, 13], [14, 16, 13]);
+    excavate(g, [10, 16, 13], [13, 16, 13]);
+    well(g, 10, 16);
+    if gallery == super::Gallery::Fork {
+        // Parallel intakes keep the common stem supplied while each deep
+        // shaft shares its face budget with falling water.
+        for y in [7, 9] {
+            excavate(g, [18, y, SILL], [18, y, 13]);
+        }
+        // A two-cell-wide bend fed by the same narrow stem.
+        excavate(g, [13, 4, 13], [14, 7, 13]);
+        excavate(g, [5, 4, 13], [12, 5, 13]);
+        well(g, 5, 4);
     }
 }

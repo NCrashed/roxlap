@@ -752,13 +752,13 @@ fn breach_well_continues_filling_after_a_saved_game_is_loaded() {
     let mut p = Playground::open(Location::Breach).unwrap();
     let mut controls = Controls {
         terrain: crate::play::TerrainActions {
-            open_gallery: true,
+            gallery: Some(crate::breach::Gallery::Well),
             ..Default::default()
         },
         ..Controls::default()
     };
     run(&mut p, &mut controls, 120);
-    assert!(!controls.terrain.open_gallery);
+    assert!(controls.terrain.gallery.is_none());
     let rising = p.water.as_ref().unwrap().state();
     assert!(rising.released > 0 && rising.floor == 0);
 

@@ -45,7 +45,7 @@ pub struct Controls {
 #[derive(Clone, Copy, Default)]
 pub struct TerrainActions {
     pub demolish: bool,
-    pub open_gallery: bool,
+    pub gallery: Option<crate::breach::Gallery>,
 }
 
 #[derive(Clone, Copy)]
@@ -933,8 +933,8 @@ impl Playground {
         let actions = std::mem::take(&mut input.terrain);
         self.resolve_damage(actions.demolish)?;
         if let Some(w) = &mut self.water {
-            if actions.open_gallery {
-                w.cut_gallery(&mut self.scene);
+            if let Some(gallery) = actions.gallery {
+                w.cut_gallery(&mut self.scene, gallery);
             }
             w.advance_world(&self.scene, live, &mut self.world, self.works.buoyant())?;
         }
