@@ -6,6 +6,7 @@ pub mod cascades;
 pub mod estuary;
 mod hall;
 mod instruments;
+pub mod junction;
 mod parts;
 mod plant;
 mod pond;

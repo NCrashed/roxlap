@@ -44,7 +44,7 @@ fn rim_bolt(x: i32, z: i32) -> bool {
     x == 0 || z == 0 || x.abs() == z.abs()
 }
 
-fn wheel() -> Kv6 {
+pub(super) fn wheel() -> Kv6 {
     model([53, 7, 53], |x, y, z| {
         let rr = x * x + z * z;
         let color = match rr {
