@@ -2072,6 +2072,42 @@ reports `memory_fallbacks` and pauses further stores until those pieces
 return. Read errors leave the original entry available for retry. See
 the [round-trip and fault tests](tests/debris.rs).
 
+## Floating cargo
+
+Use `step_with_buoyancy` in place of one fixed `step` for a world with
+floating boxes. The caller supplies the liquid at each query point.
+Return `None` on dry land. A `WaterColumn` uses +Z down, the same world
+units as the rigid bodies and velocity in world units per second.
+Density defaults to 1,000 kg/m³ and drag to 6 per second.
+
+```rust
+use glam::DVec3;
+use roxlap_physics::{Anchor, Body, Config, PhysicsWorld, WaterColumn};
+use roxlap_scene::Scene;
+
+fn current() -> std::io::Result<()> {
+    let mut world = PhysicsWorld::new(Config::default())?;
+    let scene = Scene::new();
+    let cargo = world.spawn(Body::cuboid(DVec3::ZERO, DVec3::splat(0.5), 500.))?;
+    let anchors = [Anchor { center: DVec3::ZERO, radius: 32. }];
+    let tick = world.step_with_buoyancy(&scene, &anchors, &[cargo], |_| {
+        Some(WaterColumn::new(0., 4., DVec3::X))
+    })?;
+    assert!(tick.advanced);
+    assert!(world.body(cargo).unwrap().velocity.x > 0.);
+    Ok(())
+}
+```
+
+Retry a blocked step with the same water state. Samples and forces are
+applied only when the step advances. Each active box has 27 rotating
+samples. Their immersion determines lift, relative drag and torque.
+The solver converts volume to cubic metres using `Config::units_per_meter`.
+Only single cuboids are supported. The water field is read-only.
+[Cascades](../roxlap-scene-demo/src/scenes/thermae/cascades/cargo.rs)
+uses two physics steps per water tick and the same terrain for collisions
+and rendering.
+
 ## Joints and picking
 
 `PhysicsWorld::connect` takes two `Attachment` values and a `Joint`.

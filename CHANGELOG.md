@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Cut spillways, breach a three-bay dam and recirculate the water.
   `FluidWorld::tick_with_flow` reports local water transfers for current
   meters, surface tracking and spray.
+- Floating cargo and a floodable warehouse in Cascades. The new
+  [buoyancy step](crates/roxlap-physics/README.md#floating-cargo) samples
+  currents and applies lift, drag and torque to boxes. The
+  [water load helper](crates/roxlap-fluids/README.md#pressure-on-a-door)
+  integrates hydrostatic force and moment on each door panel.
 - [Thermae](crates/roxlap-fluids/README.md) in the scene demo. Run an
   ideal Stirling engine under load or drive it backwards to freeze water.
   Switch to a Newcomen pump with **4**. Change the load or shut off the

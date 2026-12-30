@@ -76,7 +76,8 @@ the simulation fields.
 ### Breaching a dam
 
 [Cascades](../../crates/roxlap-scene-demo/src/scenes/thermae/cascades)
-couples a 29 × 32 × 21 catchment to the terrain. Each dam cell covers
+couples a 29 × 32 × 21 catchment and an 11 × 8 warehouse extension
+to the terrain. Each dam cell covers
 a six-voxel cube. A cut removes masonry from the top, then opens fluid
 cells until a terrain probe finds the next solid block. Repeating the
 same cut leaves the water alone. Rebuilding the wall resets the entire
@@ -94,6 +95,31 @@ spray respond to that current. Surface patches share an edge along a
 terrace. At a drop, moving water draws a falling sheet down to the next
 pool. The surface approximation merges vertically separated drops in a
 column, so the bathhouse still uses separate wet spans for its cutaway.
+
+### Floating bodies and hydrostatic failure
+
+The warehouse starts dry. The two jambs stay sealed. The six fluid
+faces across the opening are sealed at every height until the door fails.
+For each half-metre strip, `water_load` integrates the pressure difference
+between waterlines on the two sides. The unbraced door breaks above
+45 kN. The braces are an ideal lock. Neither failure nor release depends
+on the time since a dam breach.
+
+On failure the demo removes the door voxels, opens the valves and spawns
+six cuboids. The impulse for each board comes from the work done over
+0.125 m of latch travel. It acts at the centre of pressure. Boards above
+the waterline drop under gravity. This is a hydrostatic latch model and
+omits transient wave impact and wood fatigue.
+
+The [cargo adapter](../../crates/roxlap-scene-demo/src/scenes/thermae/cascades/cargo.rs)
+converts face flux to a horizontal velocity by averaging opposing faces
+and dividing by water depth. A half-cell depth floor and a 7 m/s speed
+limit bound thin films. Rapier samples each selected box at 27 rotating
+points, accounting for the velocity of the body at each point. Two
+successful 60 Hz steps complete each 30 Hz water tick. A pending terrain
+collider delays the next tick without accumulating forces. The door
+changes the flow grid once. Displaced volume and opposite impulses from
+moving cargo remain future work.
 
 ### Measure the combined solver
 

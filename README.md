@@ -101,11 +101,12 @@ ROXLAP_GPU=1 ROXLAP_SCENE=Thermae cargo run --release -p roxlap-scene-demo
 
 ### Cascades
 
-![The dam breaks in three stages and water pours around the island shrine](docs/gallery/cascades.gif)
+![Crates tumble down the falls before the flood breaks into the warehouse](docs/gallery/cascades.gif)
 
-Press **1** to break the left bay and watch the two waterwheels. Try **R**
-then **X** to release the entire reservoir. Switch on the return pump with
-**U** or fly down to the falls with **C**. You can also
+Press **X** to breach the dam. Follow the crates down the terraces, then
+press **F** to see the rising water break through the warehouse doors.
+Try **R**, **G**, **X** to repeat the flood with the doors braced.
+Remove the braces with **G** while the water is high. You can also
 [cut your own spillway](crates/roxlap-fluids/README.md#cascades).
 
 ```sh

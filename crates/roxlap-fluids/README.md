@@ -132,7 +132,7 @@ Select **Cascades** from the Tab menu or launch the valley directly.
 ROXLAP_GPU=1 ROXLAP_SCENE=Cascades cargo run --release -p roxlap-scene-demo
 ```
 
-![Two streams meet below a hilltop reservoir](../../docs/gallery/cascades.gif)
+![The flood carries cargo down the valley and forces the warehouse doors open](../../docs/gallery/cascades.gif)
 
 Two narrow spillways feed the terraces at first. Breach the left bay and
 watch the current pick up at the left wheel. As the lake empties, the
@@ -140,13 +140,23 @@ falls subside. Switch on the pump to recirculate water. **LAKE** counts
 water behind the dam and **TOTAL** counts the whole catchment, both in
 full cells. The pump leaves the bottom layer in the lower pool.
 
+Press **R**, then **X**. When the first crates reach the lower pool, press
+**F**. The wooden doors hold up to 45 kN. Watch the lower panels give way
+first and the stored cargo rise off the floor. Try the same flood after
+pressing **G** to brace the doors. The display shows the load against
+the unbraced rating while shut and the water depth near the centre of
+the room once open. Release the braces with **G** at high water.
+
 | Input | Effect |
 | --- | --- |
 | 1, 2, 3 | Break the left, middle or right bay |
 | X | Break the middle bay, then the left and right at 0.4 s intervals |
 | Left click | Capture the pointer, then click a bay to cut a vertical slot down to the crosshair |
 | U | Toggle the return pump |
-| C | Cycle through the overview, side, waterwheel and overhead cameras |
+| F | Jump to the warehouse or return to the overview |
+| G | Toggle braces on the unbroken warehouse doors |
+| B | Drop the same three upper crates again, keeping the body count bounded |
+| C | Cycle through the overview, side, waterwheel, overhead and warehouse cameras |
 | P, R | Pause or restore the original wall, water and camera |
 | Mouse, WASD, Space, Shift | Look around and fly, ascend or descend |
 | F1, Tab, Esc | Toggle instruments, choose a scene, release the pointer or exit |
@@ -155,12 +165,33 @@ The [valley](../roxlap-scene-demo/src/scenes/thermae/cascades) has a finite
 water supply. A cut exposes cells to the local flow solver. Only the three
 dam panels are editable. The wheels show the measured current without
 extracting energy. Spray, foam and flying stones are visual effects.
+Crates and the six released door panels are [rigid bodies](../roxlap-physics/README.md#floating-cargo).
+The intact door blocks flow. Floating cargo does not displace water or
+obstruct the solver.
 
 Set `ROXLAP_CASCADES=burst` for an automatic breach after 1.5 simulated
 seconds. For an offline 30 fps sequence use `ROXLAP_CASCADES=take` with
 `ROXLAP_CAPTURE=frames ROXLAP_CAPTURE_MS=0 ROXLAP_CAPTURE_FRAMES=240`.
-This advances one simulation tick per rendered frame. **R** restores the
-dam for manual control.
+Use `ROXLAP_CASCADES=store` for the same recording from the warehouse.
+Both modes target one water tick per frame. **R** restores the dam for
+manual control.
+
+### Pressure on a door
+
+Use `flow::water_load(width, height, head_a, head_b)` with metres throughout.
+Measure both heads above the bottom of the panel. `force` is the net
+horizontal thrust in newtons from A towards B. `moment` is its moment in
+newton-metres about the bottom edge. For a partially submerged panel the
+load is triangular. Water above the top adds uniform pressure across
+the full panel. Pass one strip at a time for uneven waterlines.
+
+```rust
+use roxlap_fluids::flow::water_load;
+
+let load = water_load(2., 3., 2., 0.);
+assert_eq!(load.force, 39_240.);
+assert!((load.moment / load.force - 2. / 3.).abs() < 1e-9);
+```
 
 ## Using the flow kernel
 
