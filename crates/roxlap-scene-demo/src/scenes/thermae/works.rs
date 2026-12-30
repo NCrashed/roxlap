@@ -12,7 +12,9 @@ use roxlap_render::{
 use roxlap_scene::Grid;
 use winit::keyboard::KeyCode;
 
-const MEDIUM: u8 = 3;
+const WATER: u8 = 3;
+const STEAM: u8 = 4;
+const SMOKE: u8 = 5;
 const BASE: i32 = 17;
 const STONE: u32 = 0xed_c5_8b;
 const RED: u32 = 0x9c_40_29;
@@ -94,7 +96,7 @@ fn flue(g: &mut Grid) {
 
 struct Pool {
     model: SpriteModelId,
-    volume: bool,
+    volume: Option<u8>,
     live: Vec<Part>,
     used: usize,
 }
@@ -103,16 +105,17 @@ impl Pool {
     fn new(r: &mut SceneRenderer, size: [u32; 3], color: u32) -> Self {
         Self {
             model: r.add_sprite_model(&model(size, |_, _, _| Some(color))),
-            volume: false,
+            volume: None,
             live: Vec::new(),
             used: 0,
         }
     }
     // A single scaled voxel is a filled box. It contributes exactly one
     // entry and exit, independent of the height of the water column.
-    fn medium(r: &mut SceneRenderer, color: u32) -> Self {
+    fn medium(r: &mut SceneRenderer, color: u32, material: u8, opacity: u8) -> Self {
+        r.define_material(material, Material::volumetric(opacity));
         Self {
-            volume: true,
+            volume: Some(material),
             ..Self::new(r, [1; 3], color)
         }
     }
@@ -130,8 +133,8 @@ impl Pool {
                 },
             );
             r.set_sprite_instance_lighting(id, BillboardLighting::FullBright);
-            if self.volume {
-                r.set_sprite_instance_material(id, MEDIUM);
+            if let Some(material) = self.volume {
+                r.set_sprite_instance_material(id, material);
                 r.set_sprite_instance_volume_units(id, VolumeUnits::World);
             }
             self.live.push(id);
@@ -139,7 +142,7 @@ impl Pool {
             r.set_sprite_instance_transform(self.live[self.used], xf);
         }
         let id = self.live[self.used];
-        if self.volume {
+        if self.volume.is_some() {
             r.set_sprite_instance_alpha(id, alpha);
         }
         self.used += 1;
@@ -189,24 +192,15 @@ fn droplet(x: i32, y: i32, base: f32, height: f32) -> Pose {
     xf
 }
 
-fn gas(
-    r: &mut SceneRenderer,
-    pool: &mut Pool,
-    x: i32,
-    y: i32,
-    base: f32,
-    amount: u32,
-    strength: f32,
-) {
+fn gas(r: &mut SceneRenderer, pool: &mut Pool, x: i32, y: i32, base: f32, amount: u32) {
     if amount > 16 {
-        let opacity = strength * (amount as f32 / FULL as f32).sqrt();
+        let opacity = 255. * (amount as f32 / FULL as f32).sqrt();
         pool.put(r, slab(x, y, base, 4.), opacity as u8);
     }
 }
 
 impl Works {
     pub fn install(r: &mut SceneRenderer) -> Self {
-        r.define_material(MEDIUM, Material::volumetric(48));
         let door = model([2, 16, 36], |_, _, z| {
             Some(if z % 5 == 0 { GOLD } else { 0x9d_47_28 })
         });
@@ -216,10 +210,10 @@ impl Works {
         });
         Self {
             bath: Bath::default(),
-            water: Pool::medium(r, 0x08_8c_c6),
+            water: Pool::medium(r, 0x08_8c_c6, WATER, 48),
             foam: Pool::new(r, [1; 3], 0x56_e5_ed),
-            mist: Pool::medium(r, 0xe8_fc_ff),
-            smoke: Pool::medium(r, 0x002a_2232),
+            mist: Pool::medium(r, 0xe8_fc_ff, STEAM, 72),
+            smoke: Pool::medium(r, 0x002a_2232, SMOKE, 106),
             fire: Pool::new(r, [2, 5, 1], 0xff_92_17),
             sluice: spawn(r, &door, Pose::default()),
             wheel: spawn(r, &handle, Pose::default()),
@@ -319,8 +313,8 @@ impl Works {
                 .sample(cell(x, y, i as i32 + 1))
                 .unwrap_or_default();
             let base = i as f32 * 4.;
-            gas(r, &mut self.mist, x, y, base, f.steam, 136.);
-            gas(r, &mut self.smoke, x, y, base, f.smoke, 240.);
+            gas(r, &mut self.mist, x, y, base, f.steam);
+            gas(r, &mut self.smoke, x, y, base, f.smoke);
             f.water
         });
         water_spans(&column, |start, end| self.liquid(r, x, y, start, end));
