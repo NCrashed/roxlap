@@ -378,6 +378,8 @@ cargo run --release -p roxlap-scene-demo --example foundry -- --breach --fresh
   lift and drift. Cut a crate in half to compare the draft of solid timber
   with that of an intact crate. Start fresh or reset to see the crates
   when resuming a save made before they were added.
+- Hold the left mouse button to drag a crate into a jet. Block a narrow
+  passage with a fragment, then lift it out to let water back in.
 - **R** resets the scene. To make a smaller breach, walk up to a diamond
   between two piers, press **V**, then hold the left mouse button on it.
   The default 7×7 brush takes four passes to cut through the panel.
@@ -425,7 +427,8 @@ the grid. Save the active list in the checkpoint attachment. Old Sun Dam
 saves have an empty attachment and resume without airborne water.
 
 The 32×39×16 domain includes the terrace, the side stairs and 24 terrain
-voxels below the paving. Its outer faces are sealed. The original water
+voxels below the paving. One extra layer under the cistern rim gives
+displaced water room to rise. The outer faces are sealed. The original water
 coordinates are unchanged. Loading a 25×29×10 save picks up cuts outside
 the old bounds and preserves the remaining supply.
 
@@ -441,10 +444,29 @@ The [current field](../roxlap-scene-demo/examples/foundry/breach/current.rs)
 uses local face transfers from the same worker tick as the surface.
 [Dynamic voxel solids](../roxlap-physics/README.md#floating-voxel-fragments)
 receive lift, drag and torque. A jet applies drag along its flight path.
-Stone sinks and can come to rest on the bottom. This coupling is one-way.
-Moving objects leave the liquid inventory and flow paths unchanged.
-The player and rubble already merged into the terrain receive no water
-forces. See [measurements and reproduction](../../docs/porting/PORTING-FLUIDS.md#sun-dam-measurements).
+Stone sinks and can come to rest on the bottom.
+
+Once per water tick, the [worker](../roxlap-scene-demo/examples/foundry/breach/obstacles.rs)
+combines the occupied voxels of the rotating hulls and fragments into a
+single footprint. It moves the footprint with [`FluidWorld::move_solid`](src/flow/displacement.rs).
+A submerged piece displaces water into connected space, blocks flow and
+leaves room for the water to return when removed. Lift inside the footprint
+uses the waterline around its edges. This estimate adds no water to the grid.
+
+Use `WaterJet::advance_with_impact` to detect the first strike against a
+moving solid. If a body has moved over a parcel since the previous tick,
+call `WaterJet::land` **before** occupying its cell. Keep a landing cell open
+while the parcel still has water. Both methods return an optional
+`JetImpact`. Sun Dam converts its position, velocity and water quanta into
+world units, world units per second and kilograms for
+[`PhysicsWorld::strike_with_parcel`](../roxlap-physics/README.md#floating-voxel-fragments).
+Retrying a partly deposited parcel delivers no further impulse.
+
+The footprint is rounded to fluid cells at 30 Hz. A thin or fast object
+can slip through between samples. If a sealed compartment cannot take
+the displaced water, the worker releases vacated cells and retries the
+new footprint next tick. The player, particles and rubble already merged
+into terrain are outside this coupling. See [measurements and reproduction](../../docs/porting/PORTING-FLUIDS.md#sun-dam-measurements).
 
 ## Ballast
 

@@ -546,13 +546,14 @@ cold travel and save latency.
 ### Sun Dam measurements
 
 The [Foundry experiment](../../crates/roxlap-scene-demo/examples/foundry/breach.rs)
-now covers up to twelve resident pages. The original four-page footprint
-ended just before the side walls and the paving. Edits there used to be
-invisible to the solver. Keeping the original cell origin and extending
+uses twelve court pages and two partial pages above the cistern.
+The original four-page footprint ended just before the side walls and
+the paving. Edits there used to be invisible to the solver. Keeping the original cell origin and extending
 into negative X and Y lets existing saves use the wider area. The new
-bounds are `[-6, 26) × [-5, 34) × [0, 16)`. Each vertical column stays
-in one page. Removing the last terrain voxel opens a cell. The wet columns
-are projected on the worker. The window reuses the last complete surface
+court bounds are `[-6, 26) × [-5, 34) × [0, 16)`. A spare layer at
+`z = -1` covers the cistern interior only. The projection joins this layer
+to the pool across the page boundary when they touch. Removing the last
+terrain voxel opens a cell. The worker projects the wet columns. The window reuses the last complete surface
 until a new one arrives. No extra fluid command is bound to the blast key.
 
 ```sh
@@ -580,15 +581,35 @@ intact crate encloses air and draws about 1.17 voxels in still water.
 The demo approximates a broken crate by switching to solid timber
 (420 kg/m³) for detached pieces and for an original body that has lost
 volume. Stone uses 2,350 kg/m³ independently of its collision mass.
-The water does not yet receive equal and opposite impulses or displace
-around the moving solids. The foreground camera in `--tour` follows
-the lower court during the release.
+The foreground camera in `--tour` follows the lower court during the release.
+
+At each accepted water tick, the worker samples voxel centres in the
+rotated boxes of the current solids. One 64-bit mask per touched fluid
+cell captures their union. Four staggered thresholds with hysteresis
+let a one-voxel draft cover one cell out of four on a flat 2×2 patch.
+The displacement search is bounded by the volume of the enclosing grid.
+A rejected addition leaves the water in place and releases cells already
+vacated. Tunnel surveys lift the temporary mask before reading terrain.
+
+For buoyancy, sample the wetted perimeter of a masked span in four
+directions at the same elevation. Only the physics sampler sees the
+interpolated spans. Jets transfer an inelastic impulse to one body per
+contact. The worker sends each impact once. Saving drains the worker
+and applies pending pushes before recording body velocities. The fluid
+checkpoint already stores temporary occupancy, so loading can recover
+the last mask without persisting transient body handles.
+
+This is sampled volume displacement with a discrete jet impact model.
+The grid has no continuous momentum state to absorb an opposite drag
+impulse. Fast bodies can cross cells between ticks, and several fragments
+sharing a cell receive at most one hit per parcel.
 
 In a nine-second release run with `--bench-pan`, shadows, 640×360 and
-an RTX 3070 Laptop GPU on NVK, one-second samples ranged from 311 to
-388 fps and 59.4 to 60.6 physics steps/s. The run reached 92 fragments.
-The longest frame took 31.3 ms. This is a local observation during
-concurrent builds. Earlier measurements below used different scenes.
+an RTX 3070 Laptop GPU on NVK, one-second samples ranged from 327 to
+398 fps and 59.3 to 60.7 physics steps/s. The run reached 73 fragments.
+The longest frame took 17.7 ms. The earlier one-way run reached 92
+fragments, so these capture different collapses and cannot establish
+the cost of displacement in isolation.
 
 The lower court surveys covered passages whenever a cut can change a
 roof, a connecting cell or a shaft. Local exchanges alone stop when both
@@ -597,9 +618,12 @@ court and a dry room connected by a one-cell-high hole reached depth
 2.974 on both sides after 120 steps. The test also checks total water.
 Run `cargo test --release -p roxlap-scene-demo --example foundry submerged_cut`.
 
-With the larger area, the 300-step release test measured
-0.594/1.430/1.590 ms p50/p95/p99 and kept all 81,788,928 quanta.
-The rendering numbers below refer to the earlier four-page basin.
+The 300-step release test with moving solids measured 2.022/3.144/3.381 ms
+p50/p95/p99, with a 3.514 ms peak. This times the terrain check, body
+snapshot, worker round trip, projection and returned impulses outside
+the physics step. The earlier test with the wider area and no moving
+footprints measured 0.594/1.430/1.590 ms. Both kept all 81,788,928 water
+quanta. The rendering numbers below refer to the earlier four-page basin.
 
 With pressure jets enabled, the four-page test on 2026-12-30
 measured 0.626/0.962/1.177 ms p50/p95/p99 for the terrain check, worker
@@ -686,8 +710,8 @@ the 0.5 ms presentation target. The filter leaves simulation mass unchanged.
    Foundry collapse to pressure jets from a finite reservoir. The host
    supplies the horizontal jet paths. The lower court discovers straight
    submerged passages. Dynamic masonry and wooden cargo now sample
-   the current and buoyancy. Two-way displacement of free debris and
-   room atmospheres remain open.
+   the current and buoyancy, displace water and intercept jets. Continuous
+   momentum exchange and room atmospheres remain open.
 
 ### Deferred Sun Dam work
 
