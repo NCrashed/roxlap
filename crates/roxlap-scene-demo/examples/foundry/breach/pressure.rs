@@ -1,0 +1,137 @@
+//! One horizontal outlet per breached cell in the dam face. Water leaves
+//! the reservoir on launch and returns to the grid at the point of impact.
+use super::{FluidWorld, WaterJet, io, layout};
+use bincode::Options;
+use roxlap_fluids::flow::FULL;
+use roxlap_render::DynSpriteTransform as Pose;
+
+const LIMIT: usize = 2048;
+const SIZE: f32 = layout::SIZE as f32;
+const GRAVITY: f64 = 9.81 * 16. / layout::SIZE as f64;
+
+pub fn step(w: &mut FluidWorld, jets: &mut Vec<WaterJet>) {
+    // Follow the local wall thickness so the first segment starts at the
+    // outer stone face. A remaining membrane still seals the path.
+    for y in 0..layout::DIMS[1] {
+        let length = layout::bore_length(y);
+        for z in (0..6).rev() {
+            if jets.len() >= LIMIT {
+                break;
+            }
+            let bore = [18, 17, 16, 15, 14].map(|x| [x, y, z]);
+            // The dam owns this inlet face. Hand it back to the grid when
+            // there is no free discharge. Never let both passes drain it.
+            w.set_gate(bore[0], bore[1], true);
+            if let Some(jet) = w.launch_jet(&bore[..length], GRAVITY) {
+                w.set_gate(bore[0], bore[1], false);
+                jets.push(jet);
+            }
+        }
+    }
+    jets.retain_mut(|jet| {
+        jet.advance(w);
+        jet.water() > 0
+    });
+}
+
+pub fn save(w: &FluidWorld, jets: &[WaterJet]) -> io::Result<Vec<u8>> {
+    let mut record = Vec::new();
+    let data = if jets.is_empty() {
+        Vec::new()
+    } else {
+        bincode::options()
+            .serialize(jets)
+            .map_err(io::Error::other)?
+    };
+    w.write_checkpoint(&mut record, 1, &data)?;
+    Ok(record)
+}
+
+fn inside(jet: &WaterJet) -> bool {
+    jet.segment().into_iter().all(|p| {
+        p.into_iter()
+            .zip(layout::DIMS)
+            .all(|(v, n)| (0.0..f64::from(n)).contains(&v))
+    })
+}
+
+pub fn load(bytes: &[u8]) -> io::Result<Vec<WaterJet>> {
+    // Original Sun Dam checkpoints have an empty attachment.
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    // bincode skips its reader limit when deserialising a slice.
+    if bytes.len() > 1 << 20 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversized water attachment",
+        ));
+    }
+    let jets: Vec<WaterJet> = bincode::options()
+        .deserialize(bytes)
+        .map_err(io::Error::other)?;
+    if jets.len() > LIMIT || !jets.iter().all(inside) {
+        return Err(io::Error::other("invalid suspended water parcels"));
+    }
+    Ok(jets)
+}
+
+// A short prism along the actual path. Faster water stretches further and
+// narrows. Keep its cross-section proportional to the discharged volume.
+pub fn pose(jet: &WaterJet) -> Option<Pose> {
+    let [a, b] = jet.segment().map(|p| p.map(|x| x as f32 * SIZE));
+    let dx = b[0] - a[0];
+    let dz = b[2] - a[2];
+    let length = dx.hypot(dz);
+    if length < 0.001 {
+        return None;
+    }
+    let volume = jet.water() as f32 / FULL as f32 * SIZE.powi(3);
+    let width = (volume / length).sqrt().min(SIZE);
+    let scale = width / length;
+    let base = layout::origin([0; 3]);
+    Some(Pose {
+        pos: std::array::from_fn(|i| base[i] as f32 + f32::midpoint(a[i], b[i])),
+        right: [dx, 0., dz],
+        up: [0., width, 0.],
+        forward: [-dz * scale, 0., dx * scale],
+    })
+}
+
+// The last moving segment can end almost a full step above the water.
+// Project it onto the receiving surface and break up the contact ring.
+pub fn foam(
+    pool: &mut roxlap_scene_demo::pool::Pool,
+    r: &mut roxlap_render::SceneRenderer,
+    pose: Pose,
+    level: f32,
+    tick: u64,
+) {
+    let [dx, _, dz] = pose.right;
+    if dz < 0.6 {
+        return;
+    }
+    let [x, y, z] = pose.pos;
+    let t = (level - z) / dz;
+    if !(0.0..2.0).contains(&t) {
+        return;
+    }
+    let x = x + dx * t;
+    let width = pose.up[1];
+    let alpha = (1. - (t - 1.).abs()) * (width * 0.55).min(1.);
+    for i in 0..8 {
+        let age = ((tick + i * 7) % 13) as f32 / 13.;
+        let angle = i as f32 * 2.4 + y;
+        let (s, c) = angle.sin_cos();
+        let radial = (0.45 + 1.35 * age) * width;
+        let crest = 4. * age * (1. - age);
+        let rise = if i % 2 == 0 { crest * width * 0.75 } else { 0. };
+        let fleck = Pose {
+            pos: [x + c * radial, y + s * radial, level - 0.17 - rise],
+            right: [-s * width * 0.85, c * width * 0.85, 0.],
+            up: [-c * 0.65, -s * 0.65, 0.],
+            forward: [0., 0., 0.38 + rise * 0.32],
+        };
+        pool.put(r, fleck, (235. * alpha * crest) as u8);
+    }
+}

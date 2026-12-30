@@ -76,10 +76,14 @@ impl Viewer {
             let approach = tour::ease(t, 0., 4.);
             let follow = tour::ease(t, 4., 7.8);
             let camera = roxlap_core::Camera::orbit(
-                1.12 - 0.84 * approach - 0.73 * follow,
+                1.12 - 0.37 * approach - 1.20 * follow,
                 1.13 - 0.72 * approach + 0.21 * follow,
-                131. - 49. * approach - 11. * follow,
-                [-76. - 9. * follow, 0., 121. + 5. * approach + 16. * follow],
+                131. - 37. * approach - 23. * follow,
+                [
+                    -76. - 9. * approach,
+                    0.,
+                    121. + 5. * approach + 16. * follow,
+                ],
             );
             self.capture_from(&dir.join(format!("{index:04}.png")), camera);
         }

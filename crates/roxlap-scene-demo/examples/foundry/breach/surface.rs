@@ -1,6 +1,7 @@
 //! Project only changed pages to wet column runs, then join the surface
 //! across page boundaries. The window receives an immutable complete sheet.
 use super::layout::{DIMS, FRONT, SIZE, origin};
+use super::{WaterJet, pressure};
 use roxlap_fluids::flow::{FULL, FluidPage, Pos, SIDE};
 use roxlap_render::{DynSpriteTransform as Pose, SceneRenderer};
 use roxlap_scene_demo::pond::{FLOOR, MIN, Patch, Pond, wet_runs};
@@ -12,6 +13,7 @@ pub struct State {
     pub total: u64,
     pub released: u64,
     pub floor: u64,
+    pub airborne: u64,
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -19,6 +21,8 @@ pub struct Surface {
     pub state: State,
     runs: Vec<(Pos, f32)>,
     jets: Vec<Jet>,
+    flight: Vec<WaterJet>,
+    tick: u64,
 }
 pub(super) type Page = Surface;
 
@@ -84,8 +88,20 @@ pub(super) fn project(page: &FluidPage) -> Page {
 }
 
 impl Surface {
-    pub(super) fn collect(pages: &BTreeMap<Pos, Page>) -> Self {
-        let mut s = Self::default();
+    pub(super) fn collect(pages: &BTreeMap<Pos, Page>, flight: Vec<WaterJet>, tick: u64) -> Self {
+        let mut s = Self {
+            tick: if flight.is_empty() { 0 } else { tick },
+            flight,
+            ..Self::default()
+        };
+        for jet in &s.flight {
+            let n = u64::from(jet.water());
+            s.state.airborne += n;
+            s.state.total += n;
+            if jet.segment()[1][0] < f64::from(FRONT) {
+                s.state.released += n;
+            }
+        }
         for p in pages.values() {
             s.state.total += p.state.total;
             s.state.released += p.state.released;
@@ -131,6 +147,22 @@ impl WaterView {
         }
         SCALE * sum / n
     }
+    fn streams(&mut self, r: &mut SceneRenderer, s: &Surface) {
+        for jet in &s.flight {
+            let Some(pose) = pressure::pose(jet) else {
+                continue;
+            };
+            self.jets.put(r, pose, 248);
+            let [x, y, _] = jet.segment()[1].map(|v| v.floor() as i32);
+            let bottom = DIMS[2] - 1;
+            let h = self.depth[index([x, y, bottom])];
+            if h >= MIN {
+                let level = origin([x, y, bottom])[2] as f32 + SCALE * (1. - h);
+                pressure::foam(&mut self.pond.foam, r, pose, level, s.tick);
+            }
+        }
+    }
+
     pub fn draw(&mut self, r: &mut SceneRenderer, s: &Surface) {
         self.depth.fill(0.);
         for &(p, h) in &s.runs {
@@ -169,6 +201,7 @@ impl WaterView {
                 self.jets.put(r, xf, alpha);
             }
         }
+        self.streams(r, s);
         self.jets.finish(r);
         self.pond.finish(r);
     }

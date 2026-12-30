@@ -2,8 +2,9 @@
 //! to the foundation grid open cells. Neither the blast key nor the status
 //! of the structural solver is an input to water transport.
 pub(crate) mod layout;
+mod pressure;
 mod surface;
-use roxlap_fluids::flow::{FULL, FlowFrame, FlowWorker, FluidWorld, Pos, Species};
+use roxlap_fluids::flow::{FULL, FlowFrame, FlowWorker, FluidWorld, Pos, Species, WaterJet};
 use roxlap_scene::{Grid, GridId, Scene};
 use std::{collections::BTreeMap, io, num::NonZeroUsize, sync::Arc};
 use surface::{Page, State};
@@ -16,26 +17,25 @@ enum Command {
     Save,
 }
 
-type Reply = io::Result<Vec<u8>>;
+enum Update {
+    Flight(Vec<WaterJet>),
+    Record(Vec<u8>),
+}
+type Reply = io::Result<Update>;
 
-fn apply(w: &mut FluidWorld, cmd: Command) -> (bool, Reply) {
+fn apply(w: &mut FluidWorld, cmd: Command, jets: &mut Vec<WaterJet>) -> (bool, Reply) {
     match cmd {
-        Command::View => (false, Ok(Vec::new())),
+        Command::View => (false, Ok(Update::Flight(jets.clone()))),
         Command::Step(holes) => {
             for p in holes {
                 if !w.set_open(p, true) {
                     return (false, Err(io::Error::other("blocked sluice cell")));
                 }
             }
-            (true, Ok(Vec::new()))
+            pressure::step(w, jets);
+            (true, Ok(Update::Flight(jets.clone())))
         }
-        Command::Save => {
-            let mut record = Vec::new();
-            (
-                false,
-                w.write_checkpoint(&mut record, 1, &[]).map(|()| record),
-            )
-        }
+        Command::Save => (false, pressure::save(w, jets).map(Update::Record)),
     }
 }
 
@@ -97,19 +97,20 @@ impl Basin {
     pub fn new(scene: &Scene, record: Option<&(bool, Vec<u8>)>) -> io::Result<Self> {
         let (id, grid) = scene.grids().next().unwrap();
         let phase = record.is_some_and(|(phase, _)| *phase);
-        let mut world = match record {
-            None => FluidWorld::for_grid(DOMAIN),
+        let (mut world, attachment) = match record {
+            None => (FluidWorld::for_grid(DOMAIN), Vec::new()),
             Some((_, bytes)) => {
-                FluidWorld::read_checkpoint(bytes.as_slice(), DOMAIN, 1, std::env::temp_dir())?.0
+                FluidWorld::read_checkpoint(bytes.as_slice(), DOMAIN, 1, std::env::temp_dir())?
             }
         };
+        let mut jets = pressure::load(&attachment)?;
         world.set_free_fall(true);
         let stone = Stone::sample(id, grid, &mut world, record.is_none())?;
         // Four resident pages. The full sweep and projection fit one grant.
         let worker = FlowWorker::spawn_projected(
             world,
             NonZeroUsize::new(128).unwrap(),
-            apply,
+            move |w, cmd| apply(w, cmd, &mut jets),
             surface::project,
         )?;
         let mut this = Self {
@@ -129,15 +130,20 @@ impl Basin {
             .submit(cmd)
             .map_err(|_| io::Error::other("water worker unavailable"))
     }
-    fn accept(&mut self, frame: FlowFrame<Reply, Page>) -> Reply {
+    fn accept(&mut self, frame: FlowFrame<Reply, Page>) -> io::Result<Vec<u8>> {
         let dirty = frame.reset || !frame.pages.is_empty();
-        let reply = frame.apply_to(&mut self.pages)?;
-        if dirty {
-            self.surface = Arc::new(Surface::collect(&self.pages));
+        let tick = frame.tick;
+        match frame.apply_to(&mut self.pages)? {
+            Update::Record(record) => Ok(record),
+            Update::Flight(jets) => {
+                if dirty || !jets.is_empty() || self.state().airborne > 0 {
+                    self.surface = Arc::new(Surface::collect(&self.pages, jets, tick));
+                }
+                Ok(Vec::new())
+            }
         }
-        Ok(reply)
     }
-    fn finish(&mut self) -> Reply {
+    fn finish(&mut self) -> io::Result<Vec<u8>> {
         let frame = self.worker.wait()?;
         self.accept(frame)
     }

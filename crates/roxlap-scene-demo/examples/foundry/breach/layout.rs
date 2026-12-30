@@ -12,6 +12,25 @@ pub(super) const FRONT: i32 = 15;
 const STONE: u32 = 0xd6_94_59;
 const TILE: u32 = 0x18_57_66;
 
+const PANELS: [(i32, i32); 6] = [
+    (-58, -44),
+    (-36, -24),
+    (-16, -4),
+    (4, 16),
+    (24, 36),
+    (44, 57),
+];
+
+/// Panels are one fluid cell thick. The stone piers add two more.
+pub(super) fn bore_length(row: i32) -> usize {
+    let y = origin([0, row, 0])[1];
+    if PANELS.iter().any(|&(a, b)| a <= y && y + SIZE - 1 <= b) {
+        3
+    } else {
+        5
+    }
+}
+
 pub(super) fn origin(p: Pos) -> Pos {
     std::array::from_fn(|i| ORIGIN[i] + p[i] * SIZE)
 }
@@ -39,14 +58,7 @@ pub fn build(g: &mut Grid) {
     block(g, [-67, -58, 144], [-36, 57, 159], TILE);
     block(g, [-35, -62, 116], [-32, 61, 159], TEAL);
     block(g, [-35, -62, 115], [-32, 61, 116], GOLD);
-    for (a, b) in [
-        (-58, -44),
-        (-36, -24),
-        (-16, -4),
-        (4, 16),
-        (24, 36),
-        (44, 57),
-    ] {
+    for (a, b) in PANELS {
         panel(g, a, b);
     }
     for y in [-62, 58] {
