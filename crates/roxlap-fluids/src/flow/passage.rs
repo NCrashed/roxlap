@@ -1,4 +1,4 @@
-//! Covered horizontal channels between two open shafts can act as pipes.
+//! Survey covered horizontal channels and the risers they serve.
 use super::{BTreeSet, FluidWorld, Pos, address, offset};
 
 fn sides(p: Pos) -> impl Iterator<Item = Pos> {
@@ -7,10 +7,97 @@ fn sides(p: Pos) -> impl Iterator<Item = Pos> {
         .filter_map(move |(axis, d)| offset(p, axis, d))
 }
 
+/// Result of a terrain survey. Components with fewer than two shafts
+/// need only local flow and are not counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PassageStats {
+    /// Simple routes with two ends.
+    pub pipes: usize,
+    /// Wide, cyclic or branching galleries.
+    pub networks: usize,
+    /// Candidates rejected because of limits or overlapping pressure routes.
+    pub skipped: usize,
+}
+
+#[derive(Default)]
+struct Gallery {
+    floor: BTreeSet<Pos>,
+    taps: BTreeSet<Pos>,
+}
+
+impl Gallery {
+    // Visit each covered cell once. Join arms at a shared shaft, but never
+    // expand across the open surface of a reservoir to find other shafts.
+    fn discover(w: &FluidWorld, start: Pos, remaining: &mut BTreeSet<Pos>) -> Self {
+        let mut gallery = Self::default();
+        let mut stack = vec![start];
+        while let Some(p) = stack.pop() {
+            gallery.floor.insert(p);
+            for q in sides(p) {
+                if remaining.remove(&q) {
+                    stack.push(q);
+                } else if w.shaft(q) && gallery.taps.insert(q) {
+                    stack.extend(sides(q).filter(|r| remaining.remove(r)));
+                }
+            }
+        }
+        gallery
+    }
+
+    fn simple(&self, w: &FluidWorld) -> Option<Vec<Pos>> {
+        if self.taps.len() != 2 {
+            return None;
+        }
+        let start = *self.taps.first()?;
+        let p = sides(start).find(|q| self.floor.contains(q))?;
+        w.channel(&self.floor, p)
+            .filter(|path| path.len() == self.floor.len() + 2)
+    }
+
+    fn register(self, w: &mut FluidWorld) -> bool {
+        if let Some(path) = self.simple(w) {
+            return w.add_pipe(&path);
+        }
+        w.add_gallery(self.floor, self.taps)
+    }
+}
+
 impl FluidWorld {
+    /// Replace all two-port pipes and previously discovered galleries, keeping
+    /// manually registered pressure networks. Supply the entire survey area
+    /// after a terrain or residency change. Only covered cells in this set
+    /// and directly adjacent shaft bases participate. Valves stay live.
+    ///
+    /// Simple channels use the pipe solver. Wider channels, loops and forks
+    /// share pressure capacity within one horizontal layer, up to 16 shafts
+    /// and a bounding rectangle of 1024 cells per component. Skipped components
+    /// retain ordinary local flow.
+    pub fn rebuild_passages(&mut self, cells: impl IntoIterator<Item = Pos>) -> PassageStats {
+        let mut remaining = self.begin_survey(cells);
+        let manual = self.networks.len();
+        let mut skipped = 0;
+        while let Some(p) = remaining.pop_first() {
+            let gallery = Gallery::discover(self, p, &mut remaining);
+            if gallery.taps.len() >= 2 && !gallery.register(self) {
+                skipped += 1;
+            }
+        }
+        PassageStats {
+            pipes: self.pipes.len(),
+            networks: self.networks.len() - manual,
+            skipped,
+        }
+    }
+
+    fn begin_survey(&mut self, cells: impl IntoIterator<Item = Pos>) -> BTreeSet<Pos> {
+        self.pipes.clear();
+        self.networks.retain(|n| n.spec.floor.is_none());
+        cells.into_iter().filter(|&p| self.covered(p)).collect()
+    }
+
     /// Replace all two-port pipes with horizontal roofed passages through
     /// the supplied cells. Call after terrain or residency changes. This
-    /// preserves registered pressure networks. Returns the pipe count.
+    /// preserves manual networks and removes discovered galleries. Returns the pipe count.
     ///
     /// Supply candidate tunnel interiors. The first open shaft on either
     /// side can lie outside the survey. A missing page cannot form a roof.
@@ -18,8 +105,7 @@ impl FluidWorld {
     /// channel must have exactly two open horizontal neighbours at each
     /// covered cell. The pressure pass checks valves and water each tick.
     pub fn rebuild_pipes(&mut self, cells: impl IntoIterator<Item = Pos>) -> usize {
-        let covered: BTreeSet<_> = cells.into_iter().filter(|&p| self.covered(p)).collect();
-        self.pipes.clear();
+        let covered = self.begin_survey(cells);
         for &p in &covered {
             for axis in 0..2 {
                 if let Some(path) = self.straight(&covered, p, axis) {

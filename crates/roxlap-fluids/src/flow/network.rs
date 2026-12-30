@@ -1,8 +1,8 @@
-//! A bounded survey of the gallery floor. Only the risers are authored.
+//! A bounded survey of the gallery floor. Risers may be surveyed or authored.
 //! Cache paths until a face, an obstruction or saturation actually changes.
 mod allocation;
 mod survey;
-use super::{BTreeMap, FluidWorld, Pos, address};
+use super::{BTreeMap, BTreeSet, FluidWorld, Pos, address};
 use allocation::{Face, Plan};
 use survey::Map;
 
@@ -11,16 +11,26 @@ pub(super) struct Spec {
     pub min: Pos,
     pub max: Pos,
     pub taps: Vec<Pos>,
+    // None reserves the whole authored rectangle. Surveyed galleries own
+    // just their covered cells and riser bases, in row-major order.
+    pub floor: Option<Vec<bool>>,
 }
 
 impl Spec {
     pub(super) fn covers(&self, p: Pos) -> bool {
         (0..2).all(|a| (self.min[a]..=self.max[a]).contains(&p[a]))
+            && self.floor.as_ref().is_none_or(|floor| floor[self.index(p)])
     }
     fn overlaps(&self, other: &Self) -> bool {
-        (0..2).all(|a| self.min[a] <= other.max[a] && other.min[a] <= self.max[a])
+        let common = |a: usize| self.min[a].max(other.min[a])..=self.max[a].min(other.max[a]);
+        common(0).any(|x| {
+            common(1).any(|y| {
+                let column = [x, y, self.min[2]];
+                self.covers(column) && other.covers(column)
+            })
+        })
     }
-    fn valid(&self) -> bool {
+    fn valid_bounds(&self) -> bool {
         let span = |a: usize| i64::from(self.max[a]) - i64::from(self.min[a]) + 1;
         let (x, y) = (span(0), span(1));
         x > 0
@@ -28,6 +38,13 @@ impl Spec {
             && x.saturating_mul(y) <= 1024
             && self.min[2] == self.max[2]
             && self.min[2] != i32::MIN
+    }
+    fn valid(&self) -> bool {
+        self.valid_bounds()
+            && self
+                .floor
+                .as_ref()
+                .is_none_or(|f| f.len() == self.index(self.max) + 1)
             && self
                 .taps
                 .iter()
@@ -51,11 +68,44 @@ impl FluidWorld {
         if !(2..=16).contains(&taps.len()) {
             return false;
         }
-        let mut spec = Spec {
+        self.install_network(Spec {
             min,
             max,
             taps: taps.to_vec(),
+            floor: None,
+        })
+    }
+
+    pub(super) fn add_gallery(&mut self, mut cells: BTreeSet<Pos>, taps: BTreeSet<Pos>) -> bool {
+        cells.extend(&taps);
+        let first = *cells.first().unwrap();
+        let mut spec = Spec {
+            min: first,
+            max: first,
+            taps: taps.into_iter().collect(),
+            floor: None,
         };
+        for p in &cells {
+            for (i, &coord) in p.iter().enumerate() {
+                spec.min[i] = spec.min[i].min(coord);
+                spec.max[i] = spec.max[i].max(coord);
+            }
+        }
+        if !spec.valid_bounds() {
+            return false;
+        }
+        let mut floor = vec![false; spec.index(spec.max) + 1];
+        for p in cells {
+            floor[spec.index(p)] = true;
+        }
+        spec.floor = Some(floor);
+        self.install_network(spec)
+    }
+
+    pub(super) fn install_network(&mut self, mut spec: Spec) -> bool {
+        if !(2..=16).contains(&spec.taps.len()) {
+            return false;
+        }
         spec.taps.sort_unstable();
         if spec.taps.windows(2).any(|p| p[0] == p[1])
             || !spec.valid()

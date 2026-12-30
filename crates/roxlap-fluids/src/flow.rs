@@ -16,6 +16,7 @@ mod jet;
 pub use jet::{JetImpact, WaterJet};
 mod network;
 mod passage;
+pub use passage::PassageStats;
 mod pipe;
 mod sweep;
 mod worker;

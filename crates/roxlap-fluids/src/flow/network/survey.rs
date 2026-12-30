@@ -30,10 +30,20 @@ impl Spec {
             self.min[2],
         ]
     }
-    fn index(&self, p: Pos) -> usize {
+    pub(super) fn index(&self, p: Pos) -> usize {
         (p[1] - self.min[1]) as usize * self.width() + (p[0] - self.min[0]) as usize
     }
+    fn permits(&self, p: Pos, q: Pos) -> bool {
+        // Adjacent shafts in open water are not a covered bypass.
+        self.covers(q)
+            && (self.floor.is_none()
+                || self.taps.binary_search(&p).is_err()
+                || self.taps.binary_search(&q).is_err())
+    }
     fn survey(&self, w: &FluidWorld, i: usize) -> Tile {
+        if self.floor.as_ref().is_some_and(|floor| !floor[i]) {
+            return Tile::default();
+        }
         let p = self.position(i);
         let Some(f) = w.sample(p) else {
             return Tile::default();
@@ -42,7 +52,7 @@ impl Spec {
             let mut q = p;
             let a = d / 2;
             q[a] = q[a].saturating_add(if d % 2 == 0 { -1 } else { 1 });
-            self.covers(q) && w.connected(p, q)
+            self.permits(p, q) && w.connected(p, q)
         });
         Tile {
             full: f.water == FULL,

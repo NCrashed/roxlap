@@ -499,3 +499,74 @@ fn a_fluid_record_embeds_in_a_larger_save_with_the_same_tick_and_gates() {
     record.push(0);
     assert!(FluidWorld::read_checkpoint(record.as_slice(), 0, 77, scratch.path()).is_err());
 }
+
+fn tee_floor() -> impl DoubleEndedIterator<Item = Pos> {
+    (-5..0)
+        .map(|y| [0, y, 0])
+        .chain((-6..=6).map(|x| [x, 0, 0]))
+}
+
+#[test]
+fn discovered_tee_shares_the_inlet_and_reallocates_when_a_valve_closes() {
+    let mut w = tee();
+    let mass = w.inventory();
+    let report = w.rebuild_passages(tee_floor().rev().chain(tee_floor()));
+    assert_eq!((report.pipes, report.networks, report.skipped), (0, 1, 0));
+    assert_eq!(w.tick().pressure, u64::from(FULL / 2));
+    assert_eq!(w.depth(WEST), Some(1.25));
+    assert_eq!(w.depth(EAST), Some(1.25));
+    assert!(w.set_gate([0, 0, 0], [1, 0, 0], false));
+    assert_eq!(w.tick().pressure, u64::from(FULL / 2));
+    assert_eq!(w.depth(WEST), Some(1.75));
+    assert_eq!(w.depth(EAST), Some(1.25));
+    assert_eq!(w.inventory(), mass);
+}
+
+#[test]
+fn a_wide_bend_uses_only_surveyed_lanes_even_after_reload() {
+    let mut w = tee();
+    let bypass = (-3..0).map(|y| [1, y, 0]);
+    for p in bypass.clone() {
+        wet(&mut w, p);
+    }
+    assert!(w.set_gate([0, -1, 0], [0, 0, 0], false));
+    let mass = w.inventory();
+    assert_eq!(w.rebuild_passages(tee_floor()).networks, 1);
+    assert_eq!(w.tick().pressure, 0);
+    assert!(w.add_pressure_network([30, 0, 0], [31, 0, 0], &[[30, 0, 0], [31, 0, 0]]));
+    let mut bytes = Vec::new();
+    w.write_checkpoint(&mut bytes, 42, &[]).unwrap();
+    let (mut resumed, _) =
+        FluidWorld::read_checkpoint(bytes.as_slice(), 0, 42, std::env::temp_dir()).unwrap();
+    assert_eq!(resumed.tick().pressure, 0);
+    assert_eq!(
+        resumed.rebuild_passages(tee_floor().chain(bypass)).networks,
+        1
+    );
+    assert!(resumed.tick().pressure > 0);
+    assert_eq!(resumed.inventory(), mass);
+    resumed.rebuild_passages([]);
+    assert_eq!(resumed.tick().pressure, 0);
+    assert!(!resumed.add_pipe(&[[30, 0, 0], [31, 0, 0]]));
+}
+
+#[test]
+fn the_survey_reserves_only_the_tee_inside_its_bounding_box() {
+    // The small rectangle fits beside the stem. Touching the stem itself
+    // would give two solvers authority over the same pressure column.
+    let pocket = [[2, -4, 0], [4, -4, 0]];
+    let across = [[-1, -3, 0], [1, -3, 0]];
+    for manual_first in [false, true] {
+        let mut w = tee();
+        if manual_first {
+            assert!(w.add_pressure_network(pocket[0], pocket[1], &pocket));
+        }
+        let report = w.rebuild_passages(tee_floor());
+        assert_eq!((report.networks, report.skipped), (1, 0));
+        if !manual_first {
+            assert!(w.add_pressure_network(pocket[0], pocket[1], &pocket));
+        }
+        assert!(!w.add_pressure_network(across[0], across[1], &across));
+        assert_eq!(w.tick().pressure, u64::from(FULL / 2));
+    }
+}

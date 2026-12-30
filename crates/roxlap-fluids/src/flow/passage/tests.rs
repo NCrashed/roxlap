@@ -191,3 +191,108 @@ fn an_elbow_at_the_coordinate_limit_never_wraps_to_the_other_side() {
     assert_eq!(w.rebuild_pipes(path), 1);
     assert_eq!(w.pipes[0], path);
 }
+
+#[test]
+fn a_two_lane_elbow_routes_around_a_closed_face_across_page_seams() {
+    let path = [
+        [13, 14, 8],
+        [14, 14, 8],
+        [15, 14, 8],
+        [16, 14, 8],
+        [17, 14, 8],
+        [17, 15, 8],
+        [17, 16, 8],
+        [17, 17, 8],
+        [17, 18, 8],
+    ];
+    let mut w = gallery(&path);
+    let inner = [
+        [14, 15, 8],
+        [15, 15, 8],
+        [16, 15, 8],
+        [16, 16, 8],
+        [16, 17, 8],
+    ];
+    for p in inner {
+        w.set_open(p, true);
+        w.add(p, Water, FULL);
+    }
+    let mass = w.inventory();
+    let cells = path[1..8].iter().copied().chain(inner);
+    let report = w.rebuild_passages(cells);
+    assert_eq!((report.pipes, report.networks, report.skipped), (0, 1, 0));
+    assert!(w.set_gate(path[2], path[3], false));
+    assert!(w.tick().pressure > 0);
+    assert!(w.set_gate(inner[1], inner[2], false));
+    assert_eq!(w.tick().pressure, 0);
+    assert!(w.set_gate(path[2], path[3], true));
+    assert!(w.tick().pressure > 0);
+    assert_eq!(w.inventory(), mass);
+    assert!(w.add_pipe(&[[14, 17, 8], [15, 17, 8]]));
+    assert!(!w.add_pipe(&[path[2], path[3]]));
+}
+
+#[test]
+fn automatic_survey_joins_separate_arms_at_a_common_shaft() {
+    let path = [[1, 1, 8], [2, 1, 8], [3, 1, 8], [4, 1, 8], [5, 1, 8]];
+    let mut w = gallery(&path);
+    w.set_open([3, 1, 7], true);
+    let report = w.rebuild_passages([path[1], path[3]]);
+    assert_eq!((report.pipes, report.networks), (0, 1));
+    assert!(w.tick().pressure > 0);
+    assert!(w.depth(path[4]).unwrap() > 1.);
+    assert_eq!(w.rebuild_passages([path[1]]).pipes, 1);
+    let before = w.depth(path[4]);
+    w.tick();
+    assert_eq!(w.depth(path[4]), before);
+}
+
+#[test]
+fn neighbouring_shafts_cannot_shortcut_a_sealed_u_bend() {
+    let path = [
+        [3, 1, 8],
+        [3, 2, 8],
+        [3, 3, 8],
+        [4, 3, 8],
+        [4, 2, 8],
+        [4, 1, 8],
+    ];
+    let mut w = gallery(&path);
+    // Keep the bottom faces of the shafts open, but close the two lanes
+    // of the buried U. Local flow between the risers is accounted separately.
+    for z in 4..8 {
+        assert!(w.set_gate([3, 1, z], [4, 1, z], false));
+    }
+    assert!(w.set_gate(path[1], path[4], false));
+    assert!(w.set_gate(path[2], path[3], false));
+    assert_eq!(w.rebuild_passages(path).networks, 1);
+    assert_eq!(w.tick().pressure, 0);
+    assert!(w.set_gate(path[2], path[3], true));
+    assert!(w.tick().pressure > 0);
+}
+
+#[test]
+fn over_budget_or_reserved_galleries_report_skips_without_claiming_a_pipe() {
+    let mut w = FluidWorld::default();
+    for x in 0..=16 {
+        for p in [[x, 1, 8], [x, 2, 8], [x, 2, 7]] {
+            w.set_open(p, true);
+        }
+    }
+    let report = w.rebuild_passages((0..=16).map(|x| [x, 1, 8]));
+    assert_eq!((report.pipes, report.networks, report.skipped), (0, 0, 1));
+    assert_eq!(w.rebuild_passages((0..16).map(|x| [x, 1, 8])).networks, 1);
+    w.rebuild_passages([]);
+    assert!(w.add_pressure_network([0, 1, 8], [1, 1, 8], &[[0, 1, 8], [1, 1, 8]]));
+    assert_eq!(w.rebuild_passages((0..16).map(|x| [x, 1, 8])).skipped, 1);
+    let mut w = gallery(&WINDING);
+    let side = [17, 13, 8];
+    w.set_open(side, true);
+    let long = (18..=400).map(|x| [x, 13, 8]);
+    for p in long.clone() {
+        w.set_open(p, true);
+    }
+    let report = w.rebuild_passages(WINDING.into_iter().chain([side]).chain(long));
+    assert_eq!((report.networks, report.skipped), (0, 1));
+    assert_eq!(w.rebuild_passages(WINDING).networks, 1);
+}

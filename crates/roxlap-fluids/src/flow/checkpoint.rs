@@ -1,5 +1,7 @@
 //! One compressed record at a time, including when saving a cold world.
-use super::{FULL, Fill, FluidPage, FluidWorld, Inventory, LEN, Pos, terrain::origin};
+use super::{
+    FULL, Fill, FluidPage, FluidWorld, Inventory, LEN, Pos, network::Spec, terrain::origin,
+};
 use bincode::Options;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -16,6 +18,9 @@ const NETWORKS: &[u8; 8] = b"RXFLOW\0\x03";
 // A free-fall world uses the v3 layout, including an empty route list
 // when necessary. Older readers must not resume it under different rules.
 const FREE_FALL: &[u8; 8] = b"RXFLOW\0\x04";
+// Only automatic networks need the exact surveyed footprint. In v5
+// the free-fall setting is stored explicitly alongside the network list.
+const GALLERIES: &[u8; 8] = b"RXFLOW\0\x05";
 const HEADER: usize = 16 << 20;
 const PAGE: usize = 96 << 10;
 
@@ -283,19 +288,26 @@ impl FluidWorld {
         Ok(())
     }
 
+    fn checkpoint_version(&self) -> &'static [u8; 8] {
+        if self.networks.iter().any(|n| n.spec.floor.is_some()) {
+            GALLERIES
+        } else if self.free_fall {
+            FREE_FALL
+        } else if self.networks.is_empty() {
+            MAGIC
+        } else {
+            NETWORKS
+        }
+    }
+
     fn write_header(
         &self,
         file: &mut impl Write,
         checkpoint: u64,
         terrain: &[u8],
     ) -> io::Result<()> {
-        file.write_all(if self.free_fall {
-            FREE_FALL
-        } else if self.networks.is_empty() {
-            MAGIC
-        } else {
-            NETWORKS
-        })?;
+        let version = self.checkpoint_version();
+        file.write_all(version)?;
         let header = Header {
             grid: self.grid,
             checkpoint,
@@ -306,9 +318,17 @@ impl FluidWorld {
             cold: self.parked.len() as u64,
         };
         write(file, HEADER, &header)?;
-        if self.free_fall || !self.networks.is_empty() {
+        if version == GALLERIES {
             let specs: Vec<_> = self.networks.iter().map(|n| &n.spec).collect();
-            write(file, HEADER, &specs)?;
+            write(file, HEADER, &(self.free_fall, specs))?;
+        } else if version != MAGIC {
+            // v3 and v4 used just the three fields of an authored rectangle.
+            let rectangles: Vec<_> = self
+                .networks
+                .iter()
+                .map(|n| (n.spec.min, n.spec.max, &n.spec.taps))
+                .collect();
+            write(file, HEADER, &rectangles)?;
         }
         Ok(())
     }
@@ -344,12 +364,7 @@ impl FluidWorld {
         let mut w = Self::for_grid(grid);
         w.set_cache_dir(scratch.as_ref());
         w.tick = header.tick;
-        w.free_fall = version == *FREE_FALL;
-        w.load_routes(
-            &mut input,
-            header.pipes,
-            w.free_fall || version == *NETWORKS,
-        )?;
+        w.load_routes(&mut input, header.pipes, version)?;
         let thermal = version != *LEGACY;
         w.read_pages(&mut input, header.live, true, thermal)?;
         w.read_pages(&mut input, header.cold, false, thermal)?;
@@ -363,22 +378,42 @@ impl FluidWorld {
         &mut self,
         input: &mut impl Read,
         pipes: Vec<Vec<Pos>>,
-        networks: bool,
+        version: [u8; 8],
     ) -> io::Result<()> {
         for path in pipes {
             if !self.add_pipe(&path) {
                 return Err(invalid());
             }
         }
-        if networks {
-            let specs: Vec<super::network::Spec> = read(input, HEADER)?;
-            for s in specs {
-                if !self.add_pressure_network(s.min, s.max, &s.taps) {
-                    return Err(invalid());
-                }
+        for spec in self.read_networks(input, version)? {
+            if !self.install_network(spec) {
+                return Err(invalid());
             }
         }
         Ok(())
+    }
+
+    fn read_networks(&mut self, input: &mut impl Read, version: [u8; 8]) -> io::Result<Vec<Spec>> {
+        let specs = if version == *GALLERIES {
+            let (free_fall, specs): (bool, Vec<Spec>) = read(input, HEADER)?;
+            self.free_fall = free_fall;
+            specs
+        } else if version == *FREE_FALL || version == *NETWORKS {
+            self.free_fall = version == *FREE_FALL;
+            let rectangles: Vec<(Pos, Pos, Vec<Pos>)> = read(input, HEADER)?;
+            rectangles
+                .into_iter()
+                .map(|(min, max, taps)| Spec {
+                    min,
+                    max,
+                    taps,
+                    floor: None,
+                })
+                .collect()
+        } else {
+            return Ok(Vec::new());
+        };
+        Ok(specs)
     }
 
     fn read_pages(
@@ -412,7 +447,7 @@ impl Header {
     fn read(input: &mut impl Read, grid: u64, checkpoint: u64) -> io::Result<(Self, [u8; 8])> {
         let mut magic = [0; 8];
         input.read_exact(&mut magic)?;
-        if ![*MAGIC, *LEGACY, *NETWORKS, *FREE_FALL].contains(&magic) {
+        if ![*MAGIC, *LEGACY, *NETWORKS, *FREE_FALL, *GALLERIES].contains(&magic) {
             return Err(invalid());
         }
         let header: Header = read(input, HEADER)?;
@@ -554,5 +589,42 @@ fn legacy_pages_start_at_ambient_and_malformed_thermal_slabs_are_rejected() {
         let mut bytes = Vec::new();
         write_page(&mut bytes, &bad).unwrap();
         assert!(read_page(&mut &bytes[..], true).is_err());
+    }
+}
+
+#[test]
+fn surveyed_checkpoints_reject_bad_masks_and_keep_the_free_fall_setting() {
+    let a = [0; 3];
+    let b = [2, 0, 0];
+    for enabled in [false, true] {
+        let mut w = FluidWorld::default();
+        w.set_free_fall(enabled);
+        assert!(w.add_pressure_network(a, b, &[a, b]));
+        let mut bytes = Vec::new();
+        w.write_checkpoint(&mut bytes, 42, &[]).unwrap();
+        assert_eq!(&bytes[..8], if enabled { FREE_FALL } else { NETWORKS });
+        for (max, mask) in [
+            (b, vec![true; 3]),
+            (b, vec![true; 2]),
+            (b, vec![true; 4]),
+            (b, vec![false, true, true]),
+            ([-1, 0, 0], vec![]),
+            ([2, -1, 0], vec![]),
+        ] {
+            let valid = mask == [true; 3];
+            let spec = &mut w.networks[0].spec;
+            spec.max = max;
+            spec.floor = Some(mask);
+            bytes.clear();
+            w.write_checkpoint(&mut bytes, 42, &[]).unwrap();
+            assert_eq!(&bytes[..8], GALLERIES);
+            let restored =
+                FluidWorld::read_checkpoint(bytes.as_slice(), 0, 42, std::env::temp_dir());
+            if valid {
+                assert_eq!(restored.unwrap().0.free_fall, enabled);
+            } else {
+                assert_eq!(restored.err().unwrap().kind(), io::ErrorKind::InvalidData);
+            }
+        }
     }
 }
