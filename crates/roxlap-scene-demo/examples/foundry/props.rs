@@ -522,7 +522,7 @@ impl Works {
         Ok(())
     }
 
-    fn place_cargo(
+    pub(crate) fn place_cargo(
         &mut self,
         world: &mut PhysicsWorld,
         mass: f64,

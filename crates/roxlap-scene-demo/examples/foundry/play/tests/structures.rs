@@ -713,3 +713,36 @@ fn breach_current_lifts_and_carries_wood_across_the_lower_court() {
     assert_eq!(p.arcade.as_ref().unwrap().standing(), 7);
     assert!(carried, "crate must lift and travel downstream");
 }
+
+#[test]
+fn breach_floating_crates_settle_even_when_another_one_splashes_down() {
+    let mut p = Playground::open(Location::Breach).unwrap();
+    let mut controls = Controls::default();
+    let initial = p.water.as_ref().unwrap().state().total;
+    // One crate starts in the upper pool. Float a second beside it,
+    // let them settle, then drop a third from one crate height up.
+    for (count, y, z) in [(2, -8., 114.), (3, 9., 100.)] {
+        p.works
+            .place_cargo(&mut p.world, 56., &[(-51., y, z)])
+            .unwrap();
+        let cargo: Vec<_> = p
+            .works
+            .bodies(Kind::CARGO)
+            .into_iter()
+            .filter(|&id| p.world.body(id).unwrap().position.z < 130.)
+            .collect();
+        assert_eq!(cargo.len(), count);
+        run(&mut p, &mut controls, 360);
+        for _ in 0..240 {
+            run(&mut p, &mut controls, 1);
+            for &id in &cargo {
+                let b = p.world.body(id).unwrap();
+                assert!(
+                    (b.position.z - 114.).abs() < 0.5 && b.velocity.z.abs() < 0.25,
+                    "{count} crates, {b:?}"
+                );
+            }
+            assert_eq!(p.water.as_ref().unwrap().state().total, initial);
+        }
+    }
+}

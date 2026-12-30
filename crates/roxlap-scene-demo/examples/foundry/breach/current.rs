@@ -152,18 +152,21 @@ impl Field {
     }
 }
 
-// A large probe can straddle two layers. Join touching spans and
-// depth-average velocity, leaving jets and separated pools independent.
+// Match wet_runs: pack the depths of adjacent wet cells down to the
+// bed. A partially filled cell directly under a hull can be a single
+// quantum short of full. Splitting there hides the pool below the film.
+// A whole dry cell or a solid floor still separates two pools.
 fn join(column: &mut Vec<WaterColumn>, mut span: WaterColumn) {
+    let cell = f64::from(SIZE);
     column.retain(|w| {
-        if w.density == 0. || w.bed_z < span.surface_z || w.surface_z > span.bed_z {
+        if w.density == 0. || w.bed_z + cell <= span.surface_z || span.bed_z + cell <= w.surface_z {
             return true;
         }
         let a = w.bed_z - w.surface_z;
         let b = span.bed_z - span.surface_z;
         span.velocity = (w.velocity * a + span.velocity * b) / (a + b);
-        span.surface_z = span.surface_z.min(w.surface_z);
         span.bed_z = span.bed_z.max(w.bed_z);
+        span.surface_z = span.bed_z - (a + b);
         false
     });
     column.push(span);
@@ -213,5 +216,29 @@ mod tests {
         assert_eq!((last.surface_z, last.bed_z), (154., 160.));
         assert_eq!(last.velocity, DVec3::new(2., 2., 0.));
         assert!(column.iter().any(|w| w.density == 0.));
+    }
+
+    #[test]
+    fn a_partial_cell_under_a_hull_supports_the_combined_depth() {
+        let quantum = f64::from(SIZE) / f64::from(FULL);
+        for gap in [quantum, 0.5, 3.5] {
+            let below = WaterColumn::new(120. + gap, 144., DVec3::X);
+            let above = WaterColumn::new(119., 120., DVec3::Y);
+            for (a, b) in [(below, above), (above, below)] {
+                let mut column = vec![a];
+                join(&mut column, b);
+                assert_eq!(column.len(), 1);
+                assert_eq!(column[0].bed_z, 144.);
+                assert_eq!(column[0].surface_z, 119. + gap);
+                assert_eq!(column[0].velocity.y, 1. / (25. - gap));
+            }
+        }
+        let below = WaterColumn::new(124., 144., DVec3::ZERO);
+        let above = WaterColumn::new(119., 120., DVec3::ZERO);
+        for (a, b) in [(below, above), (above, below)] {
+            let mut column = vec![a];
+            join(&mut column, b);
+            assert_eq!(column.len(), 2);
+        }
     }
 }

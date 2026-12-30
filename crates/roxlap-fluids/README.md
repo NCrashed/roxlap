@@ -451,7 +451,10 @@ combines the occupied voxels of the rotating hulls and fragments into a
 single footprint. It moves the footprint with [`FluidWorld::move_solid`](src/flow/displacement.rs).
 A submerged piece displaces water into connected space, blocks flow and
 leaves room for the water to return when removed. Lift inside the footprint
-uses the waterline around its edges. This estimate adds no water to the grid.
+uses the waterline around its edges. For these queries, adjacent wet
+cells contribute their combined depth even when the lower cell is a
+little short of full. A whole dry cell or a floor separates pools.
+This estimate adds no water to the grid.
 
 Use `WaterJet::advance_with_impact` to detect the first strike against a
 moving solid. If a body has moved over a parcel since the previous tick,
