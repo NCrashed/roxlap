@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 mod flux;
 mod pipe;
 mod sweep;
+mod worker;
+pub use worker::{FlowFrame, FlowWorker};
 #[cfg(test)]
 mod tests;
 
@@ -122,6 +124,19 @@ impl FluidPage {
         self.cells
             .get_or_insert_with(|| vec![Fill::default(); LEN].into_boxed_slice())[i] = f;
     }
+    /// Page coordinates (not a cell address).
+    #[must_use]
+    pub fn key(&self) -> Pos {
+        self.key
+    }
+
+    /// Read a global cell from a page snapshot.
+    #[must_use]
+    pub fn sample(&self, p: Pos) -> Option<Fill> {
+        let (key, i) = address(p);
+        (key == self.key && self.contains(i)).then(|| self.get(i))
+    }
+
     /// Total contents, including when outside the live domain.
     #[must_use]
     pub fn inventory(&self) -> Inventory {
@@ -142,14 +157,29 @@ pub struct FluidWorld {
     pages: BTreeMap<Pos, FluidPage>,
     awake: BTreeSet<Pos>,
     pipes: Vec<Vec<Pos>>,
-    parity: usize,
+    tick: u64,
+    // Opt in only with a delta consumer. Standalone worlds do not accumulate edits.
+    dirty: Option<BTreeSet<Pos>>,
 }
 
 impl FluidWorld {
     /// Nominal duration per tick, seconds.
     pub const STEP: f64 = 1. / 30.;
 
+    /// Number of completed steps, including idle ticks. Also determines sweep order.
+    #[must_use]
+    pub fn tick_number(&self) -> u64 {
+        self.tick
+    }
+
+    fn changed(&mut self, key: Pos) {
+        if let Some(keys) = &mut self.dirty {
+            keys.insert(key);
+        }
+    }
+
     fn wake(&mut self, key: Pos) {
+        self.changed(key);
         self.pages.get_mut(&key).unwrap().quiet = 0;
         self.awake.insert(key);
     }
@@ -251,6 +281,7 @@ impl FluidWorld {
     /// Remove the whole page containing this cell. All exposed seams seal.
     pub fn evict(&mut self, p: Pos) -> Option<FluidPage> {
         let key = address(p).0;
+        self.changed(key);
         self.awake.remove(&key);
         self.pages.remove(&key)
     }
@@ -314,3 +345,6 @@ pub fn water_load(width: f64, height: f64, head_a: f64, head_b: f64) -> WaterLoa
         moment: a.moment - b.moment,
     }
 }
+
+#[cfg(test)]
+mod worker_tests;

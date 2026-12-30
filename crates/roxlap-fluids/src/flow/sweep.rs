@@ -50,40 +50,69 @@ impl FluidWorld {
     /// for flow meters, wheels and spray. The callback runs synchronously.
     /// Authored pressure pipes, gas and external edits are excluded.
     pub fn tick_with_flow(&mut self, mut visit: impl FnMut(Pos, Pos, u32)) -> FlowStats {
+        self.run(&mut visit, &mut || {})
+    }
+
+    // The worker can park with the cursor on its own stack. Both synchronous
+    // and sliced stepping execute exactly the same ordered transfers.
+    pub(super) fn run(
+        &mut self,
+        visit: &mut impl FnMut(Pos, Pos, u32),
+        work: &mut impl FnMut(),
+    ) -> FlowStats {
         let mut stats = FlowStats::default();
-        let first = self.parity;
-        self.parity ^= 1;
+        let first = self.tick as usize & 1;
+        self.tick = self.tick.wrapping_add(1);
         if self.awake.is_empty() {
             return stats;
         }
         for key in &self.awake {
+            work();
             self.pages.get_mut(key).unwrap().quiet += 1;
         }
         for axis in [2, first, 1 - first] {
             for parity in [first, 1 - first] {
                 for key in &self.awake {
+                    work();
+                    let before = stats.changed;
                     self.pages
                         .get_mut(key)
                         .unwrap()
-                        .internal(axis, parity, &mut stats, &mut visit);
+                        .internal(axis, parity, &mut stats, visit);
+                    if before != stats.changed
+                        && let Some(dirty) = &mut self.dirty
+                    {
+                        dirty.insert(*key);
+                    }
                 }
                 if parity == 1 {
-                    self.seams(axis, &mut stats, &mut visit);
+                    self.seams(axis, &mut stats, visit, work);
                 }
             }
         }
         let pipes = std::mem::take(&mut self.pipes);
         for path in &pipes {
+            work();
             stats.pressure += self.balance(path);
         }
         self.pipes = pipes;
-        self.awake.retain(|key| self.pages[key].quiet < 2);
+        self.awake.retain(|key| {
+            work();
+            self.pages[key].quiet < 2
+        });
         stats
     }
 
-    fn seams(&mut self, axis: usize, stats: &mut FlowStats, visit: &mut impl FnMut(Pos, Pos, u32)) {
+    fn seams(
+        &mut self,
+        axis: usize,
+        stats: &mut FlowStats,
+        visit: &mut impl FnMut(Pos, Pos, u32),
+        work: &mut impl FnMut(),
+    ) {
         let mut borders = BTreeSet::new();
         for &key in &self.awake {
+            work();
             for offset in [-1, 1] {
                 let mut other = key;
                 other[axis] += offset;
@@ -93,6 +122,7 @@ impl FluidWorld {
             }
         }
         for (left, right) in borders {
+            work();
             self.border(left, right, axis, stats, visit);
         }
     }
