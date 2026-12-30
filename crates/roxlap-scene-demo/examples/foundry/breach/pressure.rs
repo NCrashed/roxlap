@@ -1,6 +1,6 @@
 //! One horizontal outlet per breached cell in the dam face. Water leaves
 //! the reservoir on launch and returns to the grid at the point of impact.
-use super::{FluidWorld, WaterJet, io, layout};
+use super::{FluidWorld, Flux, WaterJet, io, layout};
 use bincode::Options;
 use roxlap_fluids::flow::FULL;
 use roxlap_render::DynSpriteTransform as Pose;
@@ -34,9 +34,18 @@ pub fn step(w: &mut FluidWorld, jets: &mut Vec<WaterJet>) {
     });
 }
 
-pub fn save(w: &FluidWorld, jets: &[WaterJet]) -> io::Result<Vec<u8>> {
+// 0xff cannot start the original bincode vector length.
+const METERED: &[u8] = b"\xffFLOW\x01";
+
+pub fn save(w: &FluidWorld, jets: &[WaterJet], flow: &Flux) -> io::Result<Vec<u8>> {
     let mut record = Vec::new();
-    let data = if jets.is_empty() {
+    let data = if !flow.is_empty() {
+        let mut bytes = METERED.to_vec();
+        bincode::options()
+            .serialize_into(&mut bytes, &(jets, flow))
+            .map_err(io::Error::other)?;
+        bytes
+    } else if jets.is_empty() {
         Vec::new()
     } else {
         bincode::options()
@@ -55,10 +64,10 @@ fn inside(jet: &WaterJet) -> bool {
     })
 }
 
-pub fn load(bytes: &[u8]) -> io::Result<Vec<WaterJet>> {
+pub fn load(bytes: &[u8]) -> io::Result<(Vec<WaterJet>, Flux)> {
     // Original Sun Dam checkpoints have an empty attachment.
     if bytes.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Flux::default()));
     }
     // bincode skips its reader limit when deserialising a slice.
     if bytes.len() > 1 << 20 {
@@ -67,13 +76,25 @@ pub fn load(bytes: &[u8]) -> io::Result<Vec<WaterJet>> {
             "oversized water attachment",
         ));
     }
-    let jets: Vec<WaterJet> = bincode::options()
-        .deserialize(bytes)
-        .map_err(io::Error::other)?;
+    let (jets, flow): (Vec<WaterJet>, Flux) = if let Some(data) = bytes.strip_prefix(METERED) {
+        bincode::options()
+            .deserialize(data)
+            .map_err(io::Error::other)?
+    } else {
+        (
+            bincode::options()
+                .deserialize(bytes)
+                .map_err(io::Error::other)?,
+            Flux::default(),
+        )
+    };
+    if !flow.valid() {
+        return Err(io::Error::other("invalid water current"));
+    }
     if jets.len() > LIMIT || !jets.iter().all(inside) {
         return Err(io::Error::other("invalid suspended water parcels"));
     }
-    Ok(jets)
+    Ok((jets, flow))
 }
 
 // A short prism along the actual path. Faster water stretches further and

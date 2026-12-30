@@ -49,7 +49,7 @@ fn the_reservoir_saves_its_fall_rule_even_before_the_first_cut() {
     let (mut w, _) =
         FluidWorld::read_checkpoint(record.as_slice(), DOMAIN, 1, std::env::temp_dir()).unwrap();
     w.set_free_fall(true);
-    assert_eq!(pressure::save(&w, &[]).unwrap(), record);
+    assert_eq!(pressure::save(&w, &[], &Flux::default()).unwrap(), record);
 }
 
 #[test]
@@ -66,11 +66,13 @@ fn the_low_breach_throws_water_across_the_court_and_resumes_mid_air() {
         assert_eq!(basin.state().total, total);
     }
     assert!(basin.state().airborne > u64::from(FULL));
+    assert!(!basin.flux.is_empty());
     let record = basin.save().unwrap();
     let mut copy = Basin::new(&scene, Some(&record)).unwrap();
     for _ in 0..40 {
         assert_eq!(basin.state().total, total);
         assert_eq!(copy.surface(), basin.surface());
+        assert_eq!(copy.flux, basin.flux);
         basin.advance(&scene, false).unwrap();
         copy.advance(&scene, false).unwrap();
     }
@@ -144,10 +146,13 @@ fn a_full_flight_budget_round_trips_without_an_extra_withdrawal() {
     let remaining = w.inventory();
     pressure::step(&mut w, &mut jets);
     assert_eq!(w.inventory(), remaining);
-    let record = pressure::save(&w, &jets).unwrap();
+    let record = pressure::save(&w, &jets, &Flux::default()).unwrap();
     let (_, bytes) =
         FluidWorld::read_checkpoint(record.as_slice(), 0, 1, std::env::temp_dir()).unwrap();
-    assert_eq!(pressure::load(&bytes).unwrap(), jets);
+    assert_eq!(
+        pressure::load(&bytes).unwrap(),
+        (jets.clone(), Flux::default())
+    );
     jets.push(jets[0].clone());
     assert!(pressure::load(&bincode::options().serialize(&jets).unwrap()).is_err());
 }
@@ -157,6 +162,10 @@ fn an_oversized_flight_record_is_rejected_before_decoding() {
     let bad = vec![0; (1 << 20) + 1];
     let error = pressure::load(&bad).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_ne!(
+        pressure::load(&bad[1..]).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
 }
 
 #[test]
@@ -275,7 +284,7 @@ fn legacy_checkpoint_fills_a_previously_untracked_excavation_without_refilling_t
     }
     old.add([0, 15, 9], Species::Water, FULL);
     assert!(old.sample([-1, 15, 9]).is_none());
-    let record = (true, pressure::save(&old, &[]).unwrap());
+    let record = (true, pressure::save(&old, &[], &Flux::default()).unwrap());
     let mut basin = Basin::new(&scene, Some(&record)).unwrap();
     basin.advance(&scene, false).unwrap();
     assert_eq!(basin.state().total, u64::from(FULL));
@@ -318,4 +327,123 @@ fn a_new_riser_just_above_the_sill_can_start_pressure() {
     reply.unwrap();
     assert_eq!(w.tick().pressure, u64::from(FULL / 2));
     assert_eq!(w.sample(to).unwrap().water, FULL / 2);
+}
+
+#[test]
+fn signed_face_current_stays_in_its_pool_and_dies_on_a_quiet_tick() {
+    use glam::DVec3;
+    let low = [-2, 1, 10];
+    let at = DVec3::from_array(layout::origin(low).map(f64::from)) + 2.;
+    let mut field = current::Field::default();
+    let mut flow = current::Flux::default();
+    flow.record([-1, 1, 10], low, FULL / 2);
+    flow.record(low, [-3, 1, 10], FULL / 2);
+    flow.record(low, [-2, 2, 10], FULL / 4);
+    flow.record([-2, 1, 9], low, FULL);
+    let runs = [(low, 2.), ([-2, 1, 3], 1.), ([-3, 1, 10], 0.5)];
+    field.refresh(&runs, &[], &flow);
+    let w = field.sample(at).unwrap();
+    assert_eq!((w.surface_z, w.bed_z), (156., 164.));
+    assert_eq!(w.velocity, DVec3::new(-30., 7.5, 0.));
+    assert_eq!(
+        field.sample(at - DVec3::Z * 28.).unwrap().velocity,
+        DVec3::ZERO
+    );
+    assert_eq!(
+        field.sample(at - DVec3::X * 4.).unwrap().velocity,
+        DVec3::NEG_X * 60.
+    );
+    assert!(field.sample(at - DVec3::X * 2.01 - DVec3::Y * 4.).is_none());
+    field.refresh(&runs, &[], &current::Flux::default());
+    assert_eq!(field.sample(at).unwrap().velocity, DVec3::ZERO);
+    field.refresh(&[], &[], &flow);
+    assert!(field.sample(at).is_none());
+}
+
+#[test]
+fn discharge_pushes_in_the_direction_of_the_flying_water() {
+    use glam::DVec3;
+    let mut w = FluidWorld::default();
+    open_panel(&mut w, 7);
+    let mut jets = Vec::new();
+    pressure::step(&mut w, &mut jets);
+    let mut field = current::Field::default();
+    field.refresh(&[], &jets, &current::Flux::default());
+    let [a, b] = jets[0].segment().map(DVec3::from_array);
+    let at = DVec3::from_array(layout::origin([0; 3]).map(f64::from)) + (a + b) * 2.;
+    let span = field.sample(at).unwrap();
+    assert_eq!(span.density, 0.);
+    assert!(
+        ((span.bed_z - span.surface_z) * 0.25 - f64::from(jets[0].water()) / f64::from(FULL)).abs()
+            < 1e-10
+    );
+    assert!(span.surface_z < at.z && span.bed_z > at.z);
+    assert!(span.velocity.x < 0. && span.velocity.z > 0.);
+    assert!(span.velocity.distance((b - a) * 4. / FluidWorld::STEP) < 1e-8);
+}
+
+#[test]
+fn edge_columns_and_upper_layer_current_use_the_entire_domain() {
+    use glam::DVec3;
+    let centre = |p| DVec3::from_array(layout::origin(p).map(f64::from)) + 2.;
+    let mut field = Field::default();
+    let mut flux = Flux::default();
+    flux.record([25, 32, 2], [25, 33, 2], FULL / 2);
+    let far = [25, 33, 3];
+    let near = [-6, -5, 3];
+    field.refresh(
+        &[(near, 1.), (far, 2.), ([-6, -4, 3], 1.), ([25, -5, 3], 1.)],
+        &[],
+        &flux,
+    );
+    assert_eq!(field.sample(centre(far)).unwrap().velocity, DVec3::Y * 15.);
+    assert_eq!(field.sample(centre(near)).unwrap().velocity, DVec3::ZERO);
+    for p in [
+        [26, -5, 3],
+        [26, 33, 3],
+        [25, 34, 3],
+        [-7, -5, 3],
+        [-6, -6, 3],
+    ] {
+        assert!(field.sample(centre(p)).is_none());
+    }
+}
+
+#[test]
+fn checkpoint_validates_both_the_domain_and_the_face_budget() {
+    let mut flux = Flux::default();
+    flux.record([0, 0, 3], [1, 0, 3], FULL);
+    flux.record([1, 0, 3], [2, 0, 3], FULL);
+    assert!(flux.valid());
+    flux.record([0, 0, 3], [1, 0, 3], 1);
+    let record = pressure::save(&FluidWorld::default(), &[], &flux).unwrap();
+    let (_, bytes) =
+        FluidWorld::read_checkpoint(record.as_slice(), 0, 1, std::env::temp_dir()).unwrap();
+    assert!(pressure::load(&bytes).is_err());
+    let mut outside = Flux::default();
+    outside.record([25, 1, 1], [26, 1, 1], 1);
+    assert!(!outside.valid());
+}
+
+#[test]
+fn velocity_only_updates_do_not_rebuild_the_surface_or_reuse_stale_push() {
+    let (scene, _) = platform();
+    let mut basin = Basin::new(&scene, None).unwrap();
+    let surface = basin.surface();
+    let at = glam::DVec3::from_array(layout::origin([20, 1, 5]).map(f64::from)) + 2.;
+    let mut flux = Flux::default();
+    flux.record([20, 1, 5], [21, 1, 5], FULL);
+    basin.publish(false, Vec::new(), flux, 1);
+    assert!(basin.sample(at).unwrap().velocity.x > 0.);
+    basin.publish(false, Vec::new(), Flux::default(), 2);
+    assert_eq!(basin.sample(at).unwrap().velocity, glam::DVec3::ZERO);
+    assert!(Arc::ptr_eq(&surface, &basin.surface()));
+    let mut world = FluidWorld::default();
+    open_panel(&mut world, 0);
+    let mut jets = Vec::new();
+    pressure::step(&mut world, &mut jets);
+    basin.publish(false, jets, Flux::default(), 3);
+    assert!(basin.state().airborne > 0);
+    basin.publish(false, Vec::new(), Flux::default(), 4);
+    assert_eq!(basin.state().airborne, 0);
 }

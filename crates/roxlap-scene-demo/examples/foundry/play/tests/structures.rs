@@ -651,9 +651,20 @@ fn breach_brush_digs_a_wet_pit_after_the_collapse() {
     p.walker = walker(&mut p.world, DVec3::new(-119.5, 11.5, 141.)).unwrap();
     p.pitch = 1.5;
     p.yaw = 0.;
-    for _ in 0..8 {
+    // Current can carry a fragment into the ray. Cut through it first,
+    // then count eight actual strokes into the foundation.
+    let foundation = p.scene.grids().next().unwrap().0;
+    let mut strokes = 0;
+    for _ in 0..48 {
+        if matches!(p.selection(), Some(Selection::Ground(id, _, _)) if id == foundation) {
+            strokes += 1;
+        }
         assert!(p.edit(false).unwrap());
+        if strokes == 8 {
+            break;
+        }
     }
+    assert_eq!(strokes, 8);
     run(&mut p, &mut c, 30);
     let basin = p.water.as_mut().unwrap();
     assert_eq!(basin.state().total, initial);
@@ -666,4 +677,33 @@ fn breach_brush_digs_a_wet_pit_after_the_collapse() {
     )
     .unwrap();
     assert!(w.sample([4, 17, 11]).is_some_and(|cell| cell.water > 0));
+}
+
+#[test]
+fn breach_current_lifts_and_carries_wood_across_the_lower_court() {
+    let mut p = Playground::open(Location::Breach).unwrap();
+    let mut controls = Controls::default();
+    let initial = p.water.as_ref().unwrap().state().total;
+    run(&mut p, &mut controls, 90);
+    let cargo: Vec<_> = p
+        .works
+        .bodies(Kind::CARGO)
+        .into_iter()
+        .map(|id| (id, p.world.body(id).unwrap().position))
+        .collect();
+    assert!(!cargo.is_empty());
+    p.trigger_demo(&mut controls);
+    court_steps(&mut p, &mut controls, 360, |a, _| a.standing() < 7);
+    let mut carried = false;
+    for _ in 0..15 {
+        run(&mut p, &mut controls, 30);
+        assert_eq!(p.water.as_ref().unwrap().state().total, initial);
+        for &(id, start) in &cargo {
+            if let Some(b) = p.world.body(id) {
+                let d = b.position - start;
+                carried |= start.z > 150. && d.z < -0.75 && d.truncate().length() > 6.;
+            }
+        }
+    }
+    assert!(carried);
 }

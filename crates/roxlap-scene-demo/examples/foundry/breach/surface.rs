@@ -88,6 +88,14 @@ pub(super) fn project(page: &FluidPage) -> Page {
 }
 
 impl Surface {
+    pub(super) fn has_jets(&self) -> bool {
+        !self.flight.is_empty()
+    }
+
+    pub(super) fn refresh_field(&self, field: &mut super::Field, flow: &super::Flux) {
+        field.refresh(&self.runs, &self.flight, flow);
+    }
+
     pub(super) fn collect(pages: &BTreeMap<Pos, Page>, flight: Vec<WaterJet>, tick: u64) -> Self {
         let mut s = Self {
             tick: if flight.is_empty() { 0 } else { tick },

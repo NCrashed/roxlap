@@ -1,9 +1,11 @@
 //! A finite cistern on the far side of the aqueduct. Only committed changes
 //! to the foundation grid open cells. Neither the blast key nor the status
 //! of the structural solver is an input to water transport.
+mod current;
 pub(crate) mod layout;
 mod pressure;
 mod surface;
+use current::{Field, Flux};
 use roxlap_fluids::flow::{FULL, FlowFrame, FlowWorker, FluidWorld, Pos, Species, WaterJet};
 use roxlap_scene::{Grid, GridId, Scene};
 use std::{collections::BTreeMap, io, num::NonZeroUsize, sync::Arc};
@@ -12,13 +14,13 @@ pub use surface::{Surface, WaterView};
 
 pub(crate) const DOMAIN: u64 = 0x4655_4e44;
 enum Command {
-    View,
+    View(Flux),
     Step(Vec<Pos>),
-    Save,
+    Save(Flux),
 }
 
 enum Update {
-    Flight(Vec<WaterJet>),
+    Flight(Vec<WaterJet>, Flux),
     Record(Vec<u8>),
 }
 type Reply = io::Result<Update>;
@@ -31,7 +33,7 @@ fn survey(w: &mut FluidWorld) {
 
 fn apply(w: &mut FluidWorld, cmd: Command, jets: &mut Vec<WaterJet>) -> (bool, Reply) {
     match cmd {
-        Command::View => (false, Ok(Update::Flight(jets.clone()))),
+        Command::View(flow) => (false, Ok(Update::Flight(jets.clone(), flow))),
         Command::Step(holes) => {
             let changed = holes.iter().any(|p| p[2] >= layout::SILL - 1);
             for p in holes {
@@ -43,9 +45,9 @@ fn apply(w: &mut FluidWorld, cmd: Command, jets: &mut Vec<WaterJet>) -> (bool, R
                 survey(w);
             }
             pressure::step(w, jets);
-            (true, Ok(Update::Flight(jets.clone())))
+            (true, Ok(Update::Flight(jets.clone(), Flux::default())))
         }
-        Command::Save => (false, pressure::save(w, jets).map(Update::Record)),
+        Command::Save(flow) => (false, pressure::save(w, jets, &flow).map(Update::Record)),
     }
 }
 
@@ -102,6 +104,27 @@ pub struct Basin {
     pages: BTreeMap<Pos, Page>,
     surface: Arc<Surface>,
     phase: bool,
+    flux: Flux,
+    field: Field,
+}
+
+fn worker(
+    world: FluidWorld,
+    mut jets: Vec<WaterJet>,
+) -> io::Result<FlowWorker<Command, Reply, Page>> {
+    // At most 3 × 4 resident pages, including the dry outer walks.
+    // Allow a full sweep with seams and projection in one grant.
+    FlowWorker::spawn_projected_with_flow(
+        world,
+        NonZeroUsize::new(256).unwrap(),
+        move |w, cmd| apply(w, cmd, &mut jets),
+        surface::project,
+        |reply, a, b, n| {
+            if let Ok(Update::Flight(_, flow)) = reply {
+                flow.record(a, b, n);
+            }
+        },
+    )
 }
 
 impl Basin {
@@ -114,25 +137,20 @@ impl Basin {
                 FluidWorld::read_checkpoint(bytes.as_slice(), DOMAIN, 1, std::env::temp_dir())?
             }
         };
-        let mut jets = pressure::load(&attachment)?;
+        let (jets, flux) = pressure::load(&attachment)?;
         world.set_free_fall(true);
         let stone = Stone::sample(id, grid, &mut world, record.is_none())?;
-        // At most 3 × 4 resident pages, including the dry outer walks.
-        // Allow a full sweep with seams and projection in one grant.
-        let worker = FlowWorker::spawn_projected(
-            world,
-            NonZeroUsize::new(256).unwrap(),
-            move |w, cmd| apply(w, cmd, &mut jets),
-            surface::project,
-        )?;
+        let worker = worker(world, jets)?;
         let mut this = Self {
             stone,
             worker,
             pages: BTreeMap::new(),
             surface: Arc::default(),
             phase,
+            field: Field::default(),
+            flux: Flux::default(),
         };
-        this.submit(Command::View)?;
+        this.submit(Command::View(flux))?;
         this.finish()?;
         Ok(this)
     }
@@ -147,13 +165,21 @@ impl Basin {
         let tick = frame.tick;
         match frame.apply_to(&mut self.pages)? {
             Update::Record(record) => Ok(record),
-            Update::Flight(jets) => {
-                if dirty || !jets.is_empty() || self.state().airborne > 0 {
-                    self.surface = Arc::new(Surface::collect(&self.pages, jets, tick));
-                }
+            Update::Flight(jets, flow) => {
+                self.publish(dirty, jets, flow, tick);
                 Ok(Vec::new())
             }
         }
+    }
+    fn publish(&mut self, dirty: bool, jets: Vec<WaterJet>, flow: Flux, tick: u64) {
+        let changed = dirty || !jets.is_empty() || self.surface.has_jets();
+        if changed {
+            self.surface = Arc::new(Surface::collect(&self.pages, jets, tick));
+        }
+        if changed || self.flux != flow {
+            self.surface.refresh_field(&mut self.field, &flow);
+        }
+        self.flux = flow;
     }
     fn finish(&mut self) -> io::Result<Vec<u8>> {
         let frame = self.worker.wait()?;
@@ -179,9 +205,13 @@ impl Basin {
         if self.worker.busy() {
             self.finish()?;
         }
-        self.submit(Command::Save)?;
+        self.submit(Command::Save(self.flux.clone()))?;
         Ok((self.phase, self.finish()?))
     }
+    pub fn sample(&self, point: glam::DVec3) -> Option<roxlap_physics::WaterColumn> {
+        self.field.sample(point)
+    }
+
     pub fn surface(&self) -> Arc<Surface> {
         self.surface.clone()
     }

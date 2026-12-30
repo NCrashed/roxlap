@@ -252,23 +252,23 @@ fn build_scene(
     location: Location,
     world: &mut PhysicsWorld,
 ) -> io::Result<(Scene, TerrainChipping, Works, Option<Arcade>)> {
-    if location == Location::Temple {
-        let (scene, chips, works, arcade) = Arcade::build_temple(world)?;
-        Ok((scene, chips, works, Some(arcade)))
-    } else if location == Location::City {
-        let (scene, chips, works) = crate::props::city::build()?;
-        Ok((scene, chips, works, None))
-    } else if matches!(location, Location::Aqueduct | Location::Breach) {
-        let (scene, chips, arcade) = if location == Location::Breach {
-            Arcade::reservoir()?
-        } else {
-            Arcade::build()?
-        };
-        Ok((scene, chips, Works::default(), Some(arcade)))
-    } else {
-        let scene = architecture::build();
-        let chips = crate::props::stonework::configure(scene.grids().next().unwrap().0);
-        Ok((scene, chips, Works::install(world)?, None))
+    match location {
+        Location::Temple => Arcade::build_temple(world)
+            .map(|(scene, chips, works, arcade)| (scene, chips, works, Some(arcade))),
+        Location::City => {
+            crate::props::city::build().map(|(scene, chips, works)| (scene, chips, works, None))
+        }
+        Location::Aqueduct => Arcade::build()
+            .map(|(scene, chips, arcade)| (scene, chips, Works::default(), Some(arcade))),
+        Location::Breach => {
+            let (scene, chips, arcade) = Arcade::reservoir()?;
+            Ok((scene, chips, Works::spillway(world)?, Some(arcade)))
+        }
+        Location::Foundry => {
+            let scene = architecture::build();
+            let chips = crate::props::stonework::configure(scene.grids().next().unwrap().0);
+            Ok((scene, chips, Works::install(world)?, None))
+        }
     }
 }
 
@@ -870,6 +870,21 @@ impl Playground {
         Ok(advanced)
     }
 
+    fn step_with_impacts(&mut self) -> io::Result<roxlap_physics::Step> {
+        if let Some(basin) = &self.water {
+            self.world.step_with_voxel_buoyancy(
+                &self.scene,
+                &self.anchors,
+                &mut self.impacts,
+                self.works.buoyant(),
+                |point| basin.sample(point),
+            )
+        } else {
+            self.world
+                .step_with_impacts(&self.scene, &self.anchors, &mut self.impacts)
+        }
+    }
+
     // Sample the projectile on both sides of the same successful physics step.
     // A tick waiting on streamed terrain has no new trajectory to test.
     fn step_bodies(&mut self) -> io::Result<bool> {
@@ -877,11 +892,7 @@ impl Playground {
             city.people.before_step(&self.works, &self.world);
             self.works.ball_position(&self.world)
         });
-        if !self
-            .world
-            .step_with_impacts(&self.scene, &self.anchors, &mut self.impacts)?
-            .advanced
-        {
+        if !self.step_with_impacts()?.advanced {
             return Ok(false);
         }
         if let Some(start) = from {

@@ -522,23 +522,70 @@ impl Works {
         Ok(())
     }
 
-    fn stack_cargo(&mut self, world: &mut PhysicsWorld) -> io::Result<()> {
-        for (x, y, z) in [
-            (-78., 36., 153.),
-            (-78., 51., 153.),
-            (-78., 36., 139.),
-            (-78., 51., 139.),
-            (-78., 43., 125.),
-            (-94., 51., 153.),
-        ] {
+    fn place_cargo(
+        &mut self,
+        world: &mut PhysicsWorld,
+        mass: f64,
+        crates: &[(f64, f64, f64)],
+    ) -> io::Result<()> {
+        for &(x, y, z) in crates {
             self.prop(
                 world,
-                Body::cuboid(DVec3::new(x, y, z), DVec3::splat(6.95), 14.),
+                Body::cuboid(DVec3::new(x, y, z), DVec3::splat(6.95), mass),
                 Kind::CARGO,
                 cargo,
             )?;
         }
         Ok(())
+    }
+
+    pub fn spillway(world: &mut PhysicsWorld) -> io::Result<Self> {
+        let mut works = Works::default();
+        works.place_cargo(
+            world,
+            56.,
+            &[
+                (-102., -25., 153.),
+                (-91., 30., 153.),
+                (-114., 44., 153.),
+                (-51., -25., 114.),
+            ],
+        )?;
+        Ok(works)
+    }
+
+    pub fn buoyant(&self) -> impl Iterator<Item = roxlap_physics::BuoyantVoxels<'_>> {
+        self.props
+            .iter()
+            .filter(|p| p.fragment || p.kind == Kind::CARGO)
+            .map(|p| roxlap_physics::BuoyantVoxels {
+                body: p.id,
+                shape: &p.volume.shape,
+                // An intact crate encloses air. A severed piece is solid wood.
+                // The masonry uses reduced collision masses for the cascade.
+                density: match p.kind {
+                    Kind::CARGO if !p.fragment && p.volume.shape.count() >= 14u32.pow(3) => {
+                        p.volume.kg_per_cell * (crate::play::SCALE / p.volume.scale).powi(3)
+                    }
+                    Kind::CARGO => 420.,
+                    _ => 2350.,
+                },
+            })
+    }
+
+    fn stack_cargo(&mut self, world: &mut PhysicsWorld) -> io::Result<()> {
+        self.place_cargo(
+            world,
+            14.,
+            &[
+                (-78., 36., 153.),
+                (-78., 51., 153.),
+                (-78., 36., 139.),
+                (-78., 51., 139.),
+                (-78., 43., 125.),
+                (-94., 51., 153.),
+            ],
+        )
     }
 
     pub fn install(world: &mut PhysicsWorld) -> io::Result<Self> {
@@ -1055,6 +1102,80 @@ mod tests {
         assert_eq!(color(32, 16), paint(IRON));
         assert_ne!(color(32, 24), paint(0xd0_83_48));
         assert_ne!(color(32, 24), color(33, 24));
+    }
+
+    #[test]
+    fn breach_a_submerged_chip_of_masonry_drifts_but_still_sinks() {
+        let scale = crate::play::SCALE;
+        let mut world = PhysicsWorld::new(Config {
+            units_per_meter: scale,
+            ..Config::default()
+        })
+        .unwrap();
+        let mut works = Works::default();
+        let mut grid = roxlap_physics::VoxelVolume::default();
+        grid.set_voxel(PIVOT, Some(paint(0xbb_88_22)));
+        let piece = Volume::debris(grid, 1.).unwrap();
+        let body = works
+            .detach(
+                &mut world,
+                GridTransform::identity(),
+                IVec3::ZERO,
+                piece,
+                DVec3::ZERO,
+            )
+            .unwrap();
+        let scene = roxlap_scene::Scene::new();
+        let anchors = [Anchor {
+            center: DVec3::ZERO,
+            radius: 32.,
+        }];
+        let mut hits = roxlap_physics::Impacts::default();
+        world
+            .step_with_voxel_buoyancy(&scene, &anchors, &mut hits, works.buoyant(), |_| {
+                Some(roxlap_physics::WaterColumn::new(
+                    -1.,
+                    2.,
+                    DVec3::NEG_X * scale,
+                ))
+            })
+            .unwrap();
+        let v = world.body(body).unwrap().velocity;
+        assert!(v.x < 0.);
+        let fall = scale * 9.81 * roxlap_physics::DT;
+        assert!((v.z - fall * (1. - 1000. / 2350.)).abs() < 1e-8);
+    }
+
+    #[test]
+    fn breach_both_halves_of_a_sawn_crate_float_like_timber() {
+        let mut world = PhysicsWorld::new(Config {
+            units_per_meter: crate::play::SCALE,
+            ..Config::default()
+        })
+        .unwrap();
+        let mut works = Works::default();
+        works.place_cargo(&mut world, 56., &[(0., 0., 0.)]).unwrap();
+        let body = works.bodies(Kind::CARGO)[0];
+        let packed = works.buoyant().next().unwrap();
+        assert_eq!(packed.shape.count(), 14u32.pow(3));
+        assert!((packed.density - 56. * (16_f64 / 14.).powi(3)).abs() < 1e-8);
+        for y in 25..=38 {
+            for z in 25..=38 {
+                stroke(
+                    &mut works,
+                    &mut world,
+                    body,
+                    IVec3::new(31, y, z),
+                    IVec3::NEG_X,
+                    false,
+                );
+            }
+        }
+        let pieces: Vec<_> = works.buoyant().collect();
+        assert_eq!(pieces.len(), 2);
+        for p in pieces {
+            assert_eq!(p.density, 420.);
+        }
     }
 
     #[test]
