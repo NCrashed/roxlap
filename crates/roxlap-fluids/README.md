@@ -299,6 +299,12 @@ slice or receive a complete ordered delta. Apply every delta in order with
 `FlowFrame::apply_to` or process `reset` and the page replacements directly.
 Use `spawn_projected` to publish a smaller view per page, as Estuary does
 with [wet column runs](../roxlap-scene-demo/src/scenes/thermae/estuary/water.rs).
+Use `spawn_projected_with_flow` when the consumer also needs current.
+Its meter accumulates local face transfers into the reply for that tick.
+As with `tick_with_flow`, this excludes pipes, gas and external edits.
+Keep the reply even when no page changed. A steady current can move
+water without moving the surface.
+
 The budget counts solver passes, borders, bookkeeping visits, authored
 pipes, network scans (128 cells per batch), tap searches, route reservations,
 transfers and projections. Each unit can take variable time. `wait` drains the work for tests or shutdown.

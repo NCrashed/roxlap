@@ -134,3 +134,29 @@ fn replacing_a_live_world_with_an_earlier_clone_republishes_all_pages() {
         assert_eq!(view.contains_key(&[-1, 0, 0]), cmd != 1);
     }
 }
+
+#[test]
+fn metered_receipts_match_the_synchronous_sweep_across_slices_and_seams() {
+    let mut reference = canal();
+    let mut worker = FlowWorker::spawn_projected_with_flow(
+        reference.clone(),
+        NonZeroUsize::MIN,
+        |_, advance| (advance, Vec::new()),
+        FluidPage::key,
+        |out, from, to, n| out.push((from, to, n)),
+    )
+    .unwrap();
+    let mut crossed = false;
+    for advance in [true, false, true, true, true] {
+        let mut flux = Vec::new();
+        if advance {
+            reference.tick_with_flow(|a, b, q| flux.push((a, b, q)));
+        }
+        worker.submit(advance).unwrap();
+        let frame = worker.wait().unwrap();
+        assert_eq!(frame.tick, reference.tick_number());
+        assert_eq!(frame.reply, flux);
+        crossed |= flux.iter().any(|(a, b, _)| address(*a).0 != address(*b).0);
+    }
+    assert!(crossed);
+}

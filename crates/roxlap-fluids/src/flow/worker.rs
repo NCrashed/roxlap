@@ -86,10 +86,27 @@ impl<I: Send + 'static, R: Send + 'static, P: Send + 'static> FlowWorker<I, R, P
     /// # Errors
     /// Propagates an OS thread creation failure.
     pub fn spawn_projected(
+        world: FluidWorld,
+        budget: NonZeroUsize,
+        apply: impl FnMut(&mut FluidWorld, I) -> (bool, R) + Send + 'static,
+        project: impl FnMut(&FluidPage) -> P + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::spawn_projected_with_flow(world, budget, apply, project, |_, _, _, _| {})
+    }
+
+    /// Like [Self::spawn_projected], accumulating local water transfers
+    /// into the current batch's reply. The callback receives the same
+    /// ordered transfers as [FluidWorld::tick_with_flow], including page
+    /// seams. It runs only for advancing batches, before page projection.
+    ///
+    /// # Errors
+    /// Returns an error if the worker thread cannot be started.
+    pub fn spawn_projected_with_flow(
         mut world: FluidWorld,
         budget: NonZeroUsize,
         mut apply: impl FnMut(&mut FluidWorld, I) -> (bool, R) + Send + 'static,
         mut project: impl FnMut(&FluidPage) -> P + Send + 'static,
+        mut meter: impl FnMut(&mut R, Pos, Pos, u32) + Send + 'static,
     ) -> io::Result<Self> {
         // One input or permit per event. No producer can enqueue a second
         // message until the other side has consumed the preceding one.
@@ -100,7 +117,7 @@ impl<I: Send + 'static, R: Send + 'static, P: Send + 'static> FlowWorker<I, R, P
             .name("roxlap-fluids".into())
             .spawn(move || {
                 while let Ok(input) = requests.recv() {
-                    let (advance, reply) = apply(&mut world, input);
+                    let (advance, mut reply) = apply(&mut world, input);
                     let mut slices = 1;
                     let mut left = budget.get();
                     let mut work = || {
@@ -115,7 +132,7 @@ impl<I: Send + 'static, R: Send + 'static, P: Send + 'static> FlowWorker<I, R, P
                         left -= 1;
                     };
                     let stats = if advance {
-                        world.run(&mut |_, _, _| {}, &mut work, None)
+                        world.run(&mut |a, b, q| meter(&mut reply, a, b, q), &mut work, None)
                     } else {
                         FlowStats::default()
                     };
