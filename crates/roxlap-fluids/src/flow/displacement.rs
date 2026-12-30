@@ -89,9 +89,9 @@ impl FluidWorld {
         for &p in to.difference(from) {
             self.mark_solid(p, true);
         }
-        for (p, fill) in fills {
+        for (p, (fill, heat)) in fills {
             let (key, i) = address(p);
-            self.pages.get_mut(&key).unwrap().put(i, fill);
+            self.pages.get_mut(&key).unwrap().put_warm(i, fill, heat);
             self.wake(key);
         }
         Ok(stats)
@@ -105,6 +105,7 @@ impl FluidWorld {
             .get_or_insert_with(|| vec![0; LEN].into_boxed_slice());
         if solid {
             flags[i] |= SOLID;
+            page.put_heat(i, 0);
             if let Some(cells) = &mut page.cells {
                 cells[i] = Fill::default();
             }
@@ -121,7 +122,7 @@ struct Plan<'a> {
     to: &'a BTreeSet<Pos>,
     budget: usize,
     stats: Displacement,
-    fills: BTreeMap<Pos, Fill>,
+    fills: BTreeMap<Pos, (Fill, u32)>,
 }
 
 impl<'a> Plan<'a> {
@@ -160,7 +161,11 @@ impl<'a> Plan<'a> {
                 }
                 i += 1;
             }
-            self.spill(queue, left)?;
+            let heat = queue
+                .iter()
+                .map(|&p| u64::from(self.world.sensible(p)))
+                .sum();
+            self.spill(queue, left, heat)?;
         }
         Ok(())
     }
@@ -187,7 +192,12 @@ impl<'a> Plan<'a> {
         Ok(sources)
     }
 
-    fn spill(&mut self, mut queue: VecDeque<Pos>, mut left: Inventory) -> Result<(), MoveFailure> {
+    fn spill(
+        &mut self,
+        mut queue: VecDeque<Pos>,
+        mut left: Inventory,
+        mut heat: u64,
+    ) -> Result<(), MoveFailure> {
         let mut seen: HashSet<_> = queue.iter().copied().collect();
         while let Some(p) = queue.pop_front() {
             if self.stats.visited == self.budget {
@@ -195,7 +205,7 @@ impl<'a> Plan<'a> {
             }
             self.stats.visited += 1;
             if !self.to.contains(&p) {
-                self.deposit(p, &mut left);
+                self.deposit(p, &mut left, &mut heat);
                 if left == Inventory::default() {
                     return Ok(());
                 }
@@ -210,14 +220,16 @@ impl<'a> Plan<'a> {
         Err(MoveFailure::NoRoom)
     }
 
-    fn deposit(&mut self, p: Pos, left: &mut Inventory) {
-        let mut dest = self
-            .fills
-            .get(&p)
-            .copied()
-            .or_else(|| self.world.sample(p))
-            .unwrap_or_default();
-        if dest.free() == 0 {
+    fn deposit(&mut self, p: Pos, left: &mut Inventory, heat: &mut u64) {
+        let (mut dest, old_heat) = self.fills.get(&p).copied().unwrap_or_else(|| {
+            (
+                self.world.sample(p).unwrap_or_default(),
+                self.world.sensible(p),
+            )
+        });
+        let mass = left.water + left.steam + left.smoke;
+        let space = dest.free();
+        if space == 0 {
             return;
         }
         for (src, species) in [
@@ -229,7 +241,9 @@ impl<'a> Plan<'a> {
             *src -= n;
             *dest.field(species) += n as u32;
         }
-        self.fills.insert(p, dest);
+        let q = super::thermal::share(*heat, mass, space - dest.free());
+        *heat -= u64::from(q);
+        self.fills.insert(p, (dest, old_heat + q));
     }
 
     fn passable(&self, p: Pos, q: Pos) -> bool {

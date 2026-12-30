@@ -4,6 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 mod checkpoint;
+mod thermal;
+pub use thermal::{HeatStore, LATENT};
 mod displacement;
 pub use displacement::{Displacement, MoveFailure, RejectedMove};
 mod terrain;
@@ -111,6 +113,7 @@ pub struct FluidPage {
     open: [u64; 64],
     gates: Option<Box<[u8]>>,
     cells: Option<Box<[Fill]>>,
+    heat: Option<Box<[u32]>>,
     quiet: u8,
     revision: Option<(u64, u64)>,
 }
@@ -122,6 +125,7 @@ impl FluidPage {
             open: [0; 64],
             gates: None,
             cells: None,
+            heat: None,
             quiet: 0,
             revision: None,
         }
@@ -280,7 +284,7 @@ impl FluidWorld {
         moved
     }
 
-    /// Add up to the available space. Returns accepted quanta.
+    /// Add at 20 °C up to the available space. Steam imports latent heat.
     pub fn add(&mut self, p: Pos, s: Species, amount: u32) -> u32 {
         self.edit(p, |f| {
             let n = amount.min(f.free());
@@ -288,14 +292,9 @@ impl FluidWorld {
             n
         })
     }
-    /// Withdraw up to the available amount. Returns removed quanta.
+    /// Remove mass and its heat. Use [Self::withdraw] to meter the export.
     pub fn take(&mut self, p: Pos, s: Species, amount: u32) -> u32 {
-        self.edit(p, |f| {
-            let field = f.field(s);
-            let n = amount.min(*field);
-            *field -= n;
-            n
-        })
+        self.withdraw(p, s, amount).0
     }
     /// Spend an external heat budget expressed in water quanta. Debit heat
     /// only for the returned quantity. No automatic heat source is assumed.
@@ -392,3 +391,6 @@ mod stream_tests;
 
 #[cfg(test)]
 mod displacement_tests;
+
+#[cfg(test)]
+mod thermal_tests;

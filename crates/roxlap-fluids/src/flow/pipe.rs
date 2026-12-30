@@ -143,10 +143,7 @@ impl FluidWorld {
     }
 
     fn send(&mut self, from: Pos, to: Pos, q: u64) -> u64 {
-        let n = self.sample(from).unwrap().water.min(q as u32);
-        let accepted = self.add(to, Species::Water, n);
-        self.take(from, Species::Water, accepted);
-        u64::from(accepted)
+        u64::from(self.transfer(from, to, Species::Water, q as u32))
     }
 }
 

@@ -10,9 +10,10 @@ use std::{
 };
 use tempfile::{NamedTempFile, TempPath};
 
-const MAGIC: &[u8; 8] = b"RXFLOW\0\x01";
+const LEGACY: &[u8; 8] = b"RXFLOW\0\x01";
+const MAGIC: &[u8; 8] = b"RXFLOW\0\x02";
 const HEADER: usize = 16 << 20;
-const PAGE: usize = 64 << 10;
+const PAGE: usize = 96 << 10;
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid fluid checkpoint")
@@ -100,6 +101,7 @@ impl Record {
             revision: self.revision,
             open: self.open.try_into().map_err(|_| invalid())?,
             cells: self.cells,
+            heat: None,
             gates: self.gates,
             quiet: self.quiet,
         };
@@ -131,12 +133,31 @@ impl FluidPage {
     }
 }
 
+// Keep the v1 record layout intact. A v2 record adds a lazily allocated
+// field. Reading v1 therefore gives every carrier ambient temperature.
+fn write_page(out: &mut impl Write, page: &FluidPage) -> io::Result<()> {
+    write(out, PAGE, &(Record::from(page), &page.heat))
+}
+fn read_page(input: &mut impl Read, thermal: bool) -> io::Result<FluidPage> {
+    if !thermal {
+        return read::<Record>(input, PAGE)?.page();
+    }
+    let (record, heat): (Record, Option<Box<[u32]>>) = read(input, PAGE)?;
+    let mut page = record.page()?;
+    page.heat = heat;
+    if !page.valid_heat() {
+        return Err(invalid());
+    }
+    Ok(page)
+}
+
 /// Cloned worlds may share an immutable, closed temporary file. The last
 /// reference unlinks it. No descriptor or 16³ cell slab stays pinned.
 #[derive(Clone)]
 pub(super) struct Cold {
     file: Arc<TempPath>,
     inventory: Inventory,
+    pub(super) energy: u64,
 }
 
 impl Cold {
@@ -145,16 +166,17 @@ impl Cold {
             Some(dir) => NamedTempFile::new_in(dir)?,
             None => NamedTempFile::new()?,
         };
-        write(&mut file, PAGE, &Record::from(page))?;
+        write_page(&mut file, page)?;
         file.flush()?;
         Ok(Self {
             file: Arc::new(file.into_temp_path()),
             inventory: page.inventory(),
+            energy: page.energy(),
         })
     }
     pub(super) fn read(&self, key: Pos) -> io::Result<FluidPage> {
-        let page = read::<Record>(&mut File::open(&*self.file)?, PAGE)?.page()?;
-        if page.key != key || page.inventory() != self.inventory {
+        let page = read_page(&mut File::open(&*self.file)?, true)?;
+        if page.key != key || page.inventory() != self.inventory || page.energy() != self.energy {
             return Err(invalid());
         }
         Ok(page)
@@ -249,10 +271,10 @@ impl FluidWorld {
         };
         write(file, HEADER, &header)?;
         for page in self.pages.values() {
-            write(file, PAGE, &Record::from(page))?;
+            write_page(file, page)?;
         }
         for (&key, cold) in &self.parked {
-            write(file, PAGE, &Record::from(&cold.read(key)?))?;
+            write_page(file, &cold.read(key)?)?;
         }
         Ok(())
     }
@@ -265,7 +287,7 @@ impl FluidWorld {
     pub fn load(path: impl AsRef<Path>, grid: u64, checkpoint: u64) -> io::Result<(Self, Vec<u8>)> {
         let path = path.as_ref();
         let mut input = BufReader::new(File::open(path)?);
-        let header = Header::read(&mut input, grid, checkpoint)?;
+        let (header, thermal) = Header::read(&mut input, grid, checkpoint)?;
         let mut w = Self::for_grid(grid);
         w.set_cache_dir(parent(path));
         w.tick = header.tick;
@@ -274,17 +296,23 @@ impl FluidWorld {
                 return Err(invalid());
             }
         }
-        w.read_pages(&mut input, header.live, true)?;
-        w.read_pages(&mut input, header.cold, false)?;
+        w.read_pages(&mut input, header.live, true, thermal)?;
+        w.read_pages(&mut input, header.cold, false, thermal)?;
         if input.read(&mut [0])? != 0 {
             return Err(invalid());
         }
         Ok((w, header.terrain))
     }
 
-    fn read_pages(&mut self, input: &mut impl Read, n: u64, live: bool) -> io::Result<()> {
+    fn read_pages(
+        &mut self,
+        input: &mut impl Read,
+        n: u64,
+        live: bool,
+        thermal: bool,
+    ) -> io::Result<()> {
         for _ in 0..n {
-            let page = read::<Record>(input, PAGE)?.page()?;
+            let page = read_page(input, thermal)?;
             let key = page.key;
             if self.pages.contains_key(&key) || self.parked.contains_key(&key) {
                 return Err(invalid());
@@ -304,17 +332,17 @@ impl FluidWorld {
 }
 
 impl Header {
-    fn read(input: &mut impl Read, grid: u64, checkpoint: u64) -> io::Result<Self> {
+    fn read(input: &mut impl Read, grid: u64, checkpoint: u64) -> io::Result<(Self, bool)> {
         let mut magic = [0; 8];
         input.read_exact(&mut magic)?;
-        if &magic != MAGIC {
+        if &magic != MAGIC && &magic != LEGACY {
             return Err(invalid());
         }
         let header: Header = read(input, HEADER)?;
         if (header.grid, header.checkpoint) != (grid, checkpoint) {
             return Err(invalid());
         }
-        Ok(header)
+        Ok((header, &magic == MAGIC))
     }
 }
 
@@ -382,12 +410,12 @@ mod tests {
         let mut bytes = Vec::new();
         write(&mut bytes, PAGE, &Record::from(&p)).unwrap();
         let mut w = FluidWorld::default();
-        w.read_pages(&mut &bytes[..], 1, true).unwrap();
+        w.read_pages(&mut &bytes[..], 1, true, false).unwrap();
         assert!(w.awake.is_empty());
-        assert!(w.read_pages(&mut &bytes[..], 1, false).is_err());
+        assert!(w.read_pages(&mut &bytes[..], 1, false, false).is_err());
         let mut w = FluidWorld::default();
-        w.read_pages(&mut &bytes[..], 1, false).unwrap();
-        assert!(w.read_pages(&mut &bytes[..], 1, true).is_err());
+        w.read_pages(&mut &bytes[..], 1, false, false).unwrap();
+        assert!(w.read_pages(&mut &bytes[..], 1, true, false).is_err());
         let mut cold = w.parked.remove(&p.key).unwrap();
         assert!(cold.read([3; 3]).is_err());
         cold.inventory.water = 1;
@@ -413,4 +441,41 @@ fn bounded_records_reject_oversized_input_and_compress_empty_space() {
         io::ErrorKind::InvalidData
     );
     assert_eq!(parent(Path::new("estuary.rxf")), Path::new("."));
+}
+
+#[test]
+fn legacy_pages_start_at_ambient_and_malformed_thermal_slabs_are_rejected() {
+    let mut w = FluidWorld::default();
+    w.set_open([0; 3], true);
+    w.add([0; 3], super::Species::Water, 1);
+    let p = &w.pages[&[0; 3]];
+    let mut file = NamedTempFile::new().unwrap();
+    file.write_all(LEGACY).unwrap();
+    write(
+        &mut file,
+        HEADER,
+        &Header {
+            grid: 0,
+            checkpoint: 9,
+            terrain: vec![],
+            tick: 42,
+            pipes: vec![],
+            live: 1,
+            cold: 0,
+        },
+    )
+    .unwrap();
+    write(&mut file, PAGE, &Record::from(p)).unwrap();
+    let (old, _) = FluidWorld::load(file.path(), 0, 9).unwrap();
+    assert_eq!(old.temperature_c([0; 3]), Some(20.));
+    assert_eq!(old.tick_number(), 42);
+    for (len, index, heat) in [(1, 0, 0), (LEN, 0, 513), (LEN, 1, 1)] {
+        let mut bad = p.clone();
+        let mut q = vec![0; len];
+        q[index] = heat;
+        bad.heat = Some(q.into_boxed_slice());
+        let mut bytes = Vec::new();
+        write_page(&mut bytes, &bad).unwrap();
+        assert!(read_page(&mut &bytes[..], true).is_err());
+    }
 }

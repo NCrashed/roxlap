@@ -1,3 +1,4 @@
+use super::thermal::exchange;
 use super::{BTreeSet, FlowStats, FluidPage, FluidWorld, Pos, STRIDE, flux};
 
 impl FluidPage {
@@ -19,17 +20,19 @@ impl FluidPage {
                 let i = row * 64 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 let j = i + stride;
-                if i / stride % 16 == 15 || self.open[j / 64] & (1 << (j % 64)) == 0 {
-                    continue;
-                }
-                if self.gates.as_ref().is_some_and(|g| {
-                    (g[i] & (1 << axis)) | ((g[i] | g[j]) & super::displacement::SOLID) != 0
-                }) {
+                if !open_pair(&self.open, self.gates.as_deref(), axis, i, j) {
                     continue;
                 }
                 stats.faces += 1;
-                let pair = flux::pair(cells[i], cells[j], axis == 2);
-                if pair != (cells[i], cells[j]) {
+                let before = (cells[i], cells[j]);
+                let pair = flux::pair(before.0, before.1, axis == 2);
+                let thermal = self.heat.as_mut().is_some_and(|heat| {
+                    let old = [heat[i], heat[j]];
+                    let next = exchange(before, pair, old);
+                    [heat[i], heat[j]] = next;
+                    next != old
+                });
+                if pair != before || thermal {
                     report(self.key, i, axis, cells[i].water, pair.0.water, visit);
                     (cells[i], cells[j]) = pair;
                     self.quiet = 0;
@@ -38,6 +41,13 @@ impl FluidPage {
             }
         }
     }
+}
+
+fn open_pair(open: &[u64], gates: Option<&[u8]>, axis: usize, i: usize, j: usize) -> bool {
+    if i / STRIDE[axis] % 16 == 15 || open[j / 64] & (1 << (j % 64)) == 0 {
+        return false;
+    }
+    gates.is_none_or(|g| (g[i] & (1 << axis)) | ((g[i] | g[j]) & super::displacement::SOLID) == 0)
 }
 
 impl FluidWorld {
@@ -148,9 +158,11 @@ impl FluidWorld {
                 stats.faces += 1;
                 let before = (a.get(i), b.get(j));
                 let after = flux::pair(before.0, before.1, axis == 2);
-                if after != before {
+                let old = [a.sensible(i), b.sensible(j)];
+                let heat = exchange(before, after, old);
+                if after != before || heat != old {
                     report(left, i, axis, before.0.water, after.0.water, visit);
-                    transfers.push((i, j, after));
+                    transfers.push((i, j, after, heat));
                 }
             }
         }
@@ -158,9 +170,9 @@ impl FluidWorld {
             return;
         }
         stats.changed += transfers.len();
-        for (i, j, (first, second)) in transfers {
-            self.pages.get_mut(&left).unwrap().put(i, first);
-            self.pages.get_mut(&right).unwrap().put(j, second);
+        for (i, j, (first, second), [a, b]) in transfers {
+            self.pages.get_mut(&left).unwrap().put_warm(i, first, a);
+            self.pages.get_mut(&right).unwrap().put_warm(j, second, b);
         }
         self.wake(left);
         self.wake(right);
