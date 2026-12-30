@@ -462,11 +462,31 @@ On the development laptop on 2026-12-30, three isolated runs gave
 1.72–1.99 ms p95 from submit through blocking drain, including per-page
 projection. A concurrent run reached 2.54 ms. The drain grants each slice
 immediately. A real frame loop can take several frames to retire a tick.
-In a separate fixed-camera Vulkan run on the RTX 3070 Laptop with shadows,
+In a separate fixed-camera Vulkan run at `9709ba2` on the RTX 3070 Laptop with shadows,
 225 updates after warmup took 0.312/0.445/0.508 ms p50/p95/p99 on the
 render thread for water sprites alone. These numbers exclude GPU execution,
 cold travel and save latency. Stress during a structural collapse still
 needs its own measurement.
+
+### Thin films at the advancing edge
+
+The checkerboard sweep reverses order every tick. On the canal bed a
+growing film at (30, 17, 157) reaches 128, then 91, then 148, then 105
+quanta. Culling spans below 128 quanta before smoothing makes a wet
+column disappear and reappear. Estuary now projects all positive water
+runs and averages successive depths at the same floor before testing
+coverage. This is a presentation filter. A dry cell clears immediately.
+A command without a tick leaves untouched pages alone. Eviction and load
+invalidate the affected history. A sleeping page settles once on the next
+tick even when the worker sends no further changes for it.
+
+In a fixed-camera check with one tick per frame, 270 matched frames and
+21,758 common advancing pixels, the count of full cyan-to-soil reversals
+fell from 8,065 to zero. This counts a drop in blue minus red from above
+100 to below −35 in one frame. Three pixels still crossed the intermediate
+colour threshold of 40 backwards once. Two real-time reruns at 640×360
+with the filter took 0.57 and 0.58 ms p95 per water update, slightly above
+the 0.5 ms presentation target. The filter leaves simulation mass unchanged.
 
 ### API sketch and delivery order
 
