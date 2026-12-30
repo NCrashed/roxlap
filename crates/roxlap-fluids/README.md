@@ -373,6 +373,10 @@ cargo run --release -p roxlap-scene-demo --example foundry -- --breach --fresh
   The default 7×7 brush takes four passes to cut through the panel.
   Try a low hole while the reservoir is full. A deeper outlet produces
   a faster jet, which loses range as the water level falls.
+- Once the courtyard fills, use **V** and the left mouse button to dig
+  into the paving. For a second pool, hollow out part of a side stair,
+  leave the wall intact, then cut a low passage from the flooded court.
+  Water rises on the far side even above the top of a submerged passage.
 - **F5** saves the structure and the water together in `breach.rxsave`.
   **F9** resumes the flood, including water in flight. Omit `--fresh`
   to resume on launch.
@@ -410,8 +414,20 @@ Include its water and `energy()` in the world totals while it is outside
 the grid. Save the active list in the checkpoint attachment. Old Sun Dam
 saves have an empty attachment and resume without airborne water.
 
-This example models cuts to the original foundation within a sealed
-25×29×10 domain. Moving fragments, settled rubble and the player do
+The 32×39×16 domain includes the terrace, the side stairs and 24 terrain
+voxels below the paving. Its outer faces are sealed. The original water
+coordinates are unchanged. Loading a 25×29×10 save picks up cuts outside
+the old bounds and preserves the remaining supply.
+
+Sun Dam calls [`FluidWorld::rebuild_pipes`](src/flow/passage.rs) on load
+and after cuts that can affect the lower galleries. This replaces the
+world's two-port pipes with straight, roofed passages between open shafts.
+Pass the cells to survey, including the complete covered part of each
+route. The first disjoint route wins at a crossing. Use
+[`add_pressure_network`](#junction) for branches. The survey
+preserves these networks.
+
+Moving fragments, settled rubble and the player do
 not displace water or receive forces from it. See [measurements and
 reproduction](../../docs/porting/PORTING-FLUIDS.md#sun-dam-measurements).
 

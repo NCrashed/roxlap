@@ -546,8 +546,12 @@ cold travel and save latency.
 ### Sun Dam measurements
 
 The [Foundry experiment](../../crates/roxlap-scene-demo/examples/foundry/breach.rs)
-keeps four resident pages. A change to the original grid only opens
-cells once every solid voxel in them has been removed. The wet columns
+now covers up to twelve resident pages. The original four-page footprint
+ended just before the side walls and the paving. Edits there used to be
+invisible to the solver. Keeping the original cell origin and extending
+into negative X and Y lets existing saves use the wider area. The new
+bounds are `[-6, 26) × [-5, 34) × [0, 16)`. Each vertical column stays
+in one page. Removing the last terrain voxel opens a cell. The wet columns
 are projected on the worker. The window reuses the last complete surface
 until a new one arrives. No extra fluid command is bound to the blast key.
 
@@ -559,7 +563,18 @@ for mode in --dry --intact ''; do
 done
 ```
 
-With pressure jets enabled, the 300-step release test on 2026-12-30
+The lower court surveys covered passages whenever a cut can change a
+roof, a connecting cell or a shaft. Local exchanges alone stop when both
+sides of a low opening are full. In the side-room test a three-cell-deep
+court and a dry room connected by a one-cell-high hole reached depth
+2.974 on both sides after 120 steps. The test also checks total water.
+Run `cargo test --release -p roxlap-scene-demo --example foundry submerged_cut`.
+
+With the larger area, the 300-step release test measured
+0.594/1.430/1.590 ms p50/p95/p99 and kept all 81,788,928 quanta.
+The rendering numbers below refer to the earlier four-page basin.
+
+With pressure jets enabled, the four-page test on 2026-12-30
 measured 0.626/0.962/1.177 ms p50/p95/p99 for the terrain check, worker
 round trip and projection. At every step, the grid and the jets together
 held 81,788,928 water quanta. In a separate level-outlet test with the
@@ -642,8 +657,8 @@ the 0.5 ms presentation target. The filter leaves simulation mass unchanged.
    shared capacity and rerouting through a loop. The original two-port
    mode runs independently. [Sun Dam](#sun-dam-measurements) couples a
    Foundry collapse to pressure jets from a finite reservoir. The host
-   supplies the horizontal outlet paths. Next, extend discovery to
-   unmarked caves. Room atmospheres and buoyancy
+   supplies the horizontal jet paths. The lower court discovers straight
+   submerged passages. Bent caves, room atmospheres and buoyancy
    forces remain separate follow-ups.
 
 ### Background
