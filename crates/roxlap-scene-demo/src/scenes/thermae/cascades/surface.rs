@@ -133,8 +133,7 @@ impl Water {
                 continue;
             }
             let patch = water_patch(b, x, y, depth);
-            let phase = (x * 3 + y * 5) as f32 * 0.19 - tick as f32 * 0.04;
-            self.pond.draw(r, &patch, phase, glint(x, y, tick));
+            self.pond.draw(r, &patch, glint(x, y, tick));
             if let Some(f) = fall(b, x, y, depth) {
                 let seed = ((tick % 19) as i32 + x * x * 7 + y * 11 + x * 3).rem_euclid(19);
                 self.waterfall(r, &f, seed as f32 / 19.);

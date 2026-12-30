@@ -2,7 +2,7 @@
 //! across page boundaries. The window receives an immutable complete sheet.
 use super::layout::{DIMS, FRONT, SIZE, origin};
 use roxlap_fluids::flow::{FULL, FluidPage, Pos, SIDE};
-use roxlap_render::{DynSpriteTransform as Pose, Material, SceneRenderer};
+use roxlap_render::{DynSpriteTransform as Pose, SceneRenderer};
 use roxlap_scene_demo::pond::{FLOOR, MIN, Patch, Pond, wet_runs};
 use roxlap_scene_demo::pool::Pool;
 use std::collections::BTreeMap;
@@ -113,7 +113,7 @@ impl WaterView {
     pub fn new(r: &mut SceneRenderer) -> Self {
         Self {
             pond: Pond::new(r),
-            jets: Pool::layered(r, 0x64_df_ff, 5, Material::alpha_blend(255)),
+            jets: Pool::medium(r, 0x64_df_ff, 7, 126),
             depth: vec![0.; WIDTH * ROWS * DIMS[2] as usize],
         }
     }
@@ -152,15 +152,15 @@ impl WaterView {
                     up: [0., SCALE, 0.],
                     forward: [0., 0., height],
                 };
-                self.jets.put(r, film, (210. * h.sqrt()) as u8);
+                self.jets.put(r, film, 204);
                 continue;
             }
             let center = [x as f32 + d, y as f32 + d, (FLOOR - z - SIZE) as f32];
             let corners = [-1, 1].map(|dy| [-1, 1].map(|dx| self.corner(p, dx, dy)));
             let patch = Patch::from_corners(center, SCALE, corners);
-            let phase = (x * 3 + y * 5) as f32 * 0.19;
+            let phase = (x * 31 + y * 73 + x * y * 7).rem_euclid(127) as f32 * 0.049;
             let shine = ((phase.cos() - 0.94) * 14.).max(0.);
-            self.pond.draw(r, &patch, phase, shine);
+            self.pond.draw(r, &patch, shine);
         }
         for &jet in &s.jets {
             if jet.amount >= MIN {

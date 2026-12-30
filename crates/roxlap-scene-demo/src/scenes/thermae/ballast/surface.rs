@@ -67,7 +67,7 @@ impl Display {
                 let patch = patch(&heights, x, y);
                 let angle = phase + x as f32 * 0.57 + y as f32 * 1.67;
                 let shine = ((angle.sin() - 0.92) * 8.).max(0.);
-                self.pond.draw(r, &patch, angle, shine);
+                self.pond.draw(r, &patch, shine);
             }
         }
         self.pond.finish(r);

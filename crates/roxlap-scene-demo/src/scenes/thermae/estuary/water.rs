@@ -148,7 +148,7 @@ impl Columns {
             let center = [x as f32 + 0.5, y as f32 + 0.5, (FLOOR - z - 1) as f32];
             let patch = Patch::from_corners(center, 1., corners);
             let phase = (x * 3 + y * 5) as f32 * 0.19;
-            pond.draw(r, &patch, phase, ((phase.cos() - 0.94) * 14.).max(0.));
+            pond.draw(r, &patch, ((phase.cos() - 0.94) * 14.).max(0.));
         }
     }
 }

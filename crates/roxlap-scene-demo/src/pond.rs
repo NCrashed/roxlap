@@ -12,15 +12,6 @@ pub fn coverage(amount: f32) -> f32 {
     ((amount - MIN) / 0.003).clamp(0., 1.)
 }
 
-fn tint(depth: f32, phase: f32) -> Rgb {
-    let shallow = (1. / (1. + depth * 0.57)).sqrt();
-    let shift = phase.sin() * 6.;
-    let channel = |v: f32| (v + shift) as u32;
-    Rgb((channel(5. + 28. * shallow) << 16)
-        | (channel(99. + 110. * shallow) << 8)
-        | channel(164. + 50. * shallow))
-}
-
 // A plane through the four edge midpoints plus the signed corner deviation.
 /// A water column with a free surface shared by adjacent patches.
 pub struct Patch {
@@ -61,6 +52,15 @@ impl Patch {
 
     fn depth(&self) -> f32 {
         f32::midpoint(self.rear, self.front)
+    }
+
+    // Pigment depends only on water depth. Per-cell phase is for glints.
+    fn tint(&self) -> Rgb {
+        let shallow = (1. / (1. + self.depth() / self.size * 0.57)).sqrt();
+        let channel = |v: f32| v as u32;
+        Rgb((channel(5. + 28. * shallow) << 16)
+            | (channel(99. + 110. * shallow) << 8)
+            | channel(164. + 50. * shallow))
     }
 
     fn height(&self) -> f32 {
@@ -108,12 +108,12 @@ pub struct Pond {
     pub foam: Pool,
 }
 impl Pond {
-    /// Create the shared water models and register materials 3 and 5.
+    /// Create the shared water models and register materials 3, 5 and 6.
     pub fn new(r: &mut SceneRenderer) -> Self {
         Self {
             body: Pool::medium(r, 0x08_77_b8, 3, 44),
             skin: Pool::new(r, [1; 3], 0xff_ff_ff),
-            film: Pool::layered(r, 0xff_ff_ff, 5, Material::alpha_blend(255)),
+            film: Pool::medium(r, 0xff_ff_ff, 6, 255),
             foam: Pool::layered(r, 0xcf_ff_f8, 5, Material::alpha_blend(255)),
         }
     }
@@ -138,24 +138,23 @@ impl Pond {
             pool.finish(r);
         }
     }
-    /// Submit one wet patch with a tint phase and a glint strength from zero to one.
-    pub fn draw(&mut self, r: &mut SceneRenderer, p: &Patch, phase: f32, shine: f32) {
+    /// Submit one wet patch with a glint strength from zero to one.
+    pub fn draw(&mut self, r: &mut SceneRenderer, p: &Patch, shine: f32) {
         let depth = p.depth();
         let h = p.height();
         let width = (depth * 0.1).min(0.27);
         let low = p.ground - f32::midpoint((p.rear - p.front).abs(), p.across.abs());
+        // A ray may cross several boxes along a film. Integrating distance
+        // avoids paying a surface alpha a second time at every cell edge.
+        if depth < 0.08 {
+            let id = self.film.put(r, p.layer(low, h), 255);
+            r.set_sprite_instance_tint(id, p.tint());
+            return;
+        }
         self.body.put(r, p.layer(low, h - width), 201);
-        let opacity = coverage(depth / p.size);
-        // Opaque patches terminate the ray before the interior volumes.
-        let skin = if opacity < 1. {
-            &mut self.film
-        } else {
-            &mut self.skin
-        };
-        let color = tint(depth / p.size, phase);
         for face in p.skins(width) {
-            let id = skin.put(r, face, (255. * opacity) as u8);
-            r.set_sprite_instance_tint(id, color);
+            let id = self.skin.put(r, face, 255);
+            r.set_sprite_instance_tint(id, p.tint());
         }
         if shine > 0. {
             let scale = p.size / 6.;
@@ -164,7 +163,7 @@ impl Pond {
             glint.up[1] = 0.7 * scale;
             glint.right[2] *= 4. / 6.;
             glint.up[2] *= 0.7 / 6.;
-            self.foam.put(r, glint, (205. * shine * opacity) as u8);
+            self.foam.put(r, glint, (205. * shine) as u8);
         }
     }
 }
@@ -178,5 +177,22 @@ pub fn wet_runs(column: &[u32], minimum: u32, mut emit: impl FnMut(usize, u32)) 
             emit(bottom, run.iter().sum());
         }
         bottom += run.len();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn level_water_has_one_colour_across_the_whole_pool() {
+        let colour = |x, y| Patch::from_corners([x, y, 20.], 4., [[2.; 2]; 2]).tint();
+        for x in 0..10 {
+            for y in 0..12 {
+                assert_eq!(colour(4. * x as f32, 4. * y as f32), colour(0., 0.));
+            }
+        }
+        let deep = Patch::from_corners([0.; 3], 4., [[12.; 2]; 2]);
+        assert_ne!(deep.tint(), colour(0., 0.));
     }
 }
