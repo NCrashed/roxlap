@@ -438,3 +438,38 @@ fn pressure_pays_for_both_risers_and_stops_before_a_trapped_gas_pocket() {
     assert_eq!(w.balance(&path), u64::from(expected));
     assert_eq!(wet(&w, far), expected);
 }
+
+#[test]
+fn observed_water_moves_reconstruct_each_cell_including_page_seams() {
+    let mut w = FluidWorld::default();
+    let mut amounts = BTreeMap::new();
+    for x in -2..2 {
+        for y in 14..18 {
+            for z in -2..2 {
+                let p = [x, y, z];
+                w.set_open(p, true);
+                let n = ((x * 7 + y * 13 + z * 37).rem_euclid(5) as u32) * FULL / 4;
+                w.add(p, Species::Water, n);
+                w.add(p, Species::Smoke, FULL / 3);
+                amounts.insert(p, n);
+            }
+        }
+    }
+    let mut plain = w.clone();
+    let mut crossed = [false; 3];
+    for _ in 0..15 {
+        let stats = w.tick_with_flow(|from, to, n| {
+            assert_ne!(n, 0);
+            let (lo, axis) = edge(from, to).expect("adjacent cells");
+            crossed[axis] |= lo[axis].rem_euclid(SIDE) == SIDE - 1;
+            *amounts.get_mut(&from).unwrap() -= n;
+            *amounts.get_mut(&to).unwrap() += n;
+        });
+        assert_eq!(plain.tick(), stats);
+        for (&p, &n) in &amounts {
+            assert_eq!(n, wet(&w, p));
+            assert_eq!(w.sample(p), plain.sample(p));
+        }
+    }
+    assert_eq!(crossed, [true; 3]);
+}

@@ -2,7 +2,13 @@ use super::{BTreeSet, FlowStats, FluidPage, FluidWorld, Pos, STRIDE, flux};
 
 impl FluidPage {
     // Words cover 16 × 4 × 1 cells. Filter by parity before iterating set bits.
-    fn internal(&mut self, axis: usize, parity: usize, stats: &mut FlowStats) {
+    fn internal(
+        &mut self,
+        axis: usize,
+        parity: usize,
+        stats: &mut FlowStats,
+        visit: &mut impl FnMut(Pos, Pos, u32),
+    ) {
         let Some(cells) = self.cells.as_mut() else {
             return;
         };
@@ -22,6 +28,7 @@ impl FluidPage {
                 stats.faces += 1;
                 let pair = flux::pair(cells[i], cells[j], axis == 2);
                 if pair != (cells[i], cells[j]) {
+                    report(self.key, i, axis, cells[i].water, pair.0.water, visit);
                     (cells[i], cells[j]) = pair;
                     self.quiet = 0;
                     stats.changed += 1;
@@ -35,6 +42,14 @@ impl FluidWorld {
     /// Advance one complete fixed tick. Six globally coloured face batches
     /// precede pressure. A changed page must see two quiet ticks to sleep.
     pub fn tick(&mut self) -> FlowStats {
+        self.tick_with_flow(|_, _, _| {})
+    }
+
+    /// Advance like [`Self::tick`] and observe each nonzero local water
+    /// transfer as `(source, destination, quanta)` in sweep order. Useful
+    /// for flow meters, wheels and spray. The callback runs synchronously.
+    /// Authored pressure pipes, gas and external edits are excluded.
+    pub fn tick_with_flow(&mut self, mut visit: impl FnMut(Pos, Pos, u32)) -> FlowStats {
         let mut stats = FlowStats::default();
         let first = self.parity;
         self.parity ^= 1;
@@ -50,10 +65,10 @@ impl FluidWorld {
                     self.pages
                         .get_mut(key)
                         .unwrap()
-                        .internal(axis, parity, &mut stats);
+                        .internal(axis, parity, &mut stats, &mut visit);
                 }
                 if parity == 1 {
-                    self.seams(axis, &mut stats);
+                    self.seams(axis, &mut stats, &mut visit);
                 }
             }
         }
@@ -66,7 +81,7 @@ impl FluidWorld {
         stats
     }
 
-    fn seams(&mut self, axis: usize, stats: &mut FlowStats) {
+    fn seams(&mut self, axis: usize, stats: &mut FlowStats, visit: &mut impl FnMut(Pos, Pos, u32)) {
         let mut borders = BTreeSet::new();
         for &key in &self.awake {
             for offset in [-1, 1] {
@@ -78,11 +93,18 @@ impl FluidWorld {
             }
         }
         for (left, right) in borders {
-            self.border(left, right, axis, stats);
+            self.border(left, right, axis, stats, visit);
         }
     }
 
-    fn border(&mut self, left: Pos, right: Pos, axis: usize, stats: &mut FlowStats) {
+    fn border(
+        &mut self,
+        left: Pos,
+        right: Pos,
+        axis: usize,
+        stats: &mut FlowStats,
+        visit: &mut impl FnMut(Pos, Pos, u32),
+    ) {
         let stride = STRIDE[axis];
         let a = &self.pages[&left];
         let b = &self.pages[&right];
@@ -95,6 +117,7 @@ impl FluidWorld {
                 let before = (a.get(i), b.get(j));
                 let after = flux::pair(before.0, before.1, axis == 2);
                 if after != before {
+                    report(left, i, axis, before.0.water, after.0.water, visit);
                     transfers.push((i, j, after));
                 }
             }
@@ -109,6 +132,31 @@ impl FluidWorld {
         }
         self.wake(left);
         self.wake(right);
+    }
+}
+
+// Only decode coordinates on the observer path. Both sweeps own the
+// lower-coordinate endpoint, including when its neighbour is on a new page.
+fn report(
+    key: Pos,
+    i: usize,
+    axis: usize,
+    before: u32,
+    after: u32,
+    visit: &mut impl FnMut(Pos, Pos, u32),
+) {
+    if before == after {
+        return;
+    }
+    let lo = std::array::from_fn(|a| {
+        key[a] * super::SIDE + (i / STRIDE[a] % super::SIDE as usize) as i32
+    });
+    let mut hi = lo;
+    hi[axis] += 1;
+    if before > after {
+        visit(lo, hi, before - after);
+    } else {
+        visit(hi, lo, after - before);
     }
 }
 
