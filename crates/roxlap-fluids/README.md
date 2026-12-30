@@ -374,6 +374,10 @@ cargo run --release -p roxlap-scene-demo --example foundry -- --breach --fresh
 
 - **B** undermines the central pier. The notch alone leaves the courtyard
   dry. Water escapes when a through-hole opens in the damaged masonry.
+- Watch the crate in the reservoir descend and the three in the courtyard
+  lift and drift. Cut a crate in half to compare the draft of solid timber
+  with that of an intact crate. Start fresh or reset to see the crates
+  when resuming a save made before they were added.
 - **R** resets the scene. To make a smaller breach, walk up to a diamond
   between two piers, press **V**, then hold the left mouse button on it.
   The default 7×7 brush takes four passes to cut through the panel.
@@ -384,7 +388,7 @@ cargo run --release -p roxlap-scene-demo --example foundry -- --breach --fresh
   leave the wall intact, then cut a low passage from the flooded court.
   Water rises on the far side even above the top of a submerged passage.
 - **F5** saves the structure and the water together in `breach.rxsave`.
-  **F9** resumes the flood, including water in flight. Omit `--fresh`
+  **F9** resumes the flood, including current and water in flight. Omit `--fresh`
   to resume on launch.
   **F6** switches between the dam and the workshop.
 - Add `--tour /tmp/sun-dam` with a new directory to capture 360 frames
@@ -433,9 +437,14 @@ route. The first disjoint route wins at a crossing. Use
 [`add_pressure_network`](#junction) for branches. The survey
 preserves these networks.
 
-Moving fragments, settled rubble and the player do
-not displace water or receive forces from it. See [measurements and
-reproduction](../../docs/porting/PORTING-FLUIDS.md#sun-dam-measurements).
+The [current field](../roxlap-scene-demo/examples/foundry/breach/current.rs)
+uses local face transfers from the same worker tick as the surface.
+[Dynamic voxel solids](../roxlap-physics/README.md#floating-voxel-fragments)
+receive lift, drag and torque. A jet applies drag along its flight path.
+Stone sinks and can come to rest on the bottom. This coupling is one-way.
+Moving objects leave the liquid inventory and flow paths unchanged.
+The player and rubble already merged into the terrain receive no water
+forces. See [measurements and reproduction](../../docs/porting/PORTING-FLUIDS.md#sun-dam-measurements).
 
 ## Ballast
 

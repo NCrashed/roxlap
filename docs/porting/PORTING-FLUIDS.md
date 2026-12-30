@@ -563,6 +563,33 @@ for mode in --dry --intact ''; do
 done
 ```
 
+The [current field](../../crates/roxlap-scene-demo/examples/foundry/breach/current.rs)
+averages signed horizontal transfers on opposing faces of each wet run.
+A half-cell minimum denominator and a one-cell-per-tick speed limit bound
+the velocity of thin films. Airborne jets contribute drag over a layer
+with the same water volume. Their velocity follows the latest flight
+segment. They exert no hydrostatic lift. A column with a roof and water
+on both levels keeps separate spans. The current can change while the
+rendered surface stays still. Checkpoints include the last flux so a
+reload between physics steps can preserve that distinction. Legacy saves
+start with zero local current until the next complete water tick.
+
+Fresh scenes have a 56 kg crate in the reservoir and three on the dry
+paving. Each measures 14 voxels on a side at 16 voxels per metre. The
+intact crate encloses air and draws about 1.17 voxels in still water.
+The demo approximates a broken crate by switching to solid timber
+(420 kg/m³) for detached pieces and for an original body that has lost
+volume. Stone uses 2,350 kg/m³ independently of its collision mass.
+The water does not yet receive equal and opposite impulses or displace
+around the moving solids. The foreground camera in `--tour` follows
+the lower court during the release.
+
+In a nine-second release run with `--bench-pan`, shadows, 640×360 and
+an RTX 3070 Laptop GPU on NVK, one-second samples ranged from 311 to
+388 fps and 59.4 to 60.6 physics steps/s. The run reached 92 fragments.
+The longest frame took 31.3 ms. This is a local observation during
+concurrent builds. Earlier measurements below used different scenes.
+
 The lower court surveys covered passages whenever a cut can change a
 roof, a connecting cell or a shaft. Local exchanges alone stop when both
 sides of a low opening are full. In the side-room test a three-cell-deep
@@ -658,8 +685,9 @@ the 0.5 ms presentation target. The filter leaves simulation mass unchanged.
    mode runs independently. [Sun Dam](#sun-dam-measurements) couples a
    Foundry collapse to pressure jets from a finite reservoir. The host
    supplies the horizontal jet paths. The lower court discovers straight
-   submerged passages. Bent caves, room atmospheres and buoyancy
-   forces remain separate follow-ups.
+   submerged passages. Dynamic masonry and wooden cargo now sample
+   the current and buoyancy. Two-way displacement of free debris and
+   room atmospheres remain open.
 
 ### Deferred Sun Dam work
 
