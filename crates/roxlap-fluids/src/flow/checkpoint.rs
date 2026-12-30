@@ -253,13 +253,23 @@ impl FluidWorld {
     ) -> io::Result<()> {
         let path = path.as_ref();
         let mut file = NamedTempFile::new_in(parent(path))?;
-        self.write_world(file.as_file_mut(), checkpoint, terrain)?;
+        self.write_checkpoint(file.as_file_mut(), checkpoint, terrain)?;
         file.as_file().sync_all()?;
         file.persist(path).map_err(|e| e.error)?;
         Ok(())
     }
 
-    fn write_world(&self, file: &mut File, checkpoint: u64, terrain: &[u8]) -> io::Result<()> {
+    /// Write one complete checkpoint to an application-owned stream. The
+    /// caller owns the outer record framing and atomic publication.
+    ///
+    /// # Errors
+    /// Reports invalid records, header limits and I/O errors.
+    pub fn write_checkpoint(
+        &self,
+        file: &mut impl Write,
+        checkpoint: u64,
+        terrain: &[u8],
+    ) -> io::Result<()> {
         self.write_header(file, checkpoint, terrain)?;
         for page in self.pages.values() {
             write_page(file, page)?;
@@ -270,7 +280,12 @@ impl FluidWorld {
         Ok(())
     }
 
-    fn write_header(&self, file: &mut File, checkpoint: u64, terrain: &[u8]) -> io::Result<()> {
+    fn write_header(
+        &self,
+        file: &mut impl Write,
+        checkpoint: u64,
+        terrain: &[u8],
+    ) -> io::Result<()> {
         file.write_all(if self.networks.is_empty() {
             MAGIC
         } else {
@@ -300,10 +315,29 @@ impl FluidWorld {
     /// Rejects mismatched grid or checkpoint ID, corrupt records and I/O errors.
     pub fn load(path: impl AsRef<Path>, grid: u64, checkpoint: u64) -> io::Result<(Self, Vec<u8>)> {
         let path = path.as_ref();
-        let mut input = BufReader::new(File::open(path)?);
+        Self::read_checkpoint(
+            BufReader::new(File::open(path)?),
+            grid,
+            checkpoint,
+            parent(path),
+        )
+    }
+
+    /// Read exactly one bounded record, and check for end of input.
+    /// Pass a slice or a length-limited reader for an embedded checkpoint.
+    /// Cold pages use temporary files in the caller's scratch directory.
+    ///
+    /// # Errors
+    /// Rejects trailing data and the same invalid state as [Self::load].
+    pub fn read_checkpoint(
+        mut input: impl Read,
+        grid: u64,
+        checkpoint: u64,
+        scratch: impl AsRef<Path>,
+    ) -> io::Result<(Self, Vec<u8>)> {
         let (header, version) = Header::read(&mut input, grid, checkpoint)?;
         let mut w = Self::for_grid(grid);
-        w.set_cache_dir(parent(path));
+        w.set_cache_dir(scratch.as_ref());
         w.tick = header.tick;
         w.load_routes(&mut input, header.pipes, version == *NETWORKS)?;
         let thermal = version != *LEGACY;

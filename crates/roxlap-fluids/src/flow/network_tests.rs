@@ -481,3 +481,21 @@ fn a_shared_channel_cannot_reuse_capacity_spent_on_priming() {
     }
     assert_eq!(peak, FULL / 2);
 }
+
+#[test]
+fn a_fluid_record_embeds_in_a_larger_save_with_the_same_tick_and_gates() {
+    let mut w = network();
+    w.tick();
+    w.set_gate(WEST, [-5, 0, 0], false);
+    let mut record = Vec::new();
+    w.write_checkpoint(&mut record, 77, b"sluice").unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let (mut restored, tag) =
+        FluidWorld::read_checkpoint(record.as_slice(), 0, 77, scratch.path()).unwrap();
+    assert_eq!(tag, b"sluice");
+    assert_eq!(w.tick_number(), restored.tick_number());
+    assert_eq!(w.tick(), restored.tick());
+    assert!(!restored.connected(WEST, [-5, 0, 0]));
+    record.push(0);
+    assert!(FluidWorld::read_checkpoint(record.as_slice(), 0, 77, scratch.path()).is_err());
+}
