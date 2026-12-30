@@ -1,7 +1,7 @@
 //! Free surfaces from the simulated column depths. At a live step the lip
 //! and the downstream pool are joined by a thin, aerated falling sheet.
 use super::{
-    basin::{BACK, Basin, FRONT, columns},
+    basin::{self, Basin, DOOR, EDGE, FRONT, columns},
     effects::Effects,
     parts::pose,
     pool::Pool,
@@ -50,39 +50,100 @@ fn tint(depth: f32, phase: f32) -> Rgb {
         | channel(164. + 50. * shallow))
 }
 
-// The front and rear edges share the same height with neighbouring
-// water on this terrace. Keep an actual ledge sharp for the waterfall.
+fn wet(b: &Basin, x: i32, y: i32, ground: i32) -> Option<f32> {
+    if !basin::contains(x, y) || b.bottom(x, y) != ground {
+        return None;
+    }
+    let depth = b.surface_depth(x, y);
+    (depth >= MIN).then_some(depth)
+}
+
+// Average only the wet columns connected at this corner. At the gate
+// either of the two touching rows can provide a path around the jamb.
+fn pool_corner(b: &Basin, x: i32, y: i32, u: i32, v: i32, depth: f32) -> f32 {
+    let at_gate = x.max(u) == -EDGE;
+    let across = !at_gate || (b.breached && (DOOR.contains(&y) || DOOR.contains(&v)));
+    let side = if across { wet(b, u, y, 0) } else { None };
+    let next = wet(b, x, v, 0);
+    let diagonal = if across && (side.is_some() || next.is_some()) {
+        wet(b, u, v, 0)
+    } else {
+        None
+    };
+    let mut sum = depth;
+    let mut n = 1.;
+    for sample in [side, next, diagonal].into_iter().flatten() {
+        sum += sample;
+        n += 1.;
+    }
+    sum * S / n
+}
+
+// A plane through the four edge midpoints plus the signed corner deviation.
 struct Patch {
     x: f32,
     y: f32,
     ground: f32,
     rear: f32,
     front: f32,
+    across: f32,
+    twist: f32,
 }
 
 impl Patch {
     fn new(b: &Basin, x: i32, y: i32, depth: f32) -> Self {
         let ground = b.bottom(x, y);
-        let edge = |v| {
-            if (BACK..=FRONT).contains(&v)
-                && b.bottom(x, v) == ground
-                && b.surface_depth(x, v) >= MIN
-            {
-                f32::midpoint(depth, b.surface_depth(x, v)) * S
+        let row = |v| {
+            if ground == 0 {
+                // In the receiving pool the current turns towards the store.
+                [x - 1, x + 1].map(|u| pool_corner(b, x, y, u, v, depth))
             } else {
-                depth * S
+                // Each spillway lane must still end at its own waterfall lip.
+                let other = wet(b, x, v, ground).unwrap_or(depth);
+                [f32::midpoint(depth, other) * S; 2]
             }
         };
+        let [nw, ne] = row(y - 1);
+        let [sw, se] = row(y + 1);
+        let twist = ((nw - ne) - (sw - se)) * 0.25;
         Self {
             x: x as f32 * S,
             y: y as f32 * S,
             ground: ground as f32 * S,
-            rear: edge(y - 1),
-            front: edge(y + 1),
+            rear: f32::midpoint(nw, ne),
+            front: f32::midpoint(sw, se),
+            across: f32::midpoint(nw - ne, sw - se),
+            // Leave effectively planar water and translucent films as one face.
+            twist: if twist.abs() < 0.02 { 0. } else { twist },
         }
     }
+
+    fn depth(&self) -> f32 {
+        f32::midpoint(self.rear, self.front)
+    }
+
+    fn height(&self) -> f32 {
+        self.ground + self.depth() - self.twist.abs()
+    }
+
+    // The upper envelope of two sheared voxels is a pair of triangles.
+    // They meet along the lower diagonal and hit all four corner heights.
+    // Extend the skins down to the single, unsplit volume underneath.
+    fn skins(&self, width: f32) -> impl Iterator<Item = Pose> {
+        let h = self.height();
+        let delta = 2. * self.twist;
+        let mut a = self.layer(h - width - delta.abs(), h);
+        let mut b = a;
+        a.right[2] += delta;
+        a.up[2] += delta.abs();
+        b.right[2] -= delta;
+        b.up[2] -= delta.abs();
+        std::iter::once(a).chain((delta != 0.).then_some(b))
+    }
+
     fn layer(&self, lo: f32, hi: f32) -> Pose {
         let mut p = slab(self.x, self.y, lo, hi);
+        p.right[2] = self.across;
         p.up[2] = self.rear - self.front;
         p
     }
@@ -165,10 +226,10 @@ impl Water {
         }
     }
     fn pool(&mut self, r: &mut SceneRenderer, p: &Patch, phase: f32, shine: f32) {
-        let depth = f32::midpoint(p.rear, p.front);
-        let h = p.ground + depth;
+        let depth = p.depth();
+        let h = p.height();
         let width = (depth * 0.1).min(0.27);
-        let low = p.ground - (p.rear - p.front).abs() * 0.5;
+        let low = p.ground - f32::midpoint((p.rear - p.front).abs(), p.across.abs());
         self.body.put(r, p.layer(low, h - width), 201);
         let opacity = coverage(depth / S);
         // Opaque patches terminate the ray before the interior volumes.
@@ -177,12 +238,16 @@ impl Water {
         } else {
             &mut self.skin
         };
-        let id = skin.put(r, p.layer(h - width, h), (255. * opacity) as u8);
-        r.set_sprite_instance_tint(id, tint(depth / S, phase));
+        let color = tint(depth / S, phase);
+        for face in p.skins(width) {
+            let id = skin.put(r, face, (255. * opacity) as u8);
+            r.set_sprite_instance_tint(id, color);
+        }
         if shine > 0. {
             let mut glint = p.layer(h, h + 0.12);
             glint.right[0] = 4.;
             glint.up[1] = 0.7;
+            glint.right[2] *= 4. / S;
             glint.up[2] *= 0.7 / S;
             self.foam.put(r, glint, (205. * shine * opacity) as u8);
         }
@@ -214,6 +279,46 @@ impl Water {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn flood_surface_joins_across_the_door_and_inside_the_store() {
+        let mut b = Basin::default();
+        for x in -12..=12 {
+            b.expose(x, |_| false);
+        }
+        for _ in 0..240 {
+            b.tick();
+        }
+        assert!(b.breached);
+        let height = |x, y, u: f32, v: f32| {
+            let p = Patch::new(&b, x, y, b.surface_depth(x, y));
+            p.skins(0.1)
+                .map(|skin| {
+                    super::super::hall::FLOOR as f32 - skin.pos[2]
+                        + (skin.forward[2] - u * skin.right[2] - v * skin.up[2]) * 0.5
+                })
+                .fold(f32::NEG_INFINITY, f32::max)
+        };
+        assert!(height(-EDGE, 10, 0., 0.) > height(-20, 10, 0., 0.) + 1.);
+        for x in basin::STORE..-EDGE {
+            for y in DOOR {
+                for t in [-1., 0., 1.] {
+                    let left = height(x, y, 1., t);
+                    let right = height(x + 1, y, -1., t);
+                    assert!(
+                        (left - right).abs() < 0.04,
+                        "X seam at ({x},{y}) {left} vs {right}"
+                    );
+                    let rear = height(x, y, t, 1.);
+                    let front = height(x, y + 1, t, -1.);
+                    assert!(
+                        (rear - front).abs() < 0.04,
+                        "Y seam at ({x},{y}) {rear} vs {front}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn neighbouring_patches_meet_on_a_slope_but_stop_at_a_cliff() {
         let mut b = Basin::default();
