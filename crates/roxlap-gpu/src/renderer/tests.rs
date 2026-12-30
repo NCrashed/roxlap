@@ -41,6 +41,8 @@ impl ApplicationHandler for Host {
         );
         assert_eq!(renderer.low_power(), kind != wgpu::DeviceType::DiscreteGpu);
         exercise_frame(&mut renderer);
+        #[cfg(feature = "hud")]
+        check_hud_unwind(&mut renderer);
         events.exit();
     }
 
@@ -316,4 +318,31 @@ fn exercise_frame(gpu: &mut GpuRenderer) {
     gpu.render_clear_deferred();
     assert!(!gpu.scene_depth_valid);
     gpu.present();
+}
+
+// A partial update to an unknown texture aborts the upload before drawing.
+// Observe the unwind while the renderer and swapchain are still alive.
+#[cfg(feature = "hud")]
+fn check_hud_unwind(gpu: &mut GpuRenderer) {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let mut textures = egui::TexturesDelta::default();
+    let patch = egui::epaint::ImageDelta::partial(
+        [0, 0],
+        egui::ColorImage::filled([1, 1], egui::Color32::WHITE),
+        egui::TextureOptions::NEAREST,
+    );
+    textures.push(egui::TextureId::Managed(123), patch);
+    gpu.render_clear_deferred();
+    assert!(gpu.pending_frame.is_some());
+    let result = catch_unwind(AssertUnwindSafe(|| gpu.paint_egui(&[], &textures, 1.0)));
+    textures.clear();
+    assert!(result.is_err());
+    assert!(
+        gpu.pending_frame.take().is_none(),
+        "HUD retained the acquired frame"
+    );
+    gpu.render_clear_deferred();
+    assert!(gpu.pending_frame.is_some());
+    gpu.paint_egui(&[], &textures, 1.0);
+    assert!(gpu.pending_frame.is_none());
 }

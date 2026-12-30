@@ -574,9 +574,30 @@ impl GpuRenderer {
     ///
     /// Draws with `LoadOp::Load` over the marcher's frame (a separate
     /// encoder submitted after the scene's), so the UI composites on top
-    /// of the world. No-op if no frame is pending.
+    /// of the world. Texture updates still run if no frame is pending.
     #[cfg(feature = "hud")]
     pub fn paint_egui(
+        &mut self,
+        jobs: &[egui::ClippedPrimitive],
+        textures: &egui::TexturesDelta,
+        pixels_per_point: f32,
+    ) {
+        use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+        // wgpu only does a best-effort release while unwinding. Discard
+        // the image normally before propagating a failed HUD upload, or
+        // its acquire semaphore can still be live at swapchain teardown.
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+            self.submit_egui(jobs, textures, pixels_per_point);
+        })) {
+            self.pending_frame = None;
+            resume_unwind(payload);
+        }
+        self.present();
+    }
+
+    #[cfg(feature = "hud")]
+    fn submit_egui(
         &mut self,
         jobs: &[egui::ClippedPrimitive],
         textures: &egui::TexturesDelta,
@@ -603,7 +624,7 @@ impl GpuRenderer {
                 egui_rend.update_texture(&self.device, &self.queue, *id, delta);
             }
         }
-        let Some((surf_tex, surf_view)) = self.pending_frame.take() else {
+        let Some((_, surf_view)) = &self.pending_frame else {
             for id in &textures.free {
                 egui_rend.free_texture(id);
             }
@@ -625,7 +646,7 @@ impl GpuRenderer {
             let mut pass = screen_pass(
                 &mut encoder,
                 "roxlap-gpu egui",
-                &surf_view,
+                surf_view,
                 wgpu::LoadOp::Load,
             )
             .forget_lifetime();
@@ -640,7 +661,6 @@ impl GpuRenderer {
         for id in &textures.free {
             egui_rend.free_texture(id);
         }
-        self.queue.present(surf_tex);
     }
 }
 
