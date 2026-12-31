@@ -176,7 +176,7 @@ impl Header {
     fn latest(location: Location) -> u32 {
         match location {
             Location::City => 7,
-            Location::Flood => 4,
+            Location::Flood => 5,
             _ => 3,
         }
     }

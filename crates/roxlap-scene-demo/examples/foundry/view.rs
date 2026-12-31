@@ -278,6 +278,7 @@ pub struct Hud {
     pub eruption: Option<Eruption>,
     location: crate::play::Location,
     editing: bool,
+    swimming: bool,
     brush: i32,
     release: bool,
     target: Option<crate::quarry::Selection>,
@@ -321,6 +322,7 @@ impl Hud {
             eruption: p.eruption(),
             location: p.location,
             editing: p.editing,
+            swimming: p.swimming(),
             brush: p.brush,
             release: p.can_release(),
             target,
@@ -576,6 +578,12 @@ fn hint(
     }
     if p.held.is_some() {
         return ("Wheel  Distance      Release LMB  Drop".into(), true);
+    }
+    if p.swimming {
+        return (
+            "WASD  Swim    Ctrl  Dive    Space  Rise    X  Breach dam    R  Reset".into(),
+            false,
+        );
     }
     if p.location == crate::play::Location::Flood {
         return (

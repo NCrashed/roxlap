@@ -1,6 +1,7 @@
 //! Shared simulation for the window and the headless traversal tests.
 mod benchmark;
 mod save;
+mod swim;
 pub use benchmark::bench_demolition;
 
 use crate::{
@@ -37,6 +38,7 @@ pub struct Controls {
     pub forward: f64,
     pub right: f64,
     pub jump: bool,
+    pub swim: f64,
     pub release: bool,
     pub terrain: TerrainActions,
     pub push: f64,
@@ -95,7 +97,7 @@ impl Location {
             "--temple" | "--colonnade" | "--gate" | "--collapse" => Some(Self::Temple),
             "--city" | "--colosseum" | "--festival" => Some(Self::City),
             "--cascade" => Some(Self::Aqueduct),
-            "--flood" | "--flood-street" | "--dam-face" => Some(Self::Flood),
+            "--flood" | "--flood-street" | "--dam-face" | "--flood-lake" => Some(Self::Flood),
             "--breach" => Some(Self::Breach),
             "--foundry" => Some(Self::Foundry),
             _ => None,
@@ -186,7 +188,9 @@ impl Experiment {
                 )
             }
             Self::Default if location == Location::Flood => {
-                if flood_street() {
+                if std::env::args().any(|a| a == "--flood-lake") {
+                    (DVec3::new(305., 0., 62.), std::f64::consts::PI, 0.07)
+                } else if flood_street() {
                     (DVec3::new(-115., -5., 162.), 0., -0.08)
                 } else if std::env::args().any(|a| a == "--dam-face") {
                     (DVec3::new(179., 0., 162.), 0., -0.1)
@@ -789,8 +793,7 @@ impl Playground {
         } else {
             0.
         };
-        self.world
-            .drive_walker(self.walker, self.motion(input), jump)?;
+        self.propel(input, jump)?;
         self.push(std::mem::take(&mut input.push))
     }
 
@@ -1004,8 +1007,7 @@ impl Playground {
             return Ok(false);
         }
         if missed > 0 {
-            self.world
-                .catch_up_walker(&self.scene, self.walker, self.motion(input), missed)?;
+            self.catch_up(input, missed)?;
         }
         self.step_damage_and_water(input, live)?;
         self.driven = false;

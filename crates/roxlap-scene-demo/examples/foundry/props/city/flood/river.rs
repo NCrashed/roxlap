@@ -1,5 +1,6 @@
 //! The street grid owns volume below the structures. Only transfers from
 //! the surveyed openings may reduce the elevated stores.
+use super::super::plan::{Design, TEMPLE_STEPS};
 use super::{
     AREA, BED, BRANCH, City, DX, GRAVITY, INITIAL, LAKE, SITES, SIZE, SOUTH, TANK, TROUGH, WEST,
 };
@@ -28,6 +29,7 @@ struct Survey {
     revision: Option<u64>,
     gates: Vec<(i32, i32, i32)>,
     walls: Vec<Wall>,
+    bed: Vec<f64>,
     breaks: [Option<i32>; 2],
     holes: [Option<IVec3>; 2],
 }
@@ -112,6 +114,28 @@ impl Survey {
         }
     }
 
+    // A raised floor stores water above its top course. Resample those
+    // columns after cuts so the water can drop into a damaged stair.
+    fn floors(&mut self, grid: &Grid) {
+        self.bed.resize(SIZE[0] * SIZE[1], 0.);
+        for p in SITES.iter().filter(|p| matches!(p.design, Design::Temple)) {
+            let [a, b] = p.bounds();
+            let [x0, y0] = cell(a.x, a.y);
+            let [x1, y1] = cell(b.x, b.y);
+            for j in y0..=y1 {
+                for i in x0..=x1 {
+                    let x = WEST + i as i32 * DX + DX / 2;
+                    let y = SOUTH + j as i32 * DX + DX / 2;
+                    let h = (1..=TEMPLE_STEPS)
+                        .rev()
+                        .find(|h| grid.voxel_solid(IVec3::new(x, y, BED - h)))
+                        .unwrap_or(0);
+                    self.bed[i + j * SIZE[0]] = f64::from(h);
+                }
+            }
+        }
+    }
+
     fn walls(&mut self, grid: &Grid, street: &mut Floodplain) {
         self.walls.clear();
         for (site, p) in SITES.iter().enumerate().skip(3) {
@@ -121,7 +145,7 @@ impl Survey {
             for y in y0..=y1 {
                 for x in x0..=x1 {
                     let tile = [x, y];
-                    let Some(stone) = bearing(grid, tile, a, b) else {
+                    let Some(stone) = bearing(grid, tile, site) else {
                         continue;
                     };
                     if street.wall(tile, true) {
@@ -143,6 +167,7 @@ impl Survey {
         self.revision = Some(grid.mutation_counter());
         self.gates(grid);
         self.elevated(grid);
+        self.floors(grid);
         if self.walls.is_empty() {
             self.walls(grid, street);
             return;
@@ -153,8 +178,7 @@ impl Survey {
             if grid.voxel_solid(w.stone) {
                 return true;
             }
-            let [a, b] = SITES[w.site].bounds();
-            if let Some(at) = bearing(grid, w.cell, a, b) {
+            if let Some(at) = bearing(grid, w.cell, w.site) {
                 w.stone = at;
                 return true;
             }
@@ -164,12 +188,21 @@ impl Survey {
     }
 }
 
-fn bearing(grid: &Grid, [i, j]: [usize; 2], a: IVec3, b: IVec3) -> Option<IVec3> {
+fn bearing(grid: &Grid, [i, j]: [usize; 2], site: usize) -> Option<IVec3> {
+    let plot = SITES[site];
+    let [a, b] = plot.bounds();
+    // A projecting plinth can clip both tiles of the central doorway.
+    // Probe the shaft above the base and ignore the one-voxel tile rim.
+    let (z, inset) = if matches!(plot.design, Design::Temple) {
+        (BED - TEMPLE_STEPS - 4, 1)
+    } else {
+        (BED - 6, 0)
+    };
     let x = WEST + DX * i as i32;
     let y = SOUTH + DX * j as i32;
-    for u in (x.max(a.x)..=(x + DX - 1).min(b.x)).rev() {
-        for v in (y.max(a.y)..=(y + DX - 1).min(b.y)).step_by(2) {
-            let at = IVec3::new(u, v, BED - 6);
+    for u in ((x + inset).max(a.x)..=(x + DX - 1 - inset).min(b.x)).rev() {
+        for v in ((y + inset).max(a.y)..=(y + DX - 1 - inset).min(b.y)).step_by(2) {
+            let at = IVec3::new(u, v, z);
             if grid.voxel_solid(at) {
                 return Some(at);
             }
@@ -345,8 +378,28 @@ impl Water {
         if self.discharge == 0. && self.falls.is_empty() && self.street.volume() < 0.001 {
             return false;
         }
-        self.sea += self.street.advance(DT);
+        self.sea += self.street.advance_over(DT, &self.survey.bed);
         true
+    }
+
+    pub(super) fn elevation(&self, [x, y]: [usize; 2]) -> f64 {
+        self.survey.bed[x + y * SIZE[0]]
+    }
+
+    // A gate can have several disjoint vertical openings in the same row.
+    // Use the wet interval containing the probe, including its outflow speed.
+    pub(super) fn through_gate(&self, p: DVec3) -> Option<roxlap_physics::WaterColumn> {
+        let y = p.y.floor() as i32;
+        let first = self.jets.partition_point(|j| j.y < y);
+        let jet = self.jets[first..]
+            .iter()
+            .take_while(|j| j.y == y)
+            .find(|j| (j.top..j.bottom).contains(&p.z))?;
+        Some(roxlap_physics::WaterColumn::new(
+            jet.top,
+            jet.bottom,
+            DVec3::NEG_X * jet.speed,
+        ))
     }
 
     pub fn sample(&self, p: DVec3) -> Option<roxlap_physics::WaterColumn> {
@@ -356,11 +409,8 @@ impl Water {
         }
         let (h, [u, v]) = self.street.sample([x, y]);
         (h > 0.05).then(|| {
-            roxlap_physics::WaterColumn::new(
-                f64::from(BED) - h,
-                f64::from(BED),
-                DVec3::new(u, v, 0.),
-            )
+            let bed = f64::from(BED) - self.elevation([x, y]);
+            roxlap_physics::WaterColumn::new(bed - h, bed, DVec3::new(u, v, 0.))
         })
     }
 

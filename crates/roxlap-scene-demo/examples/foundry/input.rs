@@ -86,6 +86,9 @@ impl Bindings {
         let axis = |a, b| f64::from(self.held.contains(&a)) - f64::from(self.held.contains(&b));
         controls.forward = axis(KeyW, KeyS);
         controls.right = axis(KeyD, KeyA);
+        let dive =
+            self.held.contains(&KeyCode::ControlLeft) || self.held.contains(&KeyCode::ControlRight);
+        controls.swim = f64::from(self.held.contains(&KeyCode::Space)) - f64::from(dive);
         (
             axis(ArrowRight, ArrowLeft) * elapsed * 1.8,
             axis(ArrowDown, ArrowUp) * elapsed * 1.4,

@@ -89,7 +89,7 @@ fn corners(w: &Water) -> Vec<f32> {
             }
             for k in [0, 1, STRIDE, STRIDE + 1] {
                 let v = &mut field[i + j * STRIDE + k];
-                v.0 += h;
+                v.0 += h + w.elevation([i, j]) as f32;
                 v.1 += 1.;
             }
         }

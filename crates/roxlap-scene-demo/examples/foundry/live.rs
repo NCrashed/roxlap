@@ -132,6 +132,7 @@ impl Controls {
     fn merge(&mut self, next: Self) {
         self.forward = next.forward;
         self.right = next.right;
+        self.swim = next.swim;
         self.jump |= next.jump;
         self.release |= next.release;
         self.terrain.demolish |= next.terrain.demolish;
@@ -525,6 +526,7 @@ mod tests {
     fn held_axes_replace_but_button_edges_survive_a_fast_renderer() {
         let mut input = Controls::default();
         input.merge(Controls {
+            swim: -1.,
             jump: true,
             release: true,
             terrain: crate::play::TerrainActions {
@@ -535,6 +537,7 @@ mod tests {
             push: -1.,
             ..Controls::default()
         });
+        assert_eq!(input.swim, -1.);
         input.merge(Controls {
             terrain: crate::play::TerrainActions {
                 demolish: true,
@@ -543,6 +546,7 @@ mod tests {
             right: -1.,
             ..Controls::default()
         });
+        assert_eq!(input.swim, 0.);
         assert!(
             input.jump
                 && input.release

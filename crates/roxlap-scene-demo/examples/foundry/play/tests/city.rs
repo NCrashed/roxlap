@@ -313,3 +313,88 @@ fn the_dam_face_player_is_overtaken_by_the_wave() {
     run(&mut p, &mut c, 100);
     assert!(underwater(&p));
 }
+
+#[test]
+fn a_swimmer_floats_dives_steers_and_resurfaces_in_the_lake() {
+    let mut p = Playground::open(Location::Flood).unwrap();
+    p.world.remove(p.walker);
+    p.walker = walker(&mut p.world, DVec3::new(305., 0., 102.)).unwrap();
+    p.yaw = 0.;
+    let mut c = Controls::default();
+    run(&mut p, &mut c, 240);
+    let at_surface = p.camera().pos[2];
+    assert!(
+        p.swimming() && (48.0..55.).contains(&at_surface),
+        "{at_surface}"
+    );
+    c.swim = -1.;
+    c.forward = 1.;
+    run(&mut p, &mut c, 90);
+    assert!(
+        p.centre().x > 340. && p.camera().pos[2] > 90.,
+        "{:?}",
+        p.centre()
+    );
+    c.forward = 0.;
+    c.jump = true;
+    c.swim = 1.;
+    run(&mut p, &mut c, 130);
+    assert!(p.swimming() && p.camera().pos[2] < 55.);
+    assert!(p.centre().z > 55. && !c.jump);
+    let y = p.centre().y;
+    c.swim = 0.;
+    c.right = 1.;
+    for _ in 0..15 {
+        while !p.tick_live(&mut c, 3).unwrap() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    assert!(
+        p.centre().y > y + 24. && (p.camera().pos[2] - at_surface).abs() < 2.,
+        "{:?}",
+        p.centre()
+    );
+}
+
+#[test]
+fn the_swimmer_can_cross_the_breach_without_losing_water_at_the_wall() {
+    let mut p = Playground::open(Location::Flood).unwrap();
+    p.world.remove(p.walker);
+    p.walker = walker(&mut p.world, DVec3::new(267., 0., 90.)).unwrap();
+    p.yaw = std::f64::consts::PI;
+    let mut input = Controls {
+        forward: 1.,
+        swim: -1.,
+        ..Controls::default()
+    };
+    p.cut(crate::props::cascade::Cut::Collapse);
+    let mut crossed = false;
+    for _ in 0..110 {
+        run(&mut p, &mut input, 1);
+        let at = p.centre();
+        if (224. ..236.).contains(&at.x) {
+            assert!(p.swimming(), "dry gap in the flowing opening {at:?}");
+            crossed = true;
+        }
+    }
+    assert!(crossed && p.centre().x < 212., "{:?}", p.centre());
+}
+
+#[test]
+fn the_retreating_pool_returns_the_player_to_walking() {
+    let mut p = Playground::open(Location::Flood).unwrap();
+    p.world.remove(p.walker);
+    p.walker = walker(&mut p.world, DVec3::new(305., 0., 145.)).unwrap();
+    p.port.as_mut().unwrap().lower_lake_for_test(36.);
+    let mut c = Controls::default();
+    run(&mut p, &mut c, 40);
+    assert!(p.swimming());
+    p.port.as_mut().unwrap().lower_lake_for_test(10.);
+    run(&mut p, &mut c, 60);
+    assert!(!p.swimming());
+    let z = p.centre().z;
+    assert!((z - 162.).abs() < 1.);
+    c.jump = true;
+    run(&mut p, &mut c, 6);
+    assert!(p.centre().z < z - 3.);
+}

@@ -1,9 +1,11 @@
 //! Life along the two colonnades. Each resident reacts to nearby water,
 //! so a broken tank can disturb one street while the opposite bank stays calm.
 mod current;
+mod escape;
 use super::super::flood::BED;
 use super::{Cue, Doll, Effect, People, motion, ragdoll};
 use current::{approaching, swept};
+use escape::{Flight, Routes};
 use glam::DVec3;
 use roxlap_physics::{
     DT, WaterColumn,
@@ -11,10 +13,7 @@ use roxlap_physics::{
 };
 use roxlap_scene::{Grid, GridId, Scene};
 use serde::{Deserialize, Serialize};
-use std::{
-    f64::consts::{FRAC_PI_2, PI},
-    io,
-};
+use std::{f64::consts::FRAC_PI_2, io};
 
 pub(super) const COUNT: usize = 20;
 const GROUND: f64 = BED as f64;
@@ -22,52 +21,8 @@ const GROUND: f64 = BED as f64;
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Harbour {
     runners: [Option<Flight>; COUNT],
-}
-
-#[derive(Serialize, Deserialize)]
-struct Flight {
-    start: DVec3,
-    steps: u16,
-    stopped: bool,
-}
-
-impl Flight {
-    fn distance(&self, previous: bool) -> f64 {
-        let t = self
-            .steps
-            .saturating_sub(u16::from(previous && !self.stopped));
-        f64::from(t) * 0.58
-    }
-
-    fn actor(&self, tick: u32, previous: bool) -> motion::Actor {
-        let d = self.distance(previous);
-        let at = self.start - DVec3::X * d;
-        let actor = motion::standing(at.x, at.y, at.z, PI);
-        let pace = if self.stopped { 0. } else { 1.25 };
-        motion::stride(actor, d, pace).alarmed(f64::from(tick) * 0.12)
-    }
-
-    fn advance(&mut self, grid: &Grid) {
-        let next = self.start - DVec3::X * (self.distance(false) + 5.);
-        if next.x < -270.
-            || [4., 14., 22.]
-                .into_iter()
-                .any(|z| grid.voxel_solid((next - DVec3::Z * z).floor().as_ivec3()))
-        {
-            self.stopped = true;
-        }
-        if !self.stopped {
-            self.steps += 1;
-        }
-    }
-
-    fn valid(&self) -> bool {
-        self.start.is_finite()
-            && self.start.z == GROUND
-            && self.start.x.abs() < 288.
-            && self.start.y.abs() < 192.
-            && self.steps < 1024
-    }
+    #[serde(skip)]
+    routes: Routes,
 }
 
 // Patrons facing one another, then ten walkers and two patrolling guards.
@@ -115,9 +70,12 @@ impl Harbour {
 }
 
 impl People {
-    pub(in crate::props::city) fn port() -> Self {
+    pub(in crate::props::city) fn port(grid: &Grid) -> Self {
         Self {
-            harbour: Some(Box::default()),
+            harbour: Some(Box::new(Harbour {
+                routes: Routes::new(grid),
+                ..Harbour::default()
+            })),
             ..Self::default()
         }
     }
@@ -127,16 +85,29 @@ impl People {
         out.write(self.harbour.as_ref().unwrap())
     }
 
-    pub(in crate::props::city) fn load_port(input: &mut Reader) -> io::Result<Self> {
+    pub(in crate::props::city) fn restore_port(
+        &mut self,
+        input: &mut Reader,
+        version: u32,
+    ) -> io::Result<()> {
         let mut people = input.read::<Self>()?.checked()?;
-        let harbour = input.read::<Harbour>()?;
+        let mut harbour = if version == 4 {
+            Harbour {
+                runners: escape::upgrade(input.read()?),
+                ..Harbour::default()
+            }
+        } else {
+            input.read::<Harbour>()?
+        };
         if !harbour.runners.iter().flatten().all(Flight::valid)
             || people.down[COUNT..].iter().any(Option::is_some)
         {
             return Err(io::Error::other("invalid port residents"));
         }
+        harbour.routes = std::mem::take(&mut self.harbour.as_mut().unwrap().routes);
         people.harbour = Some(Box::new(harbour));
-        Ok(people)
+        *self = people;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -184,15 +155,12 @@ impl People {
             self.fall(i, &actor, gust, out);
             return;
         }
-        let run = &mut self.harbour.as_mut().unwrap().runners[i];
+        let harbour = self.harbour.as_mut().unwrap();
+        let run = &mut harbour.runners[i];
         if let Some(flight) = run {
-            flight.advance(grid);
+            flight.advance(grid, &harbour.routes);
         } else if approaching(at, water) {
-            *run = Some(Flight {
-                start: at,
-                steps: 0,
-                stopped: false,
-            });
+            *run = Some(Flight::new(at));
             self.alarm = true;
             if i.is_multiple_of(3) {
                 out.push(Cue::new(Effect::Cry, at - DVec3::Z * 19., 0.48));
@@ -231,6 +199,7 @@ impl super::Pose {
 mod tests {
     use super::*;
     use crate::props::city::flood;
+    use std::f64::consts::PI;
 
     #[test]
     fn dry_routes_clear_the_port_for_a_full_patrol() {
@@ -270,20 +239,83 @@ mod tests {
     }
 
     #[test]
-    fn a_running_person_stops_before_a_wall() {
+    fn evacuees_can_climb_the_steps_and_pass_between_temple_columns() {
         let (scene, _, _) = flood::build().unwrap();
         let grid = scene.grids().next().unwrap().1;
-        let mut run = Flight {
-            start: DVec3::new(0., -50., GROUND),
-            steps: 0,
-            stopped: false,
-        };
-        run.advance(grid);
-        assert!(run.distance(false) > run.distance(true));
-        for _ in 0..400 {
-            run.advance(grid);
+        let routes = Routes::new(grid);
+        for y in [0., -12., 21., -30.] {
+            let mut runner = Flight::new(DVec3::new(-135., y, GROUND));
+            for tick in 0..300 {
+                runner.advance(grid, &routes);
+                let actor = runner.actor(tick, false);
+                assert!(actor.supported(grid));
+                for joint in &actor.pose().0[..3] {
+                    assert!(
+                        !grid.voxel_solid(joint.floor().as_ivec3()),
+                        "intersected {joint:?}"
+                    );
+                }
+            }
+            let at = runner.actor(300, false).at;
+            assert!(at.x < -178. && at.z == GROUND - 6., "from {y}: {at:?}");
         }
-        assert!(run.stopped && run.distance(false) < 100.);
-        assert_eq!(run.distance(false), run.distance(true));
+    }
+    #[test]
+    fn v4_runners_resume_at_their_last_westward_step() {
+        #[derive(Serialize)]
+        struct RunnerV4 {
+            start: DVec3,
+            steps: u16,
+            stopped: bool,
+        }
+        let (scene, _, _) = flood::build().unwrap();
+        let grid = scene.grids().next().unwrap().1;
+        let mut people = People::port(grid);
+        let before = people.poses();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v4");
+        let mut out = Writer::create(&path).unwrap();
+        out.write(&people).unwrap();
+        let mut old: [Option<RunnerV4>; COUNT] = std::array::from_fn(|_| None);
+        old[0] = Some(RunnerV4 {
+            start: DVec3::new(-8., 0., GROUND),
+            steps: 100,
+            stopped: true,
+        });
+        old[1] = Some(RunnerV4 {
+            start: DVec3::new(-15., 12., GROUND),
+            steps: 50,
+            stopped: false,
+        });
+        out.write(&old).unwrap();
+        out.commit().unwrap();
+        let mut saved = Reader::open(&path).unwrap();
+        people.restore_port(&mut saved, 4).unwrap();
+        saved.finish().unwrap();
+        assert_eq!(&people.poses()[2..], &before[2..]);
+        assert!((people.actor(0, 0).at.x + 66.).abs() < 1e-8);
+        assert!((people.actor(1, 0).at.x + 44.).abs() < 1e-8);
+        assert!((people.actor(1, u32::MAX).at.x + 43.42).abs() < 1e-8);
+    }
+
+    #[test]
+    fn each_patrol_has_a_dry_route_out_of_the_floodplain_or_up_the_temple() {
+        let (scene, _, _) = flood::build().unwrap();
+        let grid = scene.grids().next().unwrap().1;
+        let routes = Routes::new(grid);
+        for tick in [0, 250, 500, 700] {
+            for i in 0..COUNT {
+                let from = local(i, tick).at;
+                let mut flight = Flight::new(from);
+                for _ in 0..1050 {
+                    flight.advance(grid, &routes);
+                }
+                let at = flight.actor(1000, false).at;
+                assert!(
+                    at.x <= -259. || (at.x < -176. && at.z == GROUND - 6.),
+                    "route {i} tick {tick} {from:?} to {at:?}"
+                );
+            }
+        }
     }
 }

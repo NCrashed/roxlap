@@ -255,7 +255,7 @@ impl Mason<'_> {
 
     fn temple(&mut self, l: i32, w: i32, h: i32) {
         // Six shallow risers, then an open peristyle and painted inner hall.
-        for z in 1..=6 {
+        for z in 1..=super::plan::TEMPLE_STEPS {
             let edge = z - 1;
             self.block(
                 [-l + edge, -w + edge, z],

@@ -5,6 +5,8 @@ use glam::IVec3;
 use roxlap_physics::TerrainMaterials;
 use roxlap_scene::{ColumnSpan, GridId};
 
+pub(super) const TEMPLE_STEPS: i32 = 6;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Design {
     House(u8),

@@ -119,3 +119,21 @@ fn trackpad_and_wheel_use_the_same_scroll_units() {
         assert!((amount + 1.5).abs() < 1e-10);
     }
 }
+
+#[test]
+fn vertical_swimming_is_held_and_clears_on_release_or_focus_loss() {
+    let mut input = Bindings::default();
+    let mut c = Controls::default();
+    input.key(Space.into(), true);
+    input.motion(&mut c, 0.);
+    assert_eq!(c.swim, 1.);
+    input.key(Space.into(), false);
+    for code in [ControlLeft, ControlRight] {
+        input.key(code.into(), true);
+        input.motion(&mut c, 0.);
+        assert_eq!(c.swim, -1.);
+        input.blur();
+        input.motion(&mut c, 0.);
+        assert_eq!(c.swim, 0.);
+    }
+}

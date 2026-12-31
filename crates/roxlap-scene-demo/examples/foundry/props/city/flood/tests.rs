@@ -262,3 +262,51 @@ fn intact_aqueducts_hold_their_weight_when_all_spans_wake() {
     }
     assert_eq!(p.port.as_ref().unwrap().town.pending, 0);
 }
+
+#[test]
+fn the_surge_enters_the_intact_temple_and_covers_the_raised_floor() {
+    let (mut scene, _, _) = build().unwrap();
+    let mut p = Port::new(&scene).unwrap();
+    p.breach(&mut scene);
+    let g = scene.grid(p.town.grid).unwrap();
+    let mut inside = 0.0_f64;
+    let mut front = 0.0_f64;
+    let at = DVec3::new(-190., 4., 168.);
+    for _ in 0..420 {
+        p.water.tick(g);
+        if let Some(c) = p.sample(DVec3::new(-138., 4., 168.)) {
+            front = front.max(c.bed_z - c.surface_z);
+        }
+        if let Some(c) = p.sample(at) {
+            assert_eq!(c.bed_z, f64::from(BED - 6));
+            if inside < 5. && c.surface_z < 165. {
+                let s = Sheet::new(&p.water);
+                assert!(s.immersion(at.to_array()).is_some());
+            }
+            inside = inside.max(c.bed_z - c.surface_z);
+        }
+    }
+
+    assert!(inside > 5., "temple {inside} front {front}");
+    assert!((p.water.total() - INITIAL).abs() < 0.01);
+}
+
+#[test]
+fn both_sides_of_the_temple_entrance_pass_water_but_the_piers_hold() {
+    let (scene, _, _) = build().unwrap();
+    let mut p = Port::new(&scene).unwrap();
+    let mut passes = |x, y| p.water.street.pour(river::cell(x, y), 1., [0.; 2]);
+    for sign in [1, -1] {
+        assert!(passes(-154, 4 * sign), "blocked opening at y={}", 4 * sign);
+        assert!(!passes(-154, 11 * sign));
+        assert!(!passes(-194, 24 * sign));
+    }
+}
+
+impl Port {
+    pub(crate) fn lower_lake_for_test(&mut self, depth: f64) {
+        self.water.lake = AREA * depth;
+        self.water.sea = LAKE - self.water.lake;
+        self.sheet = Arc::new(Sheet::new(&self.water));
+    }
+}

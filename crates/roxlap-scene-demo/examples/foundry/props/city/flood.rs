@@ -79,8 +79,8 @@ impl Port {
             1,
         )?;
         town.include(scene, &SITES)?;
-        town.people = super::people::People::port();
         let g = scene.grid(town.grid).unwrap();
+        town.people = super::people::People::port(g);
         let water = if let Some(mut water) = saved {
             water.restore(g)?;
             water
@@ -101,6 +101,20 @@ impl Port {
     }
 
     pub fn sample(&self, p: DVec3) -> Option<roxlap_physics::WaterColumn> {
+        // The reservoir is separate from the street samples used by
+        // pedestrian warnings. A closed dam must hide it from the crowd.
+        if (236. ..480.).contains(&p.x) && (-192. ..192.).contains(&p.y) && self.water.lake > 0. {
+            return Some(roxlap_physics::WaterColumn::new(
+                self.water.level(),
+                f64::from(BED),
+                DVec3::ZERO,
+            ));
+        }
+        if (219. ..236.).contains(&p.x)
+            && let Some(opening) = self.water.through_gate(p)
+        {
+            return Some(opening);
+        }
         self.water.sample(p)
     }
 
@@ -251,7 +265,7 @@ impl Port {
         p.town.district.load_damage(input)?;
         p.town.restore_forces(input)?;
         if version >= 4 {
-            p.town.people = super::people::People::load_port(input)?;
+            p.town.people.restore_port(input, version)?;
         }
         Ok(p)
     }
