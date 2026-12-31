@@ -133,8 +133,10 @@ In [**Sun Dam**](crates/roxlap-fluids/README.md#sun-dam), press **F6** in
 Foundry and **B** to undermine the middle pier. The flood lifts the
 wooden crates and carries them across the courtyard as stone chips sink.
 Falling blocks displace water and divert the stream. A jet hitting the
-edge of a crate can spin it around. Use **V** and the left mouse button
-to cut a hole near the base. Watch the jet shorten as the reservoir drains.
+edge of a crate can spin it around. Press **V**, scroll down to the
+smallest brush and hold the left mouse button on a panel near the base.
+A one-voxel hole sends a thin jet across the court. Widen it with the
+wheel and cut again. Watch the jet shorten as the reservoir drains.
 For a quieter experiment, press **R** to reset and **U** to dig a well.
 Water travels around two underground bends and rises through the paving
 while all seven piers stay intact. Press **J** to open twin wells.

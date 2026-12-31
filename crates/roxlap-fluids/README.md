@@ -393,7 +393,9 @@ cargo run --release -p roxlap-scene-demo --example foundry -- --breach --fresh
   passage with a fragment, then lift it out to let water back in.
 - **R** resets the scene. To make a smaller breach, walk up to a diamond
   between two piers, press **V**, then hold the left mouse button on it.
-  The default 7×7 brush takes four passes to cut through the panel.
+  Scroll down three steps from the default 7×7 brush to cut one voxel
+  at a time. Four straight passes pierce the panel. Keep your aim steady
+  and widen the same hole to see the increase in discharge.
   Try a low hole while the reservoir is full. A deeper outlet produces
   a faster jet, which loses range as the water level falls.
 - Once the courtyard fills, use **V** and the left mouse button to dig
@@ -410,15 +412,62 @@ cargo run --release -p roxlap-scene-demo --example foundry -- --breach --fresh
 The [basin](../roxlap-scene-demo/examples/foundry/breach.rs) holds
 1,248 full cell volumes. The HUD shows the fraction currently downstream
 of the piers, including jets that have crossed that line. Each cell
-covers 4×4×4 terrain voxels. Even one remaining voxel keeps the cell
-closed. After a terrain revision, the host rechecks still-blocked cells
-and passes new openings to a worker at up to 30 Hz.
+covers 4×4×4 terrain voxels. After excavation the host reads the solid
+runs in each terrain column once. It sends changed openings to the water
+worker at up to 30 Hz. Unedited decorative seams retain their original seal.
 The host polls a single outstanding request. Scripts wait for each result.
 
 `FluidWorld::set_free_fall(true)` lets a supported column spill over an
 edge. Water with room to fall below it skips lateral outflow for the
 rest of that tick. Smoke, steam and heat still cross open faces. The
 extra pass is off by default. Checkpoints preserve the setting.
+
+### Small openings
+
+Use [`CutCells`](src/flow/cuts.rs) alongside a `FluidWorld` for water in
+partly excavated stone. Keep each mixed cell closed on the coarse grid.
+A set bit represents one empty terrain voxel, with X varying fastest.
+The origin of fluid cell `[x,y,z]` in this coordinate system is
+`[4*x,4*y,4*z]`. Apply the terrain translation separately.
+
+```rust
+use roxlap_fluids::flow::{CutCells, FluidWorld, FULL, Species};
+
+let mut w = FluidWorld::default();
+w.set_open([-1, 0, 0], true);
+w.set_open([1, 0, 0], true);
+w.add([-1, 0, 0], Species::Water, FULL);
+let bore = CutCells::mask(|[_, y, z]| y == 1 && z == 2);
+let mut cuts = CutCells::new([([0; 3], bore)]);
+let mut jets = Vec::new();
+for _ in 0..5 {
+    cuts.step(&mut w, 39.24, &mut jets, 64);
+    for jet in &mut jets {
+        jet.advance(&mut w);
+    }
+    jets.retain(|jet| jet.water() > 0);
+    w.tick();
+}
+assert_eq!(cuts.water(), 4 * u64::from(FULL / 64));
+assert_eq!(jets.len(), 1);
+```
+
+One fine voxel holds 1/64 of a cell. Water follows shared faces, including
+turns and seams between adjacent masks. Each successful path reserves its
+voxels for the tick. A dry side outlet launches water from the exposed
+face. Submerged outlets exchange water between columns. Pass zero gravity
+to keep all transfers on the grid. The search budget scales with the
+number of refined voxels. The fine grid handles liquid and sensible heat.
+Gas transport and moving-solid displacement use coarse cells.
+
+Save the refined cell addresses, including dry openings, and collect
+`cuts.wet()` alongside jets and the world checkpoint. Rebuild the masks
+from the saved terrain. For further excavation, first open any completely
+cleared cells in the world. Build a fresh `CutCells` and call
+`next.restore(&mut w, &wet)?` to move water and heat into their new homes.
+Include `cuts.water()` and `cuts.energy()` in conservation checks.
+
+### Full-size jets and galleries
 
 For a pressurised outlet, call [`FluidWorld::launch_jet`](src/flow/jet.rs)
 once per fixed tick with a straight horizontal path of adjacent cells,
@@ -479,6 +528,8 @@ leaves room for the water to return when removed. Lift inside the footprint
 uses the waterline around its edges. For these queries, adjacent wet
 cells contribute their combined depth even when the lower cell is a
 little short of full. A whole dry cell or a floor separates pools.
+The visible surface extends across an occupied cell when at least two
+sides have water at that height. Exposed parts of a hull remain visible.
 This estimate adds no water to the grid.
 
 Use `WaterJet::advance_with_impact` to detect the first strike against a

@@ -554,7 +554,8 @@ into negative X and Y lets existing saves use the wider area. The new
 court bounds are `[-6, 26) × [-5, 34) × [0, 16)`. A spare layer at
 `z = -1` covers the cistern interior only. The projection joins this layer
 to the pool across the page boundary when they touch. Removing the last
-terrain voxel opens a cell. The worker projects the wet columns. The window reuses the last complete surface
+terrain voxel transfers the contents of the cut into an open coarse cell.
+The worker projects wet columns. The window reuses the last complete surface
 until a new one arrives. No extra fluid command is bound to the blast key.
 
 ```sh
@@ -593,8 +594,10 @@ A rejected addition leaves the water in place and releases cells already
 vacated. Tunnel surveys lift the temporary mask before reading terrain.
 
 For buoyancy, sample the wetted perimeter of a masked span in four
-directions at the same elevation. Only the physics sampler sees the
-interpolated spans. Jets transfer an inelastic impulse to one body per
+directions at the same elevation. A single wet side can support a hull.
+With two or more wet sides the renderer also extends the water surface
+over the masked span. It joins touching layers and preserves vertical air
+gaps. This surface has no simulated mass. Jets transfer an inelastic impulse to one body per
 contact. The worker sends each impact once. Saving drains the worker
 and applies pending pushes before recording body velocities. The fluid
 checkpoint already stores temporary occupancy, so loading can recover
@@ -739,12 +742,22 @@ the 0.5 ms presentation target. The filter leaves simulation mass unchanged.
   the half-cell limit. Oversized or conflicting networks keep local flow.
   The solver selects one flooded route per pair, so widening a section
   gives a detour without multiplying that pair's flow rate.
-- [ ] **Openings smaller than a 4×4×4 cell.** A single remaining solid
-  voxel currently seals an entire fluid cell. Derive connected face openings
-  and available volume from the terrain inside the cell. Test an offset
-  through-hole, a shallow groove, two disconnected pockets and an intact
-  one-voxel membrane. Check that widening a hole changes the flow rate and
-  that cutting a pocket underwater preserves total water.
+- [x] **Openings smaller than a 4×4×4 cell.** A sparse
+  [water grid](../../crates/roxlap-fluids/README.md#small-openings)
+  follows face-connected voids inside edited cells. Each fine voxel stores
+  1/64 of a cell and meters 1/16 of a face. The wet centre determines
+  whether a side opening fires a jet or conducts into a flooded column.
+  Press **V** and scroll down three steps in Sun Dam. Drill through the
+  base of a panel, then widen the cut. Tests cover offset holes, dry crests,
+  disconnected pockets, signed chunk seams, thin membranes, submerged
+  outlets and save/load between excavation and the next water tick.
+  The coarse grid still handles gases and moving bodies. The original
+  masonry stays sealed until edited. Rebuilding the masks decodes each
+  terrain column once. The bulk pass matches direct voxel queries in
+  all 20,200 cells including the rim.
+- [x] **Surface over submerged fragments.** Interpolate the wet perimeter
+  for rendering without changing volume, pressure or buoyancy. Test dry
+  shores, separated pools, a moving obstacle and a submerged stone.
 
 ### Background
 
