@@ -1,0 +1,238 @@
+//! Finite-volume shallow water for a level valley with a free outfall at
+//! negative X. Units are any consistent length and time (including voxels).
+//! Vertical reservoirs and conduits can inject parcels through [Floodplain::pour].
+use serde::{Deserialize, Serialize};
+
+#[derive(Default, Debug, Clone, Copy, Serialize, Deserialize)]
+struct Cell {
+    h: f64,
+    q: [f64; 2],
+    wall: bool,
+}
+
+impl Cell {
+    fn velocity(self) -> [f64; 2] {
+        if self.h < 1e-8 {
+            return [0.; 2];
+        }
+        self.q.map(|q| q / self.h)
+    }
+
+    fn speed(self, g: f64) -> f64 {
+        let [u, v] = self.velocity();
+        (g * self.h).sqrt() + u.abs().max(v.abs())
+    }
+
+    fn add(&mut self, f: Self, dt: f64) {
+        self.h += f.h * dt;
+        self.q[0] += f.q[0] * dt;
+        self.q[1] += f.q[1] * dt;
+    }
+
+    fn mirrored(mut self, axis: usize) -> Self {
+        self.q[axis] *= -1.;
+        self
+    }
+
+    fn valid(self) -> bool {
+        self.h.is_finite()
+            && self.h >= 0.
+            && self.q.iter().all(|q| q.is_finite())
+            && (!self.wall || self.h == 0.)
+    }
+}
+
+// Local Lax-Friedrichs flux. A common face has one signed transfer, including
+// the pressure term in the normal momentum equation.
+fn flux(a: Cell, b: Cell, axis: usize, g: f64) -> Cell {
+    let u = a.velocity()[axis];
+    let v = b.velocity()[axis];
+    let speed = (u.abs() + (g * a.h).sqrt()).max(v.abs() + (g * b.h).sqrt());
+    let transport = |l: f64, r: f64| f64::midpoint(l * (u + speed), r * (v - speed));
+    let mut f = Cell {
+        h: transport(a.h, b.h),
+        q: std::array::from_fn(|k| transport(a.q[k], b.q[k])),
+        wall: false,
+    };
+    f.q[axis] += 0.25 * g * (a.h * a.h + b.h * b.h);
+    f
+}
+
+/// A rectangular flood on a flat bed. The three closed edges and dry walls
+/// reflect momentum. The west edge drains to a dry exterior without backflow.
+#[derive(Serialize, Deserialize)]
+pub struct Floodplain {
+    size: [usize; 2],
+    dx: f64,
+    gravity: f64,
+    cells: Vec<Cell>,
+    #[serde(skip)]
+    next: Vec<Cell>,
+}
+
+impl Floodplain {
+    /// Build a dry domain. Lengths use the same units as gravity.
+    /// # Panics
+    /// The dimensions, spacing and gravity must be positive and finite.
+    #[must_use]
+    pub fn new(size: [usize; 2], spacing: f64, gravity: f64) -> Self {
+        assert!(!size.contains(&0));
+        assert!(spacing.is_finite() && spacing > 0.);
+        assert!(gravity.is_finite() && gravity > 0.);
+        Self {
+            size,
+            dx: spacing,
+            gravity,
+            cells: vec![Cell::default(); size[0].checked_mul(size[1]).expect("domain too large")],
+            next: Vec::new(),
+        }
+    }
+
+    /// Check a decoded checkpoint against the authored domain before use.
+    #[must_use]
+    pub fn matches(&self, size: [usize; 2], spacing: f64, gravity: f64) -> bool {
+        self.size == size
+            && self.dx == spacing
+            && self.gravity == gravity
+            && size[0].checked_mul(size[1]) == Some(self.cells.len())
+            && self.cells.iter().all(|c| c.valid())
+    }
+
+    fn index(&self, [x, y]: [usize; 2]) -> usize {
+        assert!(x < self.size[0] && y < self.size[1]);
+        x + y * self.size[0]
+    }
+
+    /// Read depth and horizontal velocity at an in-bounds column.
+    #[must_use]
+    pub fn sample(&self, at: [usize; 2]) -> (f64, [f64; 2]) {
+        let c = self.cells[self.index(at)];
+        (c.h, c.velocity())
+    }
+
+    /// Change an in-bounds obstacle. A wet cell cannot be sealed over water.
+    pub fn wall(&mut self, at: [usize; 2], solid: bool) -> bool {
+        let i = self.index(at);
+        if solid && self.cells[i].h > 0. {
+            return false;
+        }
+        self.cells[i].wall = solid;
+        true
+    }
+
+    /// Add a volume and its momentum at an in-bounds site. A blocked site
+    /// or invalid parcel rejects the entire transfer.
+    pub fn pour(&mut self, at: [usize; 2], volume: f64, velocity: [f64; 2]) -> bool {
+        let i = self.index(at);
+        let mut next = self.cells[i];
+        if volume <= 0. || next.wall {
+            return false;
+        }
+        next.add(
+            Cell {
+                h: 1.,
+                q: velocity,
+                wall: false,
+            },
+            volume / self.dx.powi(2),
+        );
+        if !next.valid() {
+            return false;
+        }
+        self.cells[i] = next;
+        true
+    }
+
+    /// Wet volume excluding everything already discharged.
+    #[must_use]
+    pub fn volume(&self) -> f64 {
+        self.cells.iter().map(|c| c.h).sum::<f64>() * self.dx.powi(2)
+    }
+
+    /// Integrate the requested interval with adaptive Courant-limited steps.
+    /// Return the volume that left the west edge during this call.
+    /// # Panics
+    /// A negative or nonfinite interval, or a time step too small to advance the clock.
+    pub fn advance(&mut self, mut seconds: f64) -> f64 {
+        assert!(seconds.is_finite() && seconds >= 0.);
+        let mut drained = 0.;
+        while seconds > 0. {
+            let max = self
+                .cells
+                .iter()
+                .map(|c| c.speed(self.gravity))
+                .fold(0., f64::max);
+            if max == 0. {
+                break;
+            }
+            let dt = seconds.min(0.42 * self.dx / max);
+            assert!(seconds - dt < seconds, "unrepresentable flood time step");
+            drained += self.step(dt);
+            seconds -= dt;
+        }
+        drained
+    }
+
+    fn step(&mut self, dt: f64) -> f64 {
+        let [nx, ny] = self.size;
+        self.next.clone_from(&self.cells);
+        let t = dt / self.dx;
+        let mut drained = 0.;
+        for y in 0..ny {
+            for x in 0..nx {
+                let i = x + y * nx;
+                if x == 0 {
+                    let f = flux(Cell::default(), self.cells[i], 0, self.gravity);
+                    self.next[i].add(f, t);
+                    drained -= f.h * dt * self.dx;
+                }
+                self.edge(i, (x + 1 < nx).then_some(i + 1), 0, t);
+                if y == 0 {
+                    self.reflect(i, 1, -t);
+                }
+                self.edge(i, (y + 1 < ny).then_some(i + nx), 1, t);
+            }
+        }
+        std::mem::swap(&mut self.cells, &mut self.next);
+        for c in &mut self.cells {
+            // Quadratic bed drag hinders shallow films most.
+            let [u, v] = c.velocity();
+            let slow = 1. / (1. + dt * (0.12 + 0.014 * (u * u + v * v).sqrt() / (c.h + 0.4)));
+            c.q = c.q.map(|q| q * slow);
+        }
+        drained
+    }
+
+    fn reflect(&mut self, i: usize, axis: usize, t: f64) {
+        let a = self.cells[i];
+        let b = a.mirrored(axis);
+        let f = if t < 0. {
+            flux(b, a, axis, self.gravity)
+        } else {
+            flux(a, b, axis, self.gravity)
+        };
+        self.next[i].add(f, -t);
+    }
+
+    fn edge(&mut self, i: usize, j: Option<usize>, axis: usize, t: f64) {
+        let Some(j) = j else {
+            return self.reflect(i, axis, t);
+        };
+        let (a, b) = (self.cells[i], self.cells[j]);
+        if a.h == 0. && b.h == 0. {
+            return;
+        }
+        if a.wall {
+            return self.reflect(j, axis, -t);
+        }
+        if b.wall {
+            return self.reflect(i, axis, t);
+        }
+        let f = flux(a, b, axis, self.gravity);
+        self.next[i].add(f, -t);
+        self.next[j].add(f, t);
+    }
+}
+
+#[cfg(test)]
+mod tests;

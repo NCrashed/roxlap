@@ -7,6 +7,7 @@
 
 use std::f64::consts::TAU;
 pub mod flow;
+pub mod surge;
 mod newcomen;
 mod supply;
 mod water;
