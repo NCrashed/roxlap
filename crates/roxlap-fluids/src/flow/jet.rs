@@ -86,14 +86,29 @@ impl FluidWorld {
         }
         let depth = self.depth(bore[0])?;
         let area = depth.min(1.);
+        let position = outlet(mouth, axis, sign, area);
+        self.discharge(bore[0], position, (axis, sign), gravity, area)
+    }
+
+    // Both coarse bores and refined faces measure head at the centroid
+    // of the wetted section. Debit only the free surface of the source.
+    pub(super) fn discharge(
+        &mut self,
+        inlet: Pos,
+        position: Point,
+        (axis, sign): (usize, f64),
+        gravity: f64,
+        area: f64,
+    ) -> Option<WaterJet> {
+        let depth = self.depth(inlet)?;
+        let head = depth + (position[2] - f64::from(inlet[2]) - 1.);
         let g = (gravity * Self::STEP * Self::STEP).min(1.);
-        let speed = (2. * g * (depth - 0.5 * area)).sqrt().min(1.);
+        let speed = (2. * g * head.max(0.)).sqrt().min(1.);
         let amount = (0.62 * speed * area * f64::from(FULL)).round() as u32;
         if amount == 0 {
             return None;
         }
-        let (water, energy) = self.draw_jet(bore[0], depth, amount);
-        let position = outlet(mouth, axis, sign, area);
+        let (water, energy) = self.draw_jet(inlet, depth, amount);
         let mut velocity = [0.; 3];
         velocity[axis] = sign * speed;
         Some(WaterJet(Parcel {
@@ -107,7 +122,7 @@ impl FluidWorld {
     }
 
     // Debit the free surface so the pressurised column stays connected.
-    fn draw_jet(&mut self, inlet: Pos, depth: f64, amount: u32) -> (u32, u64) {
+    pub(super) fn draw_jet(&mut self, inlet: Pos, depth: f64, amount: u32) -> (u32, u64) {
         let top = rise(inlet, depth.ceil() as u64 - 1);
         let (n, heat) = self.withdraw(top, Species::Water, amount);
         if n == amount {

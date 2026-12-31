@@ -10,9 +10,11 @@ mod displacement;
 pub use displacement::{Displacement, MoveFailure, RejectedMove};
 mod terrain;
 pub use terrain::TerrainPage;
+mod cuts;
 mod fall;
 mod flux;
 mod jet;
+pub use cuts::{CutCells, CutWater};
 pub use jet::{JetImpact, WaterJet};
 mod network;
 mod passage;
@@ -415,3 +417,6 @@ mod network_tests;
 
 #[cfg(test)]
 mod jet_tests;
+
+#[cfg(test)]
+mod cuts_tests;
