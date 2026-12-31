@@ -211,13 +211,19 @@ impl Mason<'_> {
 
     pub(in crate::props::city) fn conduit(&mut self) {
         for x in -51i32..=51 {
-            let d = ((x + 51) % 51 - 25).abs();
+            // Each span is solved independently. Its end piers must carry
+            // the offset crown even when the neighbouring span is gone.
+            let d = if x.abs() >= 44 {
+                21
+            } else {
+                ((x + 51) % 51 - 25).abs()
+            };
             let stone = 0xd6_ac_7e + (grain(x.div_euclid(4), 17) % 19) * 0x01_01_01;
             for h in [0, 48] {
                 let spring = if d >= 21 {
                     0
                 } else {
-                    45 - ((441 - d * d) as f64).sqrt() as i32
+                    18 + ((441 - d * d) as f64).sqrt() as i32
                 };
                 self.block([x, -5, h + spring], [x, 5, h + 48], stone);
                 self.block([x, -6, h + 46], [x, 6, h + 48], CREAM);

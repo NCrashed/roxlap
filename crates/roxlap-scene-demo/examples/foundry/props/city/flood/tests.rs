@@ -63,6 +63,7 @@ fn kallipolis_charge_reaches_the_quay_with_real_structural_damage() {
     assert!(f.water.sea > 10_000.);
     assert!(f.water.hits.count_ones() >= 5);
     assert!((broken >> 3).count_ones() >= 4);
+    assert_ne!((broken >> 5) & 15, 0, "aqueducts withstood the whole flood");
     let houses = (broken >> 9) & 0xfff;
     assert!(houses.count_ones() >= 2);
     eprintln!(
@@ -235,4 +236,29 @@ fn the_v3_port_ends_before_resident_records() {
     input.finish().unwrap();
     assert_eq!(old.water.clock, 482);
     assert_eq!(old.town.people.poses(), p.town.people.poses());
+}
+
+#[test]
+fn intact_aqueducts_hold_their_weight_when_all_spans_wake() {
+    let mut p = Playground::open(Location::Flood).unwrap();
+    let town = &mut p.port.as_mut().unwrap().town;
+    for &id in &town.buildings[5..9] {
+        town.district.wake(id);
+    }
+    for n in 0..60 {
+        run(&mut p, 10);
+        let port = p.port.as_ref().unwrap();
+        assert_eq!(
+            &port.town.settling[5..9],
+            &[0; 4],
+            "step {} water {} pending {} resident {}",
+            (n + 1) * 10,
+            port.water.street.volume(),
+            port.town.pending,
+            port.town.resident
+        );
+        assert_eq!(port.water.street.volume(), 0.);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(p.port.as_ref().unwrap().town.pending, 0);
 }
