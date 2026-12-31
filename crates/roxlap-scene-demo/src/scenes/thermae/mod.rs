@@ -4,6 +4,7 @@ mod bath;
 mod beam;
 pub mod cascades;
 pub mod estuary;
+pub mod forge;
 mod hall;
 mod instruments;
 pub mod junction;
