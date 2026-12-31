@@ -122,3 +122,116 @@ fn overload_stalls_the_piston_until_the_head_is_reduced() {
     p.load_pa = 0;
     near(stroke(&mut p).efficiency(), 0.);
 }
+
+#[test]
+fn continuous_plant_closes_the_ledger_through_a_rupture_and_recovery() {
+    let mut p = Newcomen::continuous();
+    let mut cycles = 0;
+    let mut delivered = 0.;
+    let mut leak = 0.;
+    let mut relief = 0.;
+    let mut drains = 0.;
+    let mut heat_loss = 0.;
+    let mut water = 0.;
+    let mut energy = 0.;
+    let initial = p.supply().unwrap().clone();
+    for tick in 0..7200 {
+        let s = p.supply_mut().unwrap();
+        s.ruptured = (1800..3600).contains(&tick);
+        s.valve_open = !(3600..4500).contains(&tick);
+        let done = p.tick();
+        let s = p.supply().unwrap();
+        let f = s.last();
+        delivered += f.delivered_kg;
+        leak += f.leak_kg;
+        relief += f.relief_kg;
+        drains += f.drain_kg;
+        heat_loss += f.line_loss_j;
+        water += f.feed_kg - f.delivered_kg - f.leak_kg - f.relief_kg - f.drain_kg;
+        energy += f.heat_j + f.feed_kg * FEED.liquid_j_kg
+            - f.delivered_kg * BOIL.vapour_j_kg
+            - f.drain_kg * BOIL.liquid_j_kg
+            - f.line_loss_j
+            - f.vent_j;
+        near(s.mass_kg() - initial.mass_kg(), water);
+        assert!((s.energy_j() - initial.energy_j() - energy).abs() < 1e-6);
+        assert!(s.pressure_pa() <= 143_380.);
+        if (2200..4500).contains(&tick) {
+            assert_eq!(p.phase(), Phase::Boiler);
+            assert_eq!(f.delivered_kg, 0.);
+        }
+        if let Some(stroke) = done {
+            near(stroke.feed_kg, delivered);
+            near(stroke.useful_j, 45.);
+            delivered = 0.;
+            cycles += 1;
+        }
+    }
+    assert!(cycles >= 6);
+    assert!(heat_loss > 0. && drains > 0. && leak > 0. && relief > 0.);
+}
+
+#[test]
+fn shutting_the_feed_trips_the_burner_until_water_returns() {
+    let mut p = Newcomen::continuous();
+    p.supply_mut().unwrap().feed_open = false;
+    for _ in 0..8000 {
+        p.tick();
+    }
+    let s = p.supply().unwrap();
+    assert!(s.low_water());
+    assert_eq!(s.last().heat_j, 0.);
+    assert_eq!(s.last().feed_kg, 0.);
+    assert!(s.mass_kg() > 0.);
+    assert_eq!(p.phase(), Phase::Boiler);
+    p.supply_mut().unwrap().feed_open = true;
+    for _ in 0..2500 {
+        if p.tick().is_some() {
+            return;
+        }
+    }
+    panic!("pump failed to restart");
+}
+
+#[test]
+fn the_beam_lock_stops_admission_but_keeps_the_boiler_hot() {
+    let mut p = Newcomen::continuous();
+    p.held = true;
+    for _ in 0..1200 {
+        p.tick();
+        near(p.boiled(), 0.);
+    }
+    assert!(p.boiler_kelvin() >= BOIL.kelvin);
+    p.held = false;
+    let mut kg = 0.;
+    let charge = p.stroke.feed_kg;
+    for _ in 0..600 {
+        p.tick();
+        kg += p.supply().unwrap().last().delivered_kg;
+        near(p.boiled(), kg / charge);
+        if p.phase() == Phase::Return {
+            near(p.boiled(), 1.);
+            return;
+        }
+    }
+    panic!("chest never filled");
+}
+
+#[test]
+fn continuous_burner_cost_includes_warmup_and_idle_heat() {
+    let mut pump = Newcomen::continuous();
+    let mut work = 0.;
+    let mut heat = 0.;
+    let mut strokes = 0;
+    for _ in 0..120 * 120 {
+        if let Some(stroke) = pump.tick() {
+            work += stroke.useful_j;
+            strokes += 1;
+        }
+        heat += pump.supply().unwrap().last().heat_j;
+    }
+    assert_eq!(strokes, 31);
+    near(work, 1395.);
+    near(heat, 198_000.);
+    near(work / heat, 0.007_045_455);
+}

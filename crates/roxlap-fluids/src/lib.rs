@@ -8,8 +8,10 @@
 use std::f64::consts::TAU;
 pub mod flow;
 mod newcomen;
+mod supply;
 mod water;
 pub use newcomen::{Newcomen, Phase, Stroke};
+pub use supply::{SteamFlow, SteamSupply};
 pub use water::{Saturation, saturated_water};
 
 #[cfg(test)]

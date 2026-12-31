@@ -79,3 +79,25 @@ pub fn saturated_water(kelvin: f64) -> Option<Saturation> {
         vapour_j_kg: lerp(a.vapour_j_kg, b.vapour_j_kg),
     })
 }
+
+/// Solve for saturated water at a known energy on a monotone branch.
+/// Both the drum and the beam cylinder stay within the tabulated range.
+pub(crate) fn equilibrium(
+    mut hi: f64,
+    target: f64,
+    energy: impl Fn(Saturation) -> f64,
+) -> Saturation {
+    let mut lo = FEED.kelvin;
+    loop {
+        let mid = lo.midpoint(hi);
+        let state = saturated_water(mid).unwrap();
+        if mid == lo || mid == hi {
+            return state;
+        }
+        match energy(state).total_cmp(&target) {
+            std::cmp::Ordering::Less => lo = mid,
+            std::cmp::Ordering::Greater => hi = mid,
+            std::cmp::Ordering::Equal => return state,
+        }
+    }
+}

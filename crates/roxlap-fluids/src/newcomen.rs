@@ -1,7 +1,7 @@
-//! Atmospheric beam pump with a batch boiler and direct water injection.
+//! Atmospheric beam pump with a batch or continuous boiler and direct water injection.
 //! See docs/porting/PORTING-THERMAL-MACHINES.md for the control volumes.
 use crate::{
-    Saturation, saturated_water,
+    Saturation, SteamSupply,
     water::{BOIL, FEED, HOT},
 };
 
@@ -41,7 +41,8 @@ pub struct Stroke {
     pub drained_kg: f64,
     /// Enthalpy leaving through the trap, J.
     pub drain_j: f64,
-    /// Heat delivered to the boiler including feed preheating, J.
+    /// Enthalpy supplied to this charge above cold feed, J. For continuous
+    /// firing use [`SteamSupply::last`] to measure actual burner heat separately.
     pub heat_j: f64,
     /// Work against the hydraulic load, J.
     pub useful_j: f64,
@@ -62,7 +63,7 @@ impl Stroke {
         }
     }
 
-    /// Hydraulic work divided by heat delivered to the boiler.
+    /// Hydraulic work divided by charge enthalpy above cold feed.
     #[must_use]
     pub fn efficiency(self) -> f64 {
         self.useful_j / self.heat_j
@@ -110,16 +111,8 @@ impl Cylinder {
     }
 
     fn equilibrate(&mut self, energy: f64) {
-        let (mut lo, mut hi) = (FEED.kelvin, HOT.kelvin);
-        for _ in 0..44 {
-            let mid = lo.midpoint(hi);
-            self.water = saturated_water(mid).unwrap();
-            match self.energy().total_cmp(&energy) {
-                std::cmp::Ordering::Less => lo = mid,
-                std::cmp::Ordering::Greater => hi = mid,
-                std::cmp::Ordering::Equal => break,
-            }
-        }
+        self.water =
+            crate::water::equilibrium(HOT.kelvin, energy, |water| Self { water, ..*self }.energy());
         debug_assert!((self.energy() - energy).abs() < 1e-7);
     }
 
@@ -138,7 +131,7 @@ impl Cylinder {
 /// The piston is overdamped. The boiler, spray and load can stall independently.
 #[derive(Clone, Debug)]
 pub struct Newcomen {
-    /// Supply heat from the firebox during the boiler phase.
+    /// Fire the batch heater or the continuous boiler.
     pub firing: bool,
     /// Permit water injection when the inlet closes.
     pub spraying: bool,
@@ -149,6 +142,7 @@ pub struct Newcomen {
     phase: Phase,
     cylinder: Cylinder,
     stroke: Stroke,
+    supply: Option<SteamSupply>,
 }
 
 impl Default for Newcomen {
@@ -162,13 +156,35 @@ impl Default for Newcomen {
             phase: Phase::Boiler,
             cylinder,
             stroke: Stroke::charge(cylinder),
+            supply: None,
         }
     }
 }
 
 impl Newcomen {
     /// Duration of one tick, seconds.
-    pub const STEP: f64 = 1. / 120.;
+    pub const STEP: f64 = SteamSupply::STEP;
+
+    /// Connect a persistent boiler to the reference pump. A steam chest
+    /// meters one charge at 105 °C before each return stroke.
+    #[must_use]
+    pub fn continuous() -> Self {
+        Self {
+            supply: Some(SteamSupply::default()),
+            ..Self::default()
+        }
+    }
+
+    /// Inspect the connected drum. The default batch model has none.
+    #[must_use]
+    pub fn supply(&self) -> Option<&SteamSupply> {
+        self.supply.as_ref()
+    }
+
+    /// Access feed, stop valve and pipe controls of the connected drum.
+    pub fn supply_mut(&mut self) -> Option<&mut SteamSupply> {
+        self.supply.as_mut()
+    }
 
     /// Current boiler or cylinder operation.
     #[must_use]
@@ -188,25 +204,32 @@ impl Newcomen {
         self.cylinder.pressure()
     }
 
-    /// Feed temperature with constant mean liquid heat capacity, K.
+    /// Continuous drum temperature or batch preheat temperature, K.
     #[must_use]
     pub fn boiler_kelvin(&self) -> f64 {
+        if let Some(s) = &self.supply {
+            return s.kelvin();
+        }
         let sensible = self.stroke.feed_kg * (BOIL.liquid_j_kg - FEED.liquid_j_kg);
         FEED.kelvin + (BOIL.kelvin - FEED.kelvin) * (self.stroke.heat_j / sensible).min(1.)
     }
 
-    /// Progress of boiling after preheat, from liquid (0) to vapour (1).
+    /// Progress of boiling after preheat, or fill of the regulated steam chest.
     #[must_use]
     pub fn boiled(&self) -> f64 {
         let specific = self.stroke.heat_j / self.stroke.feed_kg;
+        if self.supply.is_some() {
+            return specific / (BOIL.vapour_j_kg - FEED.liquid_j_kg);
+        }
         let latent = specific - (BOIL.liquid_j_kg - FEED.liquid_j_kg);
         (latent / (BOIL.vapour_j_kg - BOIL.liquid_j_kg)).clamp(0., 1.)
     }
 
     /// Advance one tick. Only a completed power stroke publishes a ledger.
     pub fn tick(&mut self) -> Option<Stroke> {
+        let heat = self.charge_heat();
         match self.phase {
-            Phase::Boiler if self.firing => self.boil(),
+            Phase::Boiler => self.boil(heat),
             Phase::Return if !self.held => self.admit(),
             Phase::Inject if self.spraying => self.inject(),
             Phase::Power if !self.held => return self.pump(),
@@ -215,9 +238,25 @@ impl Newcomen {
         None
     }
 
-    fn boil(&mut self) {
+    fn charge_heat(&mut self) -> f64 {
+        if let Some(s) = &mut self.supply {
+            let delta = BOIL.vapour_j_kg - FEED.liquid_j_kg;
+            let demand = if self.phase == Phase::Boiler && !self.held {
+                (self.stroke.feed_kg * delta - self.stroke.heat_j) / delta
+            } else {
+                0.
+            };
+            return s.tick(self.firing, demand).delivered_kg * delta;
+        }
+        if self.firing {
+            (700. - self.boiler_kelvin()) * 7.5 * Self::STEP
+        } else {
+            0.
+        }
+    }
+
+    fn boil(&mut self, heat: f64) {
         let required = self.stroke.feed_kg * (BOIL.vapour_j_kg - FEED.liquid_j_kg);
-        let heat = (700. - self.boiler_kelvin()) * 7.5 * Self::STEP;
         self.stroke.heat_j = (self.stroke.heat_j + heat).min(required);
         if self.stroke.heat_j == required {
             let added = Cylinder::dry(HOT, FULL).mass - self.cylinder.mass;
