@@ -1,4 +1,4 @@
-//! Finite-volume shallow water for a level valley with a free outfall at
+//! Finite-volume shallow water over a level or stepped bed with a free outfall at
 //! negative X. Units are any consistent length and time (including voxels).
 //! Vertical reservoirs and conduits can inject parcels through [Floodplain::pour].
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,15 @@ impl Cell {
         self.q[1] += f.q[1] * dt;
     }
 
+    // Only the water above the common sill can cross this face.
+    // Preserve its horizontal velocity when truncating the column.
+    fn above(mut self, rise: f64) -> Self {
+        let v = self.velocity();
+        self.h = (self.h - rise).max(0.);
+        self.q = v.map(|speed| speed * self.h);
+        self
+    }
+
     fn mirrored(mut self, axis: usize) -> Self {
         self.q[axis] *= -1.;
         self
@@ -52,13 +61,13 @@ fn flux(a: Cell, b: Cell, axis: usize, g: f64) -> Cell {
     let mut f = Cell {
         h: transport(a.h, b.h),
         q: std::array::from_fn(|k| transport(a.q[k], b.q[k])),
-        wall: false,
+        ..Cell::default()
     };
     f.q[axis] += 0.25 * g * (a.h * a.h + b.h * b.h);
     f
 }
 
-/// A rectangular flood on a flat bed. The three closed edges and dry walls
+/// A rectangular flood with a free surface. The three closed edges and dry walls
 /// reflect momentum. The west edge drains to a dry exterior without backflow.
 #[derive(Serialize, Deserialize)]
 pub struct Floodplain {
@@ -132,7 +141,7 @@ impl Floodplain {
             Cell {
                 h: 1.,
                 q: velocity,
-                wall: false,
+                ..Cell::default()
             },
             volume / self.dx.powi(2),
         );
@@ -153,7 +162,26 @@ impl Floodplain {
     /// Return the volume that left the west edge during this call.
     /// # Panics
     /// A negative or nonfinite interval, or a time step too small to advance the clock.
-    pub fn advance(&mut self, mut seconds: f64) -> f64 {
+    pub fn advance(&mut self, seconds: f64) -> f64 {
+        self.integrate(seconds, &[])
+    }
+
+    /// Advance over a supplied bed and return the volume lost at the outfall.
+    /// Each row-major entry is a floor elevation (positive upwards), in the
+    /// same units as depth. The caller owns the bed, including on restore.
+    /// Changing the elevation moves the water with the floor at constant volume.
+    ///
+    /// # Panics
+    /// As for [Self::advance], or if there is not one finite elevation per cell.
+    pub fn advance_over(&mut self, seconds: f64, bed: &[f64]) -> f64 {
+        assert!(
+            bed.len() == self.cells.len() && bed.iter().all(|v| v.is_finite()),
+            "invalid flood bed"
+        );
+        self.integrate(seconds, bed)
+    }
+
+    fn integrate(&mut self, mut seconds: f64, bed: &[f64]) -> f64 {
         assert!(seconds.is_finite() && seconds >= 0.);
         let mut drained = 0.;
         while seconds > 0. {
@@ -167,13 +195,13 @@ impl Floodplain {
             }
             let dt = seconds.min(0.42 * self.dx / max);
             assert!(seconds - dt < seconds, "unrepresentable flood time step");
-            drained += self.step(dt);
+            drained += self.step(dt, bed);
             seconds -= dt;
         }
         drained
     }
 
-    fn step(&mut self, dt: f64) -> f64 {
+    fn step(&mut self, dt: f64, bed: &[f64]) -> f64 {
         let [nx, ny] = self.size;
         self.next.clone_from(&self.cells);
         let t = dt / self.dx;
@@ -186,11 +214,11 @@ impl Floodplain {
                     self.next[i].add(f, t);
                     drained -= f.h * dt * self.dx;
                 }
-                self.edge(i, (x + 1 < nx).then_some(i + 1), 0, t);
+                self.edge(i, (x + 1 < nx).then_some(i + 1), 0, t, bed);
                 if y == 0 {
                     self.reflect(i, 1, -t);
                 }
-                self.edge(i, (y + 1 < ny).then_some(i + nx), 1, t);
+                self.edge(i, (y + 1 < ny).then_some(i + nx), 1, t, bed);
             }
         }
         std::mem::swap(&mut self.cells, &mut self.next);
@@ -214,7 +242,7 @@ impl Floodplain {
         self.next[i].add(f, -t);
     }
 
-    fn edge(&mut self, i: usize, j: Option<usize>, axis: usize, t: f64) {
+    fn edge(&mut self, i: usize, j: Option<usize>, axis: usize, t: f64, bed: &[f64]) {
         let Some(j) = j else {
             return self.reflect(i, axis, t);
         };
@@ -228,10 +256,27 @@ impl Floodplain {
         if b.wall {
             return self.reflect(i, axis, t);
         }
-        let f = flux(a, b, axis, self.gravity);
-        self.next[i].add(f, -t);
-        self.next[j].add(f, t);
+        let rise = if bed.is_empty() { 0. } else { bed[j] - bed[i] };
+        let [left, right] = face(a, b, rise, axis, self.gravity);
+        self.next[i].add(left, -t);
+        self.next[j].add(right, t);
     }
+}
+
+// Hydrostatic reconstruction. A step bears the missing pressure on
+// its lower side. Both sides share one mass flux, even at a dry shore.
+// Combine the pressure terms before scaling by dt to keep still pools still.
+fn face(a: Cell, b: Cell, rise: f64, axis: usize, g: f64) -> [Cell; 2] {
+    if rise == 0. {
+        return [flux(a, b, axis, g); 2];
+    }
+    let left = a.above(rise.max(0.));
+    let right = b.above((-rise).max(0.));
+    let mut l = flux(left, right, axis, g);
+    let mut r = l;
+    l.q[axis] += 0.5 * g * (a.h * a.h - left.h * left.h);
+    r.q[axis] += 0.5 * g * (b.h * b.h - right.h * right.h);
+    [l, r]
 }
 
 #[cfg(test)]

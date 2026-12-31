@@ -107,3 +107,70 @@ fn unrepresentable_time_step_does_not_loop_forever() {
     assert!(field.pour([1, 0], 1., [1e30, 0.]));
     field.advance(1.);
 }
+
+#[test]
+fn a_step_holds_back_shallow_water_and_balances_a_level_surface() {
+    let bed = [0., 0., 3., 3., 0., 0., 3., 3.];
+    let mut p = Floodplain::new([4, 2], 1., 10.);
+    for y in 0..2 {
+        p.wall([0, y], true);
+        p.pour([1, y], 3., [0.; 2]);
+    }
+    assert_eq!(p.advance_over(0.5, &bed), 0.);
+    assert_eq!(p.sample([2, 0]), (0., [0.; 2]));
+    assert_eq!(p.sample([1, 1]), (3., [0.; 2]));
+    for y in 0..2 {
+        for x in 1..4 {
+            p.pour([x, y], 2., [0.; 2]);
+        }
+    }
+    p.advance_over(1., &bed);
+    for y in 0..2 {
+        for x in 1..4 {
+            let (h, v) = p.sample([x, y]);
+            assert_eq!(v, [0., 0.]);
+            assert_eq!(h + bed[x + y * 4], 5.);
+        }
+    }
+}
+
+#[test]
+fn overtopping_a_sill_preserves_volume_and_reverses_as_the_lower_pool_drains() {
+    let mut p = Floodplain::new([6, 3], 2., 32.);
+    let bed = [0., 0., 0., 2., 2., 2.].repeat(3);
+    p.pour([2, 1], 120., [3., 0.]);
+    let mut out = p.advance_over(0.04, &bed);
+    assert!(p.sample([3, 1]).0 > 0.);
+    assert!(p.sample([3, 1]).1[0] > 0.);
+    for _ in 0..150 {
+        out += p.advance_over(0.03, &bed);
+        assert!(p.cells.iter().all(|c| c.valid()));
+        assert!((p.volume() + out - 120.).abs() < 1e-8);
+    }
+    assert!(out > 95.);
+}
+
+#[test]
+#[should_panic(expected = "bed")]
+fn reject_wrong_bed_dimensions() {
+    Floodplain::new([2, 2], 1., 1.).advance_over(1., &[0.]);
+}
+
+#[test]
+fn the_vertical_step_supports_only_the_lower_bank_in_both_directions() {
+    let shallow = Cell {
+        h: 2.,
+        ..Cell::default()
+    };
+    let deep = Cell {
+        h: 5.,
+        ..Cell::default()
+    };
+    for axis in 0..2 {
+        let [a, b] = face(shallow, deep, -3., axis, 10.);
+        assert_eq!((a.h, b.h), (0., 0.));
+        assert_eq!((a.q[axis], b.q[axis]), (20., 125.));
+        let [a, b] = face(deep, shallow, 3., axis, 10.);
+        assert_eq!((a.q[axis], b.q[axis]), (125., 20.));
+    }
+}
