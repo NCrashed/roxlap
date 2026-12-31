@@ -97,6 +97,9 @@ the far pool fill from below. **U** pumps the water back uphill.
 For the [steam room](crates/roxlap-fluids/README.md#steam-room), press
 **5**, **H**, **C**. Use **F5** to save while the water boils and **F9**
 to resume with the same temperatures.
+Press **6** for the [continuous boiler](crates/roxlap-fluids/README.md#continuous-boiler).
+Break the steam main with **X**, then close **V** to isolate the leak.
+Keep the fire lit and watch the safety valve lift.
 
 ```sh
 ROXLAP_GPU=1 ROXLAP_SCENE=Thermae cargo run --release -p roxlap-scene-demo

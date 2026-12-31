@@ -30,6 +30,8 @@ roughly half a minute. Press **1** to warm it again.
 | 3 | Engage the reverse motor and insulate the water sample |
 | 4 | Fit a Newcomen steam pump to the plinth |
 | 5 | Fit the [water and steam experiment](#water-and-steam) |
+| 6 | Run the beam pump from a [continuous boiler](#continuous-boiler) |
+| U, V, X in 6 | Toggle make-up water, open or close the main, break or repair the pipe |
 | H, I | Toggle the pump's furnace or injection valve |
 | L | Cycle the pump load through 45, 65, 95 and 30 kPa |
 | B | Toggle the shaft load on the Stirling machine or lock the steam beam |
@@ -87,6 +89,45 @@ stroke during a stall. At 45 kPa the first stroke delivers 45 J from
 3,853 J of boiler heat (1.17%). Once warm, each three-second cycle delivers
 45 J from 2,804 J (1.61%, 15 W average). This efficiency starts at the
 boiler and excludes losses from burning fuel.
+
+## Continuous boiler
+
+![The relief valve vents above the copper drum while the beam lifts water](../../docs/gallery/thermae-boiler.png)
+
+Press **6** or start the second steam experiment directly.
+
+```sh
+ROXLAP_GPU=1 ROXLAP_SCENE=Thermae ROXLAP_THERMAE=boiler cargo run --release -p roxlap-scene-demo
+```
+
+The same beam pump now draws from an 18 g drum. Watch **Pressure** rise as
+the fire warms the water. At 105 °C the main starts filling the steam
+chest. The first stroke finishes about nine seconds after a cold start.
+The glass shows liquid water. The dial still reads cylinder pressure.
+The **Feed** and **Vent** meters average flow over half a second.
+
+- Press **X** with the main open. Steam escapes at the break. The pump
+  can finish a stroke already in progress. Close **V** to isolate the
+  leak. As the drum heats up, the safety valve on top vents in pulses.
+  Press **X** to repair the pipe and **V** to resume delivery.
+- Press **R**, then **U** to shut off make-up water. After about 27 seconds
+  **LOW H2O** cuts the fire and steam supply. Press **U** again. The
+  burner restarts once the drum holds 5 g, then pressure builds again.
+- Press **4** to compare the original batch boiler. **H**, **I**, **L**
+  and **B** control heat, injection, load and beam lock on both benches.
+
+For a separate consumer, call [`SteamSupply::tick`](src/supply.rs) at
+120 Hz with a burner command and the maximum steam mass requested in kg
+for this step. Keep ticking with zero demand when idle. For the pump, call
+`Newcomen::continuous()` and advance only the pump. Read
+`pump.supply().unwrap().last()` after each tick to account for the heat,
+feed, line condensate and atmospheric discharge.
+
+Over 120 seconds from cold at 45 kPa the pump delivers 31 strokes and
+1,395 J of work for 198,000 J of burner heat (0.70%). Continuous firing
+also pays for warm-up and steam vented between strokes. See the
+[energy balance](../../docs/porting/PORTING-THERMAL-MACHINES.md#continuous-boiler)
+for the measurement and model limits.
 
 ## Water and steam
 

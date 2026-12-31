@@ -750,7 +750,9 @@ the 0.5 ms presentation target. The filter leaves simulation mass unchanged.
    test saves during condensation and compares the next 340 ticks and
    final checkpoint bytes with uninterrupted operation. Forge adds
    temperature-driven smoke lift, wind, quenching and breakable vents.
-   Pressure-dependent phase changes remain open.
+   The [continuous boiler](PORTING-THERMAL-MACHINES.md#continuous-boiler)
+   solves pressure and temperature together for a saturated water inventory.
+   The open flow grid still uses fixed boiling and condensation thresholds.
 4. **Networks and scale.** Junction now demonstrates branched channels,
    shared capacity and rerouting through a loop. The original two-port
    mode runs independently. [Sun Dam](#sun-dam-measurements) couples a

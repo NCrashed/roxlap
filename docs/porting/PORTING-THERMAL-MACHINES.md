@@ -3,7 +3,7 @@
 Design and delivery plan, 2026-12-30. Companion to the
 [streamed fluids study](PORTING-FLUIDS.md). The first playable experiment
 is [Thermae](../../crates/roxlap-fluids/README.md). The playable benches cover a sealed
-Stirling machine, an atmospheric steam pump and a separate
+Stirling machine, a beam pump with batch or continuous steam and a separate
 [hydraulic bench](../../crates/roxlap-fluids/README.md#water-and-steam).
 
 ## What players should be able to build
@@ -125,15 +125,68 @@ The warm cycle rejects 38.54 J to the damper. The rest leaves with the
 water. The model omits fuel losses, hydraulic transients, leakage, boiler
 shell storage and beam inertia. A closed valve can hold a state indefinitely.
 
+## Continuous boiler
+
+[Thermae 6](../../crates/roxlap-fluids/README.md#continuous-boiler)
+connects a [steam drum](../../crates/roxlap-fluids/src/supply.rs) to the
+same beam and load as Thermae 4. The drum runs at 120 Hz throughout all
+four phases. The inlet chest accumulates the original metered charge over
+multiple ticks. The cylinder can finish an admitted stroke after isolation.
+
+The initial charge is 18 g of water at 20 °C. With no trapped air the
+initial absolute pressure is just 2.339 kPa. The model assumes wet steam
+in a fixed 0.4 L headspace and neglects liquid displacement. Given total
+water mass `m` and internal energy `U`, solve for temperature by bisection
+on the same saturation table as the cylinder, including a 12 J/K shell.
+
+```text
+m_v = V × rho_v(T)
+U   = C × (T − 293.15 K) + m × h_l(T) + m_v × (h_v(T) − h_l(T)) − p_sat(T) × V
+```
+
+- A 20 °C external header replaces at most 0.8 g/s up to 18 g. The
+  1,650 W burner accepts heat up to the table limit of 110 °C. At 2 g
+  total inventory the low-water trip closes the main and cuts heat.
+  Both can operate again at 5 g. Feed pressure and pump work are external.
+- Upstream of the main valve the relief lifts at 108 °C (134.4 kPa)
+  and reseats at 105 °C (120.9 kPa). It can release 1.5 g/s. A break
+  downstream diverts flow to atmosphere at up to 2 g/s down to 100 °C.
+  Either outlet makes a visible plume. The discharged mass leaves this
+  model and does not enter the room grid.
+- The intact main takes up to 1.6 g/s above 105 °C. The line trap drains
+  6% as hot water. The consumer receives the remaining mass as saturated
+  vapour at 105 °C. The regulator and pipe reject the enthalpy difference.
+  For each withdrawal limit the outgoing mass so the remaining energy
+  stays above the saturation energy at the port's pressure floor.
+
+The [balance test](../../crates/roxlap-fluids/src/newcomen/tests.rs)
+checks the following identities every tick through a break, isolation
+and recovery. All transfers in `SteamFlow` are per tick in kg or J.
+
+```text
+Δm = feed − delivered − drain − leak − relief
+ΔU = heat + feed × h_l(20 °C) − delivered × h_v(105 °C)
+     − drain × h_l(105 °C) − line_loss − vent
+```
+
+Start `Newcomen::continuous()` at 45 kPa with all controls at their
+defaults. Sum `SteamFlow::heat_j` over 14,400 ticks and `Stroke::useful_j`
+over completed strokes. The first finishes at 9.18 s. In 120 s the pump
+delivers 31 strokes, 1,395 J of work and 11.63 W on average. The burner
+supplies 198,000 J, giving 0.70% including warm-up and the unfinished
+cycle. Of 73.00 g added by the header, 36.87 g escapes through the relief.
+The trap drains 2.17 g and the line rejects 4.88 kJ. The per-charge
+`Stroke::efficiency()` excludes these supply losses. Neither measurement
+includes combustion losses.
+
 ## Next experiments
 
-1. **Water and pressure.** Resume the [fluid roadmap](PORTING-FLUIDS.md#api-sketch-and-delivery-order).
-   Thermae now has a finite cistern, sluice, communicating pools and
-   a return pump. Next test wall breaches and streaming during flow.
-   Couple the pump or a wheel to measured head and shaft work.
-2. **Continuous steam supply.** Replace the metered batch with a
-   persistent boiler inventory and a steam port. Add line losses, feed
-   limits and a relief valve. Keep the beam pump as a reference load.
+1. **Water and pressure.** [Sun Dam and Estuary](PORTING-FLUIDS.md#api-sketch-and-delivery-order)
+   cover breaches and streaming during flow. Couple the pump or a wheel
+   to measured head and shaft work.
+2. **Steam economy.** Compare full firing on the continuous bench with a
+   pressure-controlled burner. Measure heat, vented mass and completed
+   strokes under the same load, including shutdown and restart.
 3. **Modular power.** Add a separate condenser and feed pump, timed inlet
    and exhaust valves, a double-acting cylinder, a flywheel and a brake.
    Compare a reaction rotor and a turbine under load. Validate overpressure,
