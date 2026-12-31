@@ -479,6 +479,70 @@ at III and out of the middle tank at X. The animated bands smooth those
 measurements over several ticks. The [circuit](../roxlap-scene-demo/src/scenes/thermae/junction/circuit.rs)
 uses the same gates and finite transfers as the solver.
 
+## Kallipolis
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --flood --fresh
+cargo run --release -p roxlap-scene-demo --example foundry -- --dam-face --fresh
+```
+
+![The dam has just broken above the Greek port](../../docs/gallery/kallipolis.png)
+
+**F7** opens the city in Foundry. From the overlook, press **X** and
+follow the crates down the avenue. The dam loses a section of masonry.
+The actual openings, the lake level and the downstream depth determine
+the flow. The readout shows the remaining lake, discharge through the
+dam and the number of structures that have received a water load.
+Each building can resist, crack or fall under those loads and subsequent
+impacts. **B** undermines the structure under the crosshair.
+
+On a fresh start, **C** and **G** undermine individual water towers.
+Try cutting through the bottom of an elevated channel with **V** and
+the left mouse button. Once the cut crosses the centre of the trough,
+the remaining upstream supply spills into the street. **R** resets the
+scene. **F5** and **F9** save and load `kallipolis.rxsave`, including
+water, momentum, damage and pending forces.
+
+For a smaller jet, start at `--dam-face --fresh`. Press **V**, hold
+the left mouse button on the sandstone in front of you and watch the
+discharge meter. Scroll the wheel to widen your brush. You need a
+straight path through every layer below the lake surface. A blind pocket
+or a cut above the waterline stays dry.
+
+### How the flood works
+
+[`Floodplain`](src/surge.rs) tracks depth and two components of horizontal
+momentum on a flat bed. Each internal face has one signed flux. Adaptive
+substeps limit the distance a wave can travel in a single update. Solid
+walls reflect the flow and the west edge drains to the sea. Use consistent
+length and time units throughout.
+
+```rust
+use roxlap_fluids::surge::Floodplain;
+
+let mut valley = Floodplain::new([64, 48], 0.5, 9.81);
+assert!(valley.wall([42, 23], true));
+assert!(valley.pour([63, 23], 1.0, [-4.0, 0.0]));
+let out = valley.advance(1.0 / 30.0);
+let (depth, velocity) = valley.sample([62, 23]);
+assert!((valley.volume() + out - 1.0).abs() < 1e-9);
+```
+
+The [city survey](../roxlap-scene-demo/examples/foundry/props/city/flood/river.rs)
+reads individual holes in the headwall. At street level, one column
+covers 8×8 horizontal voxels. The lake, both aqueducts and both tanks
+hold separate finite volumes. The water step runs at 30 Hz alongside
+60 Hz physics. The strongest wet contact on each half of a structure
+loads the ordinary masonry solver. Lost supports open new paths. Floating
+cargo and fallen pieces feel local drag and buoyancy. Loose pieces do
+not displace this coarse street grid. For submerged passages, bent pipes
+and two-way displacement, see [Sun Dam](#sun-dam).
+
+For a live stress test append `--bench --bench-x --bench-size=640x360
+--bench-seconds=30` to the first command. Check both FPS and ticks/s.
+For an offline flyover append `--tour ./flood-tour`. This writes 420 PNGs
+at 30 frames per second and a 48 kHz stereo mix in `city.f32le`.
+
 ## Sun Dam
 
 ```sh

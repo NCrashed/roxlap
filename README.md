@@ -84,6 +84,19 @@ to follow the eruption from the market to the arena.
 
 ![Surf around the town and the volcanic island](docs/gallery/city-sea.png)
 
+### Kallipolis
+
+Press **F7** in Foundry to visit [the port below the dam](crates/roxlap-fluids/README.md#kallipolis).
+Press **X** to breach the wall. Watch the front divide around the piers,
+lift the cargo and knock out the supports of the aqueducts. Try **C** or
+**G** on a fresh city to bring down just one water tower.
+
+![Floodwater rushing between the aqueducts of Kallipolis](docs/gallery/kallipolis.png)
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --flood --fresh
+```
+
 ### Thermae
 
 Run a Stirling engine in the [seaside baths](crates/roxlap-fluids/README.md).

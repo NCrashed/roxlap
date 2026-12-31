@@ -19,9 +19,10 @@ cargo run --release -p roxlap-scene-demo --example foundry
 ```
 
 Press **F2** for the [Solar Aqueduct](#cascading-failure-at-the-solar-aqueduct),
-**F3** for the [Court of the Sun](#secondary-impacts-in-the-court-of-the-sun)
-**F4** for [Helios](#helios-on-the-coast) or **F6** for the
-[Sun Dam](../roxlap-fluids/README.md#sun-dam).
+**F3** for the [Court of the Sun](#secondary-impacts-in-the-court-of-the-sun),
+**F4** for [Helios](#helios-on-the-coast), **F6** for the
+[Sun Dam](../roxlap-fluids/README.md#sun-dam) or **F7** for
+[Kallipolis](../roxlap-fluids/README.md#kallipolis).
 Press the same key again to return to the Foundry. Switching opens the
 destination's own save, or its original scene if you have never saved there.
 **F5** saves your work. **F9** reloads it. **R** restarts the current scene
@@ -115,7 +116,8 @@ the slot for the scene you are in. Closing the window or switching scenes
 does not save unsaved changes. Closing just after **F5** waits for the write.
 
 Each location has one file. Use `--foundry` for `workshop.rxsave`, `--cascade`
-for `aqueduct.rxsave`, `--breach` for `breach.rxsave`, `--temple` for `temple.rxsave` or `--city` for `city.rxsave`.
+for `aqueduct.rxsave`, `--breach` for `breach.rxsave`, `--temple` for `temple.rxsave`,
+`--city` for `city.rxsave` or `--flood` for `kallipolis.rxsave`.
 The `--colonnade`, `--gate` and `--collapse` starting views share the temple file.
 Automatic resume
 keeps the saved temple preset. A scene flag selects the respawn preset
