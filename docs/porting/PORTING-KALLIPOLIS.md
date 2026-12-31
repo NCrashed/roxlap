@@ -35,7 +35,7 @@ solver, debris budgets and water materials.
 
 Use a depth-averaged outdoor flood and lumped elevated stores. A full
 three-dimensional atmospheric grid per street, indoor plumbing, erosion
-of soil below the valley bed and a population simulation are out of scope.
+of soil below the valley bed and city-wide pathfinding are out of scope.
 
 ## First playable build
 
@@ -94,6 +94,24 @@ need work. Run the benchmark again after changes to contact geometry,
 shadow rendering, or the number of active structures. Worker completion
 order affects the exact set and timing of failures.
 
+### At street level
+
+`--flood-street --fresh` starts on the market street. Twenty residents use
+the same poses, costumes, joint solver, projectile sweeps, moving supports
+and mouse grips as Helios. Their authored routes and local warnings work
+with a single broken aqueduct or a breach of the main dam. A resident starts
+running when the water approaches. A deep or fast current can knock them
+over. Submerged joints receive drag and lift before the contact solve.
+The crowd does not feed momentum or displaced volume back to the water.
+
+`--dam-face --fresh` and **X** let the wave pass over the player. The
+renderer samples the camera against the sloping water volumes in the
+published frame. This keeps a player under a full aqueduct dry. While
+immersed, the camera sees the underside of the surface, caustics on the
+street and fog that grows denser with depth. The walker keeps its normal
+controls. Use `--flood-street --tour ./street-tour` for a 14-second tour
+that visits both sides of the waterline.
+
 ### Limits
 
 The headwall survey detects straight openings through its thickness.
@@ -102,4 +120,4 @@ flow paths as they fail. An elevated channel drains at its first broken
 centreline section from upstream. Stored water follows the authored
 basins. Free pieces feel the current without feeding their displacement
 back into the street calculation. Arbitrary tunnels, a changing street
-bed, floating reservoirs and underwater player movement remain open.
+bed, floating reservoirs and swimming remain open.

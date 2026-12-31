@@ -483,6 +483,7 @@ uses the same gates and finite transfers as the solver.
 
 ```sh
 cargo run --release -p roxlap-scene-demo --example foundry -- --flood --fresh
+cargo run --release -p roxlap-scene-demo --example foundry -- --flood-street --fresh
 cargo run --release -p roxlap-scene-demo --example foundry -- --dam-face --fresh
 ```
 
@@ -496,12 +497,25 @@ dam and the number of structures that have received a water load.
 Each building can resist, crack or fall under those loads and subsequent
 impacts. **B** undermines the structure under the crosshair.
 
+Start with `--flood-street` to visit the market. Twenty residents talk,
+walk and patrol. Each looks for rising water nearby. Depth and current
+speed determine when they lose their footing. Falling masonry, crates
+and a ball fired with **right-click** can also knock them down. Hold the
+left mouse button over a fallen person to pull them by a limb.
+
+To try the underwater camera, start at `--dam-face`, press **X** and
+turn back towards the fountain. As the wave passes overhead, the underside
+of the water catches the light and distant objects fade into blue-green fog.
+The player can still walk along the bottom. Swimming is not implemented.
+
+![A resident and floating cargo seen below the wave at the fountain](../../docs/gallery/kallipolis-underwater.png)
+
 On a fresh start, **C** and **G** undermine individual water towers.
 Try cutting through the bottom of an elevated channel with **V** and
 the left mouse button. Once the cut crosses the centre of the trough,
 the remaining upstream supply spills into the street. **R** resets the
 scene. **F5** and **F9** save and load `kallipolis.rxsave`, including
-water, momentum, damage and pending forces.
+water, momentum, damage, pending forces and the residents’ poses.
 
 For a smaller jet, start at `--dam-face --fresh`. Press **V**, hold
 the left mouse button on the sandstone in front of you and watch the
@@ -542,6 +556,7 @@ For a live stress test append `--bench --bench-x --bench-size=640x360
 --bench-seconds=30` to the first command. Check both FPS and ticks/s.
 For an offline flyover append `--tour ./flood-tour`. This writes 420 PNGs
 at 30 frames per second and a 48 kHz stereo mix in `city.f32le`.
+Use `--flood-street --tour ./street-tour` for the street and underwater shots.
 
 ## Sun Dam
 
