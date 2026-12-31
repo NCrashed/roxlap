@@ -175,6 +175,77 @@ also holds `LATENT` (540 units per quantum). These are gameplay units.
   in an application save. Give the reader an exact slice or a bounded
   stream for that record. It rejects trailing bytes.
 
+## Forge
+
+Run the [smithy](../roxlap-scene-demo/src/scenes/thermae/forge) or choose
+**Forge** from the scene demo's Tab menu.
+
+```sh
+ROXLAP_GPU=1 ROXLAP_SCENE=Forge cargo run --release -p roxlap-scene-demo
+```
+
+![A cutaway workshop overlooking the sea](../../docs/gallery/forge.png)
+
+1. Close the door with **E**. The supply of fresh air drops, and the last
+   puffs above the stack drift away. Reopen it and try **G** for wind.
+2. Press **C** for a closer view and **V** to carry the hot iron from
+   the coals into the bath. Follow its temperature on the upper gauge.
+   The iron loses heat to the water. Vapour rises, condenses on cold
+   tiles and falls back as liquid. Each trip tops up the bath. Switch
+   the hearth off with **H** and repeat to test the remaining heat.
+3. Shut the damper with **F**. Smoke spreads beneath the roof. Press
+   **C** again for the roof view. Break the roof with **B** or the side
+   wall with **X**. Either breach stays open until reset. Try them in
+   different orders to see which openings draw air in.
+4. **P** freezes the simulation while you fly. **R** restores the
+   building and the preheated hearth. **F1** hides the instruments.
+
+The temperature is that of the iron in °C. Draft is the net outward air
+flow through the chimney and breaches in cell volumes per tick. The door
+supplies the opposite flow. Smoke and steam show the amounts still in
+the grid, in full cells. Rain counts cumulative condensation. A parcel
+can condense more than once. The front is a viewing cut. Only the door,
+flue and two breakable sections connect to outdoor air. The tongs and
+the flying chips are animated. Gas transport, boiling and condensation
+come from the fluid grid. Set `ROXLAP_FORGE=take` for the scripted tour
+at one simulation step per frame.
+
+### Adding ventilation
+
+Use [`Draft`](src/flow/draft.rs) for a bounded room with implicit outdoor
+air. Supply the entire set of candidate air cells once, including places
+that may open later. Call `draft.tick` once per fixed step in place of
+`world.tick`. It also advances water, heat exchange and pressure paths.
+
+```rust
+use roxlap_fluids::flow::{Draft, FluidWorld, HeatStore, Species, FULL};
+
+let shaft = (0..8).map(|h| [0, 0, -h]);
+let mut world = FluidWorld::default();
+let mut draft = Draft::new(shaft.clone());
+for p in shaft {
+    world.set_open(p, true);
+}
+let inlet = [0, 0, 0];
+let outlet = [0, 0, -7];
+draft.vent(inlet, Some(0.0));
+draft.vent(outlet, Some(0.0));
+let mut stove = HeatStore::at(12 * FULL, 350).unwrap();
+world.add(inlet, Species::Smoke, FULL / 4);
+world.contact(inlet, &mut stove, FULL * 64);
+let escaped = draft.tick(&mut world);
+assert_eq!(world.inventory().smoke + escaped.smoke, u64::from(FULL / 4));
+```
+
+`Some(0.0)` means still outdoor air. Positive values push inward and
+negative values pull outward. `None` seals a port. Use `set_gate` for
+a damper between adjacent cells. `airflow` reports signed air movement
+at a port, positive outward. `exhaust` returns the smoke, steam and
+energy that left there in the last step. The tick result sums all ports.
+Count that export once in the mass and energy ledgers. Rebuild the
+domain if its set of candidate cells changes. The pressure estimate
+belongs to the live `Draft` and is outside the fluid checkpoint and worker.
+
 ## Cascades
 
 Select **Cascades** from the Tab menu or launch the valley directly.
@@ -734,8 +805,10 @@ compares the pressure rules and describes the remaining work. The Newcomen
 pump still has a prescribed hydraulic load and its own display basin.
 The hydraulic bench uses a separate finite inventory. Steam shares cell
 capacity with water and smoke at gameplay scale. The grid omits expansion
-to real steam density and pressure-dependent boiling. Smoke still rises
-with a fixed bias. The sea remains scenery.
+to real steam density and pressure-dependent boiling. The standard sweep
+uses a fixed upward bias for gas. Forge opts into temperature-driven
+ventilation. Ambient air is implicit, so a sealed room has no oxygen
+budget or compressible air pressure. The sea remains scenery.
 
 ```sh
 cargo test -p roxlap-fluids --features scene

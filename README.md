@@ -143,6 +143,14 @@ while all seven piers stay intact. Press **J** to open twin wells.
 A single buried channel splits into two arms, one with a wide bend.
 Watch both wells fill from below before the water spills across the court.
 
+In [**Forge**](crates/roxlap-fluids/README.md#forge), step inside a
+seaside smithy. Quench the iron with **V**, close the chimney with **F**
+and break through the roof with **B**. Hot smoke finds its way out
+through the opening. Select **Forge** from the Tab menu or set
+`ROXLAP_SCENE=Forge`.
+
+![The seaside forge with a hot billet, quenching bath and smoking chimney](docs/gallery/forge.png)
+
 ## What is Voxlap?
 
 Voxlap is the voxel rendering engine [Ken Silverman](http://advsys.net/ken/)

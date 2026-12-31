@@ -7,7 +7,8 @@ The [flow kernel](../../crates/roxlap-fluids/src/flow.rs) powers the
 the [Cascades dam](../../crates/roxlap-fluids/README.md#cascades),
 the [Estuary canal](../../crates/roxlap-fluids/README.md#estuary),
 the [Ballast tank](../../crates/roxlap-fluids/README.md#ballast),
-the [Junction waterworks](../../crates/roxlap-fluids/README.md#junction)
+the [Junction waterworks](../../crates/roxlap-fluids/README.md#junction),
+the [Forge smithy](../../crates/roxlap-fluids/README.md#forge)
 and the [Sun Dam](../../crates/roxlap-fluids/README.md#sun-dam).
 The **Engine proposal** below describes the wider streaming,
 thermal and scheduling design. The current kernel owns its own pages and
@@ -467,12 +468,27 @@ A later temperature-dependent vapour saturation curve allows mist and
 condensation on cold ceilings. Deposit a droplet into free space beside
 the wall, never inside rock.
 
-For smoke, emit hot tracer with an explicit heat source. Drive upward
-bias by excess temperature, let smoke pool and spread under a roof, then
-lose lift as it cools. Horizontal wind can bias a face flux. Seed small
-variations by face and tick for repeatable curls without a global RNG.
-Specify smoke decay or wall deposition as a named sink. Cooling, wind,
-coupled water/gas occupancy and turbulence are outside the probe.
+The [Forge demo](../../crates/roxlap-fluids/README.md#forge) opts into
+[a local draft solve](../../crates/roxlap-fluids/src/flow/draft.rs) over
+1,078 candidate cells. Each tick samples resident solids, gates and
+liquid occupancy. Vertical links receive a buoyant head from local
+temperature above 20 °C, scaled down in dilute gas. Exterior ports
+supply pressure boundary conditions. Ten alternating relaxation passes
+reuse the previous pressure field. A constant pressure correction per
+connected region balances its net exterior air flow even on the first
+tick after a door closes. Internal pressures remain approximate.
+
+Each donor meters outgoing smoke and vapour against its initial fill.
+The existing transfer and withdrawal operations carry sensible and
+latent heat. A weaker symmetric mixing step preserves a concentrated
+rising plume. The ordinary flow sweep retains its fixed upward bias.
+The [kernel tests](../../crates/roxlap-fluids/src/flow/draft_tests.rs)
+cover cooling, closed and flooded ports, flow reversal, a branching
+wind path and conservation across pages. The [smithy tests](../../crates/roxlap-scene-demo/src/scenes/thermae/forge/tests.rs)
+account for supplied heat, metal, roof tiles and exports during a
+quench. Condensation skips the chimney opening and missing roof tiles.
+Beyond a vent the demo draws a short history of measured exports.
+Outdoor recirculation, smoke deposition and turbulence remain open.
 
 For a future **sealed atmosphere**, preserve physical cell scale, free
 volume, face permeability, species mass and energy in the interfaces.
@@ -706,8 +722,9 @@ the 0.5 ms presentation target. The filter leaves simulation mass unchanged.
 3. **Steam room.** The finite firebox and cooling fins exchange heat with
    the liquid and gas. F5 and F9 preserve the thermal circuit. A replay
    test saves during condensation and compares the next 340 ticks and
-   final checkpoint bytes with uninterrupted operation. Temperature-driven
-   smoke lift and pressure-dependent phase changes remain open.
+   final checkpoint bytes with uninterrupted operation. Forge adds
+   temperature-driven smoke lift, wind, quenching and breakable vents.
+   Pressure-dependent phase changes remain open.
 4. **Networks and scale.** Junction now demonstrates branched channels,
    shared capacity and rerouting through a loop. The original two-port
    mode runs independently. [Sun Dam](#sun-dam-measurements) couples a
