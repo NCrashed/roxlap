@@ -272,7 +272,7 @@ fn gas_exchange_uses_void_and_resolves_single_quanta() {
         steam: 3000,
         smoke: 3000,
     };
-    let (a, b) = flux::pair(a, b, true);
+    let (a, b) = flux::pair::<false>(a, b, true);
     assert_eq!(a.water, 0);
     assert_eq!(a.steam, 4000);
     assert_eq!(
@@ -292,9 +292,9 @@ fn gas_exchange_uses_void_and_resolves_single_quanta() {
         steam: 36,
         smoke: 26,
     };
-    let (a, b) = flux::pair(upper, lower, false);
+    let (a, b) = flux::pair::<false>(upper, lower, false);
     assert_eq!((a.steam, b.steam, a.smoke, b.smoke), (21, 35, 11, 25));
-    let (a, b) = flux::pair(
+    let (a, b) = flux::pair::<false>(
         Fill {
             steam: 20,
             ..Default::default()
@@ -307,7 +307,7 @@ fn gas_exchange_uses_void_and_resolves_single_quanta() {
         true,
     );
     assert_eq!((a.steam, b.steam), (26, 14));
-    let (a, b) = flux::pair(
+    let (a, b) = flux::pair::<false>(
         Fill {
             steam: 32,
             ..Default::default()
@@ -319,7 +319,7 @@ fn gas_exchange_uses_void_and_resolves_single_quanta() {
         true,
     );
     assert_eq!((a.steam, b.steam), (30, 2));
-    let (a, b) = flux::pair(
+    let (a, b) = flux::pair::<false>(
         Fill::default(),
         Fill {
             steam: 8,
@@ -402,7 +402,7 @@ fn equal_partial_layers_fall_and_a_sealed_bore_never_reports_pressure() {
         water: FULL / 2,
         ..Fill::default()
     };
-    assert_eq!(flux::pair(a, a, true).0.water, 0);
+    assert_eq!(flux::pair::<false>(a, a, true).0.water, 0);
     let (mut w, path) = tube(3);
     w.set_gate(path[0], path[1], false);
     assert_eq!(w.tick().pressure, 0);

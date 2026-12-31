@@ -4,7 +4,7 @@ use super::{BTreeSet, FlowStats, FluidPage, FluidWorld, Pos, STRIDE, flux};
 
 impl FluidPage {
     // Words cover 16 × 4 × 1 cells. Filter by parity before iterating set bits.
-    fn internal(
+    fn internal<const DRAFT: bool>(
         &mut self,
         axis: usize,
         parity: usize,
@@ -28,7 +28,7 @@ impl FluidPage {
                 }
                 stats.faces += 1;
                 let before = (cells[i], cells[j]);
-                let pair = contact(before, axis, |donor| {
+                let pair = contact::<DRAFT>(before, axis, |donor| {
                     mask.is_some_and(|bits| falling(bits, [i, j][donor]))
                 });
                 let thermal = self.heat.as_mut().is_some_and(|heat| {
@@ -48,15 +48,15 @@ impl FluidPage {
     }
 }
 
-fn contact(
+fn contact<const DRAFT: bool>(
     (a, b): (super::Fill, super::Fill),
     axis: usize,
     free: impl FnOnce(usize) -> bool,
 ) -> (super::Fill, super::Fill) {
     if axis != 2 && a.water.abs_diff(b.water) > 1 && free(usize::from(b.water > a.water)) {
-        flux::tracers(a, b, false)
+        flux::tracers::<DRAFT>(a, b, false)
     } else {
-        flux::pair(a, b, axis == 2)
+        flux::pair::<DRAFT>(a, b, axis == 2)
     }
 }
 
@@ -98,6 +98,15 @@ impl FluidWorld {
         work: &mut impl FnMut(),
         pressure: Option<&mut dyn FnMut(Pos, Pos, u32)>,
     ) -> FlowStats {
+        self.sweep::<false>(visit, work, pressure)
+    }
+
+    pub(super) fn sweep<const DRAFT: bool>(
+        &mut self,
+        visit: &mut impl FnMut(Pos, Pos, u32),
+        work: &mut impl FnMut(),
+        pressure: Option<&mut dyn FnMut(Pos, Pos, u32)>,
+    ) -> FlowStats {
         let mut stats = FlowStats::default();
         let first = self.tick as usize & 1;
         self.tick = self.tick.wrapping_add(1);
@@ -111,9 +120,9 @@ impl FluidWorld {
         let mut networks = std::mem::take(&mut self.networks);
         let mut local = super::network::Ledger::new(pressure);
         if networks.is_empty() {
-            self.local(first, &mut stats, visit, work);
+            self.local::<DRAFT>(first, &mut stats, visit, work);
         } else {
-            self.local(
+            self.local::<DRAFT>(
                 first,
                 &mut stats,
                 &mut |a, b, n| {
@@ -142,7 +151,7 @@ impl FluidWorld {
         stats
     }
 
-    fn local(
+    fn local<const DRAFT: bool>(
         &mut self,
         first: usize,
         stats: &mut FlowStats,
@@ -161,7 +170,7 @@ impl FluidWorld {
                     self.pages
                         .get_mut(key)
                         .unwrap()
-                        .internal(axis, parity, &falls, stats, visit);
+                        .internal::<DRAFT>(axis, parity, &falls, stats, visit);
                     if before != stats.changed
                         && let Some(dirty) = &mut self.dirty
                     {
@@ -169,13 +178,13 @@ impl FluidWorld {
                     }
                 }
                 if parity == 1 {
-                    self.seams(axis, &falls, stats, visit, work);
+                    self.seams::<DRAFT>(axis, &falls, stats, visit, work);
                 }
             }
         }
     }
 
-    fn seams(
+    fn seams<const DRAFT: bool>(
         &mut self,
         axis: usize,
         falls: &Falls,
@@ -196,11 +205,11 @@ impl FluidWorld {
         }
         for (left, right) in borders {
             work();
-            self.border(left, right, axis, falls, stats, visit);
+            self.border::<DRAFT>(left, right, axis, falls, stats, visit);
         }
     }
 
-    fn border(
+    fn border<const DRAFT: bool>(
         &mut self,
         left: Pos,
         right: Pos,
@@ -219,7 +228,7 @@ impl FluidWorld {
             if a.contains(i) && b.contains(j) && a.permits(i, axis) {
                 stats.faces += 1;
                 let before = (a.get(i), b.get(j));
-                let after = contact(before, axis, |donor| {
+                let after = contact::<DRAFT>(before, axis, |donor| {
                     let (page, index) = [(a, i), (b, j)][donor];
                     falls.free(self, page, index)
                 });

@@ -11,6 +11,8 @@ pub use displacement::{Displacement, MoveFailure, RejectedMove};
 mod terrain;
 pub use terrain::TerrainPage;
 mod cuts;
+mod draft;
+pub use draft::{Draft, Exhaust};
 mod fall;
 mod flux;
 mod jet;
@@ -420,3 +422,6 @@ mod jet_tests;
 
 #[cfg(test)]
 mod cuts_tests;
+
+#[cfg(test)]
+mod draft_tests;
