@@ -16,7 +16,7 @@ pub(super) struct Actor {
     seated: bool,
 }
 
-fn standing(x: f64, y: f64, z: f64, yaw: f64) -> Actor {
+pub(super) fn standing(x: f64, y: f64, z: f64, yaw: f64) -> Actor {
     Actor {
         at: DVec3::new(x, y, z),
         yaw,
@@ -48,11 +48,15 @@ pub(super) fn actor(i: usize, tick: u32, alarm: bool) -> Actor {
 
 fn trade(i: usize, t: f64) -> Actor {
     let x = [-37., -15., 29., 51.][i % 4];
-    let mut a = if i < 4 {
+    let a = if i < 4 {
         standing(x, -89., 152., FRAC_PI_2)
     } else {
         standing(x + 5., -68., 154., -FRAC_PI_2 - 0.18)
     };
+    gesture(a, t)
+}
+
+pub(super) fn gesture(mut a: Actor, t: f64) -> Actor {
     let reach = (0.5 + 0.5 * t.sin()).powi(2);
     a.yaw += 0.19 * (t * 0.53).sin();
     a.lean = 1.5 * reach;
@@ -79,15 +83,18 @@ fn walk(i: usize, t: f64) -> Actor {
     let y = y + heading.sin() * along;
     let yaw = heading + FRAC_PI_2 * (1. - (p.cos() * 7.).tanh());
     let z = f64::from(height(x.floor() as i32, y.floor() as i32));
-    let mut a = standing(x, y, z, yaw);
+    stride(standing(x, y, z, yaw), along, p.cos())
+}
+
+pub(super) fn stride(mut a: Actor, along: f64, pace: f64) -> Actor {
     let stride = along * TAU / 15.;
-    let step = stride.sin() * p.cos().abs();
+    let step = stride.sin() * pace.abs();
     a.lift += 0.38 * step.abs();
     for j in 0..2 {
         let sign = if j == 0 { 1. } else { -1. };
         let swing = sign * step;
         a.feet[j].x = 3.7 * swing;
-        a.feet[j].z -= 2.2 * (sign * stride.cos() * p.cos()).max(0.);
+        a.feet[j].z -= 2.2 * (sign * stride.cos() * pace).max(0.);
         a.hands[j].x -= 3.9 * swing;
         a.hands[j].z -= 1. + swing.abs();
     }
@@ -170,6 +177,14 @@ fn spectator(i: usize, tick: u32, t: f64) -> Actor {
 }
 
 impl Actor {
+    pub(super) fn alarmed(mut self, t: f64) -> Self {
+        self.lean = 2.3;
+        self.lift -= 0.8;
+        self.hands[0] = DVec3::new(4., -4., -20. - t.sin());
+        self.hands[1].z -= 3.;
+        self
+    }
+
     pub fn supported(&self, grid: &Grid) -> bool {
         grid.voxel_solid(self.at.floor().as_ivec3())
     }

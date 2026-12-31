@@ -189,3 +189,50 @@ fn the_eye_sees_the_water_only_inside_the_actual_pools() {
     assert!(s.immersion([-17., 88., 140.]).is_none());
     assert!(s.immersion([149., 0., 151.]).is_none());
 }
+#[test]
+fn residents_walk_the_port_then_the_flow_takes_them_downstream() {
+    let mut p = Playground::open(Location::Flood).unwrap();
+    let poses = |p: &Playground| p.port.as_ref().unwrap().town.people.poses();
+    let start = poses(&p);
+    assert!(!start.is_empty() && start.iter().all(|pose| pose.pelvis().z > 155.));
+    run(&mut p, 60);
+    assert_ne!(poses(&p), start);
+    assert_eq!(p.port.as_ref().unwrap().town.people.fallen(), 0);
+    p.cut(Cut::Collapse);
+    let mut carried = vec![false; start.len()];
+    for _ in 0..39 {
+        run(&mut p, 10);
+        for ((hit, a), b) in carried.iter_mut().zip(&start).zip(poses(&p)) {
+            *hit |= b.pelvis().x < a.pelvis().x - 40. && b.pelvis().z < 157.;
+        }
+    }
+    assert!(p.port.as_ref().unwrap().town.people.fallen() >= 6);
+    assert!(carried.iter().filter(|hit| **hit).count() >= 2);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flood");
+    p.save(&path).unwrap();
+    let mut restored = Playground::load(Location::Flood, &path).unwrap();
+    assert_eq!(poses(&p), poses(&restored));
+    run(&mut restored, 4);
+    assert!(poses(&restored).iter().all(|p| p.pelvis().is_finite()));
+}
+
+#[test]
+fn the_v3_port_ends_before_resident_records() {
+    let (scene, _, _) = build().unwrap();
+    let mut p = Port::new(&scene).unwrap();
+    p.water.clock = 482;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v3");
+    let mut out = Writer::create(&path).unwrap();
+    p.save_environment(&mut out).unwrap();
+    // In v3 this is where the checkpoint resumes reading debris.
+    out.write(&94u32).unwrap();
+    out.commit().unwrap();
+    let mut input = Reader::open(&path).unwrap();
+    let old = Port::load(&scene, &mut input, 3).unwrap();
+    assert_eq!(input.read::<u32>().unwrap(), 94);
+    input.finish().unwrap();
+    assert_eq!(old.water.clock, 482);
+    assert_eq!(old.town.people.poses(), p.town.people.poses());
+}

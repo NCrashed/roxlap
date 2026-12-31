@@ -16,7 +16,7 @@ use roxlap_scene::{GridTransform, Scene};
 use std::{io, sync::Arc};
 pub(crate) use surface::{Sheet, View};
 
-const BED: i32 = 176;
+pub(super) const BED: i32 = 176;
 const WEST: i32 = -288;
 const SOUTH: i32 = -192;
 const DX: i32 = 8;
@@ -66,6 +66,10 @@ pub(crate) struct Port {
 
 impl Port {
     pub fn new(scene: &Scene) -> io::Result<Self> {
+        Self::with_water(scene, None)
+    }
+
+    fn with_water(scene: &Scene, saved: Option<Water>) -> io::Result<Self> {
         // Flood debris stays mobile for much longer than dry stone. Keep
         // connected slabs together until a secondary impact splits them.
         let mut town = City::district(
@@ -75,7 +79,14 @@ impl Port {
             1,
         )?;
         town.include(scene, &SITES)?;
-        let water = Water::new(scene.grid(town.grid).unwrap());
+        town.people = super::people::People::port();
+        let g = scene.grid(town.grid).unwrap();
+        let water = if let Some(mut water) = saved {
+            water.restore(g)?;
+            water
+        } else {
+            Water::new(g)
+        };
         Ok(Self {
             town,
             sheet: Arc::new(Sheet::new(&water)),
@@ -207,10 +218,22 @@ impl Port {
                 self.sheet = Arc::new(Sheet::new(&self.water));
             }
         }
+        self.town.people.advance_port(
+            scene,
+            self.town.grid,
+            |at| self.water.sample(at),
+            &mut self.town.sounds,
+        );
         self.town.step(world, scene, works, chips, focus, loads)
     }
 
     pub fn save(&self, out: &mut Writer) -> io::Result<()> {
+        self.save_environment(out)?;
+        self.town.people.save_port(out)
+    }
+
+    // Version 3 ends here. Append new records after this common prefix.
+    fn save_environment(&self, out: &mut Writer) -> io::Result<()> {
         out.write(&self.water)?;
         out.write(&self.town.settling)?;
         out.write(&self.town.shock)?;
@@ -221,16 +244,15 @@ impl Port {
         Ok(())
     }
 
-    pub fn load(scene: &Scene, input: &mut Reader) -> io::Result<Self> {
-        let mut p = Self::new(scene)?;
-        let mut water = input.read::<Water>()?;
-        water.restore(scene.grid(p.town.grid).unwrap())?;
-        p.sheet = Arc::new(Sheet::new(&water));
-        p.water = water;
+    pub fn load(scene: &Scene, input: &mut Reader, version: u32) -> io::Result<Self> {
+        let mut p = Self::with_water(scene, Some(input.read()?))?;
         p.town.settling = input.read()?;
         p.town.shock = input.read()?;
         p.town.district.load_damage(input)?;
         p.town.restore_forces(input)?;
+        if version >= 4 {
+            p.town.people = super::people::People::load_port(input)?;
+        }
         Ok(p)
     }
 }

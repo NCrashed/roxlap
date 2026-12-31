@@ -1,6 +1,6 @@
 //! Swept debris contacts against the occupied cells, even when Rapier is
 //! using a reduced pile collider. No permanent colliders on the actors.
-use super::{Cue, DVec3, N, People, Pose, ragdoll::radius};
+use super::{Cue, DVec3, People, Pose, ragdoll::radius};
 use crate::{
     edit::{PIVOT, Volume},
     play::SCALE,
@@ -14,7 +14,7 @@ impl People {
     pub fn before_step(&mut self, works: &Works, world: &PhysicsWorld) {
         self.moving.clear();
         for (index, prop) in works.props.iter().enumerate() {
-            if matches!(prop.kind, Kind::DEBRIS | Kind::BOMB)
+            if matches!(prop.kind, Kind::DEBRIS | Kind::BOMB | Kind::CARGO)
                 && let Some(body) = world.body(prop.id)
             {
                 self.moving.push((index, body));
@@ -28,7 +28,7 @@ impl People {
         if self.moving.is_empty() {
             return;
         }
-        let poses: [Pose; N] = std::array::from_fn(|i| self.pose(i));
+        let poses = self.poses();
         while let Some((index, before)) = self.moving.pop() {
             let prop = &works.props[index];
             let Some(after) = world.body(prop.id) else {

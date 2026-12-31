@@ -120,6 +120,22 @@ impl Doll {
             .all(|p| p.is_finite() && p.abs().max_element() < 100_000.)
     }
 
+    pub(super) fn step_on(
+        &mut self,
+        supports: &mut roxlap_physics::MovingSupports<15>,
+        ground: &roxlap_scene::Grid,
+        rubble: Option<&roxlap_scene::Grid>,
+    ) {
+        let contacts = supports.contacts(
+            &self.now.0,
+            std::array::from_fn(radius),
+            MAX_TRAVEL + 2.,
+            ground,
+            rubble,
+        );
+        self.step(&contacts);
+    }
+
     pub fn step(&mut self, contacts: &Contacts<'_>) {
         if self.age >= 240 && !contacts.moving() && self.resting(contacts) {
             return;

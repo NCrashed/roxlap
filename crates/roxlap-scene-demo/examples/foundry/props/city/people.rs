@@ -3,6 +3,7 @@
 pub(crate) mod costume;
 mod debris;
 mod grip;
+mod harbour;
 pub(crate) use grip::Grip;
 mod motion;
 mod ragdoll;
@@ -29,6 +30,10 @@ pub(crate) struct Pose([DVec3; 15]);
 
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct People {
+    // Port choreography has its own checkpoint record. Helios keeps its
+    // original byte layout and its own arena/market schedule.
+    #[serde(skip)]
+    harbour: Option<Box<harbour::Harbour>>,
     clock: u32,
     alarm: bool,
     down: [Option<Box<Doll>>; N],
@@ -44,14 +49,22 @@ pub(crate) struct People {
 }
 
 impl People {
+    fn count(&self) -> usize {
+        if self.harbour.is_some() {
+            harbour::COUNT
+        } else {
+            N
+        }
+    }
+
     pub fn poses(&self) -> Vec<Pose> {
-        (0..N).map(|i| self.pose(i)).collect()
+        (0..self.count()).map(|i| self.pose(i)).collect()
     }
     pub fn checked(self) -> io::Result<Self> {
         if self.down.iter().flatten().all(|d| d.valid()) {
             Ok(self)
         } else {
-            Err(io::Error::other("invalid Helios skeleton"))
+            Err(io::Error::other("invalid resident skeleton"))
         }
     }
 
@@ -72,7 +85,7 @@ impl People {
             return false;
         }
         let mut hit = false;
-        for i in 0..N {
+        for i in 0..self.count() {
             if self.hit_by_shot[i] {
                 continue;
             }
@@ -87,6 +100,9 @@ impl People {
     }
 
     fn actor(&self, i: usize, clock: u32) -> motion::Actor {
+        if let Some(port) = &self.harbour {
+            return port.actor(i, clock, self.clock);
+        }
         if (12..=13).contains(&i)
             && let Some(opponent) = &self.down[25 - i]
         {
@@ -136,16 +152,9 @@ impl People {
     ) {
         self.clock = self.clock.wrapping_add(1);
         self.alarm = wave.is_some_and(|t| t >= 150);
-        for i in 0..N {
+        for i in 0..self.count() {
             if let Some(doll) = &mut self.down[i] {
-                let contacts = self.supports.contacts(
-                    &doll.now.0,
-                    std::array::from_fn(ragdoll::radius),
-                    ragdoll::MAX_TRAVEL + 2.,
-                    ground,
-                    rubble,
-                );
-                doll.step(&contacts);
+                doll.step_on(&mut self.supports, ground, rubble);
             } else {
                 self.act(i, ground, wave, front, sounds);
             }
@@ -178,9 +187,7 @@ impl People {
             } else {
                 DVec3::ZERO
             };
-            let before = self.actor(i, self.clock.wrapping_sub(1)).pose();
-            self.down[i] = Some(Box::new(Doll::new(&actor.pose(), before, gust, i)));
-            sounds.extend(fall_voice(i, self.clock, actor.at - DVec3::Z * 18.));
+            self.fall(i, &actor, gust, sounds);
             return;
         }
         // A single call at a time, starting uphill and reaching the
@@ -192,10 +199,13 @@ impl People {
         }
     }
 
-    fn ambience(&self, out: &mut Vec<Cue>) {
-        if self.alarm {
-            return;
-        }
+    fn fall(&mut self, i: usize, actor: &motion::Actor, gust: DVec3, out: &mut Vec<Cue>) {
+        let before = self.actor(i, self.clock.wrapping_sub(1)).pose();
+        self.down[i] = Some(Box::new(Doll::new(&actor.pose(), before, gust, i)));
+        out.extend(fall_voice(i, self.clock, actor.at - DVec3::Z * 18.));
+    }
+
+    fn market(&self, out: &mut Vec<Cue>) {
         let tick = self.clock;
         // A vendor calls out, then a different stall or customer answers.
         // Leave quiet gaps even when the camera is inside the market.
@@ -203,13 +213,21 @@ impl People {
         if let Some(&(_, i)) = turns.iter().find(|&&(t, _)| t == tick % 789)
             && self.down[i].is_none()
         {
-            let at = motion::actor(i, tick, false).at - DVec3::Z * 21.;
+            let at = self.actor(i, tick).at - DVec3::Z * 21.;
             out.push(Cue::new(
                 Effect::Market,
                 at,
                 if i < 4 { 0.26 } else { 0.19 },
             ));
         }
+    }
+
+    fn ambience(&self, out: &mut Vec<Cue>) {
+        if self.alarm {
+            return;
+        }
+        let tick = self.clock;
+        self.market(out);
         if self.down[12..14].iter().any(Option::is_some) {
             return;
         }

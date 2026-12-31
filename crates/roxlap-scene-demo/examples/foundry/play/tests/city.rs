@@ -276,3 +276,40 @@ fn city_wave_survives_a_checkpoint_and_releases_editable_stone() {
             .any(|&id| loaded.works.count(id) > 100 && loaded.world.body(id).is_some())
     );
 }
+
+#[test]
+fn a_port_resident_can_be_hit_and_grabbed_before_the_flood() {
+    let mut p = Playground::open(Location::Flood).unwrap();
+    p.world.remove(p.walker);
+    p.walker = walker(&mut p.world, DVec3::new(-45., -18., 162.)).unwrap();
+    p.yaw = -std::f64::consts::FRAC_PI_2;
+    p.pitch = 0.18;
+    let mut c = Controls::default();
+    run(&mut p, &mut c, 10);
+    p.fire(false).unwrap();
+    run(&mut p, &mut c, 5);
+    assert!(p.town().unwrap().people.fallen() > 0);
+    p.begin_drag().unwrap();
+    assert!(p.drag_point().is_some());
+}
+
+#[test]
+fn the_dam_face_player_is_overtaken_by_the_wave() {
+    let mut p = Playground::open(Location::Flood).unwrap();
+    p.world.remove(p.walker);
+    p.walker = walker(&mut p.world, DVec3::new(179., 0., 162.)).unwrap();
+    let mut c = Controls::default();
+    let underwater = |p: &Playground| {
+        p.port
+            .as_ref()
+            .unwrap()
+            .sheet()
+            .immersion(p.camera().pos)
+            .is_some()
+    };
+    run(&mut p, &mut c, 20);
+    assert!(!underwater(&p));
+    p.cut(crate::props::cascade::Cut::Collapse);
+    run(&mut p, &mut c, 100);
+    assert!(underwater(&p));
+}

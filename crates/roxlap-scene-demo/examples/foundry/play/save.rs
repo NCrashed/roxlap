@@ -133,7 +133,11 @@ impl Playground {
 
     fn restore_structures(&mut self, input: &mut Reader, header: &Header) -> io::Result<()> {
         if self.location == Location::Flood {
-            self.port = Some(crate::props::city::flood::Port::load(&self.scene, input)?);
+            self.port = Some(crate::props::city::flood::Port::load(
+                &self.scene,
+                input,
+                header.version,
+            )?);
         }
         if self.location == Location::City {
             self.city = Some(super::City::load(&mut self.scene, input, header.version)?);
@@ -170,7 +174,11 @@ impl Playground {
 
 impl Header {
     fn latest(location: Location) -> u32 {
-        if location == Location::City { 7 } else { 3 }
+        match location {
+            Location::City => 7,
+            Location::Flood => 4,
+            _ => 3,
+        }
     }
 
     fn scene(&self, input: &mut Reader) -> io::Result<Scene> {

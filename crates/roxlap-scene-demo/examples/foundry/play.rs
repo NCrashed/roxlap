@@ -76,6 +76,10 @@ pub enum Location {
     Flood,
 }
 
+pub(super) fn flood_street() -> bool {
+    std::env::args().any(|a| a == "--flood-street")
+}
+
 impl Location {
     // The solar disc crosses z=-1. This is authored stone at the bottom
     // of the upper chunk. Treat that row identically for drawing and cuts.
@@ -91,7 +95,7 @@ impl Location {
             "--temple" | "--colonnade" | "--gate" | "--collapse" => Some(Self::Temple),
             "--city" | "--colosseum" | "--festival" => Some(Self::City),
             "--cascade" => Some(Self::Aqueduct),
-            "--flood" | "--dam-face" => Some(Self::Flood),
+            "--flood" | "--flood-street" | "--dam-face" => Some(Self::Flood),
             "--breach" => Some(Self::Breach),
             "--foundry" => Some(Self::Foundry),
             _ => None,
@@ -182,7 +186,9 @@ impl Experiment {
                 )
             }
             Self::Default if location == Location::Flood => {
-                if std::env::args().any(|a| a == "--dam-face") {
+                if flood_street() {
+                    (DVec3::new(-115., -5., 162.), 0., -0.08)
+                } else if std::env::args().any(|a| a == "--dam-face") {
                     (DVec3::new(179., 0., 162.), 0., -0.1)
                 } else {
                     (DVec3::new(-297., -198., 33.), 0.54, location.pitch())
@@ -194,6 +200,14 @@ impl Experiment {
             Self::Default => (location.start(), 0., location.pitch()),
         }
     }
+}
+
+// Split the borrow so contacts can also read the scene and physics world.
+fn active_town<'a>(
+    city: &'a mut Option<City>,
+    port: &'a mut Option<crate::props::city::flood::Port>,
+) -> Option<&'a mut City> {
+    city.as_mut().or_else(|| port.as_mut().map(|p| &mut p.town))
 }
 
 pub struct Playground {
@@ -462,10 +476,14 @@ impl Playground {
         self.city.as_ref().and_then(City::wave_tick)
     }
 
-    pub fn take_sounds(&mut self) -> Vec<crate::sound::city::Cue> {
+    fn town(&self) -> Option<&City> {
         self.city
-            .as_mut()
-            .or_else(|| self.port.as_mut().map(|p| &mut p.town))
+            .as_ref()
+            .or_else(|| self.port.as_ref().map(|p| &p.town))
+    }
+
+    pub fn take_sounds(&mut self) -> Vec<crate::sound::city::Cue> {
+        active_town(&mut self.city, &mut self.port)
             .map(|city| std::mem::take(&mut city.sounds))
             .unwrap_or_default()
     }
@@ -477,7 +495,7 @@ impl Playground {
             .as_ref()
             .map(crate::props::city::flood::Port::sheet);
         frame.water = self.water.as_ref().map(crate::breach::Basin::surface);
-        if let Some(city) = &self.city {
+        if let Some(city) = self.town() {
             frame.people = city.people.poses();
         }
         frame
@@ -519,7 +537,7 @@ impl Playground {
             self.works.fire(&mut self.world, muzzle, dir, heavy)?;
             // Rapier starts the sphere outside the player capsule. Cover the
             // gap to the muzzle as well when firing at arm's length.
-            if let Some(city) = &mut self.city {
+            if let Some(city) = active_town(&mut self.city, &mut self.port) {
                 city.people.new_shot();
             }
             self.sweep_ball(eye, muzzle)?;
@@ -528,7 +546,7 @@ impl Playground {
     }
 
     fn sweep_ball(&mut self, from: DVec3, to: DVec3) -> io::Result<()> {
-        if let Some(city) = &mut self.city
+        if let Some(city) = active_town(&mut self.city, &mut self.port)
             && city.people.strike(&self.scene, from, to, &mut city.sounds)
         {
             self.works.hit_person(&mut self.world)?;
@@ -634,7 +652,7 @@ impl Playground {
     // Bound the pick ray before touching the rubble stream. Either the voxel
     // surface or a nearer Rapier prop can occlude a fallen resident.
     fn pick_resident(&self) -> Option<Drag> {
-        let city = self.city.as_ref()?;
+        let city = self.town()?;
         let camera = self.camera();
         let eye = DVec3::from_array(camera.pos);
         let dir = DVec3::from_array(camera.forward);
@@ -702,7 +720,7 @@ impl Playground {
     pub fn drag_point(&self) -> Option<DVec3> {
         let joint = match self.drag?.handle {
             Handle::Rigid(joint) => joint,
-            Handle::Resident(grip) => return grip.point(&self.city.as_ref()?.people),
+            Handle::Resident(grip) => return grip.point(&self.town()?.people),
         };
         Some(self.world.joint_points(joint)?[1])
     }
@@ -726,7 +744,10 @@ impl Playground {
                     self.end_drag();
                 }
             }
-            Handle::Resident(grip) => grip.pull(&mut self.city.as_mut().unwrap().people, goal),
+            Handle::Resident(grip) => grip.pull(
+                &mut active_town(&mut self.city, &mut self.port).unwrap().people,
+                goal,
+            ),
         }
         Ok(())
     }
@@ -786,11 +807,7 @@ impl Playground {
     fn resolve_impacts(&mut self) -> io::Result<()> {
         self.listen();
         let hits = self.impacts.as_slice();
-        if let Some(city) = self
-            .city
-            .as_mut()
-            .or_else(|| self.port.as_mut().map(|p| &mut p.town))
-        {
+        if let Some(city) = active_town(&mut self.city, &mut self.port) {
             city.contact_sounds(&self.world, &self.works, &self.chips, &self.impacts);
             city.crushing
                 .contacts(&mut self.world, &mut self.works, hits)
@@ -962,7 +979,7 @@ impl Playground {
     // Sample the projectile on both sides of the same successful physics step.
     // A tick waiting on streamed terrain has no new trajectory to test.
     fn step_bodies(&mut self) -> io::Result<bool> {
-        let from = self.city.as_mut().and_then(|city| {
+        let from = active_town(&mut self.city, &mut self.port).and_then(|city| {
             city.people.before_step(&self.works, &self.world);
             self.works.ball_position(&self.world)
         });
@@ -975,7 +992,7 @@ impl Playground {
                 self.works.ball_position(&self.world).unwrap_or(start),
             )?;
         }
-        if let Some(city) = &mut self.city {
+        if let Some(city) = active_town(&mut self.city, &mut self.port) {
             city.people
                 .after_step(&self.works, &self.world, &mut city.sounds);
         }

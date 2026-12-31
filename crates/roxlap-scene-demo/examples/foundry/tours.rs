@@ -27,6 +27,8 @@ const WORKSHOP: &[(usize, Cue)] = &[
     (343, Push(1.)),
 ];
 
+const WARMUP: usize = 180;
+
 impl Viewer {
     // Walk into the court and follow the falling storeys down to the rubble.
     fn follow_galleries(&mut self, index: usize) {
@@ -93,7 +95,7 @@ impl Viewer {
     // as the window. Only successful physics steps count towards a frame.
     pub(super) fn tour(&mut self, dir: &std::path::Path) {
         std::fs::create_dir(dir).expect("choose a new directory for the tour");
-        self.advance(180);
+        self.advance(WARMUP);
         match self.play.location {
             play::Location::City => self.city_tour(dir, CityRoute::select(std::env::args())),
             play::Location::Foundry => self.foundry_tour(dir),
@@ -106,21 +108,14 @@ impl Viewer {
     fn flood_tour(&mut self, dir: &std::path::Path) {
         let mut mix = sound::city::Mix::new(420);
         self.play.take_sounds();
+        let street = play::flood_street();
+        let breach = if street { STREET_BREACH } else { 42 };
         for i in 0..420 {
-            if i == 42 {
+            if i == breach {
                 self.play.cut(props::cascade::Cut::Collapse);
             }
             self.advance(2);
-            let t = i as f64 / 419.;
-            let camera = roxlap_core::Camera::from_yaw_pitch(
-                [
-                    -297. - 28. * t,
-                    -198. + 223. * t,
-                    17. - 147. * (t * std::f64::consts::FRAC_PI_2).sin(),
-                ],
-                0.54 - 0.58 * t,
-                0.31 + 0.36 * (t * std::f64::consts::FRAC_PI_2).sin(),
-            );
+            let camera = flood_camera(i, street);
             mix.add(camera, None, self.play.take_sounds());
             self.capture_from(&dir.join(format!("{i:04}.png")), camera);
         }
@@ -181,6 +176,48 @@ impl Viewer {
         }
         recording.save(dir).expect("write tour audio");
     }
+}
+
+const STREET_BREACH: usize = 72;
+
+fn flood_camera(i: usize, street: bool) -> roxlap_core::Camera {
+    use roxlap_core::Camera;
+    let frame = i as f64;
+    let glide = |start, duration| tour::ease(frame, start, duration);
+    if !street {
+        let t = frame / 419.;
+        let lift = (t * std::f64::consts::FRAC_PI_2).sin();
+        return Camera::from_yaw_pitch(
+            [-297. - 28. * t, -198. + 223. * t, 17. - 147. * lift],
+            0.54 - 0.58 * t,
+            0.31 + 0.36 * lift,
+        );
+    }
+    // Visit the market, face the breach, then follow the surge through
+    // the square and beneath the surface before lifting over the port.
+    let (eye, yaw, pitch) = match i {
+        0..55 => ([-115. + 14. * glide(0., 55.), -5., 151.], 0., -0.08),
+        55..112 => ([124. - 11. * glide(55., 56.), 5.5, 151.], -0.055, -0.12),
+        112..153 => ([174., -26. + 6. * glide(112., 41.), 151.], 2.83, -0.03),
+        153..225 => ([-108. - 26. * glide(153., 72.), -5., 149.], 0., -0.06),
+        225..329 => {
+            let t = glide(225., 104.);
+            (
+                [149. - 66. * t, 0., 151. + 7. * t],
+                std::f64::consts::PI,
+                -0.16 + 0.32 * t,
+            )
+        }
+        _ => {
+            let t = glide(329., 90.);
+            (
+                [-251. - 65. * t, -126. + 85. * t, 1. - 132. * t],
+                0.46 - 0.32 * t,
+                0.43 + 0.23 * t,
+            )
+        }
+    };
+    Camera::from_yaw_pitch(eye, yaw, pitch)
 }
 
 // Only the walking route steers the player. A flyover should never move
@@ -272,4 +309,51 @@ fn city_routes_keep_the_camera_independent_and_trigger_only_on_the_authored_fram
             props::city::festival_camera(3.).pos
         );
     }
+}
+
+#[test]
+fn the_street_camera_starts_on_dry_land_then_passes_under_the_surge() {
+    let mut scene = play::Playground::open(play::Location::Flood).unwrap();
+    let dry = flood_camera(0, true);
+    let wet = flood_camera(248, true);
+    let sheet = || scene.port.as_ref().unwrap().sheet();
+    assert!(sheet().immersion(dry.pos).is_none());
+    assert!(sheet().immersion(wet.pos).is_none());
+    let mut controls = play::Controls::default();
+    let start = std::time::Instant::now();
+    for tick in 0..WARMUP + 249 * 2 {
+        if tick == WARMUP + STREET_BREACH * 2 {
+            scene.cut(props::cascade::Cut::Collapse);
+        }
+        while !scene.tick(&mut controls).unwrap() {
+            assert!(start.elapsed().as_secs() < 30);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if tick >= WARMUP && tick % 2 == 1 {
+            let frame = (tick - WARMUP) / 2;
+            // Keep the lens away from heads until the front overtakes this shot.
+            if frame <= STREET_BREACH + 4 {
+                let eye = glam::DVec3::from_array(flood_camera(frame, true).pos);
+                for (i, p) in scene
+                    .port
+                    .as_ref()
+                    .unwrap()
+                    .town
+                    .people
+                    .poses()
+                    .into_iter()
+                    .enumerate()
+                {
+                    assert!(
+                        eye.distance(p.head()) > 4.0,
+                        "frame {frame}, head {i} {:?}, eye {eye:?}",
+                        p.head()
+                    );
+                }
+            }
+        }
+    }
+    let wave = scene.port.as_ref().unwrap().sheet();
+    assert!(wave.immersion(wet.pos).is_some());
+    assert!(wave.immersion(flood_camera(248, false).pos).is_none());
 }
