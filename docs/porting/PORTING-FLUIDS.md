@@ -490,6 +490,32 @@ quench. Condensation skips the chimney opening and missing roof tiles.
 Beyond a vent the demo draws a short history of measured exports.
 Outdoor recirculation, smoke deposition and turbulence remain open.
 
+#### Rendering a smoky room
+
+The [Forge renderer](../../crates/roxlap-scene-demo/src/scenes/thermae/forge/gas.rs)
+packs its interpolated smoke and vapour into one 19 × 7 × 14 RGBA8
+texture (7,448 bytes). It mixes the two colours by optical depth. A
+filtered field keeps a room full of gas out of the sprite transparency
+queue, where each extra batch of layers requires another tile traversal.
+The solver, the outdoor trail and the quench bath keep their own update
+rates and geometry.
+
+For a local volume, check `renderer.supports(Feature::DensityField)`.
+Call `renderer.set_density_field(Some(field))` before rendering and
+`renderer.set_density_field(None)` on scene exit. The
+[`DensityField`](../../crates/roxlap-gpu/src/density.rs) starts at its
+minimum corner in world space. Store premultiplied RGBA in X-major order
+(X changes fastest) with opacity measured across one cell. Clear dry air
+to transparent black. The GPU reuses the texture while dimensions stay
+fixed. CPU Forge keeps the per-cell volume sprites.
+
+The [marcher](../../crates/roxlap-gpu/shaders/density.wgsl) filters cell
+centres in 3D and integrates between successive transparent sprite events.
+It clips at opaque sprites and terrain, including when the camera starts
+inside the field. The renderer accepts one axis-aligned field at a time
+and takes up to 192 samples per intersected interval. Keep the volume
+local to avoid losing small features on a long ray.
+
 For a future **sealed atmosphere**, preserve physical cell scale, free
 volume, face permeability, species mass and energy in the interfaces.
 Give sealed domains an explicit gas inventory, including background air.

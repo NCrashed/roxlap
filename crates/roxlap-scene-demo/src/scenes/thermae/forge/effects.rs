@@ -2,6 +2,7 @@
 //! what has already left the domain. Both run on the simulation clock.
 use super::{
     super::{parts::pose, pool::Pool},
+    gas::{self, Gas},
     house::{CLAY, OAK, STONE},
     model::{BASE, BATH, CYCLE, Forge, Outlet, PITCH, PORTS, TRAVEL, domain},
 };
@@ -10,6 +11,7 @@ use roxlap_render::{DynSpriteTransform as Pose, Rgb, SceneRenderer};
 use std::collections::VecDeque;
 
 pub struct Effects {
+    gas: Option<Gas>,
     smoke: Pool,
     mist: Pool,
     water: Pool,
@@ -53,8 +55,11 @@ const LIFETIME: usize = 78;
 impl Effects {
     pub fn new(r: &mut SceneRenderer) -> Self {
         Self {
-            smoke: Pool::medium(r, 0x39_30_40, 4, 50),
-            mist: Pool::medium(r, 0xe3_f6_ff, 5, 96),
+            gas: r
+                .supports(roxlap_render::Feature::DensityField)
+                .then(Gas::new),
+            smoke: Pool::medium(r, gas::SMOKE, 4, gas::SOOT_ALPHA),
+            mist: Pool::medium(r, gas::MIST, 5, gas::MIST_ALPHA),
             water: Pool::medium(r, 0x24_a8_bf, 6, 118),
             solid: Pool::new(r, [1; 3], 0xff_ff_ff),
             samples: domain()
@@ -122,8 +127,34 @@ impl Effects {
         }
     }
     fn inside(&mut self, r: &mut SceneRenderer, t: f32, a: f32) {
+        if let Some(gas) = &mut self.gas {
+            for s in &self.samples {
+                let [smoke, steam, _] = s.at(a);
+                gas.write(s.p, smoke, steam);
+            }
+            if !r.set_density_field(Some(gas.field())) {
+                self.gas = None;
+            }
+        }
+        if self.gas.is_none() {
+            self.gas_sprites(r, t, a);
+        }
         for s in &self.samples {
-            let [smoke, steam, water] = s.at(a);
+            let water = s.at(a)[2];
+            if water <= 0.0004 || (s.p[2] != 0 && !BATH.contains(&s.p)) {
+                continue;
+            }
+            let [x, y, z] = s.p.map(|n| (n * PITCH) as f32);
+            let h = BASE as f32 - z;
+            let height = PITCH as f32 * water;
+            let m = shape([x + 0.5, y + 0.5, h + height * 0.5], [6., 6., height], 0.);
+            self.water.put(r, m, 255);
+        }
+    }
+
+    fn gas_sprites(&mut self, r: &mut SceneRenderer, t: f32, a: f32) {
+        for s in &self.samples {
+            let [smoke, steam, _] = s.at(a);
             let [x, y, z] = s.p.map(|n| (n * PITCH) as f32);
             let h = BASE as f32 - z;
             let phase = x * 0.4 + y * 1.1 + h + t * 0.047;
@@ -132,19 +163,16 @@ impl Effects {
                 [7., 6.5, 7.],
                 phase.cos() * 0.32,
             );
+            let [soot, mist] = gas::strength(smoke, steam);
             if smoke > 0.0004 {
-                self.smoke.put(r, m, (smoke * 825.) as u8);
+                self.smoke.put(r, m, soot as u8);
             }
             if steam > 0.0001 {
-                self.mist.put(r, m, (steam.powf(0.7) * 590.) as u8);
-            }
-            if water > 0.0004 && (z == 0. || BATH.contains(&s.p)) {
-                let height = 6. * water;
-                let m = shape([x + 0.5, y + 0.5, h + height * 0.5], [6., 6., height], 0.);
-                self.water.put(r, m, 255);
+                self.mist.put(r, m, mist as u8);
             }
         }
     }
+
     fn outside(&mut self, r: &mut SceneRenderer, tick: u64, a: f32) {
         let mut travel = 0.;
         for (i, (samples, speed)) in self.trail.iter().enumerate() {

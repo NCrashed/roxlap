@@ -1,6 +1,7 @@
 //! A seaside smithy in section. Vents are genuine boundary conditions
 //! for the heated room. The viewing cut has no effect on the flow.
 mod effects;
+mod gas;
 mod house;
 mod model;
 mod shop;
@@ -154,7 +155,8 @@ impl DemoScene for Forge {
     fn enter(&mut self, ctx: &mut SceneCtx) {
         self.live = Some(Live::new(ctx));
     }
-    fn exit(&mut self, _: &mut SceneCtx) {
+    fn exit(&mut self, ctx: &mut SceneCtx) {
+        ctx.renderer.set_density_field(None);
         *self = Self::default();
     }
     fn on_input(&mut self, ctx: &mut SceneCtx, ev: &SceneInput) {
