@@ -350,10 +350,8 @@ impl DemoScene for AudioScene {
                 }
                 p.audio.set_source_pitch(id, self.doppler[i]);
             }
-            if run_cavity {
-                if let Some(env) = &self.env {
-                    p.audio.apply_listener(env);
-                }
+            if run_cavity && let Some(env) = &self.env {
+                p.audio.apply_listener(env);
             }
         }
 
