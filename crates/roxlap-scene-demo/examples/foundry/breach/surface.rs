@@ -1,7 +1,7 @@
 //! Project only changed pages to wet column runs, then join the surface
 //! across page boundaries. The window receives an immutable complete sheet.
 use super::layout::{COURT_FLOOR, END, FRONT, SIZE, START, origin};
-use super::{WaterJet, pressure};
+use super::{CutWater, WaterJet, pressure};
 use roxlap_fluids::flow::{FULL, FluidPage, Pos, SIDE};
 use roxlap_render::{DynSpriteTransform as Pose, SceneRenderer};
 use roxlap_scene_demo::pond::{FLOOR, MIN, Patch, Pond, wet_runs};
@@ -19,6 +19,7 @@ pub struct State {
 #[derive(Default, Debug, PartialEq)]
 pub struct Surface {
     pub state: State,
+    pub(super) wet: Vec<CutWater>,
     runs: Vec<(Pos, f32)>,
     skin: Vec<(Pos, f32)>,
     rim: BTreeMap<[i32; 2], f32>,
@@ -99,6 +100,16 @@ pub(super) fn project(page: &FluidPage) -> Page {
 }
 
 impl Surface {
+    pub(super) fn add_cuts(&mut self, wet: Vec<CutWater>) {
+        for v in &wet {
+            self.state.total += u64::from(v.water);
+            if v.voxel[0] < FRONT * SIZE {
+                self.state.released += u64::from(v.water);
+            }
+        }
+        self.wet = wet;
+    }
+
     pub(super) fn has_jets(&self) -> bool {
         !self.flight.is_empty()
     }
@@ -211,6 +222,22 @@ fn datum([x, y, z]: Pos, depth: f32) -> (Pos, f32) {
     }
 }
 
+fn cut_pose(v: CutWater) -> Pose {
+    let h = v.water as f32 / (FULL / 64) as f32;
+    let [x, y, z] = origin([0; 3]);
+    let [u, b, c] = v.voxel;
+    Pose {
+        pos: [
+            (x + u) as f32 + 0.5,
+            (y + b) as f32 + 0.5,
+            (z + c + 1) as f32 - 0.5 * h,
+        ],
+        right: [1., 0., 0.],
+        up: [0., 1., 0.],
+        forward: [0., 0., h],
+    }
+}
+
 pub struct WaterView {
     pond: Pond,
     jets: Pool,
@@ -247,6 +274,16 @@ impl WaterView {
     }
 
     fn streams(&mut self, r: &mut SceneRenderer, s: &Surface) {
+        for &jet in &s.jets {
+            if jet.amount >= MIN {
+                let xf = jet.pose();
+                let alpha = (64. + 165. * (xf.right[0] / SCALE).sqrt()) as u8;
+                self.jets.put(r, xf, alpha);
+            }
+        }
+        for &v in &s.wet {
+            self.jets.put(r, cut_pose(v), 230);
+        }
         for jet in &s.flight {
             let Some(pose) = pressure::pose(jet) else {
                 continue;
@@ -293,13 +330,6 @@ impl WaterView {
             let shine = ((phase.cos() - 0.94) * 14.).max(0.);
             self.pond.draw(r, &patch, shine);
         }
-        for &jet in &s.jets {
-            if jet.amount >= MIN {
-                let xf = jet.pose();
-                let alpha = (64. + 165. * (xf.right[0] / SCALE).sqrt()) as u8;
-                self.jets.put(r, xf, alpha);
-            }
-        }
         self.streams(r, s);
         self.jets.finish(r);
         self.pond.finish(r);
@@ -310,6 +340,19 @@ impl WaterView {
 mod tests {
     use super::*;
     use roxlap_fluids::flow::{FluidWorld, Species};
+    #[test]
+    fn cut_water_rests_on_the_bottom_of_its_exact_voxel() {
+        let v = CutWater {
+            voxel: [69, 65, 21],
+            water: 256,
+            heat: 0,
+        };
+        let pose = cut_pose(v);
+        assert_eq!(pose.pos, [-65.5, 7.5, 141.875]);
+        assert_eq!(pose.right, [1., 0., 0.]);
+        assert_eq!(pose.up, [0., 1., 0.]);
+        assert_eq!(pose.forward, [0., 0., 0.25]);
+    }
     #[test]
     fn airborne_layers_make_a_jet_and_only_the_floor_gets_a_skin() {
         let mut w = FluidWorld::default();

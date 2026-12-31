@@ -18,7 +18,9 @@ fn the_same_hole_is_reported_once_and_the_next_cut_still_works() {
     for cell in cells {
         let pos = layout::origin(cell).into();
         scene.grid_mut(id).unwrap().set_rect(pos, pos, None);
-        assert_eq!(walls.holes(&scene), vec![cell]);
+        let edits = walls.holes(&scene);
+        assert_eq!(edits.open, vec![cell]);
+        assert!(edits.mixed.is_none());
         assert!(walls.holes(&scene).is_empty());
     }
 }
@@ -36,8 +38,16 @@ fn a_restore_cannot_discard_water_or_open_a_parked_cell() {
     assert!(Stone::sample(id, grid, &mut world, false).is_err());
     assert_eq!(world.inventory().water, u64::from(FULL));
     assert!(world.park([0; 3]).unwrap());
-    let (advance, result) =
-        Driver::default().apply(&mut world, Command::Step(vec![[0; 3]], vec![]));
+    let (advance, result) = Driver::default().apply(
+        &mut world,
+        Command::Step(
+            Edits {
+                open: vec![[0; 3]],
+                ..Default::default()
+            },
+            vec![],
+        ),
+    );
     assert!(!advance && result.is_err());
 }
 
@@ -50,7 +60,10 @@ fn the_reservoir_saves_its_fall_rule_even_before_the_first_cut() {
     let (mut w, _) =
         FluidWorld::read_checkpoint(record.as_slice(), DOMAIN, 1, std::env::temp_dir()).unwrap();
     w.set_free_fall(true);
-    assert_eq!(pressure::save(&w, &[], &Flux::default()).unwrap(), record);
+    assert_eq!(
+        pressure::save(&w, &[], &Flux::default(), &pressure::Pores::default()).unwrap(),
+        record
+    );
 }
 
 #[test]
@@ -147,12 +160,12 @@ fn a_full_flight_budget_round_trips_without_an_extra_withdrawal() {
     let remaining = w.inventory();
     pressure::step(&mut w, &mut jets);
     assert_eq!(w.inventory(), remaining);
-    let record = pressure::save(&w, &jets, &Flux::default()).unwrap();
+    let record = pressure::save(&w, &jets, &Flux::default(), &pressure::Pores::default()).unwrap();
     let (_, bytes) =
         FluidWorld::read_checkpoint(record.as_slice(), 0, 1, std::env::temp_dir()).unwrap();
     assert_eq!(
         pressure::load(&bytes).unwrap(),
-        (jets.clone(), Flux::default())
+        (jets.clone(), Flux::default(), pressure::Pores::default())
     );
     jets.push(jets[0].clone());
     assert!(pressure::load(&bincode::options().serialize(&jets).unwrap()).is_err());
@@ -181,7 +194,7 @@ fn the_side_wall_and_paving_are_editable_water_boundaries() {
         assert!(grid.voxel_solid(start));
         grid.set_rect(start, start + glam::IVec3::splat(3), None);
     }
-    let holes = walls.holes(&scene);
+    let holes = walls.holes(&scene).open;
     assert_eq!(holes.len(), 2, "{holes:?}");
     assert!(cuts.iter().all(|p| holes.contains(p)));
 }
@@ -285,7 +298,10 @@ fn legacy_checkpoint_fills_a_previously_untracked_excavation_without_refilling_t
     }
     old.add([0, 15, 9], Species::Water, FULL);
     assert!(old.sample([-1, 15, 9]).is_none());
-    let record = (true, pressure::save(&old, &[], &Flux::default()).unwrap());
+    let record = (
+        true,
+        pressure::save(&old, &[], &Flux::default(), &pressure::Pores::default()).unwrap(),
+    );
     let mut basin = Basin::new(&scene, Some(&record)).unwrap();
     basin.advance(&scene, false).unwrap();
     assert_eq!(basin.state().total, u64::from(FULL));
@@ -324,7 +340,16 @@ fn a_new_riser_just_above_the_sill_can_start_pressure() {
     w.add(from, Species::Water, FULL);
     survey(&mut w);
     assert_eq!(w.tick().pressure, 0);
-    let (_, reply) = Driver::default().apply(&mut w, Command::Step(vec![to], vec![]));
+    let (_, reply) = Driver::default().apply(
+        &mut w,
+        Command::Step(
+            Edits {
+                open: vec![to],
+                ..Default::default()
+            },
+            vec![],
+        ),
+    );
     reply.unwrap();
     assert_eq!(w.tick().pressure, u64::from(FULL / 2));
     assert_eq!(w.sample(to).unwrap().water, FULL / 2);
@@ -417,7 +442,13 @@ fn checkpoint_validates_both_the_domain_and_the_face_budget() {
     flux.record([1, 0, 3], [2, 0, 3], FULL);
     assert!(flux.valid());
     flux.record([0, 0, 3], [1, 0, 3], 1);
-    let record = pressure::save(&FluidWorld::default(), &[], &flux).unwrap();
+    let record = pressure::save(
+        &FluidWorld::default(),
+        &[],
+        &flux,
+        &pressure::Pores::default(),
+    )
+    .unwrap();
     let (_, bytes) =
         FluidWorld::read_checkpoint(record.as_slice(), 0, 1, std::env::temp_dir()).unwrap();
     assert!(pressure::load(&bytes).is_err());
@@ -434,18 +465,18 @@ fn velocity_only_updates_do_not_rebuild_the_surface_or_reuse_stale_push() {
     let at = glam::DVec3::from_array(layout::origin([20, 1, 5]).map(f64::from)) + 2.;
     let mut flux = Flux::default();
     flux.record([20, 1, 5], [21, 1, 5], FULL);
-    basin.publish(false, Vec::new(), flux, 1, &Cells::new());
+    basin.publish(false, Vec::new(), flux, 1, &Cells::new(), vec![]);
     assert!(basin.sample(at).unwrap().velocity.x > 0.);
-    basin.publish(false, Vec::new(), Flux::default(), 2, &Cells::new());
+    basin.publish(false, Vec::new(), Flux::default(), 2, &Cells::new(), vec![]);
     assert_eq!(basin.sample(at).unwrap().velocity, glam::DVec3::ZERO);
     assert!(Arc::ptr_eq(&surface, &basin.surface()));
     let mut world = FluidWorld::default();
     open_panel(&mut world, 0);
     let mut jets = Vec::new();
     pressure::step(&mut world, &mut jets);
-    basin.publish(false, jets, Flux::default(), 3, &Cells::new());
+    basin.publish(false, jets, Flux::default(), 3, &Cells::new(), vec![]);
     assert!(basin.state().airborne > 0);
-    basin.publish(false, Vec::new(), Flux::default(), 4, &Cells::new());
+    basin.publish(false, Vec::new(), Flux::default(), 4, &Cells::new(), vec![]);
     assert_eq!(basin.state().airborne, 0);
 }
 
@@ -463,7 +494,10 @@ fn a_full_cistern_has_room_to_displace_water_under_the_rim() {
     assert!(w.sample([10, 10, -1]).is_none());
     w.move_solid(&[p].into(), &Cells::new(), 0).unwrap();
     w.tick();
-    let record = (true, pressure::save(&w, &[], &Flux::default()).unwrap());
+    let record = (
+        true,
+        pressure::save(&w, &[], &Flux::default(), &pressure::Pores::default()).unwrap(),
+    );
     let mut resumed = Basin::new(&scene, Some(&record)).unwrap();
     for _ in 0..10 {
         resumed.advance(&scene, false).unwrap();
@@ -573,7 +607,7 @@ fn saving_a_completed_live_impact_applies_it_once_before_the_body_snapshot() {
     let bore = [[8, 10, 5], [9, 10, 5], [10, 10, 5]];
     w.add(bore[0], Species::Water, FULL);
     let jet = w.launch_jet(&bore, 39.24).unwrap();
-    let record = pressure::save(&w, &[jet], &Flux::default()).unwrap();
+    let record = pressure::save(&w, &[jet], &Flux::default(), &pressure::Pores::default()).unwrap();
     let mut basin = Basin::new(&scene, Some(&(true, record))).unwrap();
     let solid = BuoyantVoxels {
         body,
@@ -584,12 +618,12 @@ fn saving_a_completed_live_impact_applies_it_once_before_the_body_snapshot() {
         .advance_world(&scene, true, &mut world, [solid].into_iter())
         .unwrap();
     assert_eq!(world.body(body).unwrap().velocity, DVec3::ZERO);
-    let record = basin.save_world(&mut world).unwrap();
+    let record = basin.save_world(&mut world, &scene).unwrap();
     let velocity = world.body(body).unwrap().velocity;
     assert!(velocity.x > 0.);
-    basin.save_world(&mut world).unwrap();
+    basin.save_world(&mut world, &scene).unwrap();
     let mut loaded = Basin::new(&scene, Some(&record)).unwrap();
-    loaded.save_world(&mut world).unwrap();
+    loaded.save_world(&mut world, &scene).unwrap();
     assert_eq!(world.body(body).unwrap().velocity, velocity);
 }
 
@@ -736,5 +770,198 @@ fn the_water_skin_spans_submerged_debris_but_stops_at_dry_shores_and_air_gaps() 
             "{:?}",
             surface.sheet()
         );
+    }
+}
+
+#[test]
+fn a_pin_hole_starts_at_the_actual_voxel_and_widens_without_losing_water() {
+    let (mut scene, id) = platform();
+    let mut basin = Basin::new(&scene, None).unwrap();
+    let total = basin.state().total;
+    let cut = |s: &mut Scene, x, y| {
+        s.grid_mut(id)
+            .unwrap()
+            .set_rect([-75, 7, 141].into(), [x, y, 141].into(), None);
+    };
+    cut(&mut scene, -65, 7);
+    for _ in 0..50 {
+        basin.advance(&scene, false).unwrap();
+    }
+    assert_eq!(basin.state().released, 0);
+    cut(&mut scene, -64, 7);
+    for _ in 0..32 {
+        basin.advance(&scene, false).unwrap();
+    }
+    let narrow = basin.state();
+    assert!(narrow.airborne > 0, "{narrow:?}");
+    assert_eq!(narrow.total, total);
+    let save = basin.save().unwrap();
+    let mut copy = Basin::new(&scene, Some(&save)).unwrap();
+    for _ in 0..64 {
+        basin.advance(&scene, false).unwrap();
+        copy.advance(&scene, false).unwrap();
+        assert_eq!(copy.state(), basin.state());
+    }
+    assert!(basin.state().floor > 0);
+    assert_eq!(basin.save().unwrap(), copy.save().unwrap());
+    cut(&mut scene, -64, 9);
+    for _ in 0..60 {
+        basin.advance(&scene, false).unwrap();
+    }
+    assert!(basin.state().airborne > narrow.airborne);
+    scene
+        .grid_mut(id)
+        .unwrap()
+        .set_rect([-75, 6, 140].into(), [-64, 9, 143].into(), None);
+    for _ in 0..90 {
+        basin.advance(&scene, false).unwrap();
+        assert_eq!(basin.state().total, total);
+    }
+}
+
+#[test]
+fn a_sideways_pin_jet_keeps_a_right_handed_basis_and_its_water_volume() {
+    use glam::Vec3;
+    let mut w = FluidWorld::default();
+    let bore = [[1, 0, 3], [1, 1, 3]];
+    for p in bore {
+        w.set_open(p, true);
+    }
+    w.add(bore[0], Species::Water, FULL);
+    let mut jet = w.launch_jet(&bore, 39.24).unwrap();
+    assert!(pressure::pose(&jet).is_none());
+    jet.advance(&mut w);
+    let pose = pressure::pose(&jet).unwrap();
+    let volume = Vec3::from_array(pose.right)
+        .cross(pose.up.into())
+        .dot(pose.forward.into());
+    let expected = (jet.water() as f32 / FULL as f32) * 64.;
+    assert!(
+        (volume - expected).abs() < 0.00001,
+        "{volume} vs {expected}"
+    );
+}
+
+#[test]
+fn exact_cut_masks_for_signed_chunks_preserve_the_face_and_bit_order() {
+    let (mut scene, id) = platform();
+    let grid = scene.grid_mut(id).unwrap();
+    for p in [[17, 16, 5], [1, 14, 10], [-3, -2, 11], [18, 30, 11]] {
+        let start = layout::origin(p);
+        block(grid, start, start.map(|v| v + 3), 0xff_ff_ff);
+        assert_eq!(layout::voids(grid, p), 0);
+        for i in [0, 3, 7, 24, 46, 63] {
+            let at = glam::IVec3::from(start) + glam::IVec3::new(i % 4, i / 4 % 4, i / 16);
+            grid.set_rect(at, at, None);
+            assert_eq!(layout::voids(grid, p), 1u64 << i);
+            block(grid, at.into(), at.into(), 0xff_ff_ff);
+        }
+    }
+}
+
+#[test]
+fn refined_records_reject_impossible_positions_and_preserve_dry_entrances() {
+    let key = [17, 16, 5];
+    let (mut scene, id) = platform();
+    let at = glam::IVec3::from(layout::origin(key));
+    let g = scene.grid_mut(id).unwrap();
+    g.set_rect(at, at, None);
+    let mut world = FluidWorld::for_grid(DOMAIN);
+    let mut stone = Stone::sample(id, g, &mut world, true).unwrap();
+    assert!(
+        stone
+            .restore(
+                &mut world,
+                pressure::Pores {
+                    active: vec![[0, 0, 0]],
+                    wet: vec![]
+                }
+            )
+            .is_err()
+    );
+    assert!(
+        stone
+            .restore(
+                &mut world,
+                pressure::Pores {
+                    active: vec![[17, 16, 4]],
+                    wet: vec![]
+                }
+            )
+            .is_err()
+    );
+    let mut record = pressure::Pores {
+        active: vec![key],
+        wet: vec![],
+    };
+    let encode = |pores: &pressure::Pores| {
+        let save = pressure::save(&world, &[], &Flux::default(), pores).unwrap();
+        FluidWorld::read_checkpoint(save.as_slice(), DOMAIN, 1, std::env::temp_dir())
+            .unwrap()
+            .1
+    };
+    assert_eq!(pressure::load(&encode(&record)).unwrap().2, record);
+    record.wet.push(CutWater {
+        voxel: [104, 0, 0],
+        water: 1,
+        heat: 0,
+    });
+    record.active.clear(); // Enlarged to an open cell just before saving.
+    assert!(pressure::load(&encode(&record)).is_err());
+    record.wet[0].voxel = [70, 65, 21];
+    assert_eq!(pressure::load(&encode(&record)).unwrap().2, record);
+    let mut legacy = pressure::Pores::default();
+    assert!(encode(&legacy).is_empty());
+    legacy.active.push(key);
+    assert_eq!(pressure::load(&encode(&legacy)).unwrap().2, legacy);
+    let mut s = Surface::default();
+    s.add_cuts(vec![
+        CutWater {
+            voxel: [59, 0, 0],
+            water: 103,
+            heat: 0,
+        },
+        CutWater {
+            voxel: [60, 0, 0],
+            water: 5,
+            heat: 0,
+        },
+    ]);
+    assert_eq!(s.state.total, 108);
+    assert_eq!(s.state.released, 103);
+}
+
+#[test]
+fn the_bulk_survey_matches_each_voxel_in_the_dam_and_the_stairs() {
+    let (mut scene, id) = platform();
+    let g = scene.grid_mut(id).unwrap();
+    layout::cut_gallery(g, Gallery::Fork);
+    let mut domain = layout::domain().collect::<std::collections::BTreeSet<_>>();
+    for (p, mask) in layout::masks(g) {
+        assert!(domain.remove(&p));
+        let base = glam::IVec3::from(layout::origin(p));
+        assert_eq!(
+            mask,
+            CutCells::mask(|q| !g.voxel_solid(base + glam::IVec3::from(q))),
+            "{p:?}"
+        );
+    }
+    assert!(domain.is_empty());
+}
+
+#[test]
+fn the_survey_handles_a_maximally_fragmented_vertical_column() {
+    let mut scene = Scene::new();
+    let id = scene.add_grid(GridTransform::identity());
+    let grid = scene.grid_mut(id).unwrap();
+    let [x, y, _] = layout::origin([1, 1, 0]);
+    for z in (0..256).step_by(2) {
+        grid.set_voxel([x, y, z].into(), Some(roxlap_scene::VoxColor(0x80ff_ffff)));
+    }
+    // A neighbouring run extending to the chunk bottom has no trailing
+    // sentinel. Never read old spans left in the scratch buffer.
+    block(grid, [x + 1, y, 169], [x + 1, y, 255], 0xff_ff_ff);
+    for z in 0..12 {
+        assert_eq!(layout::voids(grid, [1, 1, z]), !(1 | (1 << 32)));
     }
 }

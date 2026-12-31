@@ -574,7 +574,38 @@ fn breach_through_a_panel_with_the_ordinary_terrain_brush() {
 }
 
 #[test]
-fn breach_needs_a_clear_cell_and_resumes_on_the_same_half_step() {
+fn breach_with_the_smallest_brush_survives_saving_before_the_water_tick() {
+    let mut p = Playground::open(Location::Breach).unwrap();
+    let mut c = Controls::default();
+    let amount = p.water.as_ref().unwrap().state().total;
+    p.world.remove(p.walker);
+    p.walker = walker(&mut p.world, DVec3::new(-115., 10., 141.)).unwrap();
+    p.pitch = 0.;
+    p.yaw = 0.;
+    p.editing = true;
+    for _ in 0..3 {
+        p.scroll(-1.);
+    }
+    assert_eq!(p.brush, 0);
+    for _ in 0..4 {
+        assert!(p.edit(false).unwrap());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pin.rxsave");
+    p.save(&path).unwrap();
+    let mut copy = Playground::load(Location::Breach, &path).unwrap();
+    for world in [&mut p, &mut copy] {
+        run(world, &mut c, 80);
+        let flood = world.water.as_ref().unwrap().state();
+        assert_eq!(flood.total, amount);
+        assert!(flood.floor > 0 && flood.airborne > 0, "{flood:?}");
+        assert_eq!(world.arcade.as_ref().unwrap().standing(), 7);
+    }
+    assert_eq!(p.water.unwrap().state(), copy.water.unwrap().state());
+}
+
+#[test]
+fn breach_needs_an_open_path_and_resumes_on_the_same_half_step() {
     let mut p = Playground::open(Location::Breach).unwrap();
     let mut c = Controls::default();
     let id = p.scene.grids().next().unwrap().0;
@@ -671,7 +702,7 @@ fn breach_brush_digs_a_wet_pit_after_the_collapse() {
     run(&mut p, &mut c, 30);
     let basin = p.water.as_mut().unwrap();
     assert_eq!(basin.state().total, initial);
-    let (_, bytes) = basin.save_world(&mut p.world).unwrap();
+    let (_, bytes) = basin.save_world(&mut p.world, &p.scene).unwrap();
     let (w, _) = FluidWorld::read_checkpoint(
         bytes.as_slice(),
         crate::breach::DOMAIN,

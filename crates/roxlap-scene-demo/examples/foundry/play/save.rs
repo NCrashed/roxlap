@@ -88,7 +88,7 @@ impl Playground {
         let water = self
             .water
             .as_mut()
-            .map(|w| w.save_world(&mut self.world))
+            .map(|w| w.save_world(&mut self.world, &self.scene))
             .transpose()?;
         self.works
             .save_pile(&mut self.world, &mut self.scene, &mut self.chips, out)?;

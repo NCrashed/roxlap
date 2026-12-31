@@ -66,12 +66,62 @@ pub(super) fn inside([x, y, z]: Pos) -> bool {
     (0..3).all(|i| (START[i]..END[i]).contains(&p[i]))
 }
 
-// A chip that leaves even a thin stone membrane cannot start a flood.
-// Foundry only carves this grid. Deposited rubble has its own grid.
+// The whole vertical interval, including headroom, fits in a VXL chunk.
+// Read each of its 16 columns once even when the footprint spans chunks.
+const LAYERS: usize = END[2] as usize + 1;
+const TOP: i32 = ORIGIN[2] - SIZE;
+const BOTTOM: i32 = ORIGIN[2] + SIZE * END[2];
+const _: () = assert!(TOP >= 0 && BOTTOM <= roxlap_scene::CHUNK_SIZE_Z as i32);
+
+fn stack(g: &Grid, x: i32, y: i32) -> [u64; LAYERS] {
+    use roxlap_formats::edit::{MAXZDIM, expandrle};
+    use roxlap_scene::voxel_split;
+    let base = IVec3::from(origin([x, y, 0]));
+    let mut air = [u64::MAX; LAYERS];
+    let mut runs = [0; MAXZDIM as usize + 2];
+    for slot in 0..16 {
+        let (key, at) = voxel_split(base + IVec3::new(slot % 4, slot / 4, 0));
+        let Some(chunk) = g.chunk(key) else {
+            continue;
+        };
+        let idx = (at.x + at.y * chunk.vsid) as usize;
+        expandrle(chunk.column_data(idx), &mut runs);
+        for span in runs.as_chunks::<2>().0 {
+            if span[0] >= BOTTOM {
+                break;
+            }
+            for z in span[0].max(TOP)..span[1].min(BOTTOM) {
+                let d = z - TOP;
+                air[(d / SIZE) as usize] &= !(1u64 << (slot + 16 * (d % SIZE)));
+            }
+            if span[1] >= BOTTOM {
+                break;
+            }
+        }
+    }
+    air
+}
+
+pub(super) fn masks(g: &Grid) -> impl Iterator<Item = (Pos, u64)> + '_ {
+    (START[0]..END[0]).flat_map(move |x| {
+        (START[1]..END[1]).flat_map(move |y| {
+            stack(g, x, y)
+                .into_iter()
+                .enumerate()
+                .map(move |(i, bits)| ([x, y, i as i32 - 1], bits))
+                .filter(|(p, _)| inside(*p))
+        })
+    })
+}
+
+#[cfg(test)]
+pub(super) fn voids(g: &Grid, [x, y, z]: Pos) -> u64 {
+    stack(g, x, y)[(z + 1) as usize]
+}
+
+#[cfg(test)]
 pub(super) fn blocked(g: &Grid, p: Pos) -> bool {
-    let start = IVec3::from(origin(p));
-    (0..SIZE)
-        .any(|x| (0..SIZE).any(|y| (0..SIZE).any(|z| g.voxel_solid(start + IVec3::new(x, y, z)))))
+    voids(g, p) != u64::MAX
 }
 
 pub fn build(g: &mut Grid) {
