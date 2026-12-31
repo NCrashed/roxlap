@@ -485,6 +485,7 @@ uses the same gates and finite transfers as the solver.
 cargo run --release -p roxlap-scene-demo --example foundry -- --flood --fresh
 cargo run --release -p roxlap-scene-demo --example foundry -- --flood-street --fresh
 cargo run --release -p roxlap-scene-demo --example foundry -- --dam-face --fresh
+cargo run --release -p roxlap-scene-demo --example foundry -- --flood-lake --fresh
 ```
 
 ![The dam has just broken above the Greek port](../../docs/gallery/kallipolis.png)
@@ -503,10 +504,17 @@ speed determine when they lose their footing. Falling masonry, crates
 and a ball fired with **right-click** can also knock them down. Hold the
 left mouse button over a fallen person to pull them by a limb.
 
-To try the underwater camera, start at `--dam-face`, press **X** and
-turn back towards the fountain. As the wave passes overhead, the underside
-of the water catches the light and distant objects fade into blue-green fog.
-The player can still walk along the bottom. Swimming is not implemented.
+When the flood approaches, people head for the quay or take the steps
+between the temple columns. Shallow water collects at the foot of the
+stairs. A higher wave can run through the entrance and across the hall.
+
+Start in the reservoir with `--flood-lake --fresh` to practise swimming.
+Steer with **WASD**, hold **Ctrl** to dive or **Space** to rise faster.
+Release both keys to float with your eyes above water. Press **X**,
+dive below the upper lip of the breach and follow the current into town.
+For the view from the other side, start with `--dam-face --fresh` and
+press **X**. The player starts swimming in water at least 20 voxels deep
+and returns to walking and jumping in the shallows.
 
 ![A resident and floating cargo seen below the wave at the fountain](../../docs/gallery/kallipolis-underwater.png)
 
@@ -526,7 +534,7 @@ or a cut above the waterline stays dry.
 ### How the flood works
 
 [`Floodplain`](src/surge.rs) tracks depth and two components of horizontal
-momentum on a flat bed. Each internal face has one signed flux. Adaptive
+momentum on a flat or stepped bed. Each internal face has one signed flux. Adaptive
 substeps limit the distance a wave can travel in a single update. Solid
 walls reflect the flow and the west edge drains to the sea. Use consistent
 length and time units throughout.
@@ -541,6 +549,13 @@ let out = valley.advance(1.0 / 30.0);
 let (depth, velocity) = valley.sample([62, 23]);
 assert!((valley.volume() + out - 1.0).abs() < 1e-9);
 ```
+
+For steps, supply one elevation per cell to `advance_over` in row-major
+order. Elevation increases upwards, so the floor of a raised hall sits
+above the street. `sample` always returns depth relative to the local
+floor. At a step, only the water above the sill crosses the face. The
+vertical face supports the remaining pressure. A level pool stays at rest
+even across changes of depth. The caller supplies the bed after loading.
 
 The [city survey](../roxlap-scene-demo/examples/foundry/props/city/flood/river.rs)
 reads individual holes in the headwall. At street level, one column

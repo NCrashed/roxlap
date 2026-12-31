@@ -91,10 +91,10 @@ Press **X** to breach the wall. Watch the front divide around the piers,
 lift the cargo and knock out the supports of the aqueducts. Try **C** or
 **G** on a fresh city to bring down just one water tower.
 
-Start in the square with `--flood-street` to see the crowd scatter as the
-water approaches. For the view from below, use `--dam-face` and press **X**.
-Look up at the moving surface or turn around to watch the current carry
-people and cargo towards the fountain.
+Start in the square with `--flood-street` to follow the crowd up the
+temple steps. Watch the water pour into the hall between the columns.
+To swim, start in the reservoir with `--flood-lake`. Hold **Ctrl** to
+dive and **Space** to rise. Press **X** and swim through the breach.
 
 ![Floodwater rushing between the aqueducts of Kallipolis](docs/gallery/kallipolis.png)
 

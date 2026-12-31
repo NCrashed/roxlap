@@ -118,9 +118,11 @@ does not save unsaved changes. Closing just after **F5** waits for the write.
 Each location has one file. Use `--foundry` for `workshop.rxsave`, `--cascade`
 for `aqueduct.rxsave`, `--breach` for `breach.rxsave`, `--temple` for `temple.rxsave`,
 `--city` for `city.rxsave` or `--flood` for `kallipolis.rxsave`.
-The `--flood-street` and `--dam-face` starts share the port file. Version 4 of
-that file includes the residents’ movements and ragdolls. Loading a version 3
-port starts the residents on their original routes in the restored city.
+The `--flood-street`, `--dam-face` and `--flood-lake` starts share the port file.
+Version 5 stores the direction and last two positions of each evacuee.
+Version 4 runners resume at their last westward step. Version 3 starts
+residents on their original routes. Existing saves preserve the old
+aqueduct geometry and damage. Use `--fresh` to see the new masonry.
 The `--colonnade`, `--gate` and `--collapse` starting views share the temple file.
 Automatic resume
 keeps the saved temple preset. A scene flag selects the respawn preset

@@ -35,7 +35,7 @@ solver, debris budgets and water materials.
 
 Use a depth-averaged outdoor flood and lumped elevated stores. A full
 three-dimensional atmospheric grid per street, indoor plumbing, erosion
-of soil below the valley bed and city-wide pathfinding are out of scope.
+of soil below the valley bed and dynamic crowd avoidance are out of scope.
 
 ## First playable build
 
@@ -108,9 +108,33 @@ The crowd does not feed momentum or displaced volume back to the water.
 renderer samples the camera against the sloping water volumes in the
 published frame. This keeps a player under a full aqueduct dry. While
 immersed, the camera sees the underside of the surface, caustics on the
-street and fog that grows denser with depth. The walker keeps its normal
-controls. Use `--flood-street --tour ./street-tour` for a 14-second tour
+street and fog that grows denser with depth. Use `--flood-street --tour ./street-tour` for a 14-second tour
 that visits both sides of the waterline.
+
+### Swimming, escape routes and the temple
+
+The dry aqueducts use two tiers with the highest point of each opening
+at the centre. Each registered span carries its own end piers. Waking all
+four intact spans for ten seconds leaves them standing. The breach test
+checks that the water can still bring down a span.
+
+The street solver samples the height of the temple steps separately from
+the load-bearing walls. The pressure calculation probes shafts above
+their plinths so both sides of the doorway pass water. Terrain edits
+refresh the floor map. Water depth, buoyancy and surface height use the
+same local floor.
+
+Residents share a reverse breadth-first search from the quay and the inner
+hall. It runs on a four-voxel grid when the port opens or loads. Actors
+check their next foothold during flight. Falling debris and lost footing
+can still turn a runner into a ragdoll. The route map stays fixed while
+buildings collapse.
+
+Start at `--flood-lake --fresh` to float above the dam. **Ctrl** dives,
+**Space** rises and **WASD** steers against the current. The controller
+applies a damped vertical impulse to the same upright capsule in the
+lake, flowing openings and deep streets. At less than 20 voxels of water
+the ordinary walking controls take over.
 
 ### Limits
 
@@ -119,5 +143,5 @@ The street model represents standing supports at one height and opens
 flow paths as they fail. An elevated channel drains at its first broken
 centreline section from upstream. Stored water follows the authored
 basins. Free pieces feel the current without feeding their displacement
-back into the street calculation. Arbitrary tunnels, a changing street
-bed, floating reservoirs and swimming remain open.
+back into the street calculation. Arbitrary tunnels, erosion of the valley bed and
+floating reservoirs remain open.
