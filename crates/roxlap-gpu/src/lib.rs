@@ -46,6 +46,7 @@ pub mod sprite_model;
 
 mod aerial;
 mod bindings;
+mod density;
 mod device;
 mod frame;
 mod lights;
@@ -68,6 +69,7 @@ mod volume;
 pub use aerial::AerialFog;
 pub use camera::Camera;
 pub use decompress::{CHUNK_Z, ChunkUpload, decompress_chunk};
+pub use density::DensityField;
 pub use frame::{GpuViewCutout, GridWorldTransform, SceneView};
 pub use grid::{GridUpload, bounding_box_of};
 #[cfg(not(target_arch = "wasm32"))]

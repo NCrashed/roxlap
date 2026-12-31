@@ -217,6 +217,10 @@ fn budget_value(raw: u32) -> u32 {
 }
 
 impl GpuBackend {
+    pub(crate) fn set_density_field(&mut self, field: Option<crate::DensityField<'_>>) -> bool {
+        self.gpu.set_density_field(field)
+    }
+
     /// Backend-agnostic field seeding shared by the native + wasm
     /// constructors, given an already-initialised [`GpuRenderer`].
     fn from_gpu(gpu: GpuRenderer, opts: &RenderOptions) -> Self {
@@ -719,7 +723,7 @@ impl GpuBackend {
         };
         if let Some(resident) = &self.resident {
             self.gpu.render_scene(&view(resident), sprite_fog);
-        } else if !self.sprite_instances.is_empty() {
+        } else if !self.sprite_instances.is_empty() || self.gpu.has_density_field() {
             // Sprite-only scene (no voxel grids — e.g. an asset/model
             // viewer). Render through a zero-grid resident so the scene
             // pass fills the sky background + far depth and the sprite

@@ -11,9 +11,10 @@ use crate::bindings::{
 use crate::shader_src::scene_shader_source;
 
 /// A pass with and without its shadow rays.
+#[derive(Default)]
 struct Lighting {
-    shadowed: wgpu::ComputePipeline,
-    simple: wgpu::ComputePipeline,
+    shadowed: OnceLock<wgpu::ComputePipeline>,
+    simple: OnceLock<wgpu::ComputePipeline>,
 }
 
 pub(super) struct MarchPipelines {
@@ -24,9 +25,8 @@ pub(super) struct MarchPipelines {
     entry: &'static str,
     specialize: bool,
     sun_only: OnceLock<wgpu::ComputePipeline>,
-    shadowed: OnceLock<wgpu::ComputePipeline>,
-    simple: OnceLock<wgpu::ComputePipeline>,
-    layered: OnceLock<Lighting>,
+    opaque: Lighting,
+    layered: Lighting,
 }
 
 impl MarchPipelines {
@@ -45,9 +45,8 @@ impl MarchPipelines {
             entry,
             specialize,
             sun_only: OnceLock::new(),
-            shadowed: OnceLock::new(),
-            simple: OnceLock::new(),
-            layered: OnceLock::new(),
+            opaque: Lighting::default(),
+            layered: Lighting::default(),
             volume: OnceLock::new(),
         }
     }
@@ -116,38 +115,45 @@ impl MarchPipelines {
         shadows: bool,
         layered: bool,
     ) -> &wgpu::ComputePipeline {
-        if !layered {
-            return self.unlayered(device, shadows);
+        // Terrain still prewarms both shadow settings on the first frame.
+        if !layered && !shadows && self.sun_only.get().is_some() {
+            return self.opaque_variant(device, true);
         }
-        // The loader prepares opaque variants separately. Layered terrain
-        // compiles both shadow settings on its first frame.
-        let lighting = self.layered.get_or_init(|| {
-            let shadowed = self.build(device, false, layered);
-            // Lower-limit devices already use a stub for sprite shadows.
-            let simple = if self.specialize {
-                self.build(device, true, layered)
-            } else {
-                shadowed.clone()
-            };
-            Lighting { shadowed, simple }
-        });
-        if shadows {
-            &lighting.shadowed
+        let shadowed = self.variant(device, false, layered);
+        let simple = self.variant(device, true, layered);
+        if shadows { shadowed } else { simple }
+    }
+
+    pub(super) fn sprites(
+        &self,
+        device: &wgpu::Device,
+        shadows: bool,
+        density: bool,
+    ) -> &wgpu::ComputePipeline {
+        if density {
+            // A local volume is opt-in. Avoid compiling a second gas
+            // marcher until the scene actually switches shadow modes.
+            self.variant(device, !shadows, true)
         } else {
-            &lighting.simple
+            self.select(device, shadows, false)
         }
     }
 
-    /// The sprite shader only specializes shadow reception. It never uses
-    /// the terrain shader's translucent-layer traversal.
-    pub(super) fn unlayered(&self, device: &wgpu::Device, shadows: bool) -> &wgpu::ComputePipeline {
-        // Keep both variants ready even for callers without a loading screen.
-        if !shadows && self.sun_only.get().is_some() {
-            return self.opaque_variant(device, true);
-        }
-        let shadowed = self.opaque_variant(device, false);
-        let simple = self.opaque_variant(device, true);
-        if shadows { shadowed } else { simple }
+    fn variant(
+        &self,
+        device: &wgpu::Device,
+        simple: bool,
+        layered: bool,
+    ) -> &wgpu::ComputePipeline {
+        // Lower-limit devices already use a stub for sprite shadows.
+        let simple = simple && self.specialize;
+        let family = if layered { &self.layered } else { &self.opaque };
+        let slot = if simple {
+            &family.simple
+        } else {
+            &family.shadowed
+        };
+        slot.get_or_init(|| self.build(device, simple, layered))
     }
 
     pub(super) fn opaque_variant(
@@ -155,10 +161,7 @@ impl MarchPipelines {
         device: &wgpu::Device,
         simple: bool,
     ) -> &wgpu::ComputePipeline {
-        // Lower-limit devices already use a stub for sprite shadows.
-        let simple = simple && self.specialize;
-        let slot = if simple { &self.simple } else { &self.shadowed };
-        slot.get_or_init(|| self.build(device, simple, false))
+        self.variant(device, simple, false)
     }
 }
 
@@ -234,15 +237,22 @@ mod tests {
         };
         assert_eq!(run(&terrain, false, false), 2);
         assert_eq!(run(&terrain, true, false), 1);
-        assert!(terrain.layered.get().is_none());
+        assert!(terrain.layered.shadowed.get().is_none() && terrain.layered.simple.get().is_none());
         assert_eq!(run(&terrain, false, true), 4);
         assert_eq!(run(&terrain, true, true), 3);
-        assert!(terrain.layered.get().is_some());
+        assert!(terrain.layered.shadowed.get().is_some() && terrain.layered.simple.get().is_some());
         assert_eq!(run(&terrain, false, false), 2);
+
+        let smoke = build(true);
+        let lit = smoke.sprites(device, true, true);
+        assert!(smoke.layered.simple.get().is_none());
+        assert_eq!(lit, smoke.sprites(device, true, true));
+        assert_ne!(lit, smoke.sprites(device, false, true));
+        assert!(smoke.opaque.simple.get().is_none() && smoke.opaque.shadowed.get().is_none());
 
         let glass = build(true);
         assert_eq!(run(&glass, false, true), 4);
-        assert!(glass.shadowed.get().is_none() && glass.simple.get().is_none());
+        assert!(glass.opaque.shadowed.get().is_none() && glass.opaque.simple.get().is_none());
 
         // No shadow bindings means both choices share the same stub.
         let stub = build(false);
@@ -278,9 +288,9 @@ mod tests {
                         PostProcess => None,
                     };
                     if let Some(pass) = pass {
-                        assert!(pass.shadowed.get().is_some());
+                        assert!(pass.opaque.shadowed.get().is_some());
                         assert_eq!(
-                            pass.simple.get().is_some(),
+                            pass.opaque.simple.get().is_some(),
                             matches!(stage, TerrainSimple | SpritesSimple)
                         );
                     }
@@ -295,14 +305,22 @@ mod tests {
                 (loader.terrain(), true),
                 (loader.sprites().as_ref(), shadows),
             ] {
-                let full = march.shadowed.get().expect("ready before the first frame");
-                assert_eq!(march.simple.get().is_some(), specialized);
-                assert_eq!(march.unlayered(&gpu.device, true), full);
+                let full = march
+                    .opaque
+                    .shadowed
+                    .get()
+                    .expect("ready before the first frame");
+                assert_eq!(march.opaque.simple.get().is_some(), specialized);
+                assert_eq!(march.sprites(&gpu.device, true, false), full);
                 assert_eq!(
-                    march.unlayered(&gpu.device, false),
-                    march.simple.get().unwrap_or(full)
+                    march.sprites(&gpu.device, false, false),
+                    march.opaque.simple.get().unwrap_or(full)
                 );
-                assert!(march.layered.get().is_none() && march.volume.get().is_none());
+                assert!(
+                    march.layered.shadowed.get().is_none()
+                        && march.layered.simple.get().is_none()
+                        && march.volume.get().is_none()
+                );
             }
         }
     }

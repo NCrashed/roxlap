@@ -43,6 +43,7 @@ struct Uniform {
     water: vec4<f32>,
     caustic_color: vec4<f32>,
     aerial: array<vec4<f32>, 6>,
+    density: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: Uniform;
 @group(0) @binding(1) var<storage, read> occupancy: array<u32>;
@@ -309,7 +310,7 @@ struct Blend {
 
 // Apply coincident skins together, then integrate the active media up to
 // the next surface or volume boundary, which can be inside another voxel.
-fn advance(b: ptr<function, Blend>, distance: f32) {
+fn advance(b: ptr<function, Blend>, dir: vec3<f32>, start: f32, end: f32) {
     if ((*b).surface.a > 0.0) {
         let scale = (1.0 - (*b).through) / (*b).surface.a;
         (*b).rgb += (*b).trans * scale * (*b).surface.rgb;
@@ -317,10 +318,10 @@ fn advance(b: ptr<function, Blend>, distance: f32) {
         (*b).through = 1.0;
         (*b).surface = vec4<f32>(0.0);
     }
-    if ((*b).medium.a > 0.0) {
-        let through = exp2(-(*b).medium.a * distance);
-        (*b).rgb += (*b).trans * ((1.0 - through) / (*b).medium.a) * (*b).medium.rgb;
-        (*b).trans *= through;
+    if (LAYERED_MARCH) {
+        through_field(b, dir, start, end);
+    } else {
+        attenuate(b, (*b).medium, end - start);
     }
 }
 
@@ -422,9 +423,13 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
     );
 
     // GPU.10.3 — loop only the instances binned to this pixel's tile.
-    let tile = (gid.y / u.tile_size) * u.tiles_x + (gid.x / u.tile_size);
-    let offset = tile_ranges[2u * tile];
-    let count = tile_ranges[2u * tile + 1u];
+    var count = 0u;
+    var offset = 0u;
+    if (u.instance_count != 0u) {
+        let tile = (gid.y / u.tile_size) * u.tiles_x + (gid.x / u.tile_size);
+        offset = tile_ranges[2u * tile];
+        count = tile_ranges[2u * tile + 1u];
+    }
 
     // Find the nearest voxel of all sprites, and light only that one. Unless
     // it is translucent, nothing is in front of it.
@@ -436,7 +441,17 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
         let h = march_instance(tile_instances[offset + k], ray_dir, best.t, false, &events);
         if (h.hit) { best = h; }
     }
-    if (!best.hit) { return; }
+    var layers: Blend;
+    layers.trans = 1.0;
+    layers.through = 1.0;
+    if (!best.hit) {
+        if (LAYERED_MARCH) {
+            through_field(&layers, ray_dir, 0.0, terrain_t);
+            let bg = unpack4x8unorm(output[pix]);
+            output[pix] = pack4x8unorm(vec4<f32>(layers.rgb + layers.trans * bg.rgb, bg.a));
+        }
+        return;
+    }
 
     var inst = instances[best.inst_idx];
     var m = models[inst.model_id];
@@ -446,9 +461,6 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
         mm = materials[voxel_material(m, vidx, inst.material)];
     }
 
-    var layers: Blend;
-    layers.trans = 1.0;
-    layers.through = 1.0;
     if (mm.mode != 0u) {
         var cursor = 0.0;
         var skip = 0u;
@@ -468,7 +480,7 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let e = events.items[i];
                 if (e.t >= best.t) { break; }
                 if (e.t > cursor) {
-                    advance(&layers, e.t - cursor);
+                    advance(&layers, ray_dir, cursor, e.t);
                     cursor = e.t;
                     skip = 0u;
                 }
@@ -480,13 +492,15 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
             // only need to recover light the nearer events let through.
             if (!events.more || i < events.count || i == 0u || layers.trans < 1e-8) { break; }
         }
-        advance(&layers, best.t - cursor);
+        advance(&layers, ray_dir, cursor, best.t);
         if (best.hit) {
             inst = instances[best.inst_idx];
             m = models[inst.model_id];
             vidx = voxel_index(m, best.cell);
             mm = materials[voxel_material(m, vidx, inst.material)];
         }
+    } else if (LAYERED_MARCH) {
+        through_field(&layers, ray_dir, 0.0, best.t);
     }
 
     let opaque = best.hit;

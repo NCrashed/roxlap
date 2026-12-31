@@ -24,12 +24,13 @@ fn replace_stub(source: &str, name: &str, with: &str) -> String {
 /// so that sprites receive its shadows.
 pub(crate) fn sprite_shader_source(capable: bool) -> String {
     let base = include_str!("../shaders/sprite_model_dda.wgsl");
+    let density = include_str!("../shaders/density.wgsl");
     if !capable {
-        return [COMMON, SPRITE_MODEL, base].join("\n");
+        return [COMMON, SPRITE_MODEL, base, density].join("\n");
     }
     let shadows = include_str!("../shaders/sprite_terrain_shadow.wgsl");
     let base = replace_stub(base, "XS4_STUB", shadows);
-    [COMMON, SPRITE_MODEL, GRID_MARCH, &base].join("\n")
+    [COMMON, SPRITE_MODEL, GRID_MARCH, &base, density].join("\n")
 }
 
 /// The terrain pass. `capable` devices have room for the sprites' bindings,

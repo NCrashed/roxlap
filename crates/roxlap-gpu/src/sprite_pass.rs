@@ -5,7 +5,7 @@ use crate::shader_loader::Shared;
 use bytemuck::{Pod, Zeroable};
 
 use crate::bindings::{
-    BindGroupCache, Bindings, GrowBuffer, bgl_storage_entries, bgl_storage_entry,
+    BindGroupCache, Bindings, Bound, GrowBuffer, bgl_storage_entries, bgl_storage_entry,
     bgl_uniform_entry, bind_group_layout, shader, uniform_buffer,
 };
 use crate::frame::{SceneFrame, SceneView, with_w};
@@ -20,12 +20,13 @@ use crate::sprite_model::{
 };
 use crate::{GpuRenderer, GridWorldTransform, SpriteInstance, SpriteModelRegistry};
 
-/// The sprite pass, compiled when the first sprite is uploaded.
+/// Composites sprites and an optional gas volume in the same depth order.
 pub(crate) struct SpritePass {
     pub(crate) pipelines: Shared<MarchPipelines>,
     uniform: wgpu::Buffer,
     materials: GrowBuffer,
     pub(crate) lights: GrowBuffer,
+    pub(crate) density: crate::density::DensityTexture,
     bind_group: BindGroupCache,
 }
 
@@ -90,6 +91,7 @@ pub(crate) struct SpriteModelUniform {
     _pad_xs: [u32; 2],
     caustics: [[f32; 4]; 2],
     aerial: [[f32; 4]; 6],
+    density: [f32; 4],
 }
 
 impl SpritePass {
@@ -101,6 +103,12 @@ impl SpritePass {
         entries.push(bgl_storage_entry(7, false)); // colour
         entries.extend(bgl_storage_entries(8..=13)); // tiles, shading, materials
         entries.push(bgl_storage_entry(15, true)); // lights
+        entries.push(crate::bindings::bgl_texture_entry(
+            14,
+            wgpu::TextureSampleType::Float { filterable: true },
+            wgpu::TextureViewDimension::D3,
+        ));
+        entries.push(crate::bindings::bgl_sampler_entry(25));
         if shadows {
             entries.extend(bgl_storage_entries(16..=24));
         }
@@ -127,6 +135,7 @@ impl SpritePass {
                 size_of_val(palette.rows.as_ref()) as u64,
             ),
             lights: GrowBuffer::storage(device, "roxlap-gpu sprites.lights", 4096),
+            density: crate::density::DensityTexture::new(device),
             bind_group: BindGroupCache::default(),
         }
     }
@@ -140,6 +149,39 @@ impl SpritePass {
         self.materials.write(device, queue, palette.rows.as_slice());
     }
 
+    fn model_bindings(&self, registry: Option<&SpriteRegistryResident>) -> [(u32, Bound); 10] {
+        let Some(registry) = registry else {
+            // A field can render alone. With zero instances the shader never
+            // reads the model data, so reuse a sufficiently large read-only buffer.
+            return [1, 2, 3, 4, 5, 8, 9, 10, 11, 13].map(|i| (i, self.materials.get().into()));
+        };
+        [
+            (1, (&registry.occupancy).into()),
+            (2, (&registry.colors).into()),
+            (3, (&registry.color_offsets).into()),
+            (4, (&registry.model_meta).into()),
+            (5, (&registry.instances).into()),
+            (8, (&registry.tile_ranges).into()),
+            (9, (&registry.tile_instances).into()),
+            (10, (&registry.dirs).into()),
+            (11, (&registry.colmul).into()),
+            (13, (&registry.materials_vox).into()),
+        ]
+    }
+
+    pub(crate) fn set_density(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        field: Option<crate::DensityField<'_>>,
+    ) -> bool {
+        if field.is_none() && self.density.active() {
+            // There might never be another sprite frame to evict the old texture.
+            self.bind_group = BindGroupCache::default();
+        }
+        self.density.upload(device, queue, field)
+    }
+
     /// Write this frame's uniform and return the pass's bind group.
     /// `terrain` holds the shadow march's bindings, if it was compiled in.
     pub(crate) fn prepare(
@@ -147,28 +189,23 @@ impl SpritePass {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         uniform: &SpriteModelUniform,
-        registry: &SpriteRegistryResident,
+        registry: Option<&SpriteRegistryResident>,
         target: &MarchTarget,
         terrain: Bindings,
     ) -> wgpu::BindGroup {
-        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(uniform));
-        let mut bindings: Bindings = vec![
-            (0, (&self.uniform).into()),
-            (1, (&registry.occupancy).into()),
-            (2, (&registry.colors).into()),
-            (3, (&registry.color_offsets).into()),
-            (4, (&registry.model_meta).into()),
-            (5, (&registry.instances).into()),
+        let mut uniform = *uniform;
+        uniform.density = self.density.params;
+        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
+        let mut bindings = Bindings::with_capacity(17 + terrain.len());
+        bindings.extend([
+            (0, Bound::from(&self.uniform)),
             (6, (&target.depth).into()),
             (7, (&target.color).into()),
-            (8, (&registry.tile_ranges).into()),
-            (9, (&registry.tile_instances).into()),
-            (10, (&registry.dirs).into()),
-            (11, (&registry.colmul).into()),
             (12, self.materials.get().into()),
-            (13, (&registry.materials_vox).into()),
             (15, self.lights.get().into()),
-        ];
+        ]);
+        bindings.extend(self.model_bindings(registry));
+        bindings.extend(self.density.bindings());
         bindings.extend(terrain);
         let layout = &self.pipelines.bgl;
         self.bind_group

@@ -17,7 +17,7 @@ use crate::post::{FrameTargets, Grade};
 use crate::projected_sun::SunAtlas;
 use crate::scene_pass::{SceneInputs, SpriteCasters};
 use crate::sky::SkyPanorama;
-use crate::sprite_model::SpriteRegistryResident;
+use crate::sprite_model::{SpriteRegistryResident, VisibleSprites};
 use crate::sprite_pass::{SpritePass, sprite_uniform};
 use crate::{
     GpuInitError, GpuRendererSettings, GpuViewCutout, PosterizeGpu, RenderResolution, SceneLights,
@@ -518,6 +518,49 @@ impl GpuRenderer {
                 .any(|light| light.casts_shadow)
     }
 
+    fn ensure_sprite_pass(&mut self) {
+        self.sprite_pass.get_or_insert_with(|| {
+            let mut pass = SpritePass::new(
+                &self.device,
+                &self.sprite_palette,
+                self.shaders.sprites().clone(),
+            );
+            pass.write_materials(&self.device, &self.queue, &self.sprite_palette);
+            pass
+        });
+    }
+
+    fn prepare_sprite_pass(&mut self, sprites: Option<VisibleSprites>) -> Option<VisibleSprites> {
+        if sprites.is_some() {
+            self.ensure_sprite_pass();
+            return sprites;
+        }
+        // The gas can cover the screen even when the sprite bins are empty.
+        self.has_density_field().then_some(VisibleSprites {
+            count: 0,
+            tiles_x: 0,
+        })
+    }
+
+    /// Replace the scene's gas volume, or clear it with `None`. Returns
+    /// false for an invalid layout or extent and keeps the previous field.
+    pub fn set_density_field(&mut self, field: Option<crate::DensityField<'_>>) -> bool {
+        if field.is_some() {
+            self.ensure_sprite_pass();
+        }
+        self.sprite_pass
+            .as_mut()
+            .is_none_or(|pass| pass.set_density(&self.device, &self.queue, field))
+    }
+
+    /// Whether a gas volume must be drawn even when there are no sprites.
+    #[must_use]
+    pub fn has_density_field(&self) -> bool {
+        self.sprite_pass
+            .as_ref()
+            .is_some_and(|p| p.density.active())
+    }
+
     /// Draw the grids and sprites of one frame. [`Self::present`] shows
     /// it, after any overlays. `fog` hides sprites the player can't see;
     /// terrain fog comes from [`Self::set_fog_mask`].
@@ -534,6 +577,7 @@ impl GpuRenderer {
         };
         self.prepare_targets();
         let sprites = self.cull_sprites(view, fog);
+        let visible = self.prepare_sprite_pass(sprites);
         let shadows = self.scene_lights.needs_shadows();
         let sun_only = self.sun_only(view);
 
@@ -609,13 +653,8 @@ impl GpuRenderer {
             targets.march.size,
         );
         // After the terrain, whose depth the sprites are tested against.
-        if let (Some(visible), Some(registry)) = (sprites, &self.sprite_registry) {
-            let pass = self.sprite_pass.get_or_insert_with(|| {
-                let mut pass =
-                    SpritePass::new(device, &self.sprite_palette, self.shaders.sprites().clone());
-                pass.write_materials(device, queue, &self.sprite_palette);
-                pass
-            });
+        if let (Some(visible), Some(pass)) = (visible, &mut self.sprite_pass) {
+            let registry = self.sprite_registry.as_ref();
             let counts = *self.sprite_light_counts.get_or_insert_with(|| {
                 let (lights, counts) = pack_sprite_lights(&self.scene_lights);
                 pass.lights.write(device, queue, &lights);
@@ -631,7 +670,8 @@ impl GpuRenderer {
             dispatch_pixels(
                 &mut encoder,
                 "roxlap-gpu sprites",
-                pass.pipelines.unlayered(device, shadows),
+                pass.pipelines
+                    .sprites(device, shadows, pass.density.active()),
                 &group,
                 targets.march.size,
             );

@@ -19,6 +19,7 @@ pub enum Backend {
 /// |---|---|---|
 /// | [`Capture`](Self::Capture) | ✅ | ✅ native (❌ wasm — WebGPU can't block) |
 /// | [`SkyPanorama`](Self::SkyPanorama) | ❌ (use [`FrameParams::sky`](crate::FrameParams::sky)) | ✅ |
+/// | [`DensityField`](Self::DensityField) | ❌ | ✅ |
 /// | [`VolumetricLight`](Self::VolumetricLight) | ❌ | ✅ |
 /// | [`CarveActiveSprite`](Self::CarveActiveSprite) | ❌ | ✅ |
 /// | [`TranslucentSpriteMaterials`](Self::TranslucentSpriteMaterials) | ✅ | ✅ (TV.3) |
@@ -35,6 +36,8 @@ pub enum Feature {
     SkyPanorama,
     /// [`FrameParams::volumetric_light`](crate::FrameParams::volumetric_light) scatters light in air.
     VolumetricLight,
+    /// [`SceneRenderer::set_density_field`](crate::SceneRenderer::set_density_field) draws a filtered gas volume.
+    DensityField,
     /// [`SceneRenderer::carve_active_sprite`](crate::SceneRenderer::carve_active_sprite) carves.
     CarveActiveSprite,
     /// Per-voxel / per-instance **sprite** materials composite

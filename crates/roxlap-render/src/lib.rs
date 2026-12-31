@@ -128,8 +128,8 @@ pub use roxlap_formats::voxel_clip::{
     DecodeError, DecodedClip, LoopMode, StreamingClip, VoxelClip, VoxelFrame,
 };
 pub use roxlap_gpu::{
-    AerialFog, GpuBackends, GpuInitError, GpuInitStage, GpuRendererSettings, PowerPreference,
-    SceneUploadProgress, ShaderLoader, ShaderStage, VolumetricLight,
+    AerialFog, DensityField, GpuBackends, GpuInitError, GpuInitStage, GpuRendererSettings,
+    PowerPreference, SceneUploadProgress, ShaderLoader, ShaderStage, VolumetricLight,
 };
 // Re-exported so hosts can name the [`SceneRenderer::new`] bounds
 // without adding a direct `raw-window-handle` dependency of their own.
@@ -476,6 +476,17 @@ impl SceneRenderer {
         ))))
     }
 
+    /// Upload one persistent world-space gas volume. Subsequent uploads of
+    /// the same dimensions reuse the texture. Pass `None` on scene exit.
+    /// Returns false on CPU or for invalid geometry or slice length, leaving
+    /// any existing field unchanged. See [`DensityField`] for the pixel format.
+    pub fn set_density_field(&mut self, field: Option<DensityField<'_>>) -> bool {
+        match &mut self.inner {
+            BackendImpl::Gpu(g) => g.set_density_field(field),
+            BackendImpl::Cpu(_) => false,
+        }
+    }
+
     /// Which backend was selected.
     #[must_use]
     pub fn backend(&self) -> Backend {
@@ -498,7 +509,10 @@ impl SceneRenderer {
                 // GPU capture is a blocking readback — native only.
                 !gpu || cfg!(not(target_arch = "wasm32"))
             }
-            Feature::SkyPanorama | Feature::CarveActiveSprite | Feature::VolumetricLight => gpu,
+            Feature::SkyPanorama
+            | Feature::CarveActiveSprite
+            | Feature::VolumetricLight
+            | Feature::DensityField => gpu,
             // Translucency landed on BOTH backends in the TV stage
             // (TV.3 sprites / TV.6 terrain, GPU visually verified);
             // QE.7a shipped this table stale — saying `!gpu` — and the

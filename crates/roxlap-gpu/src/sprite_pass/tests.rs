@@ -104,6 +104,7 @@ fn sample_lit(
         has_translucent: u32::from(palette.translucent),
         ..SpriteModelUniform::zeroed()
     };
+    uni.density = pass.density.params;
     uni.point_light_count = u32::from(point.is_some());
     lights(&mut uni);
     let point = point.unwrap_or_else(GpuPointLight::zeroed);
@@ -116,34 +117,27 @@ fn sample_lit(
     };
     let storage = BufferUsages::STORAGE;
     let output = buf(&[0, 0, 0, 255], storage | BufferUsages::COPY_SRC);
-    let buffers = vec![
+    let buffers = [
         (0, buf(bytemuck::bytes_of(&uni), BufferUsages::UNIFORM)),
-        (1, reg.occupancy),
-        (2, reg.colors),
-        (3, reg.color_offsets),
-        (4, reg.model_meta),
-        (5, reg.instances),
         (6, buf(&terrain.to_ne_bytes(), storage)),
         (7, output.clone()),
-        (8, reg.tile_ranges),
-        (9, reg.tile_instances),
-        (10, reg.dirs),
-        (11, reg.colmul),
         (
             12,
             buf(bytemuck::cast_slice(palette.rows.as_slice()), storage),
         ),
-        (13, reg.materials_vox),
         (15, buf(bytemuck::bytes_of(&point), storage)),
     ];
     let mut bindings: Bindings = buffers.iter().map(|(b, buf)| (*b, buf.into())).collect();
+    bindings.extend(pass.density.bindings());
+    bindings.extend(pass.model_bindings((!objects.is_empty()).then_some(&reg)));
     bindings.extend(casters.iter().cloned());
     let group = bind_group(device, "depth test", &pass.pipelines.bgl, &bindings);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     dispatch_pixels(
         &mut encoder,
         "depth test",
-        pass.pipelines.unlayered(device, !casters.is_empty()),
+        pass.pipelines
+            .sprites(device, !casters.is_empty(), pass.density.active()),
         &group,
         (1, 1),
     );
@@ -556,4 +550,86 @@ fn world_volume_matches_split_boxes_and_stops_at_terrain() {
     );
     whole.flags = 0;
     assert_eq!(sample(&gpu, &pass, &[&whole], 12., None), [0, 0, 128, 255]);
+}
+
+#[test]
+fn density_stops_at_terrain_and_opaque_sprites_and_blends_across_glass() {
+    let Some((gpu, mut pass)) = sprite_pass() else {
+        return;
+    };
+    let field = crate::DensityField {
+        origin: [-1., 2., -1.],
+        cell_size: 2.,
+        dimensions: [1, 3, 1],
+        voxels: &[[128, 0, 0, 128]; 3],
+    };
+    assert!(pass.density.upload(&gpu.device, &gpu.queue, Some(field)));
+    let draw = |sprites: &[&Sprite], depth| sample(&gpu, &pass, sprites, depth, None);
+    let far = Sprite::axis_aligned(Kv6::solid_cube(2, BLUE), [0., 12., 0.]);
+    let near = Sprite::axis_aligned(Kv6::solid_cube(2, BLUE), [0., 5., 0.]);
+    assert_eq!(draw(&[&far], 1.), [0, 0, 0, 255]);
+    assert_eq!(draw(&[], 4.), [128, 0, 0, 255]);
+    assert_eq!(draw(&[&far], 4.), [128, 0, 0, 255]);
+    assert_eq!(draw(&[&near], 100.), [128, 0, 127, 10]);
+    let mut glass = Sprite::axis_aligned(Kv6::solid_cube(2, GLASS), [0., 5., 0.]);
+    glass.material = 1;
+    let px = draw(&[&glass, &far], 100.);
+    for (got, want) in px.into_iter().zip([176, 64, 16, 28]) {
+        assert!(got.abs_diff(want) <= 1, "{px:?}");
+    }
+    assert!(pass.density.upload(&gpu.device, &gpu.queue, None));
+    assert_eq!(sample(&gpu, &pass, &[&near], 100., None), [0, 0, 255, 10]);
+}
+
+#[test]
+fn density_tracks_uploads_inside_the_volume_and_overlapping_media() {
+    let Some((gpu, mut pass)) = sprite_pass() else {
+        return;
+    };
+    let draw = |pass: &SpritePass, sprites: &[&Sprite], t| sample(&gpu, pass, sprites, t, None);
+    let mut field = crate::DensityField {
+        origin: [-0.5, -0.5, -0.5],
+        cell_size: 1.,
+        dimensions: [1, 4, 1],
+        voxels: &[[128, 0, 0, 128]; 4],
+    };
+    let upload = |pass: &mut SpritePass, f| pass.set_density(&gpu.device, &gpu.queue, Some(f));
+    assert!(upload(&mut pass, field));
+    assert_eq!(draw(&pass, &[], 1.), [128, 0, 0, 255]);
+    field.voxels = &[[0, 0, 128, 128]; 4];
+    assert!(upload(&mut pass, field));
+    assert_eq!(draw(&pass, &[], 1.), [0, 0, 128, 255]);
+    assert!(!upload(
+        &mut pass,
+        crate::DensityField {
+            cell_size: 0.,
+            ..field
+        }
+    ));
+    assert_eq!(draw(&pass, &[], 1.), [0, 0, 128, 255]);
+    field.origin[0] = 0.5;
+    assert!(upload(&mut pass, field));
+    assert_eq!(draw(&pass, &[], 10.), [0, 0, 0, 255]);
+    let smaller = crate::DensityField {
+        origin: [-0.5, 1., -0.5],
+        dimensions: [1, 2, 1],
+        voxels: &field.voxels[..2],
+        ..field
+    };
+    assert!(upload(&mut pass, smaller));
+    let mut mist = Sprite::axis_aligned(Kv6::solid_cube(2, RED), [0., 2., 0.]);
+    mist.material = 2;
+    assert_eq!(draw(&pass, &[&mist], 10.), [120, 0, 120, 255]);
+    // Halfway between a red cell and vacuum the red channel follows
+    // opacity exactly, without a dark fringe from filtering twice.
+    let edge = crate::DensityField {
+        origin: [-1., 1., -0.5],
+        dimensions: [2, 1, 1],
+        cell_size: 1.,
+        voxels: &[[128, 0, 0, 128], [0; 4]],
+    };
+    assert!(upload(&mut pass, edge));
+    assert_eq!(draw(&pass, &[], 10.), [64, 0, 0, 255]);
+    assert!(pass.set_density(&gpu.device, &gpu.queue, None));
+    assert_eq!(draw(&pass, &[&mist], 10.), [192, 0, 0, 255]);
 }
