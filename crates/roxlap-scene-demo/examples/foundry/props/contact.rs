@@ -69,7 +69,11 @@ impl Works {
             }
         } else if busy
             && distance > 52. * 52.
-            && world.simplify_debris_with_limit(prop.id, &prop.volume.shape, FAR_BOXES)
+            && world.simplify_debris_with_limit(
+                prop.id,
+                &prop.volume.shape,
+                self.far_boxes.unwrap_or(FAR_BOXES),
+            )
         {
             world.set_damping(prop.id, 0., 0.7)?;
             return Ok(true);

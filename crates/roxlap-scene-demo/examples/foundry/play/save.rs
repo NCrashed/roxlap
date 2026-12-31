@@ -71,6 +71,9 @@ impl Playground {
     }
 
     fn save_objects(&mut self, out: &mut roxlap_physics::checkpoint::Writer) -> io::Result<()> {
+        if let Some(port) = &self.port {
+            port.save(out)?;
+        }
         if let Some(city) = &self.city {
             city.save(out)?;
         }
@@ -129,6 +132,9 @@ impl Playground {
     }
 
     fn restore_structures(&mut self, input: &mut Reader, header: &Header) -> io::Result<()> {
+        if self.location == Location::Flood {
+            self.port = Some(crate::props::city::flood::Port::load(&self.scene, input)?);
+        }
         if self.location == Location::City {
             self.city = Some(super::City::load(&mut self.scene, input, header.version)?);
         }

@@ -13,6 +13,9 @@ pub(super) enum Design {
     Stoa,
     Fountain,
     Arena,
+    Dam,
+    Conduit,
+    Cistern,
 }
 
 #[derive(Clone, Copy)]
@@ -23,7 +26,7 @@ pub(super) struct Plot {
 }
 
 impl Plot {
-    const fn new(design: Design, at: [i32; 3], turn: i32) -> Self {
+    pub(super) const fn new(design: Design, at: [i32; 3], turn: i32) -> Self {
         Self {
             design,
             centre: IVec3::from_array(at),
@@ -50,6 +53,11 @@ impl Plot {
             }
     }
 
+    pub fn channel_span(self) -> [i32; 2] {
+        // Join the tank rim and the recessed inlet at the headwall.
+        [-52, if self.centre.x == 164 { 54 } else { 51 }]
+    }
+
     pub fn contains(self, at: IVec3) -> bool {
         let [lo, hi] = self.bounds();
         at.cmpge(lo).all() && at.cmple(hi).all()
@@ -62,8 +70,15 @@ impl Plot {
             Design::Shrine => (39, 37, 77),
             Design::Stoa => (17, 65, 56),
             Design::Fountain => (17, 17, 36),
+            Design::Dam => (10, 63, 144),
+            Design::Conduit => (51, 8, 111),
+            Design::Cistern => (24, 24, 116),
             Design::Arena => (65, 54, 118),
         };
+        if matches!(self.design, Design::Conduit) {
+            let [start, end] = self.channel_span();
+            return [self.at(start, -b, top), self.at(end, b, 0)];
+        }
         let lo = self.at(-a, -b, top);
         let hi = self.at(a, b, 0);
         [lo.min(hi), lo.max(hi)]

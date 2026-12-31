@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 #[derive(Default)]
 pub struct Drawing {
+    pub(crate) flood: Option<std::sync::Arc<city::flood::Sheet>>,
     pub(crate) water: Option<std::sync::Arc<crate::breach::Surface>>,
     pub(crate) people: Vec<city::people::Pose>,
     bodies: HashMap<BodyId, (BodyState, f64)>,
@@ -33,6 +34,8 @@ impl Drawing {
     // also means that interpolation can move a sprite between snapshots.
     fn unchanged(&self, old: &Self) -> bool {
         self.same_water(old)
+            && self.flood.as_ref().map(std::sync::Arc::as_ptr)
+                == old.flood.as_ref().map(std::sync::Arc::as_ptr)
             && self.pages.is_empty()
             && !self.effects_active()
             && !old.effects_active()
@@ -48,6 +51,7 @@ impl Drawing {
 }
 
 pub struct Models {
+    flood: Option<city::flood::View>,
     water: Option<crate::breach::WaterView>,
     costumes: city::people::costume::Costumes,
     bodies: TiledSprites<BodyId>,
@@ -91,6 +95,7 @@ impl Works {
             assert!(bodies.attach(r, p.id, model));
         }
         Models {
+            flood: None,
             water: None,
             costumes: city::people::costume::Costumes::default(),
             bodies,
@@ -153,6 +158,17 @@ fn shot_model() -> roxlap_render::Kv6 {
 impl Models {
     pub fn accept(&mut self, mut frame: Drawing, r: &mut SceneRenderer) -> bool {
         let unchanged = frame.unchanged(&self.current);
+        if let Some(f) = &frame.flood
+            && !self
+                .current
+                .flood
+                .as_ref()
+                .is_some_and(|last| std::sync::Arc::ptr_eq(last, f))
+        {
+            self.flood
+                .get_or_insert_with(|| city::flood::View::new(r))
+                .draw(r, f);
+        }
         if !frame.same_water(&self.current)
             && let Some(s) = frame.water.as_deref()
         {

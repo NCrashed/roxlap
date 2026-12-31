@@ -97,9 +97,34 @@ impl Viewer {
         match self.play.location {
             play::Location::City => self.city_tour(dir, CityRoute::select(std::env::args())),
             play::Location::Foundry => self.foundry_tour(dir),
+            play::Location::Flood => self.flood_tour(dir),
             play::Location::Breach => self.breach_tour(dir),
             play::Location::Temple | play::Location::Aqueduct => self.cascade_tour(dir),
         }
+    }
+
+    fn flood_tour(&mut self, dir: &std::path::Path) {
+        let mut mix = sound::city::Mix::new(420);
+        self.play.take_sounds();
+        for i in 0..420 {
+            if i == 42 {
+                self.play.cut(props::cascade::Cut::Collapse);
+            }
+            self.advance(2);
+            let t = i as f64 / 419.;
+            let camera = roxlap_core::Camera::from_yaw_pitch(
+                [
+                    -297. - 28. * t,
+                    -198. + 223. * t,
+                    17. - 147. * (t * std::f64::consts::FRAC_PI_2).sin(),
+                ],
+                0.54 - 0.58 * t,
+                0.31 + 0.36 * (t * std::f64::consts::FRAC_PI_2).sin(),
+            );
+            mix.add(camera, None, self.play.take_sounds());
+            self.capture_from(&dir.join(format!("{i:04}.png")), camera);
+        }
+        mix.save(dir).expect("write flood sound");
     }
 
     fn city_tour(&mut self, dir: &std::path::Path, route: CityRoute) {

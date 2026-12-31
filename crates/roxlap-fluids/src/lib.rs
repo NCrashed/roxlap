@@ -7,9 +7,9 @@
 
 use std::f64::consts::TAU;
 pub mod flow;
-pub mod surge;
 mod newcomen;
 mod supply;
+pub mod surge;
 mod water;
 pub use newcomen::{Newcomen, Phase, Stroke};
 pub use supply::{SteamFlow, SteamSupply};

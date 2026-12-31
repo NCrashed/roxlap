@@ -109,6 +109,27 @@ fn eruption(buf: &mut [f32], noise: &mut Noise, effect: Effect) {
 
 // The bow of the surge is a short pressure pulse under a band of wind.
 // Sweep the band down as the front passes, leaving a granular ash tail.
+// Two overlapping takes. Deep rolling water carries irregular splashes
+// and a thin airborne spray. Both envelopes reach zero at the ends.
+fn torrent(buf: &mut [f32], noise: &mut Noise) {
+    let (mut swell, mut surf, mut foam, mut splash) = (0., 0., 0., 0.);
+    let length = (buf.len() - 1) as f32;
+    for (i, s) in buf.iter_mut().enumerate() {
+        let t = i as f32 / HZ;
+        let white = noise.white();
+        swell += 0.012 * (white - swell);
+        surf += 0.043 * (white - surf);
+        foam += 0.36 * (white - foam);
+        if noise.unit() < 0.00029 {
+            splash = noise.unit();
+        }
+        splash *= 0.9996;
+        let roar = swell * 7.2 + (surf - swell) * 2.1;
+        let spray = (foam - surf) * (0.23 + 0.65 * splash) + white * 0.055;
+        *s = (t * 4.3).sin().mul_add(0.09, 0.91) * (roar + spray) * (PI * i as f32 / length).sin();
+    }
+}
+
 fn rush(buf: &mut [f32], noise: &mut Noise) {
     let mut bass = Formant::new(69., 48.);
     let mut wind = 0.;
@@ -174,6 +195,7 @@ fn render(effect: Effect, variant: usize) -> Vec<f32> {
     let secs = duration(effect, variant);
     let mut samples = vec![0.; (HZ * secs) as usize];
     match effect {
+        Effect::Torrent => torrent(&mut samples, &mut noise),
         Effect::Cheer => cheer(&mut samples, &mut noise),
         Effect::Market => voices::phrase(&mut samples, &mut noise, variant),
         Effect::Cry => voices::CALLS[variant].render(&mut samples, &mut noise),

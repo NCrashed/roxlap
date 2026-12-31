@@ -1,5 +1,6 @@
 //! An island town. Buildings share one editable grid, never a global support graph.
 mod arena;
+pub(crate) mod flood;
 pub(crate) use arena::{festival_camera, tour_camera};
 mod buildings;
 mod coast;
@@ -46,11 +47,7 @@ pub(crate) const STREAM: roxlap_physics::DebrisConfig = roxlap_physics::DebrisCo
     ..crate::play::DEBRIS_STREAM
 };
 
-pub(crate) fn build() -> io::Result<(Scene, TerrainChipping, Works)> {
-    let mut scene = Scene::new();
-    let grid = scene.add_grid(GridTransform::identity());
-    let mut cols = coast::landscape(false);
-    eruption::island(&mut cols);
+fn stone_and_soil(grid: GridId) -> TerrainChipping {
     let mut chips = TerrainChipping::default();
     chips.limits.loose = 0;
     chips.materials.set_default(grid, SOIL);
@@ -59,13 +56,25 @@ pub(crate) fn build() -> io::Result<(Scene, TerrainChipping, Works)> {
         SOIL,
         roxlap_scene::Texture3D::from_fn(super::interiors::soil),
     );
-    eruption::cone_interior(grid, &mut chips.materials);
-    trees::interiors(grid, &mut chips.materials);
     chips.materials.set_interior(CERAMIC, paint(0xcc_68_3c));
     chips.materials.set_interior(GLASS, paint(0x7d_dc_cf));
-    for plot in PLOTS {
+    chips
+}
+
+fn raise_town(
+    grid: GridId,
+    chips: &mut TerrainChipping,
+    cols: &mut Vec<roxlap_scene::ColumnSpan>,
+    plots: &[plan::Plot],
+) {
+    for &plot in plots {
         let [lo, hi] = plot.bounds();
-        chips.materials.paint(grid, lo, hi, SANDSTONE);
+        let material = if matches!(plot.design, Design::Dam) {
+            GRANITE
+        } else {
+            SANDSTONE
+        };
+        chips.materials.paint(grid, lo, hi, material);
         if matches!(plot.design, Design::Temple | Design::Shrine) {
             chips
                 .materials
@@ -73,11 +82,22 @@ pub(crate) fn build() -> io::Result<(Scene, TerrainChipping, Works)> {
         }
         Mason {
             plot,
-            cols: &mut cols,
+            cols,
             materials: Some((grid, &mut chips.materials)),
         }
         .build();
     }
+}
+
+pub(crate) fn build() -> io::Result<(Scene, TerrainChipping, Works)> {
+    let mut scene = Scene::new();
+    let grid = scene.add_grid(GridTransform::identity());
+    let mut cols = coast::landscape(false);
+    eruption::island(&mut cols);
+    let mut chips = stone_and_soil(grid);
+    eruption::cone_interior(grid, &mut chips.materials);
+    trees::interiors(grid, &mut chips.materials);
+    raise_town(grid, &mut chips, &mut cols, &PLOTS);
     // set_columns assigns the first colour at each occupied cell.
     cols.reverse();
     scene.grid_mut(grid).unwrap().set_columns(&cols);
@@ -125,6 +145,7 @@ fn blast(world: &mut PhysicsWorld, plot: plan::Plot, body: &Fallen, surge: bool)
 pub(crate) struct City {
     grid: GridId,
     district: Destruction,
+    plots: &'static [plan::Plot; PLOTS.len()],
     buildings: Vec<StructureId>,
     pub crushing: Crushing,
     wave: Option<usize>,
@@ -181,9 +202,19 @@ impl City {
     }
 
     fn empty(scene: &Scene) -> io::Result<Self> {
+        Self::district(scene, &PLOTS, seam, 3)
+    }
+
+    fn district(
+        scene: &Scene,
+        plots: &'static [plan::Plot; PLOTS.len()],
+        split: fn(IVec3) -> u16,
+        millis: u64,
+    ) -> io::Result<Self> {
         let grid = scene.grids().next().unwrap().0;
         let district = Destruction::new_with_pivot(
             DestructionBudget {
+                time: std::time::Duration::from_millis(millis),
                 max_commits: 1,
                 max_cut_cells: 24_576,
                 max_resident_cells: 2_500_000,
@@ -191,11 +222,12 @@ impl City {
             },
             PIVOT,
         )?
-        .with_fragment_groups(seam)
+        .with_fragment_groups(split)
         .with_simultaneous_failures();
         Ok(Self {
             grid,
             district,
+            plots,
             buildings: Vec::new(),
             crushing: Crushing::default(),
             wave: None,
@@ -255,7 +287,7 @@ impl City {
 
     fn target(&self, scene: &Scene, camera: Camera) -> Option<usize> {
         let hit = scene.raycast(camera.pos.into(), camera.forward.into(), 620.)?;
-        PLOTS
+        self.plots
             .iter()
             .position(|p| hit.grid == self.grid && p.contains(hit.voxel))
     }
@@ -295,9 +327,9 @@ impl City {
         );
     }
 
-    fn wake_hit(&mut self, grid: GridId, cell: IVec3) {
+    pub(crate) fn wake_hit(&mut self, grid: GridId, cell: IVec3) {
         if grid == self.grid
-            && let Some(i) = PLOTS.iter().position(|p| p.contains(cell))
+            && let Some(i) = self.plots.iter().position(|p| p.contains(cell))
         {
             self.district.wake(self.buildings[i]);
         }
@@ -307,7 +339,7 @@ impl City {
     pub fn remaining(&self, scene: &Scene) -> usize {
         let grid = scene.grid(self.grid).unwrap();
         let mut remaining = 0;
-        for plot in PLOTS {
+        for plot in self.plots {
             let [lo, hi] = plot.bounds();
             for x in lo.x..=hi.x {
                 for y in lo.y..=hi.y {
@@ -327,7 +359,7 @@ impl City {
         materials: &TerrainMaterials,
         index: usize,
     ) {
-        let plot = PLOTS[index];
+        let plot = self.plots[index];
         let [lo, hi] = plot.bounds().map(|p| p.with_z(plot.cut_level()));
         let g = scene.grid(self.grid).unwrap();
         let cells: Vec<_> = (lo.x..=hi.x)
@@ -385,7 +417,7 @@ impl City {
     // rigid bodies and collider pages active for three seconds after a release.
     pub fn anchors(&self, anchors: &mut Vec<Anchor>) {
         anchors.truncate(1);
-        for (plot, ttl) in PLOTS.into_iter().zip(self.settling) {
+        for (plot, ttl) in self.plots.iter().zip(self.settling) {
             if ttl == 0 {
                 continue;
             }
@@ -401,7 +433,7 @@ impl City {
         // One audible failure per building until its releases have subsided.
         if self.settling[i] == 0 {
             self.sounds.push(crate::sound::city::Cue::collapse(
-                PLOTS[i].centre.as_dvec3(),
+                self.plots[i].centre.as_dvec3(),
             ));
         }
         self.settling[i] = 180;
@@ -460,9 +492,9 @@ impl City {
             for body in &release.bodies {
                 blast(
                     world,
-                    PLOTS[i],
+                    self.plots[i],
                     body,
-                    self.front.is_none() && self.wave.is_some_and(|t| t > arrival(PLOTS[i])),
+                    self.front.is_none() && self.wave.is_some_and(|t| t > arrival(self.plots[i])),
                 )?;
             }
         }
@@ -570,6 +602,10 @@ impl City {
         if self.front.is_some() && self.wave.is_none() {
             return Err(io::Error::other("pressure without an eruption"));
         }
+        self.restore_forces(input)
+    }
+
+    fn restore_forces(&mut self, input: &mut Reader) -> io::Result<()> {
         for &id in &self.buildings {
             for (at, force) in input.read::<Vec<(IVec3, glam::DVec3)>>()? {
                 self.district.apply_force(id, at, force)?;

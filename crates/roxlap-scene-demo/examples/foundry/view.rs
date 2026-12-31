@@ -94,7 +94,7 @@ impl Atmosphere {
 
 pub fn setup(renderer: &mut SceneRenderer, location: crate::play::Location) -> Atmosphere {
     let mut skies = Vec::new();
-    let panorama = if location == crate::play::Location::City {
+    let panorama = if location.coastal() {
         crate::props::city::panorama
     } else {
         skyline
@@ -124,7 +124,8 @@ pub fn setup(renderer: &mut SceneRenderer, location: crate::play::Location) -> A
         rgba,
         shade: 0,
         ash: None,
-        sea: (location == crate::play::Location::City)
+        sea: location
+            .coastal()
             .then(|| crate::props::city::Sea::new(renderer)),
     }
 }
@@ -196,8 +197,7 @@ pub fn render(
         OpticastSettings::for_oracle_framebuffer(w, h).with_fov_y(64_f32.to_radians());
     // The CPU scan must reach the far cliffs from the offshore cameras.
     // Water sprites use a separate depth pass and otherwise show through.
-    if location == crate::play::Location::City && renderer.backend() == roxlap_render::Backend::Cpu
-    {
+    if location.coastal() && renderer.backend() == roxlap_render::Backend::Cpu {
         settings.max_scan_dist = 2304;
     }
     let mut frame = FrameParams::new(&settings);
@@ -207,7 +207,7 @@ pub fn render(
     frame.treat_z_max_as_air = !location.solidity().bedrock_blocks;
     let temple = location == crate::play::Location::Temple;
     let mut lights = [PointLight::default(); 11];
-    frame.lights = Some(if location == crate::play::Location::City {
+    frame.lights = Some(if location.coastal() {
         LightRig {
             sun: Some(DirectionalLight {
                 direction: [0.6, 0.5, 0.9],
@@ -296,7 +296,8 @@ impl Hud {
                 );
                 structure_title(p, arcade)
             })
-            .or_else(|| p.city.as_ref().map(crate::props::city::City::title));
+            .or_else(|| p.city.as_ref().map(crate::props::city::City::title))
+            .or_else(|| p.port.as_ref().map(crate::props::city::flood::Port::title));
         Self {
             camera: p.camera(),
             eruption: p.eruption(),
@@ -557,6 +558,13 @@ fn hint(
     }
     if p.held.is_some() {
         return ("Wheel  Distance      Release LMB  Drop".into(), true);
+    }
+    if p.location == crate::play::Location::Flood {
+        return (
+            "X  Breach dam    C / G  Towers    B  Undermine    V  Dig    R  Reset    F7  Foundry"
+                .into(),
+            false,
+        );
     }
     if p.location == crate::play::Location::Breach {
         return (

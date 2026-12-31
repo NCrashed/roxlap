@@ -77,6 +77,7 @@ pub struct Works {
     demolition: Option<roxlap_physics::AsyncDemolition<stonework::PreparedChips>>,
     budget: budget::Budget,
     pub exact_debris: bool,
+    far_boxes: Option<std::num::NonZeroUsize>,
     pub fracture_budget: roxlap_physics::FractureBudget,
     fractures: roxlap_physics::FractureQueue,
     splitting: std::collections::VecDeque<roxlap_physics::AsyncFracture<Volume>>,

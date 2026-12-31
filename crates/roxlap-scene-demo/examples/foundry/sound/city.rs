@@ -13,6 +13,7 @@ pub(crate) enum Effect {
     Boom,
     Ash,
     Rush,
+    Torrent,
     Wilhelm,
     Impact(impact::Effect),
 }
@@ -93,6 +94,7 @@ fn effects() -> impl Iterator<Item = Effect> {
         Effect::Boom,
         Effect::Ash,
         Effect::Rush,
+        Effect::Torrent,
         Effect::Wilhelm,
     ]
     .into_iter()
@@ -227,6 +229,7 @@ impl Effect {
         match self {
             Effect::Boom => 1150.,
             Effect::Ash => 520.,
+            Effect::Torrent => 590.,
             Effect::Cry | Effect::Wilhelm => 225.,
             Effect::Market => 105.,
             _ => 154.,

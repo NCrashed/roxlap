@@ -73,6 +73,7 @@ pub enum Location {
     Temple,
     City,
     Breach,
+    Flood,
 }
 
 impl Location {
@@ -90,14 +91,19 @@ impl Location {
             "--temple" | "--colonnade" | "--gate" | "--collapse" => Some(Self::Temple),
             "--city" | "--colosseum" | "--festival" => Some(Self::City),
             "--cascade" => Some(Self::Aqueduct),
+            "--flood" | "--dam-face" => Some(Self::Flood),
             "--breach" => Some(Self::Breach),
             "--foundry" => Some(Self::Foundry),
             _ => None,
         })
     }
 
+    pub fn coastal(self) -> bool {
+        matches!(self, Self::City | Self::Flood)
+    }
+
     fn stream(self) -> roxlap_physics::DebrisConfig {
-        if self == Self::City {
+        if self.coastal() {
             crate::props::city::STREAM
         } else {
             DEBRIS_STREAM
@@ -107,7 +113,7 @@ impl Location {
     fn impacts(self) -> Impacts {
         let impacts = Impacts::default();
         match self {
-            Self::Temple | Self::City => impacts.with_terrain_loads(),
+            Self::Temple | Self::City | Self::Flood => impacts.with_terrain_loads(),
             _ => impacts,
         }
     }
@@ -127,6 +133,7 @@ impl Location {
             Self::Foundry => 0.03,
             Self::Aqueduct => -0.10,
             Self::Breach => 0.322,
+            Self::Flood => 0.31,
             Self::Temple => -0.245,
             Self::City => 0.285,
         }
@@ -174,6 +181,13 @@ impl Experiment {
                     -0.27,
                 )
             }
+            Self::Default if location == Location::Flood => {
+                if std::env::args().any(|a| a == "--dam-face") {
+                    (DVec3::new(179., 0., 162.), 0., -0.1)
+                } else {
+                    (DVec3::new(-297., -198., 33.), 0.54, location.pitch())
+                }
+            }
             Self::Default if location == Location::Breach => {
                 (DVec3::new(-153., -16., 112.), 0.196, location.pitch())
             }
@@ -199,6 +213,7 @@ pub struct Playground {
     pub scene: Scene,
     pub arcade: Option<Arcade>,
     pub city: Option<City>,
+    pub port: Option<crate::props::city::flood::Port>,
     pub water: Option<crate::breach::Basin>,
     world: PhysicsWorld,
     pub works: Works,
@@ -261,6 +276,20 @@ fn build_scene(
     match location {
         Location::Temple => Arcade::build_temple(world)
             .map(|(scene, chips, works, arcade)| (scene, chips, works, Some(arcade))),
+        Location::Flood => {
+            let (scene, chips, mut works) = crate::props::city::flood::build()?;
+            works.place_cargo(
+                world,
+                14.,
+                &[
+                    (145., 6., 169.),
+                    (166., -14., 169.),
+                    (66., 5., 169.),
+                    (-55., 6., 169.),
+                ],
+            )?;
+            Ok((scene, chips, works, None))
+        }
         Location::City => {
             crate::props::city::build().map(|(scene, chips, works)| (scene, chips, works, None))
         }
@@ -358,6 +387,9 @@ impl Playground {
             water: (location == Location::Breach)
                 .then(|| crate::breach::Basin::new(&scene, None))
                 .transpose()?,
+            port: (location == Location::Flood)
+                .then(|| crate::props::city::flood::Port::new(&scene))
+                .transpose()?,
             city: (location == Location::City)
                 .then(|| City::register(&scene))
                 .transpose()?,
@@ -388,6 +420,9 @@ impl Playground {
     }
 
     pub fn cut(&mut self, cut: Cut) {
+        if let Some(port) = &mut self.port {
+            port.cut(cut);
+        }
         if let Some(city) = &mut self.city
             && cut == Cut::Collapse
         {
@@ -414,6 +449,7 @@ impl Playground {
             Experiment::Colonnade => self.cut(Cut::Column),
             Experiment::Gate => self.cut(Cut::Gate),
             Experiment::Collapse => self.cut(Cut::Collapse),
+            Experiment::Default if self.port.is_some() => self.cut(Cut::Collapse),
             Experiment::Default => input.terrain.demolish = true,
         }
     }
@@ -429,12 +465,17 @@ impl Playground {
     pub fn take_sounds(&mut self) -> Vec<crate::sound::city::Cue> {
         self.city
             .as_mut()
+            .or_else(|| self.port.as_mut().map(|p| &mut p.town))
             .map(|city| std::mem::take(&mut city.sounds))
             .unwrap_or_default()
     }
 
     pub fn drawing(&mut self) -> crate::props::Drawing {
         let mut frame = self.works.drawing(&self.world);
+        frame.flood = self
+            .port
+            .as_ref()
+            .map(crate::props::city::flood::Port::sheet);
         frame.water = self.water.as_ref().map(crate::breach::Basin::surface);
         if let Some(city) = &self.city {
             frame.people = city.people.poses();
@@ -526,8 +567,10 @@ impl Playground {
                 }
                 // The course solver detaches marked temple and city masonry.
                 // Other terrain keeps the ordinary island search.
-                if matches!(self.location, Location::Temple | Location::City)
-                    && crate::props::stonework::is_masonry(self.chips.materials.at(id, hit.cell))
+                if matches!(
+                    self.location,
+                    Location::Temple | Location::City | Location::Flood
+                ) && crate::props::stonework::is_masonry(self.chips.materials.at(id, hit.cell))
                 {
                     Ok(self
                         .works
@@ -743,7 +786,11 @@ impl Playground {
     fn resolve_impacts(&mut self) -> io::Result<()> {
         self.listen();
         let hits = self.impacts.as_slice();
-        if let Some(city) = &mut self.city {
+        if let Some(city) = self
+            .city
+            .as_mut()
+            .or_else(|| self.port.as_mut().map(|p| &mut p.town))
+        {
             city.contact_sounds(&self.world, &self.works, &self.chips, &self.impacts);
             city.crushing
                 .contacts(&mut self.world, &mut self.works, hits)
@@ -765,6 +812,9 @@ impl Playground {
             self.impacts.terrain(),
             self.walker,
         )?;
+        if let (Some(p), Some(hit)) = (&mut self.port, &impact) {
+            p.town.wake_hit(hit.grid, hit.cell);
+        }
         if let (Some(city), Some(hit)) = (&mut self.city, impact) {
             city.terrain_hit(
                 &mut self.world,
@@ -781,7 +831,17 @@ impl Playground {
         self.resolve_impacts()?;
         self.resolve_terrain_impact()?;
         let blast = demolish.then(|| self.camera());
-        if let Some(city) = &mut self.city {
+        if let Some(p) = &mut self.port {
+            p.commands(&mut self.world, &mut self.scene, &self.chips, blast);
+            p.step(
+                &mut self.world,
+                &mut self.scene,
+                &mut self.works,
+                &self.chips,
+                self.anchors[0],
+                self.impacts.terrain_loads(),
+            )?;
+        } else if let Some(city) = &mut self.city {
             city.bombard(
                 &mut self.world,
                 &mut self.works,
@@ -841,6 +901,9 @@ impl Playground {
 
     fn prepare_step(&mut self, input: &mut Controls) -> io::Result<bool> {
         self.anchors[0].center = self.centre();
+        if let Some(p) = &self.port {
+            p.anchors(&self.world, &self.works, &mut self.anchors);
+        }
         if let Some(city) = &self.city {
             city.anchors(&mut self.anchors);
             if city.wave_tick().is_none() {
@@ -877,18 +940,23 @@ impl Playground {
     }
 
     fn step_with_impacts(&mut self) -> io::Result<roxlap_physics::Step> {
-        if let Some(basin) = &self.water {
-            self.world.step_with_voxel_buoyancy(
-                &self.scene,
-                &self.anchors,
-                &mut self.impacts,
-                self.works.buoyant(),
-                |point| basin.sample(point),
-            )
-        } else {
-            self.world
-                .step_with_impacts(&self.scene, &self.anchors, &mut self.impacts)
+        let port = self.port.as_ref();
+        let basin = self.water.as_ref();
+        if port.is_none() && basin.is_none() {
+            return self
+                .world
+                .step_with_impacts(&self.scene, &self.anchors, &mut self.impacts);
         }
+        self.world.step_with_voxel_buoyancy(
+            &self.scene,
+            &self.anchors,
+            &mut self.impacts,
+            self.works.buoyant(),
+            |point| match port {
+                Some(p) => p.sample(point),
+                None => basin?.sample(point),
+            },
+        )
     }
 
     // Sample the projectile on both sides of the same successful physics step.

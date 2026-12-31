@@ -150,10 +150,12 @@ fn destination(key: KeyCode, current: play::Location) -> play::Location {
         (KeyCode::F2, Location::Aqueduct)
         | (KeyCode::F3, Location::Temple)
         | (KeyCode::F4, Location::City)
+        | (KeyCode::F7, Location::Flood)
         | (KeyCode::F6, Location::Breach) => Location::Foundry,
         (KeyCode::F2, _) => Location::Aqueduct,
         (KeyCode::F3, _) => Location::Temple,
         (KeyCode::F4, _) => Location::City,
+        (KeyCode::F7, _) => Location::Flood,
         (KeyCode::F6, _) => Location::Breach,
         _ => current,
     }
@@ -365,7 +367,7 @@ impl Viewer {
             self.play.water = None;
         }
         self.advance(180);
-        if self.play.arcade.is_some() || self.play.city.is_some() {
+        if self.play.arcade.is_some() || self.play.location.coastal() {
             let experiment = self.play.experiment;
             self.start().bench_cascade(experiment);
             return;
@@ -479,7 +481,7 @@ impl Viewer<Live> {
             KeyCode::F5 => self.save(),
             KeyCode::F9 => self.restore(self.play.location, true),
             KeyCode::KeyR => self.replace_playground(or_exit(Playground::open(self.play.location))),
-            KeyCode::F2 | KeyCode::F3 | KeyCode::F4 | KeyCode::F6 => {
+            KeyCode::F2 | KeyCode::F3 | KeyCode::F4 | KeyCode::F6 | KeyCode::F7 => {
                 self.restore(destination(key, self.play.location), false);
             }
             _ => self.view_key(key),
@@ -494,7 +496,7 @@ impl Viewer<Live> {
             playback.reset();
         }
         self.screen.renderer.clear_sprites();
-        if next.location != self.play.location || next.location == play::Location::City {
+        if next.location != self.play.location || next.location.coastal() {
             self.screen.sky = view::setup(&mut self.screen.renderer, next.location);
         }
         self.screen.models = next.works.register(&mut self.screen.renderer);
@@ -628,6 +630,13 @@ impl Viewer<Live> {
         self.screen.last = Instant::now();
         let intact = flags.iter().any(|a| a == "--intact");
         let (key, seconds) = benchmark_input(experiment, flags.iter().map(String::as_str));
+        let key = if self.play.location == play::Location::Flood
+            && !flags.iter().any(|f| f == "--bench-blast")
+        {
+            KeyCode::KeyX
+        } else {
+            key
+        };
         if !intact {
             self.press(key);
         }
@@ -927,4 +936,13 @@ fn breach_key_toggles_the_reservoir() {
         assert_eq!(destination(KeyCode::F6, from), Breach);
     }
     assert_eq!(destination(KeyCode::F6, Breach), Foundry);
+}
+
+#[test]
+fn flood_key_reaches_the_port_and_returns_to_the_workshop() {
+    use play::Location::{Aqueduct, Breach, City, Flood, Foundry, Temple};
+    for from in [Aqueduct, Foundry, Temple, City, Breach] {
+        assert_eq!(destination(KeyCode::F7, from), Flood);
+    }
+    assert_eq!(destination(KeyCode::F7, Flood), Foundry);
 }

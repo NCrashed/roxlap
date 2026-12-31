@@ -32,6 +32,9 @@ impl Mason<'_> {
             Design::Shrine => self.temple(36, 31, 42),
             Design::Stoa => self.stoa(),
             Design::Fountain => self.fountain(),
+            Design::Dam => self.dam(),
+            Design::Conduit => self.conduit(),
+            Design::Cistern => self.cistern(),
             Design::Arena => self.amphitheatre(),
         }
     }
