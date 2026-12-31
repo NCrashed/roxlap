@@ -699,3 +699,42 @@ fn the_fork_survey_includes_the_sill_and_leaves_higher_outlets_to_the_jets() {
         assert_eq!(w.tick().pressure > 0, z == layout::SILL);
     }
 }
+
+#[test]
+fn the_water_skin_spans_submerged_debris_but_stops_at_dry_shores_and_air_gaps() {
+    let center = [4, 4, 9];
+    let mask = Cells::from([center, [4, 4, 8], [4, 4, 4], [6, 4, 9]]);
+    let mut w = FluidWorld::default();
+    for x in 3..=5 {
+        for z in [4, 7, 8, 9] {
+            w.set_open([x, 4, z], true);
+            if x != 4 && z >= 7 {
+                w.add(
+                    [x, 4, z],
+                    Species::Water,
+                    if z == 7 { FULL / 2 } else { FULL },
+                );
+            }
+        }
+    }
+    w.add([4, 4, 7], Species::Water, FULL / 2);
+    for p in &mask {
+        w.set_open(*p, true);
+    }
+    w.move_solid(&Cells::new(), &mask, 0).unwrap();
+    let initial = w.inventory();
+    let page = surface::project(&w.evict(center).unwrap());
+    let pages = BTreeMap::from([([0; 3], page)]);
+    let mut surface = Surface::collect(&pages, vec![], 1);
+    let mut field = Field::default();
+    surface.prepare(&mut field, &Flux::default(), &mask);
+    assert_eq!(surface.state.total, initial.water);
+    assert_eq!(surface.sheet().len(), 3);
+    for x in 3..=5 {
+        assert!(
+            surface.sheet().contains(&([x, 4, 9], 2.5)),
+            "{:?}",
+            surface.sheet()
+        );
+    }
+}

@@ -218,11 +218,11 @@ impl Basin {
     fn publish(&mut self, dirty: bool, jets: Vec<WaterJet>, flow: Flux, tick: u64, mask: &Cells) {
         let changed = dirty || !jets.is_empty() || self.surface.has_jets();
         if changed {
-            self.surface = Arc::new(Surface::collect(&self.pages, jets, tick));
-        }
-        if changed || self.flux != flow {
-            self.surface.refresh_field(&mut self.field, &flow);
-            self.field.support(mask);
+            let mut surface = Surface::collect(&self.pages, jets, tick);
+            surface.prepare(&mut self.field, &flow, mask);
+            self.surface = Arc::new(surface);
+        } else if self.flux != flow {
+            self.surface.refresh_field(&mut self.field, &flow, mask);
         }
         self.flux = flow;
     }

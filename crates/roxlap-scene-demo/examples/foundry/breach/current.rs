@@ -108,27 +108,35 @@ impl Field {
 }
 
 // Extend the measured waterline into the volume occupied by an obstacle
-// for buoyancy queries only. Never feed these spans back to the solver.
+// for buoyancy and surface reconstruction. Keep them out of the fluid grid.
 impl Field {
-    pub fn support(&mut self, mask: &super::Cells) {
+    pub fn support(&mut self, mask: &super::Cells) -> Vec<(Pos, f32)> {
         let spans: Vec<_> = mask
             .iter()
             .filter_map(|&p| {
-                let span = self.perimeter(p, mask)?;
-                Some((index(p)?, span))
+                let (span, edges) = self.perimeter(p, mask)?;
+                Some((index(p)?, p, span, edges))
             })
             .collect();
-        for (i, span) in spans {
+        let mut skin = Vec::new();
+        for (i, p, span, edges) in spans {
+            // One wet edge can support a hull, but is insufficient evidence
+            // to extend a visible surface across the dry side of a shore.
+            if edges >= 2 {
+                skin.push((p, ((span.bed_z - span.surface_z) / f64::from(SIZE)) as f32));
+            }
             join(&mut self.columns[i], span);
         }
+        skin
     }
 
-    fn perimeter(&self, p: Pos, mask: &super::Cells) -> Option<WaterColumn> {
+    fn perimeter(&self, p: Pos, mask: &super::Cells) -> Option<(WaterColumn, usize)> {
         let top = f64::from(origin(p)[2]);
         let bed = top + f64::from(SIZE);
         let mut depth = 0.;
         let mut velocity = DVec3::ZERO;
         let mut total = 0.;
+        let mut edges = 0;
         for (axis, sign) in [(0, 1), (0, -1), (1, 1), (1, -1)] {
             let mut q = p;
             while mask.contains(&q) {
@@ -139,9 +147,15 @@ impl Field {
                 depth += (bed - w.surface_z.max(top)) * weight;
                 velocity += w.velocity * weight;
                 total += weight;
+                edges += 1;
             }
         }
-        (total > 0.).then(|| WaterColumn::new(bed - depth / total, bed, velocity / total))
+        (total > 0.).then(|| {
+            (
+                WaterColumn::new(bed - depth / total, bed, velocity / total),
+                edges,
+            )
+        })
     }
 
     fn wet_edge(&self, p: Pos, top: f64, bed: f64) -> Option<WaterColumn> {
@@ -191,7 +205,8 @@ mod tests {
         ] {
             f.columns[index(q).unwrap()].push(WaterColumn::new(160. - depth, 160., speed));
         }
-        let span = f.perimeter(p, &mask).unwrap();
+        let (span, edges) = f.perimeter(p, &mask).unwrap();
+        assert_eq!(edges, 4);
         assert_eq!(span.surface_z, 160. - 7. / 3.);
         assert_eq!(span.velocity, DVec3::new(1., -1. / 6., 0.));
         assert!(f.wet_edge([6, 4, 9], 154., 158.).is_none());

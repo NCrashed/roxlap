@@ -20,6 +20,7 @@ pub struct State {
 pub struct Surface {
     pub state: State,
     runs: Vec<(Pos, f32)>,
+    skin: Vec<(Pos, f32)>,
     rim: BTreeMap<[i32; 2], f32>,
     jets: Vec<Jet>,
     flight: Vec<WaterJet>,
@@ -102,8 +103,35 @@ impl Surface {
         !self.flight.is_empty()
     }
 
-    pub(super) fn refresh_field(&self, field: &mut super::Field, flow: &super::Flux) {
+    pub(super) fn refresh_field(
+        &self,
+        field: &mut super::Field,
+        flow: &super::Flux,
+        mask: &super::Cells,
+    ) -> Vec<(Pos, f32)> {
         field.refresh(&self.runs, &self.flight, flow);
+        field.support(mask)
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        field: &mut super::Field,
+        flow: &super::Flux,
+        mask: &super::Cells,
+    ) {
+        self.skin = self.refresh_field(field, flow, mask);
+        if !self.skin.is_empty() {
+            self.skin.extend_from_slice(&self.runs);
+            join_skin(&mut self.skin);
+        }
+    }
+
+    pub(super) fn sheet(&self) -> &[(Pos, f32)] {
+        if self.skin.is_empty() {
+            &self.runs
+        } else {
+            &self.skin
+        }
     }
 
     pub(super) fn collect(pages: &BTreeMap<Pos, Page>, flight: Vec<WaterJet>, tick: u64) -> Self {
@@ -148,6 +176,21 @@ impl Surface {
             self.runs.push(([x, y, -1], depth));
         }
     }
+}
+
+// Only the displayed water occupies the rounded edges of moving solids.
+// Keep the highest measured surface and the lowest bed of touching spans.
+// A whole empty layer still separates pools, including under a bridge.
+fn join_skin(runs: &mut Vec<(Pos, f32)>) {
+    runs.sort_unstable_by_key(|&([x, y, z], _)| (x, y, -z));
+    runs.dedup_by(|(p, depth), (bed, height)| {
+        let steps = (bed[2] - p[2]) as f32;
+        if bed[..2] != p[..2] || steps >= *height + 1. {
+            return false;
+        }
+        *height = height.max(steps + *depth);
+        true
+    });
 }
 
 const WIDTH: usize = (END[0] - START[0]) as usize + 2;
@@ -218,11 +261,11 @@ impl WaterView {
 
     pub fn draw(&mut self, r: &mut SceneRenderer, s: &Surface) {
         self.depth.fill(0.);
-        for &(p, h) in &s.runs {
+        for &(p, h) in s.sheet() {
             let (at, depth) = datum(p, h);
             self.depth[index(at)] = depth;
         }
-        for &(p, h) in &s.runs {
+        for &(p, h) in s.sheet() {
             if h < MIN {
                 continue;
             }
@@ -336,4 +379,19 @@ mod tests {
         }
         assert!(indices.into_iter().all(|filled| filled));
     }
+}
+
+#[test]
+fn skin_keeps_a_whole_dry_layer_between_stacked_pools() {
+    let mut runs = vec![
+        ([1, 1, 7], 0.25),
+        ([1, 1, 9], 1.),
+        ([1, 1, 6], 0.75),
+        ([1, 2, 6], 0.5),
+    ];
+    join_skin(&mut runs);
+    assert_eq!(
+        runs,
+        vec![([1, 1, 9], 1.), ([1, 1, 7], 1.75), ([1, 2, 6], 0.5)]
+    );
 }
