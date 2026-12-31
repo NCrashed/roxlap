@@ -178,21 +178,21 @@ struct StirlingParts {
 }
 
 impl Parts {
-    pub fn install(r: &mut SceneRenderer, steam: bool) -> Self {
+    pub fn install(r: &mut SceneRenderer, steam: Option<&Steam>) -> Self {
         let needle = model([3, 1, 19], |x, _, h| match h {
             -1..=1 => Some(IRON),
             2.. if x == 0 => Some(0xad_24_20),
             _ => None,
         });
-        let h = if steam { 58. } else { 79. };
+        let h = if steam.is_some() { 58. } else { 79. };
         spawn(r, &gauge(), pose(0., 14., h, 0.));
         let flame = model([5, 5, 13], |x, y, h| {
             let width = (7 - h) / 5;
             (x * x + y * y <= width * width).then_some(if h < 1 { 0xff_dd_52 } else { 0xff_68_18 })
         });
         let burner = r.add_sprite_model(&flame);
-        let motion = if steam {
-            Motion::Steam(beam::Beam::install(r))
+        let motion = if let Some(s) = steam {
+            Motion::Steam(beam::Beam::install(r, s.pump.supply().is_some()))
         } else {
             Motion::Stirling(StirlingParts::install(r))
         };

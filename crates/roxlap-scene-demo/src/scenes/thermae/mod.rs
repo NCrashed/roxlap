@@ -2,6 +2,7 @@
 pub mod ballast;
 mod bath;
 mod beam;
+mod boiler;
 pub mod cascades;
 pub mod estuary;
 pub mod forge;
@@ -45,9 +46,26 @@ struct Steam {
     last: Option<Stroke>,
     delivering: bool,
     stalled: bool,
+    strokes: u64,
+    exhaust: boiler::Exhaust,
 }
 
 impl Steam {
+    fn continuous() -> Self {
+        Self {
+            pump: Newcomen::continuous(),
+            ..Self::default()
+        }
+    }
+
+    fn firing(&self) -> bool {
+        self.pump.firing
+            && self
+                .pump
+                .supply()
+                .map_or_else(|| self.pump.phase() == Phase::Boiler, |s| !s.low_water())
+    }
+
     fn control(&mut self, key: KeyCode) {
         let p = &mut self.pump;
         match key {
@@ -55,7 +73,11 @@ impl Steam {
             KeyCode::KeyH => p.firing = !p.firing,
             KeyCode::KeyI => p.spraying = !p.spraying,
             KeyCode::KeyL => p.load_pa = Self::next_load(p.load_pa),
-            _ => {}
+            _ => {
+                if let Some(supply) = p.supply_mut() {
+                    boiler::control(supply, key);
+                }
+            }
         }
     }
 
@@ -73,6 +95,10 @@ impl Steam {
         let before = self.pump.piston();
         if let Some(result) = self.pump.tick() {
             self.last = Some(result);
+            self.strokes += 1;
+        }
+        if let Some(s) = self.pump.supply() {
+            self.exhaust.push(s.last());
         }
         self.delivering = self.pump.piston() < before;
         self.stalled = pushing && !self.delivering;
@@ -109,9 +135,7 @@ impl Thermae {
         }
         self.steam
             .as_ref()
-            .map_or(self.bench.mode == Mode::Heat, |s| {
-                s.pump.firing && s.pump.phase() == Phase::Boiler
-            })
+            .map_or(self.bench.mode == Mode::Heat, Steam::firing)
     }
 
     fn lights(&self) -> [PointLight; 2] {
@@ -163,7 +187,13 @@ impl Thermae {
         if let Some(Equipment::Water(w)) = &mut self.parts {
             w.reset();
         }
-        self.steam = self.steam.as_ref().map(|_| Steam::default());
+        self.steam = self.steam.as_ref().map(|s| {
+            if s.pump.supply().is_some() {
+                Steam::continuous()
+            } else {
+                Steam::default()
+            }
+        });
         self.bench = Bench::default();
         self.elapsed = 0.;
         self.remaining = 0.;
@@ -171,13 +201,17 @@ impl Thermae {
     }
 
     fn install(&mut self, ctx: &mut SceneCtx) {
-        let steam = self.steam.is_some();
         ctx.renderer.clear_sprites();
-        let build = if steam { beam::build } else { hall::engine };
+        ctx.renderer.set_density_field(None);
+        let build = match &self.steam {
+            Some(s) if s.pump.supply().is_some() => boiler::build,
+            Some(_) => beam::build,
+            None => hall::engine,
+        };
         hall::install(self.hall.as_mut().unwrap(), build);
         self.parts = Some(Equipment::Motors(Box::new(parts::Parts::install(
             ctx.renderer,
-            steam,
+            self.steam.as_ref(),
         ))));
     }
 
@@ -189,6 +223,7 @@ impl Thermae {
         self.bench = Bench::default();
         self.remaining = 0.;
         ctx.renderer.clear_sprites();
+        ctx.renderer.set_density_field(None);
         hall::install(self.hall.as_mut().unwrap(), works::build);
         let mut works = works::Works::install(ctx.renderer);
         if circulating {
@@ -197,26 +232,41 @@ impl Thermae {
         self.parts = Some(Equipment::Water(Box::new(works)));
     }
 
-    fn select(&mut self, ctx: &mut SceneCtx, mode: Option<Mode>) {
-        let steam = mode.is_none();
-        if self.steam.is_some() != steam || self.bath().is_some() {
-            self.steam = steam.then(Steam::default);
+    fn stirling(&mut self, ctx: &mut SceneCtx, mode: Mode) {
+        if self.steam.take().is_some() || self.bath().is_some() {
             self.bench = Bench::default();
             self.remaining = 0.;
             self.install(ctx);
         }
-        if let Some(mode) = mode {
-            self.bench.mode = mode;
+        self.bench.mode = mode;
+    }
+
+    fn engine(&mut self, ctx: &mut SceneCtx, continuous: bool) {
+        if self
+            .steam
+            .as_ref()
+            .is_some_and(|s| s.pump.supply().is_some() == continuous)
+        {
+            return;
         }
+        self.steam = Some(if continuous {
+            Steam::continuous()
+        } else {
+            Steam::default()
+        });
+        self.bench = Bench::default();
+        self.remaining = 0.;
+        self.install(ctx);
     }
 
     fn press(&mut self, ctx: &mut SceneCtx, key: KeyCode) {
         match key {
-            KeyCode::Digit1 => self.select(ctx, Some(Mode::Heat)),
-            KeyCode::Digit2 => self.select(ctx, Some(Mode::Coast)),
-            KeyCode::Digit3 => self.select(ctx, Some(Mode::Cool)),
-            KeyCode::Digit4 => self.select(ctx, None),
+            KeyCode::Digit1 => self.stirling(ctx, Mode::Heat),
+            KeyCode::Digit2 => self.stirling(ctx, Mode::Coast),
+            KeyCode::Digit3 => self.stirling(ctx, Mode::Cool),
+            KeyCode::Digit4 => self.engine(ctx, false),
             KeyCode::Digit5 => self.water(ctx, false),
+            KeyCode::Digit6 => self.engine(ctx, true),
             KeyCode::KeyR => {
                 self.reset();
                 *ctx.cam = crate::scene_api::CameraRig::from_pose(self.start_pose());
@@ -256,10 +306,16 @@ impl DemoScene for Thermae {
     fn controls(&self) -> &'static str {
         if self.bath().is_some() {
             "G Gate  V Valve  U Pump  H Fire  C Cool  F Flue  P Pause  R Reset  F5/F9 Save/Load"
+        } else if self
+            .steam
+            .as_ref()
+            .is_some_and(|s| s.pump.supply().is_some())
+        {
+            "U Feed  V Main  X Pipe  H Fire  I Spray  L Load  B Lock  P Pause  R Reset  4 Batch"
         } else if self.steam.is_some() {
-            "1 Stirling  5 Water  H Fire  I Spray  L Load  B Lock  P Pause  R Reset"
+            "1 Stirling  5 Water  6 Boiler  H Fire  I Spray  L Load  B Lock  P Pause  R Reset"
         } else {
-            "1 Heat  2 Coast  3 Cool  4 Steam  5 Water  B Brake  P Pause  R Reset"
+            "1 Heat  2 Coast  3 Cool  4 Steam  5 Water  6 Boiler  B Brake  P Pause  R Reset"
         }
     }
     fn start_pose(&self) -> CameraPose {
@@ -270,24 +326,27 @@ impl DemoScene for Thermae {
         }
     }
     fn enter(&mut self, ctx: &mut SceneCtx) {
-        self.reset();
+        *self = Self::default();
         self.hall = Some(hall::build());
         let preset = std::env::var("ROXLAP_THERMAE").unwrap_or_default();
-        let flood = preset.eq_ignore_ascii_case("flood");
-        let room = preset.eq_ignore_ascii_case("steamroom");
-        if room || flood || preset.eq_ignore_ascii_case("water") {
-            self.water(ctx, flood);
-            if room && let Some(Equipment::Water(w)) = &mut self.parts {
-                w.bath.fire = true;
-                w.bath.cool = true;
+        match preset.to_ascii_lowercase().as_str() {
+            "water" => self.water(ctx, false),
+            "flood" => self.water(ctx, true),
+            "steamroom" => {
+                self.water(ctx, false);
+                if let Some(Equipment::Water(w)) = &mut self.parts {
+                    w.bath.fire = true;
+                    w.bath.cool = true;
+                }
             }
-        } else {
-            self.steam = preset.eq_ignore_ascii_case("steam").then(Steam::default);
-            self.install(ctx);
+            "steam" => self.engine(ctx, false),
+            "boiler" => self.engine(ctx, true),
+            _ => self.install(ctx),
         }
     }
 
-    fn exit(&mut self, _: &mut SceneCtx) {
+    fn exit(&mut self, ctx: &mut SceneCtx) {
+        ctx.renderer.set_density_field(None);
         *self = Self::default();
     }
 
@@ -427,5 +486,34 @@ mod tests {
         let steam = demo.steam.as_ref().unwrap();
         assert_eq!(steam.pump.load_pa, 45_000);
         assert!(steam.last.is_none());
+    }
+}
+
+#[cfg(test)]
+mod boiler_tests {
+    use super::*;
+    #[test]
+    fn closing_the_main_vents_steam_and_reset_restores_the_live_supply() {
+        let mut scene = Thermae {
+            steam: Some(Steam::continuous()),
+            ..Default::default()
+        };
+        scene.control(KeyCode::KeyV);
+        let mut vented = false;
+        for _ in 0..1800 {
+            scene.advance(STEP);
+            let s = scene.steam.as_ref().unwrap();
+            vented |= s.pump.supply().unwrap().last().relief_kg > 0.;
+            assert_eq!(s.pump.piston(), 0.);
+        }
+        assert!(vented);
+        scene.control(KeyCode::KeyU);
+        scene.control(KeyCode::KeyX);
+        let b = scene.steam.as_ref().unwrap().pump.supply().unwrap();
+        assert!(!b.feed_open && b.ruptured && !b.valve_open);
+        scene.reset();
+        let b = scene.steam.as_ref().unwrap().pump.supply().unwrap();
+        assert!(b.feed_open && !b.ruptured && b.valve_open);
+        assert!(scene.controls().contains("Feed"));
     }
 }

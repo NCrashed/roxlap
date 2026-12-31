@@ -1,6 +1,6 @@
 //! Cutaway steam cylinder, walking beam, lift pump and receiving basin.
 use super::{
-    Steam,
+    Steam, boiler,
     hall::{BRASS, COPPER, GOLD, IRON, TEAL, block, drum},
     parts::{Layer, model, pose, spawn},
 };
@@ -109,6 +109,7 @@ pub struct Beam {
     jet: Layer,
     level: Layer,
     spray: Layer,
+    fittings: Option<Box<boiler::Fittings>>,
 }
 
 fn arm_color(x: i32, y: i32, z: i32) -> Option<u32> {
@@ -123,7 +124,7 @@ fn arm_color(x: i32, y: i32, z: i32) -> Option<u32> {
 }
 
 impl Beam {
-    pub fn install(r: &mut SceneRenderer) -> Self {
+    pub fn install(r: &mut SceneRenderer, live: bool) -> Self {
         let arm = model([87, 7, 15], arm_color);
         let head = model([19, 13, 51], |x, y, z| {
             let rr = x * x + y * y;
@@ -143,6 +144,7 @@ impl Beam {
             water: layer([17, 11, 31], WATER),
             steam: layer([17, 11, 31], 0xb6_d6_dc),
             spray: layer([15, 1, 3], FOAM),
+            fittings: live.then(|| Box::new(boiler::Fittings::install(r))),
             arm: spawn(r, &arm, pose(0., 13., 88., 0.)),
             rods: std::array::from_fn(|_| {
                 r.add_sprite_instance_posed(rod, pose(0., 13., 65., 0.))
@@ -165,7 +167,12 @@ impl Beam {
         fill(&mut self.water, 38., 27. - lift);
         let density = (p.pressure_pa() / 100_000.).min(1.) as f32;
         fill(&mut self.steam, -38., (3. + lift) * density);
-        let level = 13. * (1. - p.boiled() as f32);
+        let level = if let (Some(b), Some(parts)) = (p.supply(), &mut self.fittings) {
+            parts.update(r, b, &s.exhaust);
+            13. * b.level() as f32
+        } else {
+            13. * (1. - p.boiled() as f32)
+        };
         self.level
             .place(r, pose(-69., 27., 48. + level * 0.5, 0.), level / 13.);
         self.jet
