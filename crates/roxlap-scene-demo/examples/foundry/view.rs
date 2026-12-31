@@ -44,7 +44,15 @@ fn skyline(u: f64, v: f64) -> [u8; 3] {
     }
     sky.map(|c| c as u8)
 }
+use crate::props::city::flood;
+#[derive(Clone, Copy)]
+pub struct Weather<'a> {
+    pub eruption: Option<&'a Eruption>,
+    pub flood: Option<&'a std::sync::Arc<flood::Sheet>>,
+}
+
 pub struct Atmosphere {
+    flood: Option<flood::View>,
     map: Sky,
     skies: Vec<([u8; 3], [u8; 3])>,
     rgba: Vec<u8>,
@@ -124,6 +132,7 @@ pub fn setup(renderer: &mut SceneRenderer, location: crate::play::Location) -> A
         rgba,
         shade: 0,
         ash: None,
+        flood: None,
         sea: location
             .coastal()
             .then(|| crate::props::city::Sea::new(renderer)),
@@ -190,8 +199,9 @@ pub fn render(
     location: crate::play::Location,
     camera: &Camera,
     shadows: bool,
-    event: Option<&Eruption>,
+    weather: Weather<'_>,
 ) {
+    let event = weather.eruption;
     let (w, h) = renderer.logical_dims();
     let mut settings =
         OpticastSettings::for_oracle_framebuffer(w, h).with_fov_y(64_f32.to_radians());
@@ -248,6 +258,14 @@ pub fn render(
             ..Default::default()
         }
     });
+    if let Some(sheet) = weather.flood
+        && let Some(water) = sky
+            .flood
+            .get_or_insert_with(|| flood::View::new(renderer))
+            .project(renderer, sheet, camera.pos)
+    {
+        water.light(&mut frame);
+    }
     renderer.render(scene, camera, &frame);
     if let Some(ash) = &sky.ash {
         ash.draw_surge(renderer, camera);

@@ -367,6 +367,7 @@ impl Live {
         renderer: &mut SceneRenderer,
         sky: &mut crate::view::Atmosphere,
         shadows: bool,
+        models: &Models,
     ) -> bool {
         if self.cached.reusable(self.hud.camera, shadows)
             && renderer.redraw_last_scene(self.terrain.scene())
@@ -380,7 +381,10 @@ impl Live {
             self.location,
             &self.hud.camera,
             shadows,
-            self.hud.eruption.as_ref(),
+            crate::view::Weather {
+                eruption: self.hud.eruption.as_ref(),
+                flood: models.flood(),
+            },
         );
         false
     }

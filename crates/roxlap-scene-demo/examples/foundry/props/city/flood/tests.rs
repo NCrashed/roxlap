@@ -176,3 +176,16 @@ fn both_tower_charges_can_land_in_the_same_step() {
     }
     assert_eq!(port.water.lake, LAKE);
 }
+
+#[test]
+fn the_eye_sees_the_water_only_inside_the_actual_pools() {
+    let (scene, _, _) = build().unwrap();
+    let port = Port::new(&scene).unwrap();
+    let s = port.sheet();
+    assert!(s.immersion([310., 0., 55.99]).is_none());
+    assert_eq!(s.immersion([310., 0., 56.1]).unwrap().level, 56.);
+    assert!(s.immersion([310., 0., 180.]).is_none());
+    assert!(s.immersion([-17., 88., 75.]).is_some());
+    assert!(s.immersion([-17., 88., 140.]).is_none());
+    assert!(s.immersion([149., 0., 151.]).is_none());
+}

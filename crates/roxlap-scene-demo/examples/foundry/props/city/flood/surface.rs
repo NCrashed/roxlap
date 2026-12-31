@@ -8,24 +8,52 @@ use roxlap_scene_demo::{
     pool::Pool,
 };
 
+use std::sync::{Arc, Weak};
+mod eye;
+pub(crate) use eye::Immersion;
+
 pub(crate) struct Sheet {
+    time: f32,
     water: Vec<(Pose, u32)>,
     foam: Vec<(Pose, u8)>,
 }
 
 pub(crate) struct View {
+    last: Weak<Sheet>,
+    submerged: bool,
     water: Pool,
     foam: Pool,
 }
 impl View {
     pub fn new(r: &mut SceneRenderer) -> Self {
         Self {
+            last: Weak::new(),
+            submerged: false,
             water: Pool::new(r, [1; 3], 0xff_ff_ff),
             foam: Pool::layered(r, 0xdf_ff_ff, 7, Material::alpha_blend(255)),
         }
     }
-    pub fn draw(&mut self, r: &mut SceneRenderer, s: &Sheet) {
-        for &(pose, tint) in &s.water {
+    pub fn project(
+        &mut self,
+        r: &mut SceneRenderer,
+        s: &Arc<Sheet>,
+        eye: [f64; 3],
+    ) -> Option<Immersion> {
+        let water = s.immersion(eye);
+        if self.submerged != water.is_some() || self.last.as_ptr() != Arc::as_ptr(s) {
+            self.last = Arc::downgrade(s);
+            self.submerged = water.is_some();
+            self.draw(r, s);
+        }
+        water
+    }
+
+    fn draw(&mut self, r: &mut SceneRenderer, s: &Sheet) {
+        for &(mut pose, mut tint) in &s.water {
+            if self.submerged {
+                pose = eye::ceiling(pose);
+                tint = eye::sunlit(tint);
+            }
             let id = self.water.put(r, pose, 255);
             r.set_sprite_instance_tint(id, Rgb(tint));
         }
@@ -78,6 +106,7 @@ fn water_colour(depth: f32, slope: f32, v: f32) -> u32 {
 impl Sheet {
     pub(super) fn new(w: &Water) -> Self {
         let mut s = Self {
+            time: w.clock as f32 / 60.,
             water: Vec::new(),
             foam: Vec::new(),
         };

@@ -308,7 +308,10 @@ impl Viewer {
             self.play.location,
             &camera,
             self.screen.settings.shadows,
-            event.as_ref(),
+            view::Weather {
+                eruption: event.as_ref(),
+                flood: self.screen.models.flood(),
+            },
         );
     }
 
@@ -583,6 +586,7 @@ impl Viewer<Live> {
             &mut self.screen.renderer,
             &mut self.screen.sky,
             self.screen.settings.shadows,
+            &self.screen.models,
         );
         self.screen.meter.update(
             &self.screen.window,
