@@ -21,7 +21,7 @@ fn actual_open_area_and_sill_control_release() {
     let mut port = Port::new(&scene).unwrap();
     let grid = scene.grid_mut(port.town.grid).unwrap();
     let open = |g: &mut roxlap_scene::Grid, x, z| {
-        g.set_rect(IVec3::new(214, 0, z), IVec3::new(x, 0, z), None)
+        g.set_rect(IVec3::new(214, 0, z), IVec3::new(x, 0, z), None);
     };
     open(grid, 234, 140);
     port.water.tick(grid);
