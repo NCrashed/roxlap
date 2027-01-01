@@ -764,6 +764,12 @@ the 0.5 ms presentation target. The filter leaves simulation mass unchanged.
    cargo sample the current and buoyancy, displace water and intercept
    jets. Continuous momentum exchange and room atmospheres remain open.
 
+### After the granular milestones
+
+- [ ] [Two liquids in one cell](PORTING-GRANULAR.md#after-sand--mixtures-of-two-liquids).
+  Demonstrate blood dispersing in water, including transport, dilution
+  at rest, colour and independent mass balances.
+
 ### Sun Dam follow-up
 
 - [x] **Pressure around bends.** Press **U** to cut a well and a supply

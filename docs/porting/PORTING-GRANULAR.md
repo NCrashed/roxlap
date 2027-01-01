@@ -208,6 +208,16 @@ as later stages add physics, rendering and streaming.
 The courtyard tests a single face of wind transport per gust. Stage 4
 adds water exchange before longer routes and district streaming.
 
+### After sand — mixtures of two liquids
+
+Once the moving dune and oasis town are complete, return to the
+[liquid material model](PORTING-FLUIDS.md#material-rules). Start with a
+drop of blood in water. Track each liquid separately against one shared
+capacity. Carry concentration with the actual face flux, allow gradual
+mixing at rest and render dilution continuously. Check both inventories
+after stirring, draining, crossing a chunk boundary and saving/loading.
+Keep this distinct from sand settling out of suspension.
+
 ## One inventory, two spatial representations
 
 The CPU module `roxlap_fluids::granular` sits next to
