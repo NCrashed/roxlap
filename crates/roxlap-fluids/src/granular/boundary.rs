@@ -39,9 +39,8 @@ impl Edit {
         if self.close.contains(&p) {
             return None;
         }
-        if self.open.contains(&p) {
-            return bed.walls.sealed.get(&p).copied();
-        }
+        // The trailing face stays sealed until commit. Otherwise a thin
+        // piston can push grain straight through itself into its wake.
         bed.ids.get(&p).copied()
     }
 
@@ -97,7 +96,8 @@ impl Bed {
     /// Replace a solid mask by its two disjoint differences. Pass only cells
     /// leaving and entering the solid, all within the original chamber.
     /// For swept motion submit one layer per call, stopping at the first jam.
-    /// Displaced quanta reserve space through open faces in the final mask.
+    /// Displaced quanta can only reach cells open both before and after the
+    /// move. Vacated cells open at commit, ready for the next tick or edit.
     /// The budget limits BFS expansions across the whole edit. A conservative
     /// rejection is possible when several sources compete for the same space.
     /// Returns the number of displaced quanta.

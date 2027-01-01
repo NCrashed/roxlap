@@ -284,10 +284,11 @@ fn moving_shutter_reserves_space_or_stays_put() {
     assert_eq!(bed.sample(b), None);
     assert_eq!(bed.sample(c), Some(FULL));
     assert_eq!(bed.sample(d), Some(2));
-    assert_eq!(bed.move_solid([b], [a], 12), Ok(FULL.into()));
-    assert_eq!(bed.sample(b), Some(FULL));
-    assert_eq!(bed.move_solid([a], [[7, 0, 0]], 12), Err(Jam::Outside));
-    assert_eq!(bed.sample(a), None);
+    // A sliding wall cannot swap places with trapped material.
+    assert_eq!(bed.move_solid([b], [a], 12), Err(Jam::Trapped));
+    assert_eq!(bed.sample(a), Some(FULL));
+    assert_eq!(bed.move_solid([b], [[7, 0, 0]], 12), Err(Jam::Outside));
+    assert_eq!(bed.sample(b), None);
     assert_eq!(bed.inventory(), 2 * u64::from(FULL) + 2);
 }
 
@@ -418,4 +419,24 @@ fn simultaneous_closures_cannot_book_the_same_space_twice() {
     bed.take(a, 1);
     assert_eq!(bed.move_solid([], [a, c], 8), Ok(FULL.into()));
     assert_eq!(bed.sample(b), Some(FULL));
+}
+
+#[test]
+fn a_moving_piston_pushes_a_packed_column_ahead_in_either_direction() {
+    for step in [-1, 1] {
+        let [old, next, full, gap] = [0, 1, 2, 3].map(|z| [0, 0, z * step]);
+        let mut bed = Bed::new([old, next, full, gap]);
+        bed.move_solid([], [old], 0).unwrap();
+        bed.pour(next, FULL - 17);
+        bed.pour(full, FULL);
+        assert_eq!(bed.move_solid([old], [next], 1), Err(Jam::Budget));
+        assert_eq!(bed.sample(old), None);
+        assert_eq!(bed.sample(next), Some(FULL - 17));
+        assert_eq!(bed.move_solid([old], [next], 2), Ok(u64::from(FULL - 17)));
+        assert_eq!(bed.sample(old), Some(0));
+        assert_eq!(bed.sample(next), None);
+        assert_eq!(bed.sample(full), Some(FULL));
+        assert_eq!(bed.sample(gap), Some(FULL - 17));
+        assert_eq!(bed.inventory(), u64::from(2 * FULL - 17));
+    }
 }

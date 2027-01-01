@@ -65,8 +65,10 @@ leave **E** open until the flow subsides, then repeat **B**.
 The [dry chamber](src/granular.rs) stores one bulk material per bed.
 Use `Bed::set_material` to choose the slope response. Use
 `Bed::move_solid` to open and occupy cells together. Pass the differences
-between consecutive solid masks, one swept layer at a time. A jam leaves
-both the old boundary and all quanta unchanged. A face shutter remains
+between consecutive solid masks, one swept layer at a time. Displacement
+uses only cells that stay open throughout the move. Vacated cells become
+available after the move succeeds. A jam leaves both the old boundary
+and all quanta unchanged. A face shutter remains
 available through `Bed::gate`. `Bulk::kg` converts quanta to packed mass
 and `Bulk::loads` estimates static reactions in a rectangular bin.
 The [stage notes](../../docs/porting/PORTING-GRANULAR.md#stage-2-granary)
