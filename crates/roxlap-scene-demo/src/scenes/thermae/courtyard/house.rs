@@ -7,11 +7,7 @@ use super::{
 use glam::IVec3;
 use roxlap_scene::{Grid, SpanOp};
 
-pub const WHITE: u32 = 0xff_e8_bb;
-pub const RED: u32 = 0xac_42_26;
-pub const BLUE: u32 = 0x16_74_82;
-pub const NAVY: u32 = 0x17_39_55;
-pub const GOLD: u32 = 0xff_be_55;
+use super::super::desert::*;
 const CLAY: u32 = 0xd4_70_3b;
 
 fn door(x: i32, h: i32) -> u32 {

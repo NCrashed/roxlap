@@ -152,11 +152,20 @@ impl Pond {
             return;
         }
         self.body.put(r, p.layer(low, h - width), 201);
+        self.skin(r, p, shine, p.tint(), width);
+    }
+    /// An opaque suspension across the whole depth of a shallow bed.
+    /// No second volume is needed underneath this surface.
+    pub fn draw_suspension(&mut self, r: &mut SceneRenderer, p: &Patch, shine: f32, tint: Rgb) {
+        self.skin(r, p, shine, tint, p.depth());
+    }
+    fn skin(&mut self, r: &mut SceneRenderer, p: &Patch, shine: f32, tint: Rgb, width: f32) {
         for face in p.skins(width) {
             let id = self.skin.put(r, face, 255);
-            r.set_sprite_instance_tint(id, p.tint());
+            r.set_sprite_instance_tint(id, tint);
         }
         if shine > 0. {
+            let h = p.height();
             let scale = p.size / 6.;
             let mut glint = p.layer(h, h + 0.12 * scale);
             glint.right[0] = 4. * scale;
