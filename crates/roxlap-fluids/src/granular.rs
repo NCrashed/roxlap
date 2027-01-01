@@ -4,6 +4,22 @@
 //! Coordinates increase downwards in Z. Each tick resolves at most one
 //! vertical layer and one lateral spill per parcel. A tick has no SI duration
 //! attached. The caller chooses its rate and the voxel scale.
+//!
+//! A shutter holds the grains until it opens.
+//!
+//! ```
+//! use roxlap_fluids::granular::{Bed, FULL};
+//!
+//! let top = [0, 0, -1];
+//! let bottom = [0, 0, 0];
+//! let mut sand = Bed::new([top, bottom]);
+//! assert!(sand.gate(top, false));
+//! assert_eq!(sand.pour(top, FULL), FULL);
+//! assert_eq!(sand.tick().fallen, 0);
+//! assert!(sand.gate(top, true));
+//! assert_eq!(sand.tick().fallen, u64::from(FULL));
+//! assert_eq!(sand.take(bottom, FULL), FULL);
+//! ```
 
 mod slope;
 use std::collections::BTreeMap;

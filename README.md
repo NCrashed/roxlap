@@ -172,6 +172,10 @@ through the opening. Select **Forge** from the Tab menu or set
 
 ![The seaside forge with a hot billet, quenching bath and smoking chimney](docs/gallery/forge.png)
 
+In [**Hourglass**](crates/roxlap-fluids/README.md#hourglass), turn the
+glass with **X**, close the shutter with **0** and compare the heaps
+formed by three openings with **1–3**. Use `ROXLAP_SCENE=Hourglass`.
+
 ## What is Voxlap?
 
 Voxlap is the voxel rendering engine [Ken Silverman](http://advsys.net/ken/)

@@ -1,9 +1,36 @@
 # roxlap-fluids
 
-Experimental workspace crate for thermal and fluid models. It includes a
+Experimental workspace crate for dry grains, fluids and heat. It includes a
+[granular solver](src/granular.rs), a
 [sparse flow solver](src/flow.rs), a sealed [Stirling machine](src/lib.rs),
 a [Newcomen beam pump](src/newcomen.rs) and [water saturation data](src/water.rs).
 It has no graphics, physics or platform dependencies.
+
+## Hourglass
+
+Run the [reversible hourglass](../roxlap-scene-demo/src/scenes/thermae/hourglass)
+or select **Hourglass** from the scene demo's Tab menu.
+
+```sh
+ROXLAP_GPU=1 ROXLAP_SCENE=Hourglass cargo run --release -p roxlap-scene-demo
+```
+
+![Sand pouring through a brass hourglass in the courtyard](../../docs/gallery/hourglass.png)
+
+Press **0** and watch the grains already below the shutter finish falling.
+**1**, **2** and **3** open one, five or nine cells. The medium opening
+is the default. Press **X** during a pour to turn the vessel over.
+**C** cycles the full view and two close-ups. **G** hides or restores
+the glass, **P** pauses and **R** restores the original fill and camera.
+
+The timer counts moving ticks since the last turn. *Caught* includes
+grains in flight below the neck. *Slope* samples the settled surface along
+four radii when the pile is wide enough. *Active* counts occupied cells
+visited by the last sweep and drops to zero at rest. Δ shows the deviation
+from the initial inventory in solid volume quanta.
+
+The [design and measurements](../../docs/porting/PORTING-GRANULAR.md)
+cover the local solver, its present limits and the planned granary.
 
 ## Thermae
 

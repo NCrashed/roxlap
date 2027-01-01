@@ -1,8 +1,37 @@
 # Granular materials in Roxlap
 
 Design and delivery plan, 2027-01-01. Proposed work from `0771e88`.
-The engine does not yet simulate loose sand or grain. Companion to the
+Companion to the
 [fluids study](PORTING-FLUIDS.md) and [Kallipolis](PORTING-KALLIPOLIS.md).
+
+## Stage 1 is playable
+
+The [Hourglass](../../crates/roxlap-fluids/README.md#hourglass) runs the
+[dry solver](../../crates/roxlap-fluids/src/granular.rs) at 60 ticks/s.
+A single local domain precomputes the neighbours of every open cell.
+A bottom-up sweep advances falling material one layer. Supported slopes
+start to slide above a gradient of 0.67 and relax towards 0.55. A cliff
+can shed up to half a layer below its crest when the adjacent drop is
+clear. With surface-only spill the receiving pile grew into a packed
+24-layer pillar under the jet. The regression checks this at tick 300.
+
+| Open faces at the waist | Ticks with movement | Seconds | Final measured slope | Quanta left above |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 4,261 | 71.02 | 32.1° | 0 |
+| 5 | 1,043 | 17.38 | 32.4° | 0 |
+| 9 | 694 | 11.57 | 32.3° | 0 |
+
+These are upright runs from the same 2,628 packed voxels. The slope
+averages four radial gradients outside the jet. One hundred reversals
+during discharge preserve the inventory. Repeat the dry run with
+`cargo test --release -p roxlap-scene-demo --bin roxlap-scene-demo -- hourglass --nocapture`.
+
+The local chamber sleeps as a unit. Its topology is fixed apart from
+vertical gates. It uses a single dry material and a fixed fall speed.
+The visual turn holds its contents in local space for 0.85 s and switches
+gravity once at the end. Sparse streaming pages, variable fall speed,
+multiple materials, wet coupling and city-scale columns remain proposals.
+The next experiment is the granary.
 
 ## The scene we want to earn
 
