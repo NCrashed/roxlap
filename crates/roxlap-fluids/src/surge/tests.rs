@@ -174,3 +174,96 @@ fn the_vertical_step_supports_only_the_lower_bank_in_both_directions() {
         assert_eq!((a.q[axis], b.q[axis]), (125., 20.));
     }
 }
+
+#[test]
+fn metered_withdrawal_preserves_velocity_and_clears_a_dry_site() {
+    let mut p = Floodplain::new([2, 1], 2., 9.81);
+    let at = [1, 0];
+    p.pour(at, 16., [-3., 2.]);
+    for q in [0., -1., f64::NAN, f64::INFINITY] {
+        assert_eq!(p.withdraw(at, q), 0.);
+    }
+    assert_eq!(p.withdraw(at, 6.), 6.);
+    assert_eq!(p.sample(at), (2.5, [-3., 2.]));
+    assert_eq!(p.withdraw(at, 100.), 10.);
+    assert!(p.wall(at, true));
+    assert_eq!(p.withdraw(at, 1.), 0.);
+    p.wall(at, false);
+    p.pour(at, 4., [0.; 2]);
+    assert_eq!(p.sample(at), (1., [0.; 2]));
+}
+
+#[test]
+fn signed_faces_reconstruct_every_cell_including_backflow_and_sea() {
+    let mut p = Floodplain::new([5, 4], 0.5, 9.81);
+    p.wall([2, 2], true);
+    p.pour([2, 1], 3., [1., 2.]);
+    let bed = [0.1, 0., 0.2, 0., 0.].repeat(4);
+    let mut volumes = [0.; 20];
+    volumes[7] = 3.;
+    let mut sea = 0.;
+    let mut directions = [false; 4];
+    let mut last = 0;
+    let lost = p.advance_over_with_flux(0.7, &bed, West::Open, |f| {
+        assert!(f.step >= last && f.step <= last + 1);
+        last = f.step;
+        if let Some(lo) = f.lower {
+            assert_ne!(lo, 12);
+            let d = f.upper - lo;
+            assert!(d == 1 || d == 5);
+            directions[usize::from(d == 5) * 2 + usize::from(f.volume > 0.)] = true;
+            volumes[lo] -= f.volume;
+        } else {
+            assert_eq!(f.upper % 5, 0);
+            assert!(f.volume < 0.);
+            sea -= f.volume;
+        }
+        assert_ne!(f.upper, 12);
+        assert_ne!(f.volume, 0.);
+        volumes[f.upper] += f.volume;
+    });
+    assert!(last > 2 && directions.iter().all(|v| *v));
+    assert!(sea > 0. && (lost - sea).abs() < 1e-12);
+    for (i, q) in volumes.into_iter().enumerate() {
+        assert!((p.sample([i % 5, i / 5]).0 * 0.25 - q).abs() < 1e-11);
+    }
+}
+
+#[test]
+fn closed_west_reflects_and_a_balanced_lake_reports_no_transport() {
+    let mut p = Floodplain::new([2, 1], 0.5, 9.81);
+    p.pour([0, 0], 0.5, [0.; 2]);
+    p.pour([1, 0], 0.25, [0.; 2]);
+    assert_eq!(
+        p.advance_over_with_flux(1., &[-1., 0.], West::Closed, |_| panic!(
+            "still water crossed a face"
+        )),
+        0.
+    );
+    assert_eq!(p.sample([0, 0]), (2., [0.; 2]));
+    assert_eq!(
+        p.advance_over_with_flux(0.2, &[1., 0.], West::Closed, |f| assert_eq!(
+            f.lower,
+            Some(0)
+        )),
+        0.
+    );
+    assert!(p.sample([1, 0]).0 > 1.);
+    assert!((p.volume() - 0.75).abs() < 1e-12);
+}
+
+#[test]
+fn one_step_keeps_the_same_outlet_with_or_without_a_meter() {
+    let mut a = Floodplain::new([2, 1], 1., 10.);
+    let mut b = Floodplain::new([2, 1], 1., 10.);
+    for p in [&mut a, &mut b] {
+        assert!(p.pour([0, 0], 1., [0.5, 0.]));
+    }
+    let lost = a.advance_over(0.01, &[0.; 2]);
+    assert!(lost > 0.);
+    assert_eq!(
+        b.advance_over_with_flux(0.01, &[0.; 2], West::Open, |f| assert_eq!(f.step, 0)),
+        lost
+    );
+    assert_eq!(a.sample([0, 0]), b.sample([0, 0]));
+}

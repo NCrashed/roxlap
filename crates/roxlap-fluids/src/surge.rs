@@ -67,8 +67,31 @@ fn flux(a: Cell, b: Cell, axis: usize, g: f64) -> Cell {
     f
 }
 
+/// Boundary condition at negative X. All other outer faces reflect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum West {
+    /// Drain into a dry exterior, without backflow.
+    Open,
+    /// Retain the water and reflect normal momentum.
+    Closed,
+}
+
+/// One nonzero transfer across a face, in row-major cell indices.
+#[derive(Clone, Copy, Debug)]
+pub struct FaceFlux {
+    /// Zero-based Courant substep within this call. Arrivals are available
+    /// to a transported tracer on the next substep.
+    pub step: usize,
+    /// Cell at smaller X or Y, or the exterior at the west outfall.
+    pub lower: Option<usize>,
+    /// Cell at larger X or Y.
+    pub upper: usize,
+    /// Signed volume, positive from lower to upper. Includes face width and time.
+    pub volume: f64,
+}
+
 /// A rectangular flood with a free surface. The three closed edges and dry walls
-/// reflect momentum. The west edge drains to a dry exterior without backflow.
+/// reflect momentum. By default the west edge drains to a dry exterior without backflow.
 #[derive(Serialize, Deserialize)]
 pub struct Floodplain {
     size: [usize; 2],
@@ -152,6 +175,26 @@ impl Floodplain {
         true
     }
 
+    /// Take at most `limit` units of volume, removing the same fraction
+    /// of momentum. Invalid limits and dry sites return zero.
+    pub fn withdraw(&mut self, at: [usize; 2], limit: f64) -> f64 {
+        if !limit.is_finite() || limit <= 0. {
+            return 0.;
+        }
+        let i = self.index(at);
+        let c = &mut self.cells[i];
+        let available = c.h * self.dx.powi(2);
+        if limit >= available {
+            c.h = 0.;
+            c.q = [0.; 2];
+            return available;
+        }
+        let remaining = 1. - limit / available;
+        c.h *= remaining;
+        c.q = c.q.map(|q| q * remaining);
+        limit
+    }
+
     /// Wet volume excluding everything already discharged.
     #[must_use]
     pub fn volume(&self) -> f64 {
@@ -163,7 +206,7 @@ impl Floodplain {
     /// # Panics
     /// A negative or nonfinite interval, or a time step too small to advance the clock.
     pub fn advance(&mut self, seconds: f64) -> f64 {
-        self.integrate(seconds, &[])
+        self.integrate(seconds, &[], West::Open, |_| {})
     }
 
     /// Advance over a supplied bed and return the volume lost at the outfall.
@@ -174,14 +217,37 @@ impl Floodplain {
     /// # Panics
     /// As for [Self::advance], or if there is not one finite elevation per cell.
     pub fn advance_over(&mut self, seconds: f64, bed: &[f64]) -> f64 {
+        self.advance_over_with_flux(seconds, bed, West::Open, |_| {})
+    }
+
+    /// Like [Self::advance_over], with a selectable west edge and a stream
+    /// of signed volume transfers in substep order. Returns total outflow.
+    /// No transfers are emitted for walls or stationary water.
+    ///
+    /// # Panics
+    /// Same as [Self::advance_over].
+    pub fn advance_over_with_flux(
+        &mut self,
+        seconds: f64,
+        bed: &[f64],
+        west: West,
+        visit: impl FnMut(FaceFlux),
+    ) -> f64 {
         assert!(
             bed.len() == self.cells.len() && bed.iter().all(|v| v.is_finite()),
             "invalid flood bed"
         );
-        self.integrate(seconds, bed)
+        self.integrate(seconds, bed, west, visit)
     }
 
-    fn integrate(&mut self, mut seconds: f64, bed: &[f64]) -> f64 {
+    fn integrate(
+        &mut self,
+        mut seconds: f64,
+        bed: &[f64],
+        west: West,
+        mut visit: impl FnMut(FaceFlux),
+    ) -> f64 {
+        let mut step = 0;
         assert!(seconds.is_finite() && seconds >= 0.);
         let mut drained = 0.;
         while seconds > 0. {
@@ -195,30 +261,56 @@ impl Floodplain {
             }
             let dt = seconds.min(0.42 * self.dx / max);
             assert!(seconds - dt < seconds, "unrepresentable flood time step");
-            drained += self.step(dt, bed);
+            let dx = self.dx;
+            drained += self.step(dt, bed, west, |lower, upper, rate| {
+                if rate != 0. {
+                    visit(FaceFlux {
+                        step,
+                        lower,
+                        upper,
+                        volume: rate * dt * dx,
+                    });
+                }
+            });
+            step += 1;
             seconds -= dt;
         }
         drained
     }
 
-    fn step(&mut self, dt: f64, bed: &[f64]) -> f64 {
+    fn step(
+        &mut self,
+        dt: f64,
+        bed: &[f64],
+        west: West,
+        mut report: impl FnMut(Option<usize>, usize, f64),
+    ) -> f64 {
         let [nx, ny] = self.size;
         self.next.clone_from(&self.cells);
         let t = dt / self.dx;
         let mut drained = 0.;
         for y in 0..ny {
+            let start = y * nx;
+            if west == West::Open {
+                let f = flux(Cell::default(), self.cells[start], 0, self.gravity);
+                self.next[start].add(f, t);
+                report(None, start, f.h);
+                drained -= f.h * dt * self.dx;
+            } else {
+                self.reflect(start, 0, -t);
+            }
             for x in 0..nx {
-                let i = x + y * nx;
-                if x == 0 {
-                    let f = flux(Cell::default(), self.cells[i], 0, self.gravity);
-                    self.next[i].add(f, t);
-                    drained -= f.h * dt * self.dx;
-                }
-                self.edge(i, (x + 1 < nx).then_some(i + 1), 0, t, bed);
+                let i = x + start;
                 if y == 0 {
                     self.reflect(i, 1, -t);
                 }
-                self.edge(i, (y + 1 < ny).then_some(i + nx), 1, t, bed);
+                for (axis, inside, j) in [(0, x + 1 < nx, i + 1), (1, y + 1 < ny, i + nx)] {
+                    if inside {
+                        report(Some(i), j, self.edge(i, j, axis, t, bed));
+                    } else {
+                        self.reflect(i, axis, t);
+                    }
+                }
             }
         }
         std::mem::swap(&mut self.cells, &mut self.next);
@@ -242,24 +334,24 @@ impl Floodplain {
         self.next[i].add(f, -t);
     }
 
-    fn edge(&mut self, i: usize, j: Option<usize>, axis: usize, t: f64, bed: &[f64]) {
-        let Some(j) = j else {
-            return self.reflect(i, axis, t);
-        };
+    fn edge(&mut self, i: usize, j: usize, axis: usize, t: f64, bed: &[f64]) -> f64 {
         let (a, b) = (self.cells[i], self.cells[j]);
         if a.h == 0. && b.h == 0. {
-            return;
+            return 0.;
         }
         if a.wall {
-            return self.reflect(j, axis, -t);
+            self.reflect(j, axis, -t);
+            return 0.;
         }
         if b.wall {
-            return self.reflect(i, axis, t);
+            self.reflect(i, axis, t);
+            return 0.;
         }
         let rise = if bed.is_empty() { 0. } else { bed[j] - bed[i] };
         let [left, right] = face(a, b, rise, axis, self.gravity);
         self.next[i].add(left, -t);
         self.next[j].add(right, t);
+        left.h
     }
 }
 
