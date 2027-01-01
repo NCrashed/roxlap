@@ -26,12 +26,62 @@ averages four radial gradients outside the jet. One hundred reversals
 during discharge preserve the inventory. Repeat the dry run with
 `cargo test --release -p roxlap-scene-demo --bin roxlap-scene-demo -- hourglass --nocapture`.
 
-The local chamber sleeps as a unit. Its topology is fixed apart from
-vertical gates. It uses a single dry material and a fixed fall speed.
-The visual turn holds its contents in local space for 0.85 s and switches
-gravity once at the end. Sparse streaming pages, variable fall speed,
-multiple materials, wet coupling and city-scale columns remain proposals.
-The next experiment is the granary.
+The local chamber sleeps as a unit. The visual turn holds its contents
+in local space for 0.85 s and switches gravity once at the end.
+
+## Stage 2. Granary
+
+[Run the two-bin experiment](../../crates/roxlap-fluids/README.md#granary).
+Two independent chambers use a 0.125 m pitch and 60 ticks/s. Each starts
+with 19 × 13 × 15 packed cells. The wheat preset uses 760 kg/m³ and
+start/stop gradients of 0.51 and 0.42. Sand uses 1,600 kg/m³ and the
+original hourglass gradients. These are gameplay parameters.
+
+The five-strip shutter, drill and released door edit the same voxel
+occupancy. The tipping cart uses a guided deck with a retracting front rail.
+The [boundary transaction](../../crates/roxlap-fluids/src/granular/boundary.rs)
+reserves displaced grains through connected open faces, including cells
+vacated in the same step. A trapped parcel or exhausted search budget
+rejects the whole move. Only the affected neighbour stencils are rebuilt.
+The servo retries a blocked strip on its next turn. Stable chambers
+skip grain sweeps and surface uploads.
+
+| Catch test | Bin loss | Cart after settling | Outside cart after tipping |
+| --- | ---: | ---: | ---: |
+| Wheat | 406.30 kg | 406.30 kg | 406.30 kg |
+| Sand | 848.19 kg | 848.19 kg | 848.19 kg |
+
+Start the opening after five ticks and request closure 24 ticks later.
+The scale counts contiguous columns from the deck or rails. Airborne
+material registers on landing. A high cut stays dry and a low cut
+spreads a fan across the paving. The particle system uses increases
+in supported mass. The audio mix adds measured outflow and a timber
+contact at each new cut. Neither effect changes inventory.
+
+The [load model](../../crates/roxlap-fluids/src/granular/load.rs) treats
+remaining inventory as a level fill and uses an exponential Janssen
+profile. The floor and wall friction reactions sum to the contents'
+weight. The front stop receives the door's width fraction of normal
+thrust and its perimeter fraction of wall friction through
+`Destruction::apply_force`. A pending solve retains its original load.
+**B** removes backing voxels. Only a published fracture opens the door.
+In the test both braced stores survive. After 800 ticks of drainage
+the sand bin still holds about 1,599 kg with 0.52 kN of front thrust.
+Its bare stop holds while the full wheat bin loses its door.
+
+```sh
+cargo test --release -p roxlap-fluids --lib -- granular
+cargo test --release -p roxlap-scene-demo --bin roxlap-scene-demo -- granary --nocapture
+```
+
+The two local domains have sealed yard edges and a fixed fall speed.
+The cart follows a commanded slope. The lock is the simulated structural
+element and the door has a predefined outline. A drill changes grain
+occupancy directly. It does not derive arbitrary fractures in the boards.
+The wall load is a bulk estimate during flow. Patch pressure on both
+sides of a wall, free rigid bodies, tracks, impact loads and thick
+multi-layer openings remain in the coupling work below. Sparse terrain,
+wet coupling and wind follow in later stages.
 
 ## The scene we want to earn
 
@@ -74,7 +124,7 @@ the most expensive assumption before building a whole town.
 
 ## One inventory, two spatial representations
 
-Propose a CPU module `roxlap_fluids::granular` next to
+The CPU module `roxlap_fluids::granular` sits next to
 [`flow`](../../crates/roxlap-fluids/src/flow.rs) and
 [`surge`](../../crates/roxlap-fluids/src/surge.rs).
 It can use the existing signed coordinates, +Z down, page conventions
@@ -182,6 +232,9 @@ face would make flow depend on mesh size. Measure the narrow, intermittent
 regime separately. True grain-scale arching is outside the first solver.
 
 ## 2. A granary that can fail
+
+The [playable experiment](#stage-2-granary) covers the bin and scale tests.
+The following goals also cover the broader rigid-body coupling work.
 
 Make the same aperture work when opened by a lever, drilled through a
 board or torn out by a falling beam. Read connected openings from the

@@ -176,6 +176,13 @@ In [**Hourglass**](crates/roxlap-fluids/README.md#hourglass), turn the
 glass with **X**, close the shutter with **0** and compare the heaps
 formed by three openings with **1–3**. Use `ROXLAP_SCENE=Hourglass`.
 
+In [**Granary**](crates/roxlap-fluids/README.md#granary), open the wheat
+chute with **E**, close it and tip the weighed load with **T**. Select
+the sand store with **2** and pull its brace with **B**. Use
+`ROXLAP_SCENE=Granary`.
+
+![Wheat falls through a drilled board while sand pours past the failed door](docs/gallery/granary.png)
+
 ## What is Voxlap?
 
 Voxlap is the voxel rendering engine [Ken Silverman](http://advsys.net/ken/)

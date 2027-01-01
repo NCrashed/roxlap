@@ -30,7 +30,47 @@ visited by the last sweep and drops to zero at rest. Δ shows the deviation
 from the initial inventory in solid volume quanta.
 
 The [design and measurements](../../docs/porting/PORTING-GRANULAR.md)
-cover the local solver, its present limits and the planned granary.
+cover both dry experiments and the next steps toward terrain-scale dunes.
+
+## Granary
+
+Open the [granary](../roxlap-scene-demo/src/scenes/thermae/granary)
+from the scene demo's Tab menu or launch it directly.
+
+```sh
+ROXLAP_GPU=1 ROXLAP_SCENE=Granary cargo run --release -p roxlap-scene-demo
+```
+
+![Two grain stores with a drilled outlet and a broken door](../../docs/gallery/granary.png)
+
+| Key | Action |
+| --- | --- |
+| **1** / **2** | Select wheat on the left or sand on the right. |
+| **E** | Slide the bottom shutter open or closed. The gate moves one strip every three ticks. |
+| **T** | Raise or lower the back of the cart. The front rail opens as the deck rises. |
+| **C** / **G** | Cycle overview, front and cart cameras, or hide both fronts for a cutaway. |
+| **Left click** | Grab the mouse, then drill through the front at the crosshair. Aim above the fill first. |
+| **X** | Cut a low hole in the selected front from any view. |
+| **B** | Remove the timber brace. A heavily loaded stop can fracture and release the lower door. |
+| **P** / **R** | Pause or reset both stores and the camera. |
+
+For a small measured catch, press **E** twice about half a second apart.
+Wait until the last grains land. *Out* measures the loss from the bin,
+*Cart* counts the material supported by the deck and rails, and
+*Spill+air* is everything else outside the bin. The dial covers 0–4,000 kg.
+The numerical readout continues above that. The force in kN is the
+estimated thrust on the whole front. Try **B** on a full bin, reset,
+leave **E** open until the flow subsides, then repeat **B**.
+
+The [dry chamber](src/granular.rs) stores one bulk material per bed.
+Use `Bed::set_material` to choose the slope response. Use
+`Bed::move_solid` to open and occupy cells together. Pass the differences
+between consecutive solid masks, one swept layer at a time. A jam leaves
+both the old boundary and all quanta unchanged. A face shutter remains
+available through `Bed::gate`. `Bulk::kg` converts quanta to packed mass
+and `Bulk::loads` estimates static reactions in a rectangular bin.
+The [stage notes](../../docs/porting/PORTING-GRANULAR.md#stage-2-granary)
+describe the assumptions and the remaining coupling work.
 
 ## Thermae
 
