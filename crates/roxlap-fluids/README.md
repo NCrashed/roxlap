@@ -74,6 +74,48 @@ and `Bulk::loads` estimates static reactions in a rectangular bin.
 The [stage notes](../../docs/porting/PORTING-GRANULAR.md#stage-2-granary)
 describe the assumptions and the remaining coupling work.
 
+## Buried Courtyard
+
+Start in calm weather with a closed house and a finite dune.
+
+```sh
+ROXLAP_GPU=1 ROXLAP_SCENE="Buried Courtyard" cargo run --release -p roxlap-scene-demo
+```
+
+![A dune beside the courtyard house](../../docs/gallery/courtyard.png)
+
+Press **X** and let sand bank up against the front for 15–20 seconds.
+Press **C** twice to go inside. The room gauge should still read zero.
+Press **B** to breach the wall or **E** to open the door. For a second
+experiment, reset, start the wind and leave the house sealed until sand
+crosses the roof, about 40 seconds. Watch from inside and press **H**.
+An early breach diverts some of the flow before it can reach the roof.
+
+| Input | Effect |
+| --- | --- |
+| **X**, **Z** | Start wind towards the house or stop it, reverse direction |
+| **E**, **B**, **H** | Toggle door, breach facade, cut roof. Sand in the doorway prevents closure. |
+| **Left**, **right** mouse | Click to capture the pointer, then dig sand or pour from the shovel at the crosshair. |
+| **G**, **Space**, **C** | Toggle walking and flight, jump while walking, cycle five views in flight |
+| **F5**, **F9** | Save and restore the yard, gust schedule and shovel, including grains in flight |
+| **P**, **R** | Pause sand, reset the live scene |
+
+Set `ROXLAP_COURTYARD=wind` to start with wind or `ROXLAP_COURTYARD=open`
+to start with wind and an open door. Override the checkpoint path with
+`ROXLAP_COURTYARD_SAVE`. The default is `roxlap/courtyard.rxs` under the
+user data directory. Reset leaves the file alone.
+
+Use [`granular::Drift`](src/granular/drift.rs) for a dry, sealed patch
+with 32 layers above the floor. Set solids with `wall`, insert and remove
+quanta with `pour` and `take`, then call `tick` with a cardinal unit wind
+or `[0, 0]`. For local windbreaks, `tick_with_shelter` tests each candidate
+source. Return true to suppress pickup. Gravity and slides still run.
+Use `refine` to pin detailed columns near a player. Roofs, voids and falls
+retain their layers wherever they occur. `snapshot` saves the sand and
+solver phase. Recreate the same walls on an empty patch before `restore`.
+The [stage measurements](../../docs/porting/PORTING-GRANULAR.md#stage-3-buried-courtyard)
+compare this with keeping every column expanded.
+
 ## Thermae
 
 Run the [interactive workbench](../roxlap-scene-demo/src/scenes/thermae)

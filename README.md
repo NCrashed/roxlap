@@ -183,6 +183,13 @@ the sand store with **2** and pull its brace with **B**. Use
 
 ![Wheat falls through a drilled board while sand pours past the failed door](docs/gallery/granary.png)
 
+In [**Buried Courtyard**](crates/roxlap-fluids/README.md#buried-courtyard),
+press **X** to drive a dune against a house. Press **C** twice to watch
+from inside, then breach the wall with **B** or cut the roof with **H**.
+Use `ROXLAP_SCENE="Buried Courtyard"`.
+
+![A sand ridge advancing across the tiled courtyard towards a shuttered house](docs/gallery/courtyard.png)
+
 ## What is Voxlap?
 
 Voxlap is the voxel rendering engine [Ken Silverman](http://advsys.net/ken/)

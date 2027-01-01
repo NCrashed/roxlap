@@ -89,8 +89,77 @@ element and the door has a predefined outline. A drill changes grain
 occupancy directly. It does not derive arbitrary fractures in the boards.
 The wall load is a bulk estimate during flow. Patch pressure on both
 sides of a wall, free rigid bodies, tracks, impact loads and thick
-multi-layer openings remain in the coupling work below. Sparse terrain,
-wet coupling and wind follow in later stages.
+multi-layer openings remain in the coupling work below. The next test moves outdoors.
+
+## Stage 3. Buried Courtyard
+
+[Run the courtyard](../../crates/roxlap-fluids/README.md#buried-courtyard).
+The dry patch measures 21 × 23 m. Each of its 84 × 92 columns holds up
+to 32 layers at 0.25 m pitch. A full cell contains 40,960 integer quanta.
+The finite ridge starts with about 246.53 m³ of packed sand. Edges and
+the floor are sealed. The shovel participates in the same inventory.
+
+[Drift](../../crates/roxlap-fluids/src/granular/drift.rs) keeps a packed
+height, solid and occupancy masks and an optional 32-entry layer array.
+A wall, roof, undercut or suspended load can force expansion. A column
+can pack again only when a single height reproduces every layer. The
+17 × 17 detail window follows the observer in steps of eight cells.
+The fixed horizontal pitch gives each shared face one capacity check.
+The host restores the solid mask before installing a saved sand field.
+Neither the detail window nor visual dust is needed to replay a fall.
+
+Gravity and an alternating set of disjoint slope pairs run at 30 Hz.
+A 10 Hz gust visits exposed cells downwind first, carrying at most half
+a cell per face. A deterministic position and tick sample reduces pickup
+behind the roof parapet. Uniform gusts had moved thin layers in lockstep,
+drawing straight bars across the roof. The courtyard renders changed
+spans in a separate grid at 0.125 m pitch and uses it for tool hits and
+footing. The renderer drains deferred chunk addresses before repeating
+a pass, so a busy half of the yard cannot starve the other half.
+
+| Release regression | Observation |
+| --- | --- |
+| Open door, 480 ticks, moving window vs all columns expanded | Both exceed one packed cell indoors on tick 51. Every sampled profile matches at 40-tick intervals. The inventory agrees on every tick. |
+| Peak live column storage during the same run | 385,728 B vs 741,888 B on x86-64, about 48% less. This excludes allocator overhead, visual grids and rendering. |
+| 420 ticks with the door closed, then a breach and 90 more ticks | Zero indoors before the breach. Over 65 packed cells inside three seconds later. |
+| Closed house after 1,100 windy ticks | Empty room, about 0.56 m³ above the hatch. After settling, the first tick fills the cut and the next deposits sand below the roof plane. |
+| Undercut, leave the detail window, save during a fall, reload and return | Same full cell profile and shovel load 70 ticks later. A corrupt file is rejected. |
+
+```sh
+cargo test --release -p roxlap-fluids --lib -- granular::drift
+cargo test --release -p roxlap-scene-demo --bin roxlap-scene-demo -- courtyard:: --nocapture
+```
+
+### Stabilizing shadows on the dune
+
+The initial overview reduced the sand grid to a coarse mip. A small
+moving deposit could change the shadow of a much larger block. Courtyard
+now uses a GPU mip scan distance of at least 360 while active and restores
+the previous setting on exit. An explicit zero keeps mip selection off.
+For a continuous pile the visual height comes from the sum of its fills.
+A deadband of 3/16 of a simulation cell either side of the rounding
+threshold keeps tiny redistributions from toggling a whole shadow caster.
+A column with a real void keeps its separate runs. This affects the
+visible and walkable grid. It leaves the sand inventory untouched.
+
+In an 800 × 450 fixed-camera replay with shadows, compare successive
+frames of the dune at x=148..658 and y=243..424. Start the wind, advance
+43 ticks, then capture 180 frames at one tick per frame. Exclude the
+first three frames. The share of pixels changing by more than 50 levels
+in mean RGB fell from 6.85% to 1.46%. This includes genuine motion.
+
+On an RTX 3070 Laptop with NVK/Vulkan the median logged FPS after the
+initialization sample was 205 at 640 × 360, 105 at 960 × 540 and 64 at
+1280 × 720. These were short live overview runs with wind, shadows and
+periodic frame readbacks. The middle run started with an open door.
+The lowest samples were 135, 76 and 45 FPS respectively.
+
+Expansion currently changes storage only. Both variants run the same
+transport rules. On this patch the fully expanded run can be faster.
+The house has three authored cuts and the surrounding streets are scenery.
+This stage exercises in-memory conversion and a whole-patch checkpoint.
+Cold district streaming, dynamic structural failure, water exchange and
+a geometry-derived wind field remain ahead.
 
 ## The scene we want to earn
 
@@ -127,9 +196,8 @@ as later stages add physics, rendering and streaming.
 | 5. Moving dune | Finite ridge, wind shelter, avalanches, dust, streamable districts | Crest travels downwind on a flat test range. A wall creates a drift. Stop, reverse and resume the wind while ordinary physics keeps its pace. |
 | 6. The oasis town | Destructible neighbourhoods, residents, sound, saves, tour and benchmark | Show progressive burial and a changed outcome after intervention. Verify the budget at street level, from above and inside the dust. |
 
-Bring a tiny wind-driven courtyard forward to stage 3 even if the first
-wind model just transfers exposed material one face downwind. This tests
-the most expensive assumption before building a whole town.
+The courtyard tests a single face of wind transport per gust. Stage 4
+adds water exchange before longer routes and district streaming.
 
 ## One inventory, two spatial representations
 
@@ -416,7 +484,8 @@ from the crest, market and courtyard, and a repeatable recording.
 
 ### Budgets to test
 
-These are targets for the first prototype. No sand benchmark has run.
+These targets apply to the full town. The single courtyard covers only
+the first dry transport and storage measurements.
 
 - Keep physics at 60 Hz. Try 30 Hz for local grain updates with bounded
   fall substeps and 5–10 Hz for distant wind decisions. Publish complete
