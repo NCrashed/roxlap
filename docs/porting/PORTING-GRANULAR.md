@@ -1,0 +1,366 @@
+# Granular materials in Roxlap
+
+Design and delivery plan, 2027-01-01. Proposed work from `0771e88`.
+The engine does not yet simulate loose sand or grain. Companion to the
+[fluids study](PORTING-FLUIDS.md) and [Kallipolis](PORTING-KALLIPOLIS.md).
+
+## The scene we want to earn
+
+Stand on the roof of a granary in a fictional North African oasis town
+in antiquity. Beyond the palms a long dune already rises above the gate.
+**X** starts a season of prevailing wind in fast motion. Sand skims the
+crest, spills down the steep face in small avalanches and drifts against
+the outer wall. Dust reaches the market ahead of the sand.
+
+From street level, watch the gate funnel sand between ochre houses.
+A shutter holds until its hinges give. A first-floor room stays empty
+under a buried roof. Break its wall and a fan of sand pours in. Open the
+cistern sluice and the stream cuts a channel, leaving a wet bar where
+it slows. A shaded courtyard fills last. When the wind dies, walk over
+the former market, find the tops of columns and dig back to the mosaic.
+
+The player can change the outcome. Repeat with the gate shut, dig a trench,
+breach a side wall or reverse the wind. Compare the same doorway and marked
+paving stones in every run. Wind and its time scale are authored. Sand
+arrival, burial and structural failure follow the simulation.
+
+## Delivery order
+
+Each row ends in a playable experiment or a measured test. Start with
+one small CPU domain. Keep a reproducible headless version of each scene
+as later stages add physics, rendering and streaming.
+
+| Stage | Build | Evidence required to move on |
+| --- | --- | --- |
+| 1. Hourglass | Dry pile, cutaway hopper, adjustable neck and a reversible glass | Heap comes to rest, closed neck passes nothing, wider neck drains faster, 100 flips preserve every unit of sand. |
+| 2. Granary | Wheat and sand bins, sliding gate, breakable wall, scale pan and a cart | A cut above the fill stays dry. A low cut makes a fan. Closing the gate stops new discharge. Weigh the catch and compare with bin loss. |
+| 3. Buried courtyard | A short outdoor drift against a house with a roof, door, arch and stairs | Compare against an all-3D run. Keep the sealed room empty, then breach it. Cross the simulation boundary, save and reload mid-pour. |
+| 4. Oasis | Cistern, permeable bed, wet bank, runoff, settling pool and a quicksand patch | Track both inventories. Wet sand holds a steeper bank, a jet cuts it, sediment settles and a disturbed patch can trap a crate. |
+| 5. Moving dune | Finite ridge, wind shelter, avalanches, dust, streamable districts | Crest travels downwind on a flat test range. A wall creates a drift. Stop, reverse and resume the wind while ordinary physics keeps its pace. |
+| 6. The oasis town | Destructible neighbourhoods, residents, sound, saves, tour and benchmark | Show progressive burial and a changed outcome after intervention. Verify the budget at street level, from above and inside the dust. |
+
+Bring a tiny wind-driven courtyard forward to stage 3 even if the first
+wind model just transfers exposed material one face downwind. This tests
+the most expensive assumption before building a whole town.
+
+## One inventory, two spatial representations
+
+Propose a CPU module `roxlap_fluids::granular` next to
+[`flow`](../../crates/roxlap-fluids/src/flow.rs) and
+[`surge`](../../crates/roxlap-fluids/src/surge.rs).
+It can use the existing signed coordinates, +Z down, page conventions
+and checkpoint patterns. Sand needs friction, a stable free slope,
+support and voids. Keep it separate from the three species sharing
+`flow::Fill`. Existing water-only worlds should allocate no grain fields.
+
+- **Local 3D.** Use sparse 16³ pages. Begin at one voxel per cell in the
+  glass, at gates and near intricate geometry. Store partial fills so a
+  thin stream can pass through a one-voxel neck. A cell represents many
+  grains. Rapier simulates doors, pans and debris. Only visual grains
+  need individual trajectories.
+- **Open terrain.** Start with four-voxel-wide columns holding a bed
+  elevation, dry volume by material, packing and a moving surface layer.
+  This covers most of the dune at a cost proportional to its footprint.
+  Try multiple vertical intervals only if measurements justify the extra
+  complexity. [Beneš and Forsbach](https://www.cs.purdue.edu/homes/bbenes/papers/Benes01SCCG.pdf)
+  give a useful precedent for layered terrain.
+- **Where to refine.** Precompute solid intervals and through-openings
+  from terrain. Promote before sand enters a tile with a ceiling, narrow
+  passage, moving solid, local water exchange, excavation or unsupported
+  bed. Pin a halo wide enough for the next transfer. The moving front
+  and active buildings are anchors even far from the player. Camera LOD
+  controls presentation only.
+- **Handoff.** At a tick boundary split a column into supported fine
+  cells, bottom up, with deterministic integer remainders. Transfer
+  ownership once. At a shared face reduce fine requests against the
+  same coarse volume and receiving space. Every crossing has one owner.
+  Collapse a quiet tile only if its occupancy, layers and pore water
+  survive the conversion. Retain complex sleeping tiles as compressed
+  runs. Use hysteresis to avoid repeated conversions at an edge.
+- **Overload.** If the receiving page cannot load or promote, leave the
+  rejected amount upstream, keep the wet or moving boundary awake and
+  retry fairly. Slow accelerated transport before dropping a transfer.
+  Do not seal a doorway permanently to satisfy a memory cap.
+
+### Quantities and public surface
+
+Count **solid grain volume** per stable material ID in integer quanta.
+Start with 65,536 quanta per cubic world voxel, independent of resolution.
+Use wide totals and checked arithmetic. Convert mass using particle
+density and world scale. A packing fraction `φ` gives bulk volume
+`Vsolid / φ` and pore capacity `Vbulk − Vsolid`. A change in packing
+can lower the visible surface without removing a single grain.
+Use a uniform material fast path and sparse per-material counts where
+sand meets grain. Mixing and sorting can be refined after conservation.
+
+For each material, check this identity after every committed tick,
+including a tick that unloads a page.
+
+```text
+initial + imports = fine + columns + in flight + suspended in water
+                  + evicted + carried by tools + exports
+```
+
+All categories are disjoint. Sleeping material remains in its owner's
+total. Tool placement from a carried pile must debit that pile. Persist
+any transfer already debited. Free water and pore water have their own
+balance. Keep fractional conversion residuals when exchanging with a
+floating-point water solver. Cosmetic dust never contributes to a pile.
+
+| Proposed interface | Responsibility |
+| --- | --- |
+| Material definitions | Particle density, effective diameter, loose and dense packing, start and stop angles, wall friction, cohesion by saturation, permeability, erosion threshold and dust yield. |
+| Domain commands | Pour a finite amount, scoop, patch occupancy, move a gate, set gravity or wind, wake a region. Return accepted and rejected amounts. |
+| Queries | Read support height, fill, velocity, moisture, bearing capacity and material at a point. Distinguish unloaded space from empty space. |
+| Tick output | Emit accepted face transfers, support and impact loads, erosion, deposition, dust sources, changed tiles, removals and inventory counters. |
+| Host adapters | Translate scene edits, fluid transfers, Rapier contacts and drawing. Keep renderer, NPC logic and scene scripts outside the kernel. |
+
+## 1. The hourglass sets the rules
+
+Start with two transparent, mirrored funnels in a local grid. Flip the
+assembly by 180 degrees at a tick boundary and reverse local gravity.
+The contents stay in the glass. Continuous arbitrary rotation can wait.
+Show the neck in close-up with a catch counter, elapsed time, mass error,
+active cells and the measured slope of the pile.
+
+1. Read one fixed-step snapshot. Accelerate unsupported material down
+   open paths, bounding each substep by the distance to the next face.
+   Sweep a fast fall through every crossed cell. Catch it on a ledge.
+2. On supported material compare the free-surface drop with horizontal
+   distance times the tangent of the start angle. Once sliding, use a
+   lower stop angle. Limit each avalanche by available material and the
+   stable slope. Test diagonals with their true length and a traversable
+   path. Touching corners alone cannot pass sand.
+3. Reserve source amount and destination room for competing requests.
+   Resolve ties reproducibly using world position, step and seed. Commit
+   both sides together. A loop over neighbours must not send the same
+   parcel through several cells by accident.
+4. Sleep a settled region. Removing support, a changing neighbour,
+   a tool, a body or an active wind flux wakes the affected region.
+   Check that a quiet pile does zero transfer work after it settles.
+
+Test a centred pour along both axes and diagonals, mirrored funnels,
+negative page coordinates, a shutter across a page seam and a narrow
+opening beside a closed one. Compare one worker and several with the
+same input trace. A stable cone should not turn into a four-sided pyramid.
+
+Use the [orifice measurements of Mankoc et al.](https://www.unav.edu/documents/15083165/15065268/the-flow-rate-of-granular-materials-through-an-orifice.pdf)
+to check trends. For a sufficiently full bin and a wide circular outlet,
+compare mass flow with `C ρbulk √g (D − k d)^(5/2)`. Vary outlet diameter
+`D` independently of effective grain diameter `d` and grid spacing.
+Treat the relation as a calibration test. Applying it on every internal
+face would make flow depend on mesh size. Measure the narrow, intermittent
+regime separately. True grain-scale arching is outside the first solver.
+
+## 2. A granary that can fail
+
+Make the same aperture work when opened by a lever, drilled through a
+board or torn out by a falling beam. Read connected openings from the
+actual voxel mask. Recheck both sides after an edit. A coarse face with
+two offset blind holes must remain closed. Keep the dust and grain
+sounds tied to measured discharge and impacts from this stage on.
+
+- Rasterize swept object occupancy near the pile. Reserve space for
+  displaced grains before accepting a moving boundary. Use the atomic
+  rejection pattern in [`FluidWorld::move_solid`](../../crates/roxlap-fluids/src/flow/displacement.rs).
+  Limit a commanded gate's travel when jammed. For a dynamic body predict
+  the contact, apply bounded resistance, then reconcile the actual pose
+  before publishing. Retain unresolved displacement explicitly and test
+  confined cases. Never delete the overlap or kick the body out in one tick.
+- Integrate normal support, sliding friction and drag over immersed
+  patches. Apply forces at the patch centres so a tipped cart can rotate.
+  Return the reaction to the grains or their support. Cap friction by
+  available relative motion. A box at rest must stay asleep without
+  gaining energy when the contact surface is rebuilt.
+  Check a buried box, a dragged plank, a falling stone and a body waking
+  when the supporting pile drains. Walkers should leave shallow tracks.
+- Accumulate roof weight and lateral wall loads over supported patches.
+  Limit tall-bin stress using wall friction and transfer the remaining
+  vertical load to the walls. Compare floor plus wall reactions with
+  the contents' weight at rest. Account for loads on both sides.
+  Queue the resulting newtons through
+  [`Destruction::apply_force`](../../crates/roxlap-physics/src/district.rs)
+  once per structural solve. Keep sustained and impact contributions
+  separate. Verify that an intact design survives a full bin and that
+  removing a brace can break it without a scripted fracture.
+
+## 3. The courtyard is the scale test
+
+Construct the same house twice, first with fine pages everywhere, then
+with columns in the yard. Put markers on the roof, street and interior
+floor. With identical supply, compare mass, entrance time, final profile
+and cost. Require exact total inventory and zero sand in a sealed room.
+Use one coarse cell of front-position error and 10% arrival-time error
+as initial comparison targets for the open case. Move the boundary and
+repeat. If a target fails, increase the fine halo or retain another layer
+before increasing the map size.
+
+Excavate beneath a resting drift and remove the roof while it is loaded.
+The material must fall through the new hole and wake buried bodies.
+Save during promotion, during a fall and after settlement. Checkpoints
+capture only committed states, including material definitions or stable
+versions, packing, surface motion, tick, wind phase, residuals, active
+queues and page ownership. Test load after an eviction and a return trip
+across a streaming boundary. Cache render tiles independently of saves.
+
+## 4. Water, wet banks and quicksand
+
+Start with aligned local cells and a single owner for each quantity.
+An aligned cell may contain solid grains, water between them and free
+water above. Route seepage by saturation, permeability and head. Limit
+it by connected pore space. Moving or compacting a saturated bed must
+make room for expelled water first. A sealed wet box is a rejection test.
+
+1. **Wet a bank.** Transfer water into pores and back through a bounded
+   adapter to `FluidWorld`. Map voxel volumes to fluid-cell quanta.
+   Account for grains and pore water in shared capacity before the water
+   tick. A partially filled cell needs fractional capacity, which the
+   current binary solid mask cannot provide. Add that capability with
+   water-only regression tests. Damp sand gains cohesion, and near full
+   saturation that contribution falls. Compare three banks with the same
+   dry mass. [Su et al.](https://kuiwuchn.github.io/rtsw.html) provide
+   examples of saturation, erosion and two-way momentum exchange.
+2. **Cut a channel.** Above a bed-shear threshold, move an affordable
+   amount of solid into a sediment field. Advect it with accepted water
+   transfers, settle it as the flow slows and redeposit stranded material
+   when a cell dries. Update the bed, exposed apertures and buoyancy
+   together. A still pool must not erode. Run a closed recirculation
+   test and a second run with a metered sediment outfall.
+3. **Connect larger water surfaces.** Feed bed elevations into
+   `Floodplain::advance_over` where a single free surface is valid.
+   Convert +Z down to elevation positive upwards at this boundary.
+   Preserve water volume as the bed rises. Add a conservative withdrawal
+   and signed face-flux interface before coupling infiltration or sediment
+   to this solver. A pool has one water owner. A 3D inlet exchanges with
+   it through a metered boundary. Keep the first oasis local if needed.
+4. **Liquefy a patch.** Give loose, saturated, poorly drained sand a
+   transient excess pore pressure driven by shear or upward seepage.
+   Reduce bearing strength as effective normal stress falls. Drain the
+   excess over time and retain compaction. Bound immersion by displaced
+   volume, support and drag. A quick pull meets resistance. A broad plank
+   distributes the load. Compare walking, struggling, waiting, a crate
+   and a stone. Ordinary wet paving and dense wet sand stay passable.
+
+This is a gameplay approximation. [Khaldoun et al.](https://pubmed.ncbi.nlm.nih.gov/16193035/)
+describe loss of stability followed by collapse in their quicksand sample.
+A player should have a supported equilibrium and a route to escape.
+Keep grain-bed contact distinct from the open-water swimming controller.
+
+## 5. Move a finite dune
+
+Use a dry ridge with a long windward ramp and a steep lee face. Adapt
+the transport, shelter and slope relaxation ideas in
+[Werner's dune model](https://sseh.uchicago.edu/doc/Werner_1995.pdf)
+to an editable world with measured boundaries.
+
+1. Sample exposed surfaces against a coarse upwind horizon. Buildings,
+   intact walls, palms and the dune itself shelter downwind surfaces.
+   Recompute affected strips after cuts, collapse or a wind turn.
+2. Above a material and moisture threshold, lift a bounded amount of
+   mobile sand. Move it downwind in short hops. Trace the path against
+   terrain and buildings. A high path can cross a wall, a low one must
+   hit it. Deposit in shelter or at contact. Keep airborne mass in the
+   inventory until it lands or crosses an explicit outflow.
+3. Let oversteepened deposits slide under the same start and stop rules
+   as the hopper. A sheltered drift can grow up a wall and then overtop
+   it. Keep wind from picking up buried or waterlogged material.
+4. Accelerate the amount of wind transport per game second in bounded
+   substeps. Leave gravity, bodies, walkers, water and audio on their
+   ordinary clocks. Limit lift by available sand and deposition room.
+   Throttle the wind multiplier when a landing zone or avalanche queue
+   falls behind. Display achieved transport and backlog in diagnostics.
+
+**Size the dune before dressing the town.** At 16 voxels per metre, a
+triangular ridge 640 voxels along the wind, 384 across and 144 high
+contains about 4,320 m³ of bulk sand. A clear 256×192 plaza buried to
+48 voxels needs 576 m³. These are geometry estimates at equal packing.
+Measure how much of a trial ridge remains upwind or escapes along the
+sides. Deduct those losses before setting the final skyline and duration.
+Give the town a finite upwind reserve and count outflow. Verify that
+the upwind side loses sand as the market fills.
+
+Try a two-minute crossing as the first cinematic target. For a 512-voxel
+route that means about 4.3 voxels of front advance per second on open
+ground. Calibrate on a bare strip, then keep the same forcing in town.
+Measure arrival at the gate, market and sanctuary from actual depth.
+An obstruction can delay or prevent arrival at any of them.
+
+### Dust, surfaces and sound
+
+- Draw opaque exposed sand and grain surfaces from changed tiles using
+  [VoxelTiles](../../crates/roxlap-render/src/tiles.rs) as the first
+  prototype. Keep colour variation anchored in material or world space.
+  Preserve a visible thin stream with subcell coverage. Share edges
+  between tiles and smooth only connected surfaces. Check a falling
+  curtain against a doorway, the underside of an arch and the pile
+  seen through glass. Match visible depth to the walkable surface.
+- Generate dust from dry discharge, slides, impacts and wind erosion.
+  Suppress it with moisture. Advect a low-resolution optical field with
+  shelter, settling and decay. Use sparse short-lived grains for nearby
+  glints. The [Forge density path](PORTING-FLUIDS.md#rendering-a-smoky-room)
+  accepts one local volume. Composite nearby sources into that field,
+  use cheaper distant haze and bound the CPU fallback. Test a camera
+  inside the cloud, behind a wall and through a glass neck. Turning dust
+  off must leave the entire physical replay unchanged.
+- Drive a quiet granular trickle, grain striking timber, a sliding hiss,
+  gusts and a low avalanche rumble from aggregate local rates. Smooth
+  onsets and cut off settled sources. Pool voices by region and use
+  the existing material impact sounds for masonry. Include the mix in
+  the Foundry recorder.
+
+## 6. The oasis town and the performance gate
+
+Use a separate Foundry scene and save slot. Start with a gate, granary,
+cistern and one inhabited courtyard. Expand to a palm garden, market
+arcades, flat roofs, a colonnaded sanctuary and a hilltop lookout.
+Layer pale plaster, red earth, painted wood, woven awnings and areas
+of dark irrigated soil so the advancing sand stays easy to read.
+
+Reuse existing residents and ragdolls. Rebuild affected route tiles when
+sand blocks a passage or opens a ramp. Let people head uphill before
+the front arrives. Use local loss of footing, debris and fast slides to
+trigger falls. Treat burial as a change in support and visibility. Keep
+the scene explorable after the storm. Include a reset, save/load, views
+from the crest, market and courtyard, and a repeatable recording.
+
+### Budgets to test
+
+These are targets for the first prototype. No sand benchmark has run.
+
+- Keep physics at 60 Hz. Try 30 Hz for local grain updates with bounded
+  fall substeps and 5–10 Hz for distant wind decisions. Publish complete
+  snapshots to rendering. Only the simulation worker mutates a domain.
+  Start single-threaded. Parallelize independent page proposals after
+  checking a deterministic commit against the serial run.
+- A dense 512×384×192 region at 16 bytes per cell would need 576 MiB for
+  one state. Its open 4×4 columns at 64 bytes each would use 768 KiB.
+  192 active 16³ pages at 16 bytes per cell add 12 MiB before snapshots,
+  masks, mixed cells and caches. Start with a **64 MiB incremental CPU
+  budget** for the grain subsystem. Instrument actual allocations, peak
+  resident memory, visible geometry, upload bytes and GPU memory
+  separately. Cap queues and retries. Stream cold runs to disk. Count
+  pinned fine pages in a whole street of houses before committing to
+  that density. If the front cannot advance within budget, measure
+  multi-layer columns for simple roofs and floors first.
+- First target the same RTX 3070 Laptop, Vulkan, shadows and 640×360 as
+  [Kallipolis](PORTING-KALLIPOLIS.md#live-measurements). Aim for at least
+  60 FPS in each one-second interval and 60 physics ticks/s on average.
+  Report p95 and p99 frame times, frames ≥40 ms, worst tick, pending
+  transfers, active pages and actual dune advance. A high FPS with a
+  stalled dune fails the test. Repeat at 960×540 and 1280×720 to separate
+  rendering cost from simulation cost.
+- Run a calm baseline, accelerated wind alone, a full town with
+  destruction, the same run with dust disabled and a return visit
+  after settlement. Benchmark the entire passage and at least 30 seconds
+  of quiet afterwards. Repeat a save and reload at peak transport.
+  Record rates separately from the offline tour.
+
+### First implementation handoff
+
+Begin with failing tests for a sealed floor, a draining aperture, a
+sleeping heap and exact conservation across a page seam. Then make the
+hourglass interactive and record discharge at three aperture sizes. Use
+that evidence to choose the tick rate, quantization and settling rules.
+Defer per-grain contact mechanics, arbitrary rotating vessels, full
+atmospheric flow and predictive soil engineering. Reconsider a more
+expensive solver only for a measured case the local rules cannot handle.

@@ -294,6 +294,8 @@ after one warm-up run. The experiment has no external dependencies.
 
 See the [thermal machines plan](PORTING-THERMAL-MACHINES.md) for sealed
 chambers, shaft work, the Thermae experiment and refrigeration.
+See the [granular materials plan](PORTING-GRANULAR.md) for dry heaps,
+pore water, erosion and the proposed oasis town.
 
 ### Ownership and coordinates
 
