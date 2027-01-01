@@ -247,6 +247,7 @@ impl Host {
             Box::new(crate::scenes::thermae::forge::Forge::default()),
             Box::new(crate::scenes::thermae::hourglass::Hourglass::default()),
             Box::new(crate::scenes::thermae::granary::Granary::default()),
+            Box::new(crate::scenes::thermae::courtyard::Courtyard::default()),
             Box::new(EmptyScene::new()),
         ];
         // PS.4 — optional initial scene by menu name (case-insensitive),
