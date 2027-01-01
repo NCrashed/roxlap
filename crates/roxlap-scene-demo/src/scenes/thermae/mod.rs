@@ -6,6 +6,7 @@ mod boiler;
 pub mod cascades;
 pub mod estuary;
 pub mod forge;
+pub mod granary;
 mod hall;
 pub mod hourglass;
 mod instruments;
