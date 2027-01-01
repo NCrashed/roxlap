@@ -1,6 +1,6 @@
 //! Across a face the two representations share a single capacity check.
 //! Never debit a source for material the receiver could not store.
-use super::{Column, Drift, FULL, LEVELS, Movement, Point, bits};
+use super::{Column, Drift, FULL, LEVELS, Movement, Point, Pos, bits};
 use crate::granular::{Bulk, slope};
 
 fn supported(c: &Column) -> u32 {
@@ -55,7 +55,7 @@ impl Drift {
         let [x, y] = self.point(i);
         self.index([x.checked_add(dx)?, y.checked_add(dy)?])
     }
-    fn advect(&mut self, wind: Point) -> u64 {
+    fn advect(&mut self, wind: Point, mut sheltered: impl FnMut(Pos) -> bool) -> u64 {
         let mut moved = 0;
         let reverse = wind[0] + wind[1] > 0;
         for k in 0..self.cols.len() {
@@ -66,7 +66,10 @@ impl Drift {
                 continue;
             };
             if let Some((h, to, q)) = blow(&self.cols[i], &self.cols[j]) {
-                moved += self.send(i, j, h, to, q);
+                let [x, y] = self.point(i);
+                if !sheltered([x, y, !(h as i32)]) {
+                    moved += self.send(i, j, h, to, q);
+                }
             }
         }
         moved
@@ -100,6 +103,20 @@ impl Drift {
     /// # Panics
     /// If wind is neither calm nor cardinal.
     pub fn tick(&mut self, wind: Point) -> Movement {
+        self.tick_with_shelter(wind, |_| false)
+    }
+
+    /// Like [Self::tick], with a local windbreak at exposed source cells.
+    /// Return true to suppress wind pickup there for this tick. Gravity
+    /// and slope relaxation still run. Use position and the host tick for
+    /// repeatable gusts independent of the detail window.
+    /// # Panics
+    /// If wind is neither calm nor cardinal.
+    pub fn tick_with_shelter(
+        &mut self,
+        wind: Point,
+        sheltered: impl FnMut(Pos) -> bool,
+    ) -> Movement {
         assert!(matches!(wind, [-1..=1, 0] | [0, -1..=1]));
         if self.quiet == 4 && wind == [0, 0] {
             return Movement::default();
@@ -112,7 +129,7 @@ impl Drift {
             }
         }
         if wind != [0, 0] {
-            m.slid = self.advect(wind);
+            m.slid = self.advect(wind, sheltered);
         }
         m.slid += self.relax();
         self.phase = (self.phase + 1) % 4;

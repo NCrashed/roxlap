@@ -303,3 +303,20 @@ fn a_smaller_partial_layer_cannot_suppress_reverse_sliding() {
     assert_eq!(stripe.tick([1, 0]).slid, u64::from(FULL / 2));
     assert_eq!(stripe.sample([2, 0, -1]), Some(FULL / 2));
 }
+
+#[test]
+fn shelter_skips_only_the_local_crest_and_calm_skips_sampling() {
+    let mut d = Drift::new([-2, -5], [2, 2]);
+    for x in -2..0 {
+        d.pour([x, -5, -1], FULL / 2);
+    }
+    let m = d.tick_with_shelter([0, 1], |[x, y, z]| {
+        assert_eq!([y, z], [-5, -1]);
+        x == -1
+    });
+    assert_eq!(m.slid, u64::from(FULL / 2));
+    assert_eq!(d.sample([-2, -4, -1]), Some(FULL / 2));
+    assert_eq!(d.sample([-1, -5, -1]), Some(FULL / 2));
+    d.tick_with_shelter([0, 0], |_| panic!("no wind"));
+    assert_eq!(d.inventory(), u64::from(FULL));
+}
