@@ -1,4 +1,4 @@
-//! Oasis — wet banks, channel incision and a settling fan below a cistern.
+//! Oasis and Delta share a cistern, editable banks and a settling lagoon.
 mod art;
 mod land;
 #[cfg(test)]
@@ -37,8 +37,8 @@ struct Basin {
 }
 
 impl Basin {
-    fn new(r: &mut SceneRenderer, mode: &str) -> Self {
-        let mut wadi = Wadi::new();
+    fn new(r: &mut SceneRenderer, mode: &str, delta: bool) -> Self {
+        let mut wadi = if delta { Wadi::delta() } else { Wadi::new() };
         wadi.gate = mode == "open";
         let (mut scene, walls) = art::build(&wadi);
         let ground = land::Ground::new(&mut scene);
@@ -99,6 +99,7 @@ impl Basin {
 #[derive(Default)]
 pub struct Oasis {
     basin: Option<Basin>,
+    delta: bool,
     paused: bool,
     totals: bool,
     view: u8,
@@ -120,6 +121,12 @@ fn readout(m: &Inventory, totals: bool) -> String {
     )
 }
 impl Oasis {
+    pub fn delta() -> Self {
+        Self {
+            delta: true,
+            ..Self::default()
+        }
+    }
     fn key(&mut self, ctx: &mut SceneCtx, code: KeyCode) {
         let b = self.basin.as_mut().unwrap();
         match code {
@@ -136,7 +143,7 @@ impl Oasis {
             KeyCode::KeyP => self.paused = !self.paused,
             KeyCode::KeyR => {
                 ctx.renderer.clear_sprites();
-                *b = Basin::new(ctx.renderer, "");
+                *b = Basin::new(ctx.renderer, "", self.delta);
                 self.paused = false;
                 self.view = 0;
                 *ctx.cam = CameraRig::from_pose(camera(0));
@@ -147,7 +154,7 @@ impl Oasis {
 }
 impl DemoScene for Oasis {
     fn name(&self) -> &'static str {
-        "Oasis"
+        if self.delta { "Delta" } else { "Oasis" }
     }
     fn controls(&self) -> &'static str {
         "X Sluice  F Pump  L/R Dig/Pour  C Camera  V Totals  P Pause  R Reset"
@@ -160,12 +167,20 @@ impl DemoScene for Oasis {
         if self.mip_scan > 0. {
             ctx.renderer.set_gpu_mip_scan_dist(self.mip_scan.max(400.));
         }
-        let mode = std::env::var("ROXLAP_OASIS").unwrap_or_default();
-        self.basin = Some(Basin::new(ctx.renderer, &mode));
+        let mode = std::env::var(if self.delta {
+            "ROXLAP_DELTA"
+        } else {
+            "ROXLAP_OASIS"
+        })
+        .unwrap_or_default();
+        self.basin = Some(Basin::new(ctx.renderer, &mode, self.delta));
     }
     fn exit(&mut self, ctx: &mut SceneCtx) {
         ctx.renderer.set_gpu_mip_scan_dist(self.mip_scan);
-        *self = Self::default();
+        *self = Self {
+            delta: self.delta,
+            ..Self::default()
+        };
     }
     fn on_input(&mut self, ctx: &mut SceneCtx, ev: &SceneInput) {
         match ev {
@@ -205,7 +220,8 @@ impl DemoScene for Oasis {
             "SHUT"
         };
         let pump = if b.wadi.pump { "ON" } else { "OFF" };
-        let title = format!("OASIS    SLUICE {sluice}    PUMP {pump}    {fps:.0} fps");
+        let name = self.name().to_ascii_uppercase();
+        let title = format!("{name}    SLUICE {sluice}    PUMP {pump}    {fps:.0} fps");
         let text = readout(m, self.totals);
         draw_panel(ctx, &title, &text, self.controls())
     }

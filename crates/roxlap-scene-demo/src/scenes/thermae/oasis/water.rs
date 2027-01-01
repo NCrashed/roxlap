@@ -26,6 +26,21 @@ impl Film {
         self.bed + self.depth
     }
 }
+// Average volumes before taking their ratio. A thin, clear fringe should
+// pick up the colour of the adjacent plume, not outline it in cyan.
+fn turbidity(film: &[Film], x: usize, y: usize) -> f32 {
+    let local = film[y * W + x];
+    let (mut silt, mut depth) = (local.silt, local.depth);
+    for v in y.saturating_sub(1)..=(y + 1).min(H - 1) {
+        for u in x.saturating_sub(1)..=(x + 1).min(W - 1) {
+            let f = film[v * W + u];
+            silt += f.silt;
+            depth += f.depth;
+        }
+    }
+    silt / depth
+}
+
 pub struct Water {
     pond: Pond,
     film: Vec<Film>,
@@ -58,13 +73,28 @@ impl Water {
             let b = (Y + y * SIZE + SIZE / 2) as f32;
             let corners = [y, y + 1].map(|v| [x, x + 1].map(|u| self.corner(u, v, f)));
             let patch = Patch::from_corners([a, b, f.bed - 0.8], SIZE as f32, corners);
-            let load = f.silt / f.depth;
+            let current = w.current(i);
+            let load = if current.is_some() {
+                turbidity(&self.film, x as usize, y as usize)
+            } else {
+                f.silt / f.depth
+            };
             let phase = a * 0.17 + b * 0.39 + w.tick as f32 * 0.045;
             let sun = (phase.sin() + (phase * 1.7 + a * 0.33).sin() * 0.32 - 0.94) * 2.1;
             let ripple = (a * 0.43 + (b * 0.15).sin() + b * 0.38 - w.tick as f32 * 0.24).sin();
-            let shine = sun.max((ripple - 0.64) * 2.6 * (load * 10.).min(1.));
+            let [u, v] = current.unwrap_or_default().map(|v| v as f32);
+            let speed = u.hypot(v);
+            let shine =
+                sun.max((ripple - 0.64) * 2.6 * (load * 10.).min(1.)) * (1. - speed / 2.).max(0.);
             self.pond
                 .draw_suspension(r, &patch, shine, Rgb(tint((load * 5.7).min(1.), f.depth)));
+            if speed > 2. {
+                let t = (w.tick as f32 * 0.073 + a * 0.37 + b * 0.13).rem_euclid(1.);
+                let alpha = ((speed - 2.) * 17.).min(195.) * (4. * t * (1. - t));
+                self.pond
+                    .foam
+                    .put(r, streak(&patch, [u / speed, v / speed], t), alpha as u8);
+            }
         }
         self.cistern(r, w, mass);
         self.pond.finish(r);
@@ -114,5 +144,70 @@ impl Water {
             sheet.up[1] = 3.;
             self.pond.foam.put(r, sheet, 215);
         }
+    }
+}
+
+// A short streak travels along the projected current. Both tangent vectors
+// follow the slope of the water so the foam stays on the rushing sheet.
+fn streak(p: &Patch, [x, y]: [f32; 2], phase: f32) -> roxlap_render::DynSpriteTransform {
+    let h = p.ground + f32::midpoint(p.rear, p.front);
+    let mut foam = p.layer(h, h + 0.12);
+    let (a, b) = (foam.right, foam.up);
+    for k in 0..3 {
+        let along = x * a[k] + y * b[k];
+        foam.pos[k] += along * (phase - 0.5) * 0.45;
+        foam.right[k] = along * 0.52;
+        foam.up[k] = (x * b[k] - y * a[k]) * 0.089;
+    }
+    foam
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_thin_fringe_shares_turbidity_without_wrapping_across_the_map() {
+        let mut wet = vec![Film::default(); W * H];
+        wet[W] = Film {
+            depth: 0.1,
+            ..Film::default()
+        };
+        wet[W - 1] = Film {
+            depth: 8.,
+            silt: 1.,
+            ..Film::default()
+        };
+        assert_eq!(turbidity(&wet, 0, 1), 0.);
+        wet[W + 1] = wet[W - 1];
+        let share = turbidity(&wet, 0, 1);
+        assert!(share > 0.11 && share < 0.125);
+        assert_eq!(wet[W].silt, 0.);
+        wet[W * H - 1] = wet[W + 1];
+        assert_eq!(turbidity(&wet, W - 1, H - 1), 0.125);
+
+        wet.fill(Film {
+            depth: 1.,
+            ..Film::default()
+        });
+        wet[3 * W + 3].silt = 0.25;
+        assert_eq!(turbidity(&wet, 3, 3), 0.05);
+        assert_eq!(turbidity(&wet, 4, 4), 0.025);
+        assert_eq!(turbidity(&wet, 2, 2), 0.025);
+    }
+    #[test]
+    fn the_foam_travels_with_the_current_on_a_sloping_surface() {
+        let p = Patch::from_corners([1., 2., 3.], 4., [[1., 1.], [3., 3.]]);
+        let a = streak(&p, [0., 1.], 0.);
+        let b = streak(&p, [0., 1.], 1.);
+        assert_eq!(a.pos[0], 1.);
+        assert!((a.pos[1] - 1.1).abs() < 0.0001);
+        assert!((a.pos[2] - (super::super::super::pond::FLOOR as f32 - 4.61)).abs() < 0.0001);
+        assert!(a.forward[2] > 0.);
+        assert!((a.right[1] - 2.08).abs() < 0.0001);
+        assert!((a.up[0] + 0.356).abs() < 0.0001);
+        assert!((b.pos[1] - a.pos[1] - 1.8).abs() < 0.0001);
+        assert!((a.pos[2] - b.pos[2] - 0.9).abs() < 0.0001);
+        assert!(a.right[1] > 2. && a.right[2] < 0.);
+        assert!(a.up[0] < 0. && a.up[1] == 0.);
     }
 }

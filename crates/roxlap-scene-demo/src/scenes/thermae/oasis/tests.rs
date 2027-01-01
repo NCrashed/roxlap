@@ -189,6 +189,113 @@ fn the_stream_does_not_skip_alternating_cells_beyond_the_ridge() {
 }
 
 #[test]
+fn the_two_channels_clear_the_divide_and_the_intake_misses_the_island() {
+    let w = Wadi::delta();
+    // Pin the sluice approach, both thalwegs, the watershed, the outer
+    // beach and the shallow crescent. Heights are in simulation cells.
+    for (x, y, h) in [
+        (21, 12, 13.04),
+        (15, 22, 10.27),
+        (28, 21, 15.32),
+        (37, 24, 9.03),
+        (47, 34, 9.62),
+        (6, 44, 5.59),
+        (51, 63, 6.45),
+        (38, 53, 6.39),
+        (28, 64, 4.67),
+    ] {
+        let bed = w.cells[y * W + x].surface().floor() as f32 / V as f32;
+        assert!((bed - h).abs() < 0.015, "bed at ({x}, {y}) = {bed}");
+    }
+    assert_eq!(w.cells[56 * W + 28].water(), 0);
+    assert!(w.cells[64 * W + 28].water() > V);
+}
+
+#[test]
+fn the_surge_splits_around_the_bar_then_settles_and_pumps_back() {
+    let mut w = Wadi::delta();
+    let start = w.inventory();
+    let lake = |w: &Wadi| w.cells.iter().filter(|b| b.water() > 0).count();
+    let old = lake(&Wadi::new());
+    assert!(lake(&w) > old * 2);
+    for _ in 0..50 {
+        w.step();
+    }
+    assert_eq!(w.inventory().silt, 0);
+    assert_eq!(w.inventory().total(), start.total());
+    let before = w.cells.clone();
+    w.gate = true;
+    let mut peak = 0;
+    let mut arms = [0; 2];
+    let mut coast = 0;
+    let mut speed = 0.0_f64;
+    let mut elapsed = 0.;
+    let mut worst = 0.0_f64;
+    for t in 0..780 {
+        if t == 330 {
+            w.gate = false;
+        }
+        let then = std::time::Instant::now();
+        w.step();
+        let ms = then.elapsed().as_secs_f64() * 1000.;
+        elapsed += ms;
+        worst = worst.max(ms);
+        let m = w.inventory();
+        assert_eq!(m.total(), start.total());
+        peak = peak.max(m.silt);
+        if t == 480 {
+            // Five seconds after closure the main plume should have settled.
+            assert!(m.silt < peak / 3);
+        }
+        for (x, b) in w.cells[28 * W..29 * W].iter().enumerate() {
+            let arm = usize::from(x >= W / 2);
+            arms[arm] = arms[arm].max(b.suspended());
+        }
+        let lake_silt = w.cells[40 * W..]
+            .iter()
+            .map(|b| u64::from(b.suspended()))
+            .sum::<u64>();
+        coast = coast.max(lake_silt);
+        speed = speed.max(w.current(30 * W + 19).unwrap()[1]);
+        if t % 120 == 0 {
+            eprintln!("delta tick {t} {m:?}  silt in lagoon {lake_silt}");
+        }
+    }
+    let cut = before
+        .iter()
+        .zip(&w.cells)
+        .map(|(a, b)| a.sand().saturating_sub(b.sand()))
+        .max()
+        .unwrap();
+    let delta: i64 = before
+        .iter()
+        .zip(&w.cells)
+        .skip(37 * W)
+        .map(|(a, b)| i64::from(b.sand()) - i64::from(a.sand()))
+        .sum();
+    eprintln!(
+        "peak {peak} arms {arms:?} coast {coast} speed {speed} cut {cut} delta {delta} avg {:.3}ms worst {worst:.3}ms",
+        elapsed / 780.
+    );
+    assert!(arms.iter().all(|q| *q > 0) && coast > 0);
+    assert!(w.inventory().silt < peak / 8);
+    assert!(cut > S && delta > 0);
+    // With quarter-metre cells the fast branch reaches about 4 m/s.
+    // The sediment plume peaks at about 2.5 cubic metres of solid.
+    assert!((12.0..20.0).contains(&speed));
+    assert!((2.2..2.9).contains(&(peak as f64 / f64::from(V) / 64.)));
+    let tank = w.inventory().tank;
+    w.shovel([28, 25], true);
+    w.shovel([30, 54], false);
+    w.pump = true;
+    for _ in 0..60 {
+        w.step();
+    }
+    assert!(w.inventory().tank > tank);
+    assert_eq!(w.inventory().total(), start.total());
+}
+
+#[test]
 fn shovel_changes_the_raycast_only_inside_the_patch() {
     use super::land;
     use glam::DVec3;
