@@ -252,3 +252,19 @@ fn the_first_pour_does_not_depend_on_the_order_of_the_input_mask() {
         assert_eq!(bed.sample([0, -1, 0]), Some(0));
     }
 }
+
+#[test]
+fn the_side_of_a_vertical_cliff_can_shed_sand_below_the_crest() {
+    let mut b = Bed::new([[0, 0, 0], [0, 0, 1], [1, 0, 0], [1, 0, 1], [1, 0, 2]]);
+    b.pour([0, 0, 0], FULL);
+    b.pour([0, 0, 1], FULL);
+    b.tick();
+    assert_eq!(b.sample([1, 0, 1]), Some(FULL / 2));
+}
+
+#[test]
+fn the_lowest_layer_can_spread_in_a_tall_empty_box() {
+    let mut b = box_of(1, 3);
+    b.pour([0, 0, 2], FULL);
+    assert_eq!(b.tick().slid, u64::from((FULL - FULL * 55 / 100) / 2));
+}

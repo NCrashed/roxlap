@@ -22,14 +22,23 @@ impl Bed {
         (self.fill[i] + self.fill[above] + void).saturating_sub(self.fill[j])
     }
 
-    fn can_spill(&self, i: usize, j: usize) -> bool {
+    fn allowance(&self, i: usize, j: usize) -> u32 {
         if j == 0 || self.fill[j] == FULL {
-            return false;
+            return 0;
         }
-        // Prefer the exposed surface. A side outlet with a lintel
-        // can still drain the buried layer directly below that lintel.
         let up = 1 - self.down;
-        self.fill[self.sites[i].vertical[up]] == 0 || self.sites[j].vertical[up] == 0
+        if self.fill[self.sites[i].vertical[up]] == 0 || self.sites[j].vertical[up] == 0 {
+            // Free surface or a side outlet under a lintel.
+            return self.fill[i];
+        }
+        // A cliff can shear below its crest. Without this escape route
+        // a continuous jet props itself up all the way to the aperture.
+        let under = self.sites[j].vertical[self.down];
+        if under != 0 && self.fill[under] == 0 {
+            FULL / 2
+        } else {
+            0
+        }
     }
 
     fn proposal(&self, i: usize) -> Option<(usize, usize, u32)> {
@@ -41,11 +50,12 @@ impl Bed {
             .filter_map(|k| {
                 let d = (k + first) % 8;
                 let j = self.sites[i].sides[d];
-                if !self.can_spill(i, j) {
+                let limit = self.allowance(i, j);
+                if limit == 0 {
                     return None;
                 }
                 let amount = slide(self.drop_to(i, j), d % 2 != 0);
-                (amount != 0).then_some((j, amount))
+                (amount != 0).then_some((j, amount.min(limit)))
             })
             .max_by_key(|&(_, amount)| amount)
             .map(|(j, amount)| (i, j, amount.min(self.fill[i])))
