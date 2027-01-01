@@ -12,7 +12,8 @@ use roxlap_fluids::granular::{Drift, FULL};
 use roxlap_scene::{ColumnSpan, GridId, GridTransform, Scene, VoxColor};
 
 const W: usize = DIMS[0] as usize * 2;
-const N: usize = W * DIMS[1] as usize * 2;
+const H: usize = DIMS[1] as usize * 2;
+const N: usize = W * H;
 const BASE: i32 = 80;
 
 fn shade(p: IVec3) -> VoxColor {
@@ -72,8 +73,13 @@ impl Surface {
             f64::from(LO[1] * PITCH),
             f64::from(FLOOR - 2 * BASE),
         );
+        let id = scene.add_grid(GridTransform::at_scale(origin, 2.));
+        // A sparse corner can become a full drift. Size its GPU slots for
+        // the whole patch up front to avoid repacking the town as sand spreads.
+        let chunks = |n: usize| (n as u32).div_ceil(roxlap_scene::CHUNK_SIZE_XY);
+        scene.grid_mut(id).unwrap().gpu_residency_hint = Some(([0; 3], [chunks(W), chunks(H), 1]));
         Self {
-            id: scene.add_grid(GridTransform::at_scale(origin, 2.)),
+            id,
             lifted: Vec::new(),
             old: vec![0; N],
             piles: vec![Pile::default(); N / 4],

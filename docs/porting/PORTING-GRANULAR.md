@@ -117,6 +117,15 @@ spans in a separate grid at 0.125 m pitch and uses it for tool hits and
 footing. The renderer drains deferred chunk addresses before repeating
 a pass, so a busy half of the yard cannot starve the other half.
 
+The [sand grid](../../crates/roxlap-scene-demo/src/scenes/thermae/courtyard/surface.rs)
+sets `gpu_residency_hint` for its 168 × 184 render columns before the
+first upload. This reserves four full GPU chunk slots. The static town
+still uses compact storage. Sizing the sand slots from their initial
+surface colours caused six full uploads of the 69-chunk scene in 48 s
+of wind at 860 × 520 on the RTX 3070 Laptop. Each took 154–174 ms in
+the render call. With the hint the initial resident grew from 106.9 to
+107.7 MiB and the same run needed no rebuilds.
+
 | Release regression | Observation |
 | --- | --- |
 | Open door, 480 ticks, moving window vs all columns expanded | Both exceed one packed cell indoors on tick 51. Every sampled profile matches at 40-tick intervals. The inventory agrees on every tick. |

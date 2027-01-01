@@ -208,3 +208,30 @@ fn the_roof_and_floor_keep_their_own_bands_when_published_together() {
     assert_eq!(swatch(79), "y....L.D......rrrrrryy..........rr");
     assert_eq!(swatch(52), "rrry...............LrDrry.........");
 }
+
+#[test]
+fn one_loaded_corner_reserves_room_for_the_entire_drift() {
+    let mut scene = Scene::new();
+    let mut s = Surface::new(&mut scene);
+    let mut d = Drift::new(LO, DIMS);
+    d.pour([LO[0], LO[1], -1], FULL);
+    s.sync(&mut scene, &d);
+    let grid = scene.grid(s.id).unwrap();
+    assert_eq!(grid.chunk_count(), 1);
+    let region = grid
+        .gpu_residency_hint
+        .expect("reserve room for the moving dune");
+    assert_eq!(region, ([0; 3], [2, 2, 1]));
+
+    // The dune can reach the opposite corner without changing the pool.
+    let far = [
+        LO[0] + i32::from(DIMS[0]) - 1,
+        LO[1] + i32::from(DIMS[1]) - 1,
+        -32,
+    ];
+    d.pour(far, FULL);
+    s.sync(&mut scene, &d);
+    let grid = scene.grid(s.id).unwrap();
+    assert_eq!(grid.gpu_residency_hint, Some(region));
+    assert!(grid.has_chunk(IVec3::new(1, 1, 0)));
+}
