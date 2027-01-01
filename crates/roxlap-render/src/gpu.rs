@@ -79,6 +79,8 @@ pub(crate) struct GpuBackend {
     /// two parallel vectors whose update rules lived only in comments).
     /// Parallel to [`grid_ids`](Self::grid_ids).
     sync: Vec<GridSync>,
+    /// First grid offered the shared upload budget next frame.
+    next_upload_grid: usize,
     skipped: upload::Skipped,
     detail: detail::Cache,
     /// Instanced sprite registry + the uploaded instance list; `None`
@@ -167,9 +169,27 @@ struct GridSync {
     /// failed refresh — a budget-deferred chunk must keep the scans
     /// alive.
     complete_at: u64,
+    /// Finish a pass before re-enqueuing the chunks just uploaded. Only
+    /// addresses wait in the queue, so subsequent edits coalesce in Grid.
+    waiting: std::collections::VecDeque<IVec3>,
+    round_at: u64,
 }
 
 impl GridSync {
+    fn new(grid: &roxlap_scene::Grid) -> Self {
+        Self {
+            // Raw imports may omit version-zero chunks. They are already
+            // resident, and a second refresh would unmap their warm pages.
+            chunk_versions: grid
+                .chunk_indices()
+                .map(|&at| (at, grid.chunk_version(at)))
+                .collect(),
+            complete_at: u64::MAX,
+            waiting: std::collections::VecDeque::new(),
+            round_at: grid.mutation_counter(),
+        }
+    }
+
     fn current(&self, grid: &roxlap_scene::Grid) -> bool {
         self.complete_at == grid.mutation_counter()
     }
@@ -199,13 +219,27 @@ impl GridSync {
             .then(|| [lo.x - 1, lo.y - 1, hi.x + 1, hi.y + 1])
     }
 
-    fn pending(&self, grid: &roxlap_scene::Grid, budget: u32) -> (Vec<(IVec3, u64)>, bool) {
-        let mut dirty = grid.chunk_indices().filter_map(|&at| {
-            let version = grid.chunk_version(at);
-            (self.chunk_versions.get(&at) != Some(&version)).then_some((at, version))
-        });
-        let batch = dirty.by_ref().take(budget as usize).collect();
-        (batch, dirty.next().is_none())
+    fn pending(&mut self, grid: &roxlap_scene::Grid, budget: u32) -> (Vec<(IVec3, u64)>, bool) {
+        if self.waiting.is_empty() {
+            self.round_at = grid.mutation_counter();
+            self.waiting.extend(
+                grid.chunk_indices()
+                    .copied()
+                    .filter(|at| self.chunk_versions.get(at) != Some(&grid.chunk_version(*at))),
+            );
+        }
+        let mut batch = Vec::new();
+        while batch.len() < budget as usize {
+            let Some(at) = self.waiting.pop_front() else {
+                break;
+            };
+            if grid.has_chunk(at) {
+                batch.push((at, grid.chunk_version(at)));
+            }
+        }
+        // Earlier uploads may have changed again while this pass drained.
+        let complete = self.waiting.is_empty() && self.round_at == grid.mutation_counter();
+        (batch, complete)
     }
 }
 
@@ -237,6 +271,7 @@ impl GpuBackend {
             resident_scene_grids: Vec::new(),
             resident_scene: None,
             sync: Vec::new(),
+            next_upload_grid: 0,
             skipped: upload::Skipped::default(),
             detail: detail::Cache::default(),
             sprite_registry: None,
@@ -992,6 +1027,7 @@ impl GpuBackend {
         self.resident = prepared.resident;
         self.grid_ids = prepared.grid_ids;
         self.sync = prepared.sync;
+        self.next_upload_grid = 0;
         self.skipped = prepared.skipped;
         self.detail = prepared.detail;
         // The mask names a grid by its slot, which may now be another grid.
@@ -1007,7 +1043,12 @@ impl GpuBackend {
         let queue = self.gpu.queue();
         let mut uploaded = 0u32;
         let mut evicted = 0usize;
-        for (index, (&id, sync)) in self.grid_ids.iter().zip(&mut self.sync).enumerate() {
+        let count = self.grid_ids.len();
+        let start = self.next_upload_grid;
+        for offset in 0..count {
+            let index = (start + offset) % count;
+            let id = self.grid_ids[index];
+            let sync = &mut self.sync[index];
             let Some(grid) = scene.grid_mut(id) else {
                 continue;
             };
@@ -1020,6 +1061,9 @@ impl GpuBackend {
             });
             let remaining = self.chunk_upload_budget.saturating_sub(uploaded);
             let (batch, complete) = sync.pending(grid, remaining);
+            if !batch.is_empty() {
+                self.next_upload_grid = (index + 1) % count;
+            }
             for (at, version) in batch {
                 let rect = sync.dirty_rect(at, grid.take_chunk_dirty(at));
                 if !upload::refresh(

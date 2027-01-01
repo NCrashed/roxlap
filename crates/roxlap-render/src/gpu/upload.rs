@@ -164,15 +164,7 @@ impl SceneLoader {
             info.grids.push(upload);
             allocations.push(policy);
             grid_ids.push(id);
-            sync.push(GridSync {
-                // Raw imports may omit version-zero chunks. They are already
-                // resident, and a second refresh would unmap their warm pages.
-                chunk_versions: grid
-                    .chunk_indices()
-                    .map(|&at| (at, grid.chunk_version(at)))
-                    .collect(),
-                complete_at: u64::MAX,
-            });
+            sync.push(GridSync::new(grid));
         }
         // Without a resident the renderer prepares the scene again every
         // frame. That is cheap for empty grids, but not for ones too big.
@@ -411,16 +403,59 @@ mod tests {
     use roxlap_scene::{GridTransform, VoxColor};
 
     #[test]
+    fn continuous_edits_do_not_starve_the_other_half_of_the_drift() {
+        let mut scene = Scene::new();
+        let id = scene.add_grid(GridTransform::identity());
+        let grid = scene.grid_mut(id).unwrap();
+        let cells = [IVec3::ZERO, IVec3::X, IVec3::Y, IVec3::X + IVec3::Y];
+        for at in cells {
+            grid.set_voxel(at * 128, Some(VoxColor(0x8077_7777)));
+        }
+        let mut sync = GridSync::new(grid);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..4 {
+            for at in cells {
+                grid.bump_chunk_version(at);
+            }
+            let (batch, complete) = sync.pending(grid, 2);
+            assert!(!complete);
+            assert_eq!(batch.len(), 2);
+            for (at, version) in batch {
+                assert_eq!(version, grid.chunk_version(at));
+                seen.insert(at);
+                sync.chunk_versions.insert(at, version);
+            }
+        }
+        assert_eq!(seen.len(), cells.len());
+        let (last, complete) = sync.pending(grid, 2);
+        assert!(complete);
+        assert_eq!(last.len(), 2);
+    }
+
+    #[test]
+    fn evicting_waiting_chunks_drops_their_uploads_and_admits_new_work() {
+        let mut grid = roxlap_scene::Grid::new(GridTransform::identity());
+        let mut sync = GridSync::new(&grid);
+        let color = Some(VoxColor(0x8077_7777));
+        grid.set_voxel(IVec3::ZERO, color);
+        assert_eq!(sync.pending(&grid, 0), (vec![], false));
+        grid.chunks.remove(&IVec3::ZERO);
+        grid.set_voxel(IVec3::X * 128, color);
+        assert_eq!(sync.pending(&grid, 1), (vec![], false));
+        assert_eq!(
+            sync.pending(&grid, 1),
+            (vec![(IVec3::X, grid.chunk_version(IVec3::X))], true)
+        );
+    }
+
+    #[test]
     fn recycling_precedes_budgeted_installs_and_keeps_deferred_versions_dirty() {
         let mut scene = Scene::new();
         let id = scene.add_grid(GridTransform::identity());
         let grid = scene.grid_mut(id).unwrap();
         let color = Some(VoxColor(0x8077_7777));
         grid.set_voxel(IVec3::ZERO, color);
-        let mut sync = GridSync {
-            chunk_versions: grid.chunk_versions().clone(),
-            complete_at: u64::MAX,
-        };
+        let mut sync = GridSync::new(grid);
         let patch = Some(roxlap_scene::DirtyExtent::Bbox(
             IVec3::new(1, 2, 3),
             IVec3::new(5, 6, 7),

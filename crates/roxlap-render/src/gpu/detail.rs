@@ -463,10 +463,7 @@ mod tests {
         let (mut scene, id) = setup();
         let mut cache = Cache::new(3, vec![(0, id)]);
         cache.plan(&scene, DVec3::X * 700., 140.);
-        let sync = [GridSync {
-            chunk_versions: scene.grid(id).unwrap().chunk_versions().clone(),
-            complete_at: u64::MAX,
-        }];
+        let sync = [GridSync::new(scene.grid(id).unwrap())];
         for _ in 0..6 {
             cache.dispatch(&scene, &sync);
         }
