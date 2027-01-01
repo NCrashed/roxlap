@@ -268,3 +268,154 @@ fn the_lowest_layer_can_spread_in_a_tall_empty_box() {
     b.pour([0, 0, 2], FULL);
     assert_eq!(b.tick().slid, u64::from((FULL - FULL * 55 / 100) / 2));
 }
+
+#[test]
+fn moving_shutter_reserves_space_or_stays_put() {
+    let [a, b, c, d] = [0, 1, 2, 3].map(|x| [x, 0, 0]);
+    let mut bed = Bed::new([a, b, c, d]);
+    bed.pour(a, FULL);
+    bed.pour(b, 12);
+    bed.pour(c, FULL - 10);
+    assert_eq!(bed.move_solid([], [b, d], 12), Err(Jam::Trapped));
+    assert_eq!(bed.sample(c), Some(FULL - 10));
+    assert_eq!(bed.sample(b), Some(12));
+    assert_eq!(bed.move_solid([], [b], 0), Err(Jam::Budget));
+    assert_eq!(bed.move_solid([], [b], 12), Ok(12));
+    assert_eq!(bed.sample(b), None);
+    assert_eq!(bed.sample(c), Some(FULL));
+    assert_eq!(bed.sample(d), Some(2));
+    assert_eq!(bed.move_solid([b], [a], 12), Ok(FULL.into()));
+    assert_eq!(bed.sample(b), Some(FULL));
+    assert_eq!(bed.move_solid([a], [[7, 0, 0]], 12), Err(Jam::Outside));
+    assert_eq!(bed.sample(a), None);
+    assert_eq!(bed.inventory(), 2 * u64::from(FULL) + 2);
+}
+
+#[test]
+fn shutters_survive_wall_edits_and_block_displacement() {
+    let top = [0, 0, 0];
+    let bottom = [0, 0, 1];
+    let mut bed = Bed::new([top, bottom]);
+    bed.gate(top, false);
+    bed.pour(top, 44);
+    assert_eq!(bed.move_solid([], [top], 4), Err(Jam::Trapped));
+    bed.move_solid([], [bottom], 0).unwrap();
+    bed.move_solid([bottom], [], 0).unwrap();
+    assert_eq!(bed.tick().fallen, 0);
+    bed.gate(top, true);
+    assert_eq!(bed.tick().fallen, 44);
+}
+
+#[test]
+fn screening_transfers_load_to_the_walls_and_balances_opposing_heads() {
+    let grain = Bulk::Wheat;
+    let mass = grain.kg(8 * FULL as u64, 0.5);
+    assert_eq!(mass, 760.);
+    let loads = grain.loads([1., 2.], mass);
+    assert!(loads.floor_n > 0. && loads.floor_n < mass * 9.81);
+    assert!((loads.floor_n + loads.friction_n - mass * 9.81).abs() < 1e-8);
+    assert!(loads.front_n > 0.);
+    let tall = grain.loads([1., 2.], mass * 200.);
+    assert!(tall.floor_n < loads.floor_n * 10.);
+    assert!(tall.front_n > loads.front_n * 200.);
+    assert_eq!(grain.loads([1., 2.], 0.), Loads::default());
+    assert_eq!(grain.loads([0., 2.], mass), Loads::default());
+    assert!(Bulk::Sand.kg(FULL as u64, 0.5) > mass / 8.);
+}
+
+#[test]
+fn changing_material_releases_a_previously_stable_heap() {
+    let a = [0, 0, 0];
+    let b = [1, 0, 0];
+    let mut bed = Bed::new([a, b]);
+    bed.pour(a, FULL * 6 / 10);
+    assert_eq!(bed.tick().slid, 0);
+    bed.set_material(Bulk::Wheat);
+    assert_eq!(
+        bed.tick().slid,
+        ((FULL * 6 / 10 - FULL * 42 / 100) / 2).into()
+    );
+    assert_eq!(bed.move_solid([b], [], 3), Err(Jam::Outside));
+}
+
+#[test]
+fn loads_for_a_three_by_one_and_a_half_metre_bin_filled_two_metres_deep() {
+    for (bulk, kg, floor, front) in [
+        (Bulk::Sand, 14400., 94751.665, 31008.224),
+        (Bulk::Wheat, 6840., 48256.182, 17946.874),
+    ] {
+        let f = bulk.loads([3., 1.5], kg);
+        assert!((f.floor_n - floor).abs() < 0.001);
+        assert!((f.front_n - front).abs() < 0.001);
+    }
+}
+
+#[test]
+fn moving_a_boundary_reconnects_every_face_and_corner() {
+    for d in [
+        [1, 0, 0],
+        [-1, 0, 0],
+        [0, 1, 0],
+        [0, -1, 0],
+        [0, 0, 1],
+        [0, 0, -1],
+    ] {
+        let p = [0; 3];
+        let mut b = Bed::new([p, d]);
+        b.pour(p, 42);
+        assert_eq!(b.move_solid([], [p], 1), Ok(42));
+        assert_eq!(b.sample(d), Some(42));
+    }
+    for x in [-1, 1] {
+        for y in [-1, 1] {
+            let from = [x, y, 0];
+            let to = [0; 3];
+            let mut b = Bed::new([from, [x, 0, 0], [0, y, 0], to]);
+            b.move_solid([], [to], 0).unwrap();
+            for p in [from, [x, 0, 0], [0, y, 0]] {
+                b.pour(p, FULL);
+            }
+            assert_eq!(b.tick().slid, 0);
+            b.move_solid([to], [], 0).unwrap();
+            assert!(b.tick().slid > 0);
+            assert!(b.sample(from).unwrap() < FULL);
+        }
+    }
+}
+
+#[test]
+fn a_reopened_floor_wakes_the_column_in_both_directions() {
+    for flip in [false, true] {
+        let mut b = box_of(0, 2);
+        if flip {
+            b.flip();
+        }
+        let [a, z] = if flip { [1, 0] } else { [0, 1] };
+        let p = [0, 0, z];
+        b.move_solid([], [p], 0).unwrap();
+        b.pour([0, 0, a], FULL);
+        assert_eq!(b.tick().fallen, 0);
+        b.move_solid([p], [], 0).unwrap();
+        assert_eq!(b.tick().fallen, FULL.into());
+        b.gate([0, 0, 0], false);
+        b.move_solid([], [[0, 0, a]], 0).unwrap();
+        b.move_solid([[0, 0, a]], [], 0).unwrap();
+        b.flip();
+        assert_eq!(b.tick().fallen, 0);
+    }
+}
+
+#[test]
+fn simultaneous_closures_cannot_book_the_same_space_twice() {
+    let a = [0, 0, 0];
+    let b = [1, 0, 0];
+    let c = [2, 0, 0];
+    let mut bed = Bed::new([a, b, c, [0, 0, 1]]);
+    bed.gate(a, false);
+    bed.pour(a, FULL);
+    bed.pour(c, 1);
+    assert_eq!(bed.move_solid([], [a, c], 8), Err(Jam::Trapped));
+    bed.take(a, 1);
+    assert_eq!(bed.move_solid([], [a, c], 8), Ok(FULL.into()));
+    assert_eq!(bed.sample(b), Some(FULL));
+}

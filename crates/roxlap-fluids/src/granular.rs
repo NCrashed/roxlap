@@ -21,6 +21,10 @@
 //! assert_eq!(sand.take(bottom, FULL), FULL);
 //! ```
 
+mod boundary;
+mod load;
+pub use boundary::Jam;
+pub use load::{Bulk, Loads};
 mod slope;
 use std::collections::BTreeMap;
 #[cfg(test)]
@@ -90,6 +94,8 @@ impl Site {
 /// Neighbours are compiled once so the solver never searches the coordinate
 /// map during a tick. Vertical shutters can be changed without rebuilding it.
 pub struct Bed {
+    walls: boundary::Walls,
+    gradients: [u32; 2],
     ids: BTreeMap<Pos, usize>,
     sites: Vec<Site>,
     fill: Vec<u32>,
@@ -114,6 +120,8 @@ impl Bed {
         sites.extend(positions.into_iter().map(|p| Site::new(&ids, p)));
         Self {
             ids,
+            walls: boundary::Walls::default(),
+            gradients: Bulk::Sand.gradients(),
             sites,
             fill: vec![0; len],
             supported: vec![false; len],
@@ -124,6 +132,12 @@ impl Bed {
         }
     }
 
+    /// Set the start and stop slopes for this chamber. Defaults to sand.
+    pub fn set_material(&mut self, bulk: Bulk) {
+        self.gradients = bulk.gradients();
+        self.asleep = false;
+    }
+
     /// Quanta in an open voxel. Sealed space returns `None`.
     #[must_use]
     pub fn sample(&self, p: Pos) -> Option<u32> {
@@ -131,7 +145,7 @@ impl Bed {
     }
 
     /// All occupied voxels, including material still in flight.
-    pub fn occupied(&self) -> impl Iterator<Item = (Pos, u32)> + '_ {
+    pub fn occupied(&self) -> impl DoubleEndedIterator<Item = (Pos, u32)> + '_ {
         self.ids
             .iter()
             .filter_map(|(&p, &i)| (self.fill[i] != 0).then_some((p, self.fill[i])))
@@ -177,6 +191,11 @@ impl Bed {
         let b = neighbour(&self.ids, p, 2, 1);
         if b == 0 {
             return false;
+        }
+        if open {
+            self.walls.shutters.remove(&p);
+        } else {
+            self.walls.shutters.insert(p);
         }
         self.sites[a].vertical[0] = if open { b } else { 0 };
         self.sites[b].vertical[1] = if open { a } else { 0 };

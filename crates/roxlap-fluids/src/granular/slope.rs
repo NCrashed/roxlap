@@ -2,12 +2,12 @@
 //! neighbours are √2 times farther away than cardinal neighbours.
 use super::{Bed, FULL};
 
-fn slide(drop: u32, diagonal: bool) -> u32 {
+fn slide(drop: u32, diagonal: bool, [start, stop]: [u32; 2]) -> u32 {
     let distance = if diagonal { 57_926 } else { FULL };
-    if drop <= distance * 67 / 100 {
+    if drop <= distance * start / 100 {
         return 0;
     }
-    (drop - distance * 55 / 100) / 2
+    (drop - distance * stop / 100) / 2
 }
 
 impl Bed {
@@ -54,7 +54,7 @@ impl Bed {
                 if limit == 0 {
                     return None;
                 }
-                let amount = slide(self.drop_to(i, j), d % 2 != 0);
+                let amount = slide(self.drop_to(i, j), d % 2 != 0, self.gradients);
                 (amount != 0).then_some((j, amount.min(limit)))
             })
             .max_by_key(|&(_, amount)| amount)
