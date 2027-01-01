@@ -1,5 +1,8 @@
 //! Local isothermal bank. Packed grains, pore water and the moving
 //! suspension have separate owners, even in a partly filled layer.
+mod current;
+pub use current::{BankFlow, Outfall};
+
 use super::FULL;
 use crate::flow::{FULL as CELL, FluidWorld, Pos, Species, WaterColumn};
 

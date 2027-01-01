@@ -23,7 +23,7 @@
 
 mod boundary;
 mod wet;
-pub use wet::{Bank, Runoff, Soil};
+pub use wet::{Bank, BankFlow, Outfall, Runoff, Soil};
 mod drift;
 pub use drift::{Drift, DriftFrame};
 mod load;
