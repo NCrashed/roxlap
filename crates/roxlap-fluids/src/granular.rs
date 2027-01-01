@@ -22,6 +22,8 @@
 //! ```
 
 mod boundary;
+mod drift;
+pub use drift::{Drift, DriftFrame};
 mod load;
 pub use boundary::Jam;
 pub use load::{Bulk, Loads};

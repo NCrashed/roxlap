@@ -2,7 +2,7 @@
 //! neighbours are √2 times farther away than cardinal neighbours.
 use super::{Bed, FULL};
 
-fn slide(drop: u32, diagonal: bool, [start, stop]: [u32; 2]) -> u32 {
+pub(super) fn slide(drop: u32, diagonal: bool, [start, stop]: [u32; 2]) -> u32 {
     let distance = if diagonal { 57_926 } else { FULL };
     if drop <= distance * start / 100 {
         return 0;
