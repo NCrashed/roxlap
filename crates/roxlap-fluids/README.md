@@ -154,6 +154,52 @@ from the higher free surface and slides from the higher bed, then call
 See the [example](../roxlap-scene-demo/src/scenes/thermae/oasis/wadi.rs)
 and [conservation tests](tests/wet.rs) for the full loop.
 
+## Delta
+
+Watch the wave split into two channels, cross the lagoon and wash over
+the low ends of a crescent sandbar. The pale streaks follow the current.
+Ochre water carries suspended sand. Watch it clear after the gate shuts.
+
+```sh
+ROXLAP_GPU=1 ROXLAP_SCENE=Delta ROXLAP_DELTA=cycle cargo run --release -p roxlap-scene-demo
+```
+
+![Two distributaries washing sand into a lagoon](../../docs/gallery/delta.png)
+
+The [Oasis controls](#oasis) also work here. Omit `ROXLAP_DELTA` for
+a closed gate, or use `open` to start with the gate raised. In `cycle`
+the sluice opens at 1.5 s and closes at 17.5 s. For an experiment, use
+**C** to look down the inlet, dig a notch at the fork with the left
+button and tip the sand into one branch with the right. Press **X** and
+watch the relative sizes of the two plumes. **F** pumps clear water back
+from behind the island. **V** shows the two inventories.
+
+Keep one [`BankFlow`](src/granular/wet/current.rs) per rectangular
+patch. It retains horizontal velocity and signed fractional transfers
+across ticks. Here the cell width is 25 cm and the soil runs at 30 Hz.
+
+```rust
+use roxlap_fluids::{flow, granular::{Bank, BankFlow, Soil}, surge::West};
+
+let mut banks = vec![Bank::new(0, 12 * flow::FULL).unwrap(); 64 * 32];
+let mut current = BankFlow::new([64, 32], 9.81 / 0.25);
+banks[32].pour(3 * flow::FULL);
+for _ in 0..30 {
+    let lost = current.advance(&mut banks, 1.0 / 30.0, Soil::default(), West::Closed);
+    assert_eq!((lost.water, lost.sediment), (0, 0));
+}
+```
+
+Apply ports, seepage and slope changes first. `advance` handles surface
+flow, erosion, infiltration and settling once per tick. Skip the local
+`runoff_to` and `finish` calls on these same sites. Read horizontal
+velocity in cells per second with `current.velocity(index)`. The banks
+own all the water and sand. Use `West::Open` for an outlet and add
+`lost.water` and `lost.sediment` to the corresponding balances. Both
+use `flow::FULL` units per cubic cell. Keep free space over the surface.
+See the [discharge tests](tests/bank_flow.rs) and
+[measurements](../../docs/porting/PORTING-GRANULAR.md#stage-43-delta).
+
 ## Thermae
 
 Run the [interactive workbench](../roxlap-scene-demo/src/scenes/thermae)
@@ -685,7 +731,7 @@ or a cut above the waterline stays dry.
 [`Floodplain`](src/surge.rs) tracks depth and two components of horizontal
 momentum on a flat or stepped bed. Each internal face has one signed flux. Adaptive
 substeps limit the distance a wave can travel in a single update. Solid
-walls reflect the flow and the west edge drains to the sea. Use consistent
+walls reflect the flow and the west edge drains to the sea by default. Use consistent
 length and time units throughout.
 
 ```rust
@@ -705,6 +751,13 @@ above the street. `sample` always returns depth relative to the local
 floor. At a step, only the water above the sill crosses the face. The
 vertical face supports the remaining pressure. A level pool stays at rest
 even across changes of depth. The caller supplies the bed after loading.
+
+For tracers, `advance_over_with_flux` visits nonzero face transfers in
+Courant substep order. A positive volume flows from the smaller row-major
+index to the larger one. A west outfall has no lower index and a negative
+volume. Make incoming material available to donors on the next substep.
+`West::Closed` reflects the flow at the west edge. `withdraw` removes
+a bounded volume with its share of momentum.
 
 The [city survey](../roxlap-scene-demo/examples/foundry/props/city/flood/river.rs)
 reads individual holes in the headwall. At street level, one column

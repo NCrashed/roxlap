@@ -197,6 +197,13 @@ the mouse or try the automatic cycle with `ROXLAP_SCENE=Oasis ROXLAP_OASIS=cycle
 
 ![A stream carrying sand from a stone cistern into the blue oasis pool](docs/gallery/oasis.png)
 
+In [**Delta**](crates/roxlap-fluids/README.md#delta), a wave splits at
+a sand ridge and carries two plumes into a lagoon. Cut through the ridge
+before opening the sluice with **X**, or watch the full cycle with
+`ROXLAP_SCENE=Delta ROXLAP_DELTA=cycle`.
+
+![Two ochre plumes entering a blue lagoon behind a crescent sandbar](docs/gallery/delta.png)
+
 ## What is Voxlap?
 
 Voxlap is the voxel rendering engine [Ken Silverman](http://advsys.net/ken/)

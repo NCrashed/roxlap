@@ -216,8 +216,56 @@ idle GPU before comparing this with the courtyard.
 The bank assumes one surface and fixed 5/8 packing. The local head rule
 has no persistent velocity field. Visible water uses a filtered skin over
 the editable voxel bed. The shading filter never feeds back into the
-ledger. Coupling to the wider floodplain and testing support, drag and
-liquefaction with moving loads remain stages 4.3 and 4.4.
+ledger.
+
+## Stage 4.3. Delta
+
+[Play Delta](../../crates/roxlap-fluids/README.md#delta) to compare a
+wave with the local Oasis rule. The same 56 × 76 patch now has 1,363
+initially wet surface sites, up from 635. The ridge splits the surge
+above a lagoon. A low sandbar shelters the filtered return intake.
+
+[`BankFlow`](../../crates/roxlap-fluids/src/granular/wet/current.rs)
+projects the bulk bed and mobile depth onto a temporary
+[`Floodplain`](../../crates/roxlap-fluids/src/surge.rs). Floor elevations
+increase upwards. At the voxel boundary, world Z equals the reference
+floor minus the elevation in voxels. Water added since the last tick
+starts at rest. Raising the bed moves the existing water with it.
+
+Each signed face volume carries a fractional remainder until enough
+crosses to move a whole quantum. Reversals cancel the outstanding
+fraction. Receivers reserve space while donors withdraw water and its
+proportion of suspended grains. Arrivals can leave on the next Courant
+substep. The projected water is cleared after the solve. The banks and
+the finite cistern are the only stores. A west outlet can report both
+exported volumes separately. Delta keeps all four sides closed.
+
+The hydrograph test waits 50 ticks, raises the gate for 330 ticks, then
+allows another 450 ticks for settling. Both balances match on every
+step. The peak suspended solid volume was 2.47 m³. After five seconds
+with the sluice closed it fell to 0.62 m³. By tick 720 of the release
+and settling sequence it was zero. The lower basin from row 37 gained
+199.4 packed cells of bed material, about 3.12 m³ including pore space.
+The test then reshapes the shore and returns filtered water to the tank.
+
+| Release run | Result |
+| --- | --- |
+| Delta, 780 simulation ticks without rendering | 0.80 ms mean, 1.08 ms worst |
+| 192 × 128 banks, 240 ticks of a breaking wave without rendering | 5.09 ms median, 10.45 ms p95, 11.71 ms worst |
+| Delta overview at 860 × 520 on RTX 3070 Laptop, NVK/Vulkan, with periodic frame readback | 101.3 FPS median, 96.8–111.9 over 39 samples after startup |
+
+```sh
+cargo test --release -p roxlap-fluids --lib surge
+cargo test --release -p roxlap-fluids --test bank_flow -- --include-ignored --nocapture
+cargo test --release -p roxlap-scene-demo --bin roxlap-scene-demo -- oasis --nocapture
+```
+
+These are local measurements. The wider probe measures the bank step
+alone. It excludes rendering, slope relaxation, lateral seepage and the
+cistern. One free surface per site and open headroom are assumed.
+A capacity limit protects the two inventories but cannot model pressure
+under a lid. Stage 4.4 adds transient pore pressure and bearing strength
+under a moving load.
 
 ## The scene we want to earn
 
@@ -453,8 +501,9 @@ make room for expelled water first. A sealed wet box is a rejection test.
    when a cell dries. Update the bed, exposed apertures and buoyancy
    together. A still pool must not erode. Run a closed recirculation
    test and a second run with a metered sediment outfall.
-3. **Connect larger water surfaces.** Feed bed elevations into
-   `Floodplain::advance_over` where a single free surface is valid.
+3. **Connect larger water surfaces.** [Implemented in Delta](#stage-43-delta).
+   Feed bed elevations into `Floodplain::advance_over_with_flux` where a
+   single free surface is valid.
    Convert +Z down to elevation positive upwards at this boundary.
    Preserve water volume as the bed rises. Add a conservative withdrawal
    and signed face-flux interface before coupling infiltration or sediment
