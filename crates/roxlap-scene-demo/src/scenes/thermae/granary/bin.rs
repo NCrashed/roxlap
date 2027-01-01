@@ -44,8 +44,20 @@ fn surface(x: i32, y: i32, tip: i32) -> i32 {
     deck(y, tip) - if rail { 3 } else { 0 }
 }
 
+// A fixed apron under the hinge deflects the discharged pile. Its ends
+// wrap back to the front wheels. The rest of the undercarriage stays open.
+fn apron() -> impl Iterator<Item = Pos> {
+    let front = (-8..=8).map(|x| (x, 6));
+    let sides = [-8, 8]
+        .into_iter()
+        .flat_map(|x| (3..6).map(move |y| (x, y)));
+    front
+        .chain(sides)
+        .flat_map(|(x, y)| (deck(6, 0) + 1..0).map(move |z| [x, y, z]))
+}
+
 pub fn wagon(tip: i32) -> BTreeSet<Pos> {
-    let mut cells = BTreeSet::new();
+    let mut cells: BTreeSet<_> = apron().collect();
     for y in -6..=6 {
         let z = deck(y, tip);
         for x in -8i32..=8 {

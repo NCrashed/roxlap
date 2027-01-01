@@ -28,24 +28,32 @@ fn shut_meter_and_weigh_the_catch() {
         assert_eq!(b.read.cart, b.initial - held);
         assert!(b.bed.is_sleeping());
         b.toggle_tip();
-        run(&mut b, 100);
-        assert!(b.read.loose > b.read.cart);
-        assert_eq!(b.tip, 12);
+        for _ in 0..180 {
+            run(&mut b, 1);
+            let leaked = b
+                .bed
+                .occupied()
+                .find(|([x, y, z], _)| x.abs() <= 8 && y.abs() <= 6 && *z > deck(*y, b.tip));
+            assert_eq!(leaked, None, "{bulk:?}, tick {}, tilt {}", b.tick, b.tip);
+        }
+        assert_eq!(b.tip, TILT);
+        assert_eq!(b.read.bin, held);
         let beyond: u64 = b
             .bed
             .occupied()
-            .filter(|([_, y, _], _)| *y >= 6)
+            .filter(|([_, y, z], _)| *y > 6 && *z > SILL)
             .map(|(_, q)| u64::from(q))
             .sum();
         assert!(
-            beyond > b.read.loose * 9 / 10,
+            beyond > (b.initial - held) * 9 / 10,
             "only {beyond} of {} went over the edge",
-            b.read.loose
+            b.initial - held
         );
         eprintln!(
-            "{bulk:?} caught {:.2}kg, dumped {:.2}kg",
+            "{bulk:?} caught {:.2}kg, past the lip {:.2}kg, still on deck {:.2}kg",
             b.kg(b.initial - held),
-            b.kg(b.read.loose)
+            b.kg(beyond),
+            b.kg(b.read.cart)
         );
     }
 }
@@ -129,6 +137,18 @@ fn the_wagon_tips_about_its_front_edge_and_can_be_lowered() {
     assert_eq!((deck(-6, b.tip), deck(6, b.tip)), (-16, -4));
     assert_eq!(b.bed.sample([0, -6, -19]), None);
     assert_eq!(b.bed.sample([0, 6, -6]), Some(0));
+    // The guard reaches the paving but leaves the space behind it open.
+    for x in -8..=8 {
+        for z in -3..0 {
+            assert_eq!(b.bed.sample([x, 6, z]), None);
+        }
+    }
+    for x in [-8, 8] {
+        assert_eq!(b.bed.sample([x, 3, -3]), None);
+        assert_eq!(b.bed.sample([x, 3, -4]), Some(0));
+        assert_eq!(b.bed.sample([x, 2, -3]), Some(0));
+    }
+    assert_eq!(b.bed.sample([0, 0, -4]), Some(0));
     b.toggle_tip();
     run(&mut b, 40);
     assert_eq!(b.tip, 0);

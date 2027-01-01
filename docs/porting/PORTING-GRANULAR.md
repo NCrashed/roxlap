@@ -40,18 +40,27 @@ original hourglass gradients. These are gameplay parameters.
 The five-strip shutter, drill and released door edit the same voxel
 occupancy. The tipping cart uses a guided deck with a retracting front rail.
 The [boundary transaction](../../crates/roxlap-fluids/src/granular/boundary.rs)
-reserves displaced grains through connected open faces, including cells
-vacated in the same step. A trapped parcel or exhausted search budget
+reserves displaced grains through cells open in both the current and
+proposed masks. A deck one cell thick must push its load ahead of it.
+The cells behind the moving deck open only after all reservations succeed.
+A trapped parcel or exhausted search budget
 rejects the whole move. Only the affected neighbour stencils are rebuilt.
 The servo retries a blocked strip on its next turn. Stable chambers
 skip grain sweeps and surface uploads.
 
-| Catch test | Bin loss | Cart after settling | Outside cart after tipping |
-| --- | ---: | ---: | ---: |
-| Wheat | 406.30 kg | 406.30 kg | 406.30 kg |
-| Sand | 848.19 kg | 848.19 kg | 848.19 kg |
+| Catch test | Bin loss | Cart before tip | Yard beyond front lip | Still on cart | Under deck |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Wheat | 406.30 kg | 406.30 kg | 392.92 kg | 2.47 kg | 0 kg |
+| Sand | 848.19 kg | 848.19 kg | 787.15 kg | 41.75 kg | 0 kg |
 
-Start the opening after five ticks and request closure 24 ticks later.
+Start the opening after five ticks, request closure 24 ticks later and
+wait 140 ticks before tipping. Check the inventory and the space beneath
+the deck every tick for 180 ticks. Count only the yard below the bin and
+strictly beyond the lip in the fourth column. Some of the load spreads
+sideways, outside that measurement. A fixed guard under the hinge keeps
+the pile from flowing straight back under the cart. A larger spill can
+still reach the open sides.
+
 The scale counts contiguous columns from the deck or rails. Airborne
 material registers on landing. A high cut stays dry and a low cut
 spreads a fan across the paving. The particle system uses increases
