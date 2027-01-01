@@ -190,6 +190,13 @@ Use `ROXLAP_SCENE="Buried Courtyard"`.
 
 ![A sand ridge advancing across the tiled courtyard towards a shuttered house](docs/gallery/courtyard.png)
 
+In [**Oasis**](crates/roxlap-fluids/README.md#oasis), open the sluice
+with **X**. Follow the muddy stream down the bank, then close the gate
+and watch a fan of sand emerge at the lake. Dig a different route with
+the mouse or try the automatic cycle with `ROXLAP_SCENE=Oasis ROXLAP_OASIS=cycle`.
+
+![A stream carrying sand from a stone cistern into the blue oasis pool](docs/gallery/oasis.png)
+
 ## What is Voxlap?
 
 Voxlap is the voxel rendering engine [Ken Silverman](http://advsys.net/ken/)

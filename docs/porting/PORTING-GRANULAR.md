@@ -167,8 +167,57 @@ Expansion currently changes storage only. Both variants run the same
 transport rules. On this patch the fully expanded run can be faster.
 The house has three authored cuts and the surrounding streets are scenery.
 This stage exercises in-memory conversion and a whole-patch checkpoint.
-Cold district streaming, dynamic structural failure, water exchange and
-a geometry-derived wind field remain ahead.
+Cold district streaming, dynamic structural failure and a geometry-derived
+wind field remain ahead. The next experiment uses a separate wet bed.
+
+## Stage 4.1–4.2. Oasis
+
+[Run the experiment](../../crates/roxlap-fluids/README.md#oasis).
+A 20 × 12 × 6 `FluidWorld` cistern supplies four metered ports above a
+56 × 76 open bed. One cell spans 0.25 m. A fixed tick runs at 30 Hz.
+The 3D tank and the single-surface columns never own the same water.
+The optional pump returns ambient water through a filter. Hot imports
+are rejected so a 20 °C bank cannot silently lose thermal energy.
+
+The [column adapter](../../crates/roxlap-fluids/src/flow/column.rs) limits
+flow by absolute head difference, mobile volume and receiving space.
+A floor rise must fit under the ceiling. Ordinary 3D water and gas sweeps
+retain their original storage and solid masks. Each
+[bank](../../crates/roxlap-fluids/src/granular/wet.rs) reserves the bulk
+volume of its bed, including air in the pores. Excavation releases excess
+pore water. Partly saturated banks support a steeper slope, with cohesion
+falling again at full saturation. The table controls lateral seepage.
+The demo caps each transfer at half the donor's mobile depth so the first
+downhill face cannot drain the entire cell. In the 92 snapshots ending
+at tick 392, the number of dry sites surrounded by four wet neighbours
+fell from 1,589 to zero with the same display filter.
+
+Only accepted surface discharge can mobilize grains. They displace water
+in the mobile layer, cross faces with it, then settle or strand locally.
+
+The headless gate test starts with 60 closed ticks, opens the gate for
+479 ticks and closes it for another 421. The deepest upper cut reached
+3.50 cells (0.875 m). The lower basin from row 40 gained 86.02 packed
+cells of bed material, about 1.34 m³. Peak suspended solid volume was
+about 0.95 m³. The two integer balances matched on every tick. Separate
+port tests use closed recirculation and a metered sediment outfall.
+
+```sh
+cargo test --release -p roxlap-fluids --test wet
+cargo test --release -p roxlap-scene-demo --bin roxlap-scene-demo -- oasis --nocapture
+```
+
+In a live release run looking at the sluice through the automatic cycle,
+the median was 52.4 FPS (41.4–56.3 after the startup sample). This was
+640 × 360 on an RTX 3070 Laptop with NVK/Vulkan, shadows and periodic
+frame readbacks. Another game was running on the laptop. Repeat on an
+idle GPU before comparing this with the courtyard.
+
+The bank assumes one surface and fixed 5/8 packing. The local head rule
+has no persistent velocity field. Visible water uses a filtered skin over
+the editable voxel bed. The shading filter never feeds back into the
+ledger. Coupling to the wider floodplain and testing support, drag and
+liquefaction with moving loads remain stages 4.3 and 4.4.
 
 ## The scene we want to earn
 
@@ -392,9 +441,9 @@ make room for expelled water first. A sealed wet box is a rejection test.
 1. **Wet a bank.** Transfer water into pores and back through a bounded
    adapter to `FluidWorld`. Map voxel volumes to fluid-cell quanta.
    Account for grains and pore water in shared capacity before the water
-   tick. A partially filled cell needs fractional capacity, which the
-   current binary solid mask cannot provide. Add that capability with
-   water-only regression tests. Damp sand gains cohesion, and near full
+   tick. Use the fractional column adapter for a single surface and keep
+   water-only regression tests. Extending fractional floors to stacked
+   3D cells remains separate work. Damp sand gains cohesion, and near full
    saturation that contribution falls. Compare three banks with the same
    dry mass. [Su et al.](https://kuiwuchn.github.io/rtsw.html) provide
    examples of saturation, erosion and two-way momentum exchange.

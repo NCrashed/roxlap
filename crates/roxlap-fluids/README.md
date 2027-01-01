@@ -116,6 +116,44 @@ solver phase. Recreate the same walls on an empty patch before `restore`.
 The [stage measurements](../../docs/porting/PORTING-GRANULAR.md#stage-3-buried-courtyard)
 compare this with keeping every column expanded.
 
+## Oasis
+
+Open the cistern above a dry hillside. Watch the wet front darken the
+bank. Where the current cuts into sand the stream turns ochre. Close
+the sluice after about 16 seconds and wait another 15 seconds for the
+suspended grains to settle near the lake.
+
+```sh
+ROXLAP_GPU=1 ROXLAP_SCENE=Oasis cargo run --release -p roxlap-scene-demo
+```
+
+![The sluice and the stream above a settling pool](../../docs/gallery/oasis.png)
+
+| Input | Effect |
+| --- | --- |
+| **X** | Open or shut the sluice. Manual control ends the automatic cycle. |
+| **F** | Toggle a return pump. Its intake leaves sediment in the lake and sends filtered water back to the tank. |
+| **Left**, **right** mouse | Click to capture the pointer, then excavate or pour from the shovel at the crosshair. Try a cross-channel before opening the gate. |
+| **C** | Cycle overview, upper channel, lake and overhead views. Fly with WASD. |
+| **V** | Switch between the local readings and total water and solid grain volumes in m³. |
+| **P**, **R** | Pause or resume the simulation, reset the site with the gate shut. |
+
+Set `ROXLAP_OASIS=open` to start flowing or `ROXLAP_OASIS=cycle` for one
+automatic opening at 1.5 s and closure at 17.5 s of simulation time.
+The 22.5 m³ reservoir is finite. A lower waterline in the tank, wet
+pores, mobile sediment and sand in the shovel are all accounted for.
+
+For a local simulation create one [`granular::Bank`](src/granular/wet.rs)
+per patch. Elevation increases upwards, with `flow::FULL` units per
+cell. One packed layer contains `granular::FULL` solid units. Call
+`deposit` to add grains and `pour` or `feed` to supply water. Visit each
+open face once per step. Send seepage from the higher water table, runoff
+from the higher free surface and slides from the higher bed, then call
+`finish` on each bank. `withdraw` meters both parts of a mixed outfall.
+`drain_to` returns filtered water to an aligned `FluidWorld` port.
+See the [example](../roxlap-scene-demo/src/scenes/thermae/oasis/wadi.rs)
+and [conservation tests](tests/wet.rs) for the full loop.
+
 ## Thermae
 
 Run the [interactive workbench](../roxlap-scene-demo/src/scenes/thermae)
