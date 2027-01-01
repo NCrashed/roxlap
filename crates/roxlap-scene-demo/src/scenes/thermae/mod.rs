@@ -7,6 +7,7 @@ pub mod cascades;
 pub mod estuary;
 pub mod forge;
 mod hall;
+pub mod hourglass;
 mod instruments;
 pub mod junction;
 mod parts;
