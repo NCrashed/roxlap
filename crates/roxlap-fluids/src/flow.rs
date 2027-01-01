@@ -4,6 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 mod checkpoint;
+mod column;
+pub use column::WaterColumn;
 mod thermal;
 pub use thermal::{HeatStore, LATENT};
 mod displacement;

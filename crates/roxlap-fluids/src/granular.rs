@@ -1,4 +1,4 @@
-//! Dry granular material on a signed voxel lattice.
+//! Granular material on a signed voxel lattice and wet surface banks.
 //!
 //! Build a local domain from its open voxels. All other space is sealed.
 //! Coordinates increase downwards in Z. Each tick resolves at most one
@@ -22,6 +22,8 @@
 //! ```
 
 mod boundary;
+mod wet;
+pub use wet::{Bank, Runoff, Soil};
 mod drift;
 pub use drift::{Drift, DriftFrame};
 mod load;
