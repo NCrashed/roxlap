@@ -263,6 +263,10 @@ ROXLAP_GPU=1 ROXLAP_SCENE=Oobleck cargo run --release -p roxlap-scene-demo
   time. Watch the red plunger stop briefly, then sink as its support fades.
 * **V** restarts with the whole batch in the middle half of the channel.
   It spreads toward both dry banks. **R** restores a level surface.
+* **B** switches to the dry tray and drops a packed ball from 3.2 m.
+  **N** drops the same dose from 4 cm. Either key collects the puddle
+  and any remaining core for another drop. The walker watches from the
+  deck. Use **R** to return to the walkable bath.
 * Click to orbit with the mouse. **C** cycles the camera and **P** pauses.
   Add `ROXLAP_OOBLECK=cycle` for a guided sequence, or use `spread` to
   start with the release. Move or operate the equipment to take over.
@@ -279,6 +283,26 @@ separate and check the return value of `set_floor` for insufficient room.
 
 See the [contact experiments](tests/oobleck.rs) and
 [model limits](../../docs/porting/PORTING-GRANULAR.md#oobleck).
+
+### A bouncing ball of starch
+
+```sh
+ROXLAP_GPU=1 ROXLAP_SCENE=Oobleck ROXLAP_OOBLECK=ball cargo run --release -p roxlap-scene-demo
+```
+
+![A packed ball falls, compresses on the tile, softens and spreads](../../docs/gallery/oobleck-drop.png)
+
+Watch **Gap** for the distance between the bottom of the ball and
+the tile. **Lock** tracks temporary strength. **Liquid** measures
+how much of the batch has returned to the grid. At the top of each
+bounce the vertical velocity crosses zero and the ball stays intact.
+
+Use [`SuspensionBall::gather`](src/granular/ball.rs) to collect a batch
+from compatible columns. Call `advance` every tick, then distribute
+`mobile()` across the footprint with `pour_into`. The ball retains any
+excess when a destination fills up. Continue exchanging liquid between
+neighbours after the ball empties. The [drop tests](tests/suspension_ball.rs)
+exercise both the motion and the volume accounting.
 
 ## Thermae
 

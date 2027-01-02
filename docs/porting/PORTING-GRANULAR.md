@@ -341,8 +341,35 @@ does not retain momentum, resolve individual grains or represent the
 mixture as a 3D rigid body. The demonstration uses prescribed contact
 speeds and footprints. It does not derive shear from a 3D velocity field.
 
+### From a packed ball back to a puddle
+
+The dry tray uses a separate 1.5625 m³ dose gathered from the grid.
+A press starts the ball at full lock. The vertical solver finds the
+instant of contact within a tick and integrates the remaining time
+after each bounce. A hard impact renews the same lock used by the
+columns. The return speed is the incoming speed times the lock times
+the restitution coefficient (0.62 here). A return below the material's
+onset speed ends the bouncing. Flight always retains the dose.
+
+Once supported, the cohesive fraction falls smoothly as lock decays
+from 57.5% to 7.5%. The outlet feeds a 32-cell disk. Shallow flow on
+the exposed mosaic uses a leveling rate of 5 per second. The grid
+then determines where the puddle spreads. The sum of the core and
+all columns stays constant, including when a drop is restarted.
+
+| Initial gap | Rebound heights | At rest | All volume in columns |
+| --- | --- | --- | --- |
+| 3.2 m | 1.23, 0.47, 0.18, 0.07 m | 3.07 s | 4.50 s |
+| 4 cm | None | 0.10 s | 1.68 s |
+
+These values are from the demo at 60 ticks per second. The model
+resolves vertical impacts on a stationary plane. It assumes cohesion
+in flight and does not simulate tearing, oblique collisions or an
+arbitrary solid shape. The visible compression preserves the volume
+of an ellipsoid and has no effect on the trajectory.
+
 ```sh
-cargo test --release -p roxlap-fluids --test oobleck
+cargo test --release -p roxlap-fluids --test oobleck --test suspension_ball
 cargo test --release -p roxlap-scene-demo --bin roxlap-scene-demo -- quicksand
 ```
 
