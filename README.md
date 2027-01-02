@@ -212,6 +212,13 @@ Try `ROXLAP_SCENE=Quicksand ROXLAP_QUICKSAND=cycle` for a guided run.
 
 ![A walker trapped in wet sand between the hoist and the loaded board](docs/gallery/quicksand.png)
 
+In [**Oobleck**](crates/roxlap-fluids/README.md#oobleck), **Shift + W**
+takes you across a starch bath. Stop in the middle and watch your feet
+sink. Press **X** to compare a slow press with an impact, or try
+`ROXLAP_SCENE=Oobleck ROXLAP_OOBLECK=cycle` for the whole experiment.
+
+![A runner crossing a starch suspension on a trail of temporarily jammed material](docs/gallery/oobleck.png)
+
 ## What is Voxlap?
 
 Voxlap is the voxel rendering engine [Ken Silverman](http://advsys.net/ken/)

@@ -310,6 +310,42 @@ cargo test --release -p roxlap-fluids --test quicksand
 cargo test --release -p roxlap-scene-demo --bin roxlap-scene-demo -- quicksand
 ```
 
+## Oobleck
+
+[Play the impact trial](../../crates/roxlap-fluids/README.md#oobleck).
+This companion to stage 4.4 explores the opposite response to rapid
+loading. In an experiment with cornstarch and water, [Waitukaitis and
+Jaeger (2012)](https://doi.org/10.1038/nature11187) observed a jammed
+region growing ahead of an impactor. Here each column responds to an
+imposed local speed. There is no simulation of a propagating stress front.
+
+The 40 × 20 bath contains 50 m³ of one mixture. The free surface advances
+at 60 Hz. A dimensionless local lock rises from zero to one between
+0.9 and 1.8 m/s and relaxes exponentially with a 0.65 s time constant.
+The strongest lock on a face limits flow in both directions. The
+equalization rate scales with the cube of the mobile fraction. Each
+transfer conserves integer volume and respects the donor and receiver
+limits. The optional model leaves ordinary water and wet banks unchanged.
+
+The same lock supplies up to 90 kPa of bearing strength. The demo
+uses a bulk density of 1,250 kg/m³. After 0.6 s, two equal loads
+contact the level surface at 0.36 and 5.89 m/s. At 1.5 s from release
+the slower one has sunk about 49 cm while the dropped one is still at
+the surface. Both eventually reach the bed. The displaced volume of each
+plunger raises the effective floor in nine columns. The walker samples
+support and disturbs the bath without displacing volume.
+
+These values are gameplay choices. The vertical contact is overdamped
+after impact. The horizontal model levels a single free surface and
+does not retain momentum, resolve individual grains or represent the
+mixture as a 3D rigid body. The demonstration uses prescribed contact
+speeds and footprints. It does not derive shear from a 3D velocity field.
+
+```sh
+cargo test --release -p roxlap-fluids --test oobleck
+cargo test --release -p roxlap-scene-demo --bin roxlap-scene-demo -- quicksand
+```
+
 ## The scene we want to earn
 
 Stand on the roof of a granary in a fictional North African oasis town

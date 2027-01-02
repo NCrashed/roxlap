@@ -241,6 +241,45 @@ wet sand. This vertical contact model leaves the bank's water and
 sand inventories unchanged. It does not move grains around a body or
 simulate swimming in open water.
 
+## Oobleck
+
+In the same court as [Quicksand](#quicksand), try crossing a bath of
+dense starch suspension. Gold shows where rapid loading has temporarily
+jammed the mixture. The gauge reads the fraction of peak support under
+your feet. The other readings are penetration depths in centimetres.
+
+```sh
+ROXLAP_GPU=1 ROXLAP_SCENE=Oobleck cargo run --release -p roxlap-scene-demo
+```
+
+![Running on a temporarily solid patch in the starch bath](../../docs/gallery/oobleck.png)
+
+* **WASD** walks. Hold **Left Shift** while moving to run. From the
+  starting view, run straight ahead for about a second and stop. Hold
+  **Space** to stamp in place. Stamping can arrest the descent. It
+  cannot lift feet that have already sunk. Move to the tiled edge to climb out.
+* **X** restarts the pair of 740 kg plungers. The blue one is lowered
+  slowly. The red one falls freely. They reach the mixture at the same
+  time. Watch the red plunger stop briefly, then sink as its support fades.
+* **V** restarts with the whole batch in the middle half of the channel.
+  It spreads toward both dry banks. **R** restores a level surface.
+* Click to orbit with the mouse. **C** cycles the camera and **P** pauses.
+  Add `ROXLAP_OOBLECK=cycle` for a guided sequence, or use `spread` to
+  start with the release. Move or operate the equipment to take over.
+
+The [simulation](../roxlap-scene-demo/src/scenes/thermae/quicksand/oobleck/bath.rs)
+uses [`granular::Suspension`](src/granular/suspension.rs). Give each
+column of the same mixture a `WaterColumn` and a shared set of `Dilatant`
+parameters. On each tick, call `advance` with the highest local contact
+or shear speed in m/s, including zero on idle sites. Visit each open
+face once with `exchange`. Sample `support` and pass the result to
+`Footing::settle_in` with the mixture density in kg/m³. A plunger can
+raise the effective floor to displace volume. Keep the physical bottom
+separate and check the return value of `set_floor` for insufficient room.
+
+See the [contact experiments](tests/oobleck.rs) and
+[model limits](../../docs/porting/PORTING-GRANULAR.md#oobleck).
+
 ## Thermae
 
 Run the [interactive workbench](../roxlap-scene-demo/src/scenes/thermae)
