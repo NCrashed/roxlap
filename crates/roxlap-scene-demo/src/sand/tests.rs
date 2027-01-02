@@ -1,9 +1,12 @@
 use super::*;
+const LO: [i32; 2] = [-42, -36];
+const DIMS: [u16; 2] = [84, 92];
+const W: usize = 168;
 
 #[test]
 fn tiny_changes_in_fill_do_not_toggle_the_shadow_caster() {
     let mut scene = Scene::new();
-    let mut s = Surface::new(&mut scene);
+    let mut s = Surface::new(&mut scene, LO, DIMS, 180, 4);
     let mut d = Drift::new(LO, DIMS);
     let p = [0, 0, -2];
     let i = (-LO[0]) as usize * 2 + W * (-LO[1]) as usize * 2;
@@ -33,7 +36,7 @@ fn tiny_changes_in_fill_do_not_toggle_the_shadow_caster() {
 #[test]
 fn a_real_gap_in_a_drift_stays_open_even_with_sand_above_it() {
     let mut scene = Scene::new();
-    let mut s = Surface::new(&mut scene);
+    let mut s = Surface::new(&mut scene, LO, DIMS, 180, 4);
     let mut d = Drift::new(LO, DIMS);
     for h in 1..=32 {
         d.pour([LO[0], LO[1], -h], FULL);
@@ -49,37 +52,9 @@ fn a_real_gap_in_a_drift_stays_open_even_with_sand_above_it() {
 }
 
 #[test]
-fn moving_sand_does_not_redraw_the_whole_dune_each_gust() {
-    let mut scene = Scene::new();
-    let mut s = Surface::new(&mut scene);
-    let mut p = Plot::new();
-    p.wind = -1;
-    let mut changes = 0;
-    for t in 0..140 {
-        p.step();
-        s.raster(&p.sand);
-        if t >= 100 {
-            // The yard ahead of the house, across 13 gusts.
-            changes += s
-                .old
-                .iter()
-                .zip(&s.next)
-                .skip(80 * W)
-                .filter(|(a, b)| a != b)
-                .count();
-        }
-        std::mem::swap(&mut s.old, &mut s.next);
-    }
-    assert!(
-        (1000..40000).contains(&changes),
-        "{changes} changed columns"
-    );
-}
-
-#[test]
 fn the_visible_grid_and_dust_follow_the_old_top_at_the_same_world_position() {
     let mut scene = Scene::new();
-    let mut s = Surface::new(&mut scene);
+    let mut s = Surface::new(&mut scene, LO, DIMS, 180, 4);
     let mut d = Drift::new(LO, DIMS);
     s.sync(&mut scene, &d);
     assert!(s.lifted.is_empty());
@@ -127,7 +102,7 @@ fn the_visible_grid_and_dust_follow_the_old_top_at_the_same_world_position() {
 #[test]
 fn the_last_trace_of_grain_clears_and_smoothing_stops_at_a_cliff() {
     let mut scene = Scene::new();
-    let mut s = Surface::new(&mut scene);
+    let mut s = Surface::new(&mut scene, LO, DIMS, 180, 4);
     let mut d = Drift::new(LO, DIMS);
     let x = LO[0] + i32::from(DIMS[0]) - 1;
     let y = LO[1] + 2;
@@ -162,7 +137,7 @@ fn the_last_trace_of_grain_clears_and_smoothing_stops_at_a_cliff() {
 #[test]
 fn the_east_edge_never_reads_the_west_edge_of_the_next_row() {
     let mut scene = Scene::new();
-    let mut s = Surface::new(&mut scene);
+    let mut s = Surface::new(&mut scene, LO, DIMS, 180, 4);
     let mut d = Drift::new(LO, DIMS);
     let edge = LO[0] + i32::from(DIMS[0]) - 1;
     let row = LO[1] + 1;
@@ -191,6 +166,10 @@ fn the_roof_and_floor_keep_their_own_bands_when_published_together() {
     insert(&mut spans, 9, 13, 0b11 | (0b11 << 26));
     let runs = spans.iter().map(|s| (s.z0, s.z1)).collect::<Vec<_>>();
     assert_eq!(runs, [(78, 79), (52, 53)]);
+    spans.clear();
+    insert(&mut spans, 9, 13, u64::MAX);
+    assert_eq!(spans.len(), 1);
+    assert_eq!((spans[0].z0, spans[0].z1), (16, 79));
     // Reference swatches in grid space keep the ripple and fleck
     // pattern registered as wind uncovers the lower course.
     let swatch = |z| {
@@ -212,12 +191,13 @@ fn the_roof_and_floor_keep_their_own_bands_when_published_together() {
 #[test]
 fn one_loaded_corner_reserves_room_for_the_entire_drift() {
     let mut scene = Scene::new();
-    let mut s = Surface::new(&mut scene);
+    let mut s = Surface::new(&mut scene, LO, DIMS, 180, 4);
     let mut d = Drift::new(LO, DIMS);
     d.pour([LO[0], LO[1], -1], FULL);
     s.sync(&mut scene, &d);
     let grid = scene.grid(s.id).unwrap();
     assert_eq!(grid.chunk_count(), 1);
+    assert_eq!(grid.gpu_color_words_per_chunk, 131_072);
     let region = grid
         .gpu_residency_hint
         .expect("reserve room for the moving dune");
@@ -234,4 +214,10 @@ fn one_loaded_corner_reserves_room_for_the_entire_drift() {
     let grid = scene.grid(s.id).unwrap();
     assert_eq!(grid.gpu_residency_hint, Some(region));
     assert!(grid.has_chunk(IVec3::new(1, 1, 0)));
+}
+
+#[test]
+#[should_panic(expected = "pitch")]
+fn a_zero_pitch_cannot_represent_a_half_cell() {
+    Surface::new(&mut Scene::new(), LO, DIMS, 180, 0);
 }

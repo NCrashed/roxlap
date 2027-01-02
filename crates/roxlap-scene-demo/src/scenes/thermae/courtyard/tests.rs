@@ -339,3 +339,31 @@ fn tool_raycast_stairs_footing_and_door_agree_with_the_visible_grid() {
     }
     assert!(body.pos().z > position.z + 1.);
 }
+
+#[test]
+fn moving_sand_does_not_redraw_the_whole_dune_each_gust() {
+    use super::{FLOOR, Scene, plot, surface};
+    let mut scene = Scene::new();
+    let mut s = surface::Surface::new(&mut scene, plot::LO, plot::DIMS, FLOOR, PITCH);
+    let mut p = Plot::new();
+    p.wind = -1;
+    let mut changes = 0;
+    for t in 0..140 {
+        p.step();
+        let old = s.masks().to_vec();
+        s.sync(&mut scene, &p.sand);
+        if t >= 100 {
+            // The yard ahead of the house, across 13 gusts.
+            changes += old
+                .iter()
+                .zip(s.masks())
+                .skip(80 * usize::from(plot::DIMS[0]) * 2)
+                .filter(|(a, b)| a != b)
+                .count();
+        }
+    }
+    assert!(
+        (1000..40000).contains(&changes),
+        "{changes} changed columns"
+    );
+}

@@ -3,7 +3,7 @@ mod dust;
 mod house;
 mod oasis;
 mod plot;
-mod surface;
+use roxlap_scene_demo::sand as surface;
 #[cfg(test)]
 mod tests;
 mod walk;
@@ -52,7 +52,7 @@ fn cell(pos: DVec3) -> [i32; 3] {
 impl Yard {
     fn new(plot: Plot) -> Self {
         let (mut scene, walls) = oasis::build(plot.shell);
-        let surface = surface::Surface::new(&mut scene);
+        let surface = surface::Surface::new(&mut scene, plot::LO, plot::DIMS, FLOOR, PITCH);
         let mut y = Self {
             scene,
             walls,
