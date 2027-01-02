@@ -1,10 +1,13 @@
 //! A separate 2x grid keeps loose sand walkable and diggable. Updating
 //! just changed spans preserves the paving and paint beneath every drift.
+mod skin;
+mod spray;
+pub use spray::{Spray, SprayView};
 #[cfg(test)]
 mod tests;
 
 use glam::{DVec3, IVec3};
-use roxlap_fluids::granular::{Drift, FULL};
+use roxlap_fluids::granular::{Drift, FULL, Transfer};
 use roxlap_scene::{ColumnSpan, GridId, GridTransform, Scene, VoxColor};
 
 const BASE: i32 = 80;
@@ -65,6 +68,8 @@ pub struct Surface {
     pub id: GridId,
     /// World positions where the visible surface fell during the last sync.
     pub lifted: Vec<[f32; 3]>,
+    spray: Spray,
+    skin: Option<Box<skin::Skin>>,
     old: Vec<u64>,
     piles: Vec<Pile>,
     next: Vec<u64>,
@@ -83,14 +88,7 @@ impl Surface {
             f64::from(floor - pitch / 2 * BASE),
         );
         let id = scene.add_grid(GridTransform::at_scale(origin, f64::from(pitch / 2)));
-        // A sparse corner can become a full drift. Size its GPU slots for
-        // the whole patch up front to avoid repacking the town as sand spreads.
-        let chunks = |n: usize| (n as u32).div_ceil(roxlap_scene::CHUNK_SIZE_XY);
-        let grid = scene.grid_mut(id).unwrap();
-        grid.gpu_residency_hint = Some(([0; 3], [chunks(width), chunks(height), 1]));
-        // A buried town has both roof and street surfaces, plus steep
-        // banks. Four colours per column overflowed halfway through Tanit.
-        grid.gpu_color_words_per_chunk = 8 * roxlap_scene::CHUNK_SIZE_XY.pow(2);
+        reserve(scene.grid_mut(id).unwrap(), width, height);
         Self {
             lo,
             width,
@@ -98,10 +96,21 @@ impl Surface {
             floor,
             id,
             lifted: Vec::new(),
+            skin: None,
+            spray: Spray::default(),
             old: vec![0; n],
             piles: vec![Pile::default(); n / 4],
             next: vec![0; n],
         }
+    }
+    /// Add a quarter-pitch, render-only surface. The original grid still
+    /// answers all raycasts and collision queries. Call before the first sync.
+    #[must_use]
+    pub fn with_motion(mut self, scene: &mut Scene) -> Self {
+        if self.skin.is_none() {
+            self.skin = Some(Box::new(skin::Skin::new(&self, scene)));
+        }
+        self
     }
     fn raster(&mut self, field: &Drift) {
         let lo = self.lo;
@@ -163,8 +172,41 @@ impl Surface {
     pub fn masks(&self) -> &[u64] {
         &self.old
     }
-    /// Publish changed columns from the matching drift.
+    /// Current sampled trajectories, independent of the gameplay grid.
+    #[must_use]
+    pub fn spray(&self) -> &Spray {
+        &self.spray
+    }
+
+    /// Snap both grids to a new or loaded bed.
     pub fn sync(&mut self, scene: &mut Scene, field: &Drift) {
+        self.spray = Spray::default();
+        self.publish(scene, field);
+        if let Some(skin) = &mut self.skin {
+            skin.update(scene, field, true, true);
+        }
+    }
+    /// Apply a shovel edit immediately, preserving flight and settling
+    /// elsewhere in the scene. The host can edit between drift ticks.
+    pub fn edit(&mut self, scene: &mut Scene, field: &Drift) {
+        self.publish(scene, field);
+        if let Some(skin) = &mut self.skin {
+            skin.edit(scene, field);
+        }
+    }
+
+    /// Advance the visual surface once per drift tick. Publish the walkable
+    /// grid at the host's normal cadence, even if the last tick was quiet.
+    pub fn step(&mut self, scene: &mut Scene, field: &Drift, moves: &[Transfer], publish: bool) {
+        if publish {
+            self.publish(scene, field);
+        }
+        if let Some(skin) = &mut self.skin {
+            self.spray.step(moves, self.pitch, self.floor);
+            skin.update(scene, field, publish || !moves.is_empty(), false);
+        }
+    }
+    fn publish(&mut self, scene: &mut Scene, field: &Drift) {
         let Self {
             lo, pitch, floor, ..
         } = *self;
@@ -198,6 +240,15 @@ impl Surface {
         g.set_columns(&pile);
         std::mem::swap(&mut self.old, &mut self.next);
     }
+}
+fn reserve(grid: &mut roxlap_scene::Grid, width: usize, height: usize) {
+    // A sparse corner can become a full drift. Size its GPU slots for
+    // the whole patch up front to avoid repacking the town as sand spreads.
+    let chunks = |n: usize| (n as u32).div_ceil(roxlap_scene::CHUNK_SIZE_XY);
+    grid.gpu_residency_hint = Some(([0; 3], [chunks(width), chunks(height), 1]));
+    // A buried town has both roof and street surfaces, plus steep
+    // banks. Four colours per column overflowed halfway through Tanit.
+    grid.gpu_color_words_per_chunk = 8 * roxlap_scene::CHUNK_SIZE_XY.pow(2);
 }
 fn insert(pile: &mut Vec<ColumnSpan>, x: i32, y: i32, mut mask: u64) {
     while mask != 0 {
