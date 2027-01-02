@@ -62,6 +62,13 @@ impl Suspension {
         }
     }
 
+    /// Move the effective bed, for example to represent a plunger displacing
+    /// part of this column. Reject insufficient headroom without changing
+    /// the volume, level or lock. The caller owns the physical bottom.
+    pub fn set_floor(&mut self, height: u32) -> bool {
+        self.column.set_floor(height)
+    }
+
     /// Read the volume ledger in [crate::flow::FULL] quanta per cell.
     #[must_use]
     pub fn column(&self) -> &WaterColumn {

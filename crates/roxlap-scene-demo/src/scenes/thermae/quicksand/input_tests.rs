@@ -38,3 +38,24 @@ fn the_guided_trial_ends_with_the_walker_and_box_free() {
     assert_eq!(p.person.depth, 0.);
     assert_eq!(p.sunk, [0., 0., 1.]);
 }
+
+#[test]
+fn the_starch_tour_shows_the_drop_then_a_crossing_and_a_stop() {
+    let mut b = oobleck::Bath::new();
+    b.release();
+    for _ in 0..1100 {
+        oobleck::step(&mut b, Controls::default(), true);
+        match b.tick {
+            300 => {
+                let [a, z] = b.depths();
+                assert!(a > 0.35 && z < 0.03);
+            }
+            540 => assert!(b.person.pos[1] < -42. && b.person.depth < 0.04),
+            690 => assert!(b.locked() > 0.7 && b.person.depth < 0.08),
+            880 => assert!(b.locked() < 0.03 && b.person.depth > 0.55),
+            925 => assert!(b.person.pos[1] > 0. && b.person.depth > 0.75),
+            _ => {}
+        }
+    }
+    assert!(b.person.pos[1] > 42. && b.person.depth == 0.);
+}

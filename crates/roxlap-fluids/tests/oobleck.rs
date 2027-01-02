@@ -137,3 +137,17 @@ fn density_sets_the_float_line_in_a_relaxed_bath() {
     }
     assert!((depth - 0.4).abs() < 0.001);
 }
+
+#[test]
+fn displacement_pushes_a_head_without_squeezing_away_volume() {
+    let (mut a, mut b) = (cell(4 * FULL), cell(4 * FULL));
+    assert!(!a.set_floor(5 * FULL));
+    assert_eq!(a.column().level(), 4 * FULL);
+    a.advance(4., DT);
+    assert!(a.set_floor(FULL));
+    assert_eq!(a.column().level(), 5 * FULL);
+    assert_eq!(b.exchange(&mut a, DT), 0);
+    a.advance(0., 2.);
+    assert!(a.exchange(&mut b, DT) > 0);
+    assert_eq!(a.column().depth() + b.column().depth(), 8 * FULL);
+}

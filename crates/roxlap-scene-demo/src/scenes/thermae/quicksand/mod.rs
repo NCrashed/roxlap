@@ -1,8 +1,9 @@
-//! Quicksand — a pressure-sensitive spring court and a pair of loaded crates.
+//! Two experiments share a court, a walker and an orbiting camera.
 mod art;
 mod display;
 #[cfg(test)]
 mod input_tests;
+mod oobleck;
 mod pit;
 #[cfg(test)]
 mod tests;
@@ -17,10 +18,13 @@ use pit::{Controls, Pit};
 use roxlap_scene::Scene;
 use winit::keyboard::KeyCode;
 
+enum Trial {
+    Sand(Pit, Display),
+    Starch(oobleck::Bath, oobleck::Apparatus),
+}
 struct Court {
-    pit: Pit,
+    trial: Trial,
     scene: Scene,
-    display: Display,
     elapsed: f64,
     cycle: bool,
     winch: bool,
@@ -54,11 +58,37 @@ fn cycle(pit: &mut Pit) -> Controls {
     }
 }
 impl Court {
+    fn reset(&mut self) {
+        match &mut self.trial {
+            Trial::Sand(p, _) => *p = Pit::new(),
+            Trial::Starch(b, _) => *b = oobleck::Bath::new(),
+        }
+        self.elapsed = 0.;
+        self.cycle = false;
+        self.winch = false;
+    }
+
+    fn operate(&mut self, code: KeyCode, pressed: bool) {
+        match (&mut self.trial, code, pressed) {
+            (Trial::Sand(..), KeyCode::KeyE, _) => self.winch = pressed,
+            (Trial::Sand(p, _), KeyCode::KeyX, false) => p.spring = !p.spring,
+            (Trial::Starch(b, _), KeyCode::KeyX, false) => b.drop_pair(),
+            (Trial::Starch(b, _), KeyCode::KeyV, false) => b.release(),
+            _ => return,
+        }
+        self.cycle = false;
+    }
+
     fn advance(&mut self, dt: f64, c: Controls) {
         self.elapsed += dt.min(0.15);
         while self.elapsed >= 1. / 60. {
-            let cmd = if self.cycle { cycle(&mut self.pit) } else { c };
-            self.pit.step(cmd);
+            match &mut self.trial {
+                Trial::Sand(p, _) => {
+                    let cmd = if self.cycle { cycle(p) } else { c };
+                    p.step(cmd);
+                }
+                Trial::Starch(b, _) => oobleck::step(b, c, self.cycle),
+            }
             self.elapsed -= 1. / 60.;
         }
     }
@@ -68,22 +98,19 @@ fn camera(view: u8) -> CameraPose {
     let (pos, aim) = match view {
         1 => ([20., 61., 141.], [0., 0., 169.]),
         2 => ([-52., 62., 150.], [-28., 0., 170.]),
+        4 => ([4., 113., 137.], [0., -6., 164.]),
         3 => ([0., 20., -4.], [0., 0., 180.]),
         _ => ([0., 159., 84.], [0., -5., 166.]),
     };
     look_at(pos, aim)
 }
 
-fn orbit(cam: &mut CameraRig, view: u8, pit: &Pit) {
+fn orbit(cam: &mut CameraRig, view: u8, person: &pit::Person) {
     let (x, y, h, r) = match view {
-        1 => (
-            pit.person.pos[0],
-            pit.person.pos[1],
-            11. - pit.person.depth * 8.,
-            67.,
-        ),
+        1 => (person.pos[0], person.pos[1], 11. - person.depth * 8., 67.),
         2 => (-28., 0., 10., 70.),
         3 => (0., 0., 0., 185.),
+        4 => (0., -6., 16., 126.),
         _ => (0., -5., 14., 184.),
     };
     cam.pitch = cam.pitch.clamp(0.06, 1.55);
@@ -95,16 +122,36 @@ fn orbit(cam: &mut CameraRig, view: u8, pit: &Pit) {
 #[derive(Default)]
 pub struct Quicksand {
     court: Option<Court>,
+    starch: bool,
     view: u8,
     paused: bool,
     scan: f32,
 }
 
+impl Quicksand {
+    pub fn oobleck() -> Self {
+        Self {
+            starch: true,
+            ..Self::default()
+        }
+    }
+    fn angle(&self) -> u8 {
+        if self.starch && self.view == 2 {
+            4
+        } else {
+            self.view
+        }
+    }
+}
+
 impl DemoScene for Quicksand {
     fn name(&self) -> &'static str {
-        "Quicksand"
+        if self.starch { "Oobleck" } else { "Quicksand" }
     }
     fn controls(&self) -> &'static str {
+        if self.starch {
+            return "WASD Walk  Shift Run  Space Stomp  X Drop  V Spread  C View  P Pause  R Reset";
+        }
         "WASD Walk  Space Struggle  Shift Spread  X Spring  E Haul  C View  P Pause  R Reset"
     }
     fn start_pose(&self) -> CameraPose {
@@ -115,15 +162,29 @@ impl DemoScene for Quicksand {
         if self.scan > 0. {
             ctx.renderer.set_gpu_mip_scan_dist(self.scan.max(360.));
         }
-        let mut pit = Pit::new();
-        let mode = std::env::var("ROXLAP_QUICKSAND").unwrap_or_default();
-        pit.spring = mode == "open";
-        let scene = art::build();
-        let display = Display::new(ctx.renderer);
+        let env = if self.starch {
+            "ROXLAP_OOBLECK"
+        } else {
+            "ROXLAP_QUICKSAND"
+        };
+        let mode = std::env::var(env).unwrap_or_default();
+        let (trial, scene) = if self.starch {
+            let mut bath = oobleck::Bath::new();
+            if mode == "cycle" || mode == "spread" {
+                bath.release();
+            }
+            (
+                Trial::Starch(bath, oobleck::Apparatus::new(ctx.renderer)),
+                oobleck::build(),
+            )
+        } else {
+            let mut pit = Pit::new();
+            pit.spring = mode == "open";
+            (Trial::Sand(pit, Display::new(ctx.renderer)), art::build())
+        };
         self.court = Some(Court {
-            pit,
+            trial,
             scene,
-            display,
             elapsed: 0.,
             cycle: mode == "cycle",
             winch: false,
@@ -131,7 +192,10 @@ impl DemoScene for Quicksand {
     }
     fn exit(&mut self, ctx: &mut SceneCtx) {
         ctx.renderer.set_gpu_mip_scan_dist(self.scan);
-        *self = Self::default();
+        *self = Self {
+            starch: self.starch,
+            ..Self::default()
+        };
     }
     fn on_input(&mut self, ctx: &mut SceneCtx, ev: &SceneInput) {
         let SceneInput::Key { code, pressed } = *ev else {
@@ -139,32 +203,22 @@ impl DemoScene for Quicksand {
         };
         let court = self.court.as_mut().unwrap();
         match code {
-            KeyCode::KeyE => {
-                court.cycle = false;
-                court.winch = pressed;
-            }
-            KeyCode::KeyX if !pressed => {
-                court.cycle = false;
-                court.pit.spring = !court.pit.spring;
-            }
             KeyCode::KeyP if !pressed => self.paused = !self.paused,
             KeyCode::KeyC if !pressed => {
                 self.view = (self.view + 1) % 4;
-                *ctx.cam = CameraRig::from_pose(camera(self.view));
+                *ctx.cam = CameraRig::from_pose(camera(self.angle()));
             }
             KeyCode::KeyR if !pressed => {
-                court.pit = Pit::new();
-                court.elapsed = 0.;
-                court.cycle = false;
-                court.winch = false;
+                court.reset();
                 self.paused = false;
                 self.view = 0;
                 *ctx.cam = CameraRig::from_pose(camera(0));
             }
-            _ => {}
+            _ => court.operate(code, pressed),
         }
     }
     fn update(&mut self, ctx: &mut SceneCtx, dt: f64) {
+        let angle = self.angle();
         let court = self.court.as_mut().unwrap();
         let cmd = controls(ctx.input, ctx.cam.yaw as f32, court.winch);
         if cmd.wish != [0.; 2] || cmd.struggle || cmd.spread {
@@ -173,14 +227,26 @@ impl DemoScene for Quicksand {
         if !self.paused {
             court.advance(dt, cmd);
         }
-        orbit(ctx.cam, self.view, &court.pit);
-        court.display.sync(ctx.renderer, &court.pit);
+        let person = match &mut court.trial {
+            Trial::Sand(p, d) => {
+                d.sync(ctx.renderer, p);
+                &p.person
+            }
+            Trial::Starch(b, d) => {
+                d.sync(ctx.renderer, b);
+                &b.person
+            }
+        };
+        orbit(ctx.cam, angle, person);
     }
     fn render(&mut self, ctx: &mut SceneCtx) {
         render_valley(ctx, &mut self.court.as_mut().unwrap().scene);
     }
     fn draw_hud(&self, ctx: &egui::Context, fps: f64) -> bool {
-        let p = &self.court.as_ref().unwrap().pit;
+        let p = match &self.court.as_ref().unwrap().trial {
+            Trial::Sand(p, _) => p,
+            Trial::Starch(b, _) => return oobleck::hud(ctx, b, self.paused, fps, self.controls()),
+        };
         let mode = if self.paused {
             "PAUSED"
         } else if p.spring {

@@ -151,10 +151,14 @@ fn urn(g: &mut Grid, x: i32, y: i32) {
 }
 
 pub fn build() -> Scene {
+    court(beach, hoist)
+}
+
+pub(super) fn court(surface: fn(&mut Grid), gear: fn(&mut Grid)) -> Scene {
     let mut scene = Scene::new();
     let id = scene.add_grid(GridTransform::identity());
     let g = scene.grid_mut(id).unwrap();
-    beach(g);
+    surface(g);
     block(g, [-480, -449, -9], [479, 441, 0], 0xf1_ac_5b);
     horizon(g);
     outskirts(g);
@@ -186,7 +190,7 @@ pub fn build() -> Scene {
     }
     pools(g);
     pylon(g);
-    hoist(g);
+    gear(g);
     scene
 }
 

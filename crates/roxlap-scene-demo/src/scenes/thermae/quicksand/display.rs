@@ -88,7 +88,7 @@ fn robe() -> Kv6 {
     })
 }
 
-struct Walker {
+pub(super) struct Walker {
     body: Part,
     arms: [Part; 2],
     legs: [Part; 2],
@@ -125,7 +125,7 @@ fn limb(p: &Person, side: f32, arm: bool) -> Pose {
     }
 }
 impl Walker {
-    fn new(r: &mut SceneRenderer) -> Self {
+    pub(super) fn new(r: &mut SceneRenderer) -> Self {
         let start = Pose::default();
         let arm = model([3, 3, 10], |_, _, z| {
             Some(match z {
@@ -143,15 +143,23 @@ impl Walker {
             legs: std::array::from_fn(|_| spawn(r, &leg, start)),
         }
     }
-    fn sync(&self, r: &mut SceneRenderer, p: &Person) {
+    pub(super) fn sync(&self, r: &mut SceneRenderer, p: &Person, surface: f32) {
         let bob = p.phase.sin().abs() * p.action * 0.8;
-        let mut torso = pose(p.pos[0], p.pos[1], 18. + bob - p.depth * METRE, 0.);
+        let mut torso = pose(
+            p.pos[0],
+            p.pos[1],
+            surface + 18. + bob - p.depth * METRE,
+            0.,
+        );
         torso.right = turn(torso.right, p.yaw);
         torso.up = turn(torso.up, p.yaw);
         r.set_sprite_instance_transform(self.body, torso);
         for (i, s) in [-1., 1.].into_iter().enumerate() {
-            r.set_sprite_instance_transform(self.arms[i], limb(p, s, true));
-            r.set_sprite_instance_transform(self.legs[i], limb(p, s, false));
+            for (id, arm) in [(self.arms[i], true), (self.legs[i], false)] {
+                let mut part = limb(p, s, arm);
+                part.pos[2] -= surface;
+                r.set_sprite_instance_transform(id, part);
+            }
         }
     }
 }
@@ -191,7 +199,7 @@ impl Display {
         }
     }
     pub fn sync(&mut self, r: &mut SceneRenderer, p: &Pit) {
-        self.walker.sync(r, &p.person);
+        self.walker.sync(r, &p.person, 0.);
         for (i, [x, y]) in CARGO.into_iter().enumerate() {
             let h = [8., 10., 10.5][i] - p.sunk[i] * METRE;
             r.set_sprite_instance_transform(self.cargo[i], pose(x, y, h, 0.));

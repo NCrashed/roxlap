@@ -114,6 +114,19 @@ pub(super) fn clear([x, y]: [f32; 2]) -> bool {
         .all(|(&[a, b], [w, h])| (x - a).abs() > w || (y - b).abs() > h)
 }
 
+impl Default for Person {
+    fn default() -> Self {
+        Self {
+            pos: [0., 50.],
+            depth: 0.,
+            yaw: 0.,
+            phase: 0.,
+            action: 0.,
+            reach: 0.,
+        }
+    }
+}
+
 impl Person {
     fn walk(&mut self, c: Controls) -> f32 {
         let [x, y] = c.wish;
@@ -137,10 +150,13 @@ impl Person {
         self.yaw = wish[0].atan2(-wish[1]);
         let pace = if spread { 13. } else { 28. };
         let speed = pace / (1. + self.depth * if spread { 1.8 } else { 15. });
+        self.slide(wish, speed, clear);
+    }
+    pub fn slide(&mut self, wish: [f32; 2], speed: f32, free: impl Fn([f32; 2]) -> bool) {
         for axis in 0..2 {
             let mut next = self.pos;
             next[axis] += wish[axis] * speed * DT;
-            if clear(next) {
+            if free(next) {
                 self.pos = next;
             }
         }
@@ -164,14 +180,7 @@ impl Pit {
     pub fn new() -> Self {
         Self {
             sites: (0..W * H).map(Site::new).collect(),
-            person: Person {
-                pos: [0., 50.],
-                depth: 0.,
-                yaw: 0.,
-                phase: 0.,
-                action: 0.,
-                reach: 0.,
-            },
+            person: Person::default(),
             spring: false,
             sunk: [0.; 3],
             tick: 0,
