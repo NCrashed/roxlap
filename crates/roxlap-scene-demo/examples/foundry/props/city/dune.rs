@@ -122,7 +122,10 @@ impl City {
         let (mut surface, saved) = if let Some((s, input)) = previous {
             (s, Some((input.read()?, input.read()?)))
         } else {
-            (Surface::new(scene, LO, SIZE, BED, PITCH), None)
+            (
+                Surface::new(scene, LO, SIZE, BED, PITCH).with_motion(scene),
+                None,
+            )
         };
         let g = scene.grid(city.grid).unwrap();
         city.people = People::port(g);
@@ -151,6 +154,10 @@ impl Basin {
     }
 
     pub(crate) fn draw(&self, frame: &mut crate::props::Drawing) {
+        frame.sand = Some((
+            self.surface.spray().clone(),
+            (self.field.storm.clock % 2) as f32,
+        ));
         frame.dust.extend(
             self.veil
                 .draw(self.field.storm.clock)
@@ -206,7 +213,7 @@ impl Basin {
         }
         let changed = self.field.transfer(p, add);
         if changed {
-            self.surface.sync(scene, &self.field.sand);
+            self.surface.edit(scene, &self.field.sand);
         }
         changed
     }
@@ -249,8 +256,12 @@ impl Basin {
         world: &mut PhysicsWorld,
     ) {
         self.gate(world, scene, id);
-        if self.field.advance(scene.grid(id).unwrap()) {
-            self.surface.sync(scene, &self.field.sand);
+        let publish = self.field.advance(scene.grid(id).unwrap());
+        if self.field.storm.clock.is_multiple_of(2) {
+            self.surface
+                .step(scene, &self.field.sand, &self.field.transfers, publish);
+        }
+        if publish {
             let s = self.field.storm;
             self.veil.step(
                 s.clock,

@@ -74,8 +74,28 @@ fn the_shovel_and_wind_survive_a_checkpoint() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tanit.rxsave");
     p.save(&path).unwrap();
+    assert!(
+        !p.city
+            .as_ref()
+            .unwrap()
+            .dune
+            .as_ref()
+            .unwrap()
+            .surface
+            .spray()
+            .is_empty()
+    );
     let mut restored = Playground::load(Location::Dune, &path).unwrap();
     let d = restored.city.as_mut().unwrap().dune.as_mut().unwrap();
+    assert!(d.surface.spray().is_empty());
+    assert_eq!(
+        restored
+            .scene
+            .render_grids()
+            .filter(|(_, g)| g.presentation_only)
+            .count(),
+        1
+    );
     assert_eq!(d.field.storm.carried, carried);
     assert_eq!(d.field.storm.left, sand::SEASON - 9);
     assert!(d.field.sand.occupied().eq(state));

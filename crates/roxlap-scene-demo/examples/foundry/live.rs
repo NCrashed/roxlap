@@ -411,6 +411,7 @@ impl Live {
         let (camera, alpha) = self.camera.sample(Instant::now());
         self.hud.camera = camera;
         models.pose(alpha, r);
+        models.pose_sand(self.hud.camera.pos, alpha, r);
         Ok(result)
     }
 }

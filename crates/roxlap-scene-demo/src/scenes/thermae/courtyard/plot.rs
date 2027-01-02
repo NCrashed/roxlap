@@ -1,6 +1,6 @@
 //! Shared cell footprint for the architectural shell, tools and dry sand.
 //! Lengths below are in 1/4 metre cells. The pavement is at z=0.
-use roxlap_fluids::granular::{Drift, DriftFrame, FULL, Pos};
+use roxlap_fluids::granular::{Drift, DriftFrame, FULL, Pos, Transfer};
 use roxlap_physics::checkpoint::{Reader, Writer};
 use serde::{Deserialize, Serialize};
 use std::{io, path::Path};
@@ -119,6 +119,7 @@ pub(super) fn sheltered([x, y, z]: Pos, tick: u64) -> bool {
 #[derive(Clone)]
 pub struct Plot {
     pub sand: Drift,
+    pub transfers: Vec<Transfer>,
     pub shell: Shell,
     pub wind: i32,
     pub bag: u64,
@@ -141,6 +142,7 @@ impl Plot {
         }
         Self {
             sand,
+            transfers: Vec::new(),
             shell: shell_plan,
             bag: 0,
             tick: 0,
@@ -169,9 +171,12 @@ impl Plot {
         } else {
             0
         };
-        let m = self
-            .sand
-            .tick_with_shelter([0, gust], |p| sheltered(p, self.tick));
+        self.transfers.clear();
+        let m = self.sand.tick_traced(
+            [0, gust],
+            |p| sheltered(p, self.tick),
+            |m| self.transfers.push(m),
+        );
         self.tick = self.tick.wrapping_add(1);
         m.fallen + m.slid != 0
     }
@@ -226,6 +231,7 @@ impl Plot {
         }
         Ok(Self {
             sand,
+            transfers: Vec::new(),
             shell: plan,
             wind,
             bag,

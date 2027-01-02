@@ -52,7 +52,8 @@ fn cell(pos: DVec3) -> [i32; 3] {
 impl Yard {
     fn new(plot: Plot) -> Self {
         let (mut scene, walls) = oasis::build(plot.shell);
-        let surface = surface::Surface::new(&mut scene, plot::LO, plot::DIMS, FLOOR, PITCH);
+        let surface = surface::Surface::new(&mut scene, plot::LO, plot::DIMS, FLOOR, PITCH)
+            .with_motion(&mut scene);
         let mut y = Self {
             scene,
             walls,
@@ -79,11 +80,18 @@ impl Yard {
         let mut dirty = false;
         self.elapsed += dt.min(0.15);
         while self.elapsed >= 1. / RATE {
-            dirty |= self.plot.step();
+            let moved = self.plot.step();
+            dirty |= moved;
+            self.surface.step(
+                &mut self.scene,
+                &self.plot.sand,
+                &self.plot.transfers,
+                moved,
+            );
             self.elapsed -= 1. / RATE;
         }
         if dirty {
-            self.publish();
+            self.room = volume(self.plot.inside());
         }
     }
     fn change(&mut self, edit: Edit) -> &'static str {
@@ -120,7 +128,8 @@ impl Yard {
             }
             self.plot.drop(cell(hit.world - dir * 0.05));
         }
-        self.publish();
+        self.room = volume(self.plot.inside());
+        self.surface.edit(&mut self.scene, &self.plot.sand);
         if take { "Dug sand" } else { "Poured sand" }
     }
 }
@@ -129,6 +138,7 @@ impl Yard {
 pub struct Courtyard {
     yard: Option<Yard>,
     dust: Option<dust::Dust>,
+    spray: surface::SprayView,
     mip_scan: f32,
     view: u8,
     paused: bool,
@@ -149,6 +159,7 @@ impl Courtyard {
             self.yard = Some(Yard::new(Plot::load(&path())?));
             self.walker = None;
             self.dust = None;
+            self.spray = surface::SprayView::default();
             self.message = "Loaded";
         }
         Ok(())
@@ -263,6 +274,12 @@ impl DemoScene for Courtyard {
         if !self.paused {
             dust.update(ctx.renderer, y, dt.min(0.1));
         }
+        self.spray.draw(
+            ctx.renderer,
+            y.surface.spray(),
+            (y.elapsed * RATE) as f32,
+            ctx.cam.pos,
+        );
         if let Some(body) = &mut self.walker {
             walk::advance(body, &y.scene, y.surface.id, ctx.cam, ctx.input, dt);
         } else {

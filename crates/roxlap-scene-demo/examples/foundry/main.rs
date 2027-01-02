@@ -302,6 +302,9 @@ impl Viewer {
     }
 
     fn render_from(&mut self, camera: roxlap_core::Camera) {
+        self.screen
+            .models
+            .pose_sand(camera.pos, 1., &mut self.screen.renderer);
         let event = self.play.eruption();
         view::render(
             &mut self.screen.renderer,

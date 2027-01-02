@@ -367,3 +367,30 @@ fn moving_sand_does_not_redraw_the_whole_dune_each_gust() {
         "{changes} changed columns"
     );
 }
+
+#[test]
+fn courtyard_motion_tracks_the_drift_clock_even_when_frames_are_skipped() {
+    let mut plot = Plot::new();
+    plot.wind = -1;
+    let mut reference = plot.clone();
+    let mut yard = super::Yard::new(plot);
+    let at = [0., 0., 80.];
+    for _ in 0..3 {
+        reference.step();
+    }
+    yard.advance(0.101, at);
+    assert_eq!(yard.plot.tick, 3);
+    assert!(reference.sand.occupied().eq(yard.plot.sand.occupied()));
+    assert!(!yard.surface.spray().is_empty());
+    assert_eq!(
+        yard.scene
+            .render_grids()
+            .filter(|(_, g)| g.presentation_only)
+            .count(),
+        1
+    );
+    yard.advance(0., at);
+    assert_eq!(yard.plot.tick, 3);
+    yard.publish();
+    assert!(yard.surface.spray().is_empty());
+}

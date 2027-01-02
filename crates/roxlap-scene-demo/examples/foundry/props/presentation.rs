@@ -3,10 +3,12 @@
 use super::*;
 use roxlap_physics::BodyState;
 use roxlap_render::{ParticleEmitterDef, Rgb, TileDelta, TiledSprites};
+use roxlap_scene_demo::sand::{Spray, SprayView};
 use std::collections::HashMap;
 
 #[derive(Default)]
 pub struct Drawing {
+    pub(crate) sand: Option<(Spray, f32)>,
     pub(crate) flood: Option<std::sync::Arc<city::flood::Sheet>>,
     pub(crate) water: Option<std::sync::Arc<crate::breach::Surface>>,
     pub(crate) people: Vec<city::people::Pose>,
@@ -27,7 +29,9 @@ impl Drawing {
     }
 
     fn effects_active(&self) -> bool {
-        !self.dust.is_empty() || self.shot.is_some()
+        !self.dust.is_empty()
+            || self.shot.is_some()
+            || self.sand.as_ref().is_some_and(|(p, _)| !p.is_empty())
     }
 
     // Compare both snapshots before draining page updates. A changing pair
@@ -51,6 +55,7 @@ impl Drawing {
 }
 
 pub struct Models {
+    sand: SprayView,
     water: Option<crate::breach::WaterView>,
     costumes: city::people::costume::Costumes,
     bodies: TiledSprites<BodyId>,
@@ -94,6 +99,7 @@ impl Works {
             assert!(bodies.attach(r, p.id, model));
         }
         Models {
+            sand: SprayView::default(),
             water: None,
             costumes: city::people::costume::Costumes::default(),
             bodies,
@@ -201,6 +207,13 @@ impl Models {
             r.set_sprite_instance_tint(id, tint);
             r.set_sprite_instance_alpha(id, alpha);
             r.set_sprite_instance_material(id, material);
+        }
+    }
+
+    pub fn pose_sand(&mut self, eye: [f64; 3], alpha: f64, r: &mut SceneRenderer) {
+        if let Some((spray, half)) = &self.current.sand {
+            self.sand
+                .draw(r, spray, f32::midpoint(*half, alpha as f32), eye);
         }
     }
 

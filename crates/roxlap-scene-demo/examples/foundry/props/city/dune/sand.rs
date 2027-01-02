@@ -4,7 +4,7 @@
 mod tests;
 use super::{BED, LO, PITCH, SIZE};
 use glam::{DVec3, IVec3};
-use roxlap_fluids::granular::{Drift, DriftFrame, FULL, Gust, Pos};
+use roxlap_fluids::granular::{Drift, DriftFrame, FULL, Gust, Pos, Transfer};
 use roxlap_scene::Grid;
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -162,6 +162,7 @@ pub(super) struct Field {
     pub storm: Storm,
     survey: Survey,
     pub moved: u64,
+    pub transfers: Vec<Transfer>,
     dirty: bool,
 }
 impl Field {
@@ -189,6 +190,7 @@ impl Field {
             storm,
             survey,
             moved: 0,
+            transfers: Vec::new(),
             dirty: false,
         })
     }
@@ -215,6 +217,7 @@ impl Field {
         if !self.storm.clock.is_multiple_of(2) {
             return false;
         }
+        self.transfers.clear();
         self.dirty |= self.survey.refresh(g, &mut self.sand);
         let publish = self.storm.clock.is_multiple_of(6);
         if publish {
@@ -222,12 +225,15 @@ impl Field {
                 let gust = self.storm.gust();
                 // Scattered grains catch on rough paving. An overlying mobile bed
                 // shields the substrate and travels faster than this thin fringe.
-                self.sand.gust(gust, |p| exposed(p, gust))
+                self.sand
+                    .gust_traced(gust, |p| exposed(p, gust), |m| self.transfers.push(m))
             } else {
                 0
             };
         }
-        let settled = self.sand.tick([0, 0]);
+        let settled = self
+            .sand
+            .tick_traced([0, 0], |_| false, |m| self.transfers.push(m));
         self.dirty |= self.moved > 0 || settled.slid + settled.fallen > 0;
         publish && std::mem::take(&mut self.dirty)
     }
