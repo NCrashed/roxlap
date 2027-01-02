@@ -770,6 +770,9 @@ the 0.5 ms presentation target. The filter leaves simulation mass unchanged.
   Demonstrate blood dispersing in water, including transport, dilution
   at rest, colour and independent mass balances.
 
+- [ ] [Reversible solids and melts](PORTING-PHASES.md). Reuse component
+  accounting for mechanical jamming, ice, lava crusts and casting.
+
 ### Sun Dam follow-up
 
 - [x] **Pressure around bends.** Press **U** to cut a well and a supply

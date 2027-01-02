@@ -421,6 +421,12 @@ mixing at rest and render dilution continuously. Check both inventories
 after stirring, draining, crossing a chunk boundary and saving/loading.
 Keep this distinct from sand settling out of suspension.
 
+### After mixtures — reversible solids
+
+[The phase plan](PORTING-PHASES.md) extends the starch drop to general
+contacts and shares mass transfers with freezing, lava and metal casting.
+The moving dune and oasis town remain the next granular stages.
+
 ## One inventory, two spatial representations
 
 The CPU module `roxlap_fluids::granular` sits next to
