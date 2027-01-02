@@ -1,6 +1,6 @@
 //! Short saltation hops between exposed faces. A roof casts a wind
 //! shadow and can catch grains, including above an occupied room.
-use super::{Column, Drift, LEVELS, Point, Pos, transport::supported};
+use super::{Column, Drift, LEVELS, Point, Pos, Transfer, Transport, transport::supported};
 
 /// One deterministic wind pulse. Coordinates and distances are in drift cells.
 #[derive(Clone, Copy, Debug)]
@@ -82,7 +82,20 @@ impl Drift {
     /// Returns the transferred quanta. Run [Self::tick] separately to settle.
     /// # Panics
     /// If the wind is not a cardinal unit vector.
-    pub fn gust(&mut self, g: Gust, mut exposed: impl FnMut(Pos) -> bool) -> u64 {
+    pub fn gust(&mut self, g: Gust, exposed: impl FnMut(Pos) -> bool) -> u64 {
+        self.gust_traced(g, exposed, |_| {})
+    }
+
+    /// Like [Self::gust], reporting actual hops after clipping against
+    /// obstructions, available grains and receiver capacity.
+    /// # Panics
+    /// If the wind is not a cardinal unit vector.
+    pub fn gust_traced(
+        &mut self,
+        g: Gust,
+        mut exposed: impl FnMut(Pos) -> bool,
+        mut report: impl FnMut(Transfer),
+    ) -> u64 {
         assert!(matches!(g.direction, [1 | -1, 0] | [0, 1 | -1]));
         let reverse = g.direction[0] + g.direction[1] > 0;
         let mut moved = 0;
@@ -96,7 +109,7 @@ impl Drift {
                 continue;
             }
             if let Some((j, to)) = self.flight(i, h, g) {
-                moved += self.send(i, j, h, to, g.budget);
+                moved += self.send((i, h), (j, to), g.budget, Transport::Wind, &mut report);
             }
         }
         if moved > 0 {

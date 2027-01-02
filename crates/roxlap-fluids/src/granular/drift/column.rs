@@ -77,7 +77,7 @@ impl Column {
         bit(&mut self.full, h, q == FULL);
     }
 
-    pub fn fall(&mut self) -> u64 {
+    pub fn fall(&mut self, mut report: impl FnMut(u32, u32)) -> u64 {
         let mut moved = 0;
         let mut gaps = (self.grains >> 1) & !(self.full | self.walls);
         // A plug follows the first opening, bottom first, at most one
@@ -89,6 +89,7 @@ impl Column {
             self.set(h + 1, self.at(h + 1) - q);
             self.set(h, self.at(h) + q);
             gaps |= (1 << (h + 1)) & (self.grains >> 1);
+            report(h, q);
             moved += u64::from(q);
         }
         self.compact();

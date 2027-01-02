@@ -194,3 +194,80 @@ fn south_wind_and_a_single_quantum_wake_a_sleeping_patch() {
         0
     );
 }
+
+#[test]
+fn tracing_transfers_replays_the_exact_drift_without_changing_the_solver() {
+    use roxlap_fluids::granular::{Transfer, Transport};
+    let mut plain = Drift::new([-5, -1], [11, 4]);
+    charge(&mut plain, -3, 1, 6);
+    plain.pour([3, 0, -6], FULL / 3);
+    plain.wall([1, 1, -1], true);
+    let mut traced = plain.clone();
+    let mut replay = plain.clone();
+    let mut kinds = [false; 3];
+    for tick in 0..32 {
+        let mut moves = Vec::new();
+        let g = wind(if tick < 16 { 1 } else { -1 }, tick);
+        let exposed = |[_, y, _]: [i32; 3]| y == 1;
+        let gust = traced.gust_traced(g, exposed, |m| moves.push(m));
+        assert_eq!(gust, plain.gust(g, exposed));
+        assert_eq!(moves.iter().map(|m| u64::from(m.amount)).sum::<u64>(), gust);
+        assert!(moves.iter().all(|m| m.kind == Transport::Wind));
+        let offset = moves.len();
+        let sheltered = |[x, _, _]: [i32; 3]| x == 0;
+        let step = traced.tick_traced([0, 1], sheltered, |m| moves.push(m));
+        assert_eq!(step, plain.tick_with_shelter([0, 1], sheltered));
+        let mut counted = [0; 2];
+        for (
+            i,
+            Transfer {
+                from,
+                to,
+                amount,
+                kind,
+            },
+        ) in moves.into_iter().enumerate()
+        {
+            assert!(amount > 0);
+            assert_eq!(replay.take(from, amount), amount);
+            assert_eq!(replay.pour(to, amount), amount);
+            kinds[match kind {
+                Transport::Fall => {
+                    assert_eq!(to, [from[0], from[1], from[2] + 1]);
+                    0
+                }
+                Transport::Slide => {
+                    assert_eq!(to[2], from[2]);
+                    1
+                }
+                Transport::Wind => {
+                    if i >= offset {
+                        assert_eq!(from[1] + 1, to[1]);
+                    }
+                    2
+                }
+            }] = true;
+            if i >= offset {
+                counted[usize::from(kind != Transport::Fall)] += u64::from(amount);
+            }
+        }
+        assert_eq!(counted, [step.fallen, step.slid]);
+        let cells = plain.occupied().collect::<Vec<_>>();
+        assert_eq!(traced.occupied().collect::<Vec<_>>(), cells);
+        assert_eq!(replay.occupied().collect::<Vec<_>>(), cells);
+    }
+    assert_eq!(kinds, [true; 3]);
+    let mut calm = Drift::new([0, 0], [2, 1]);
+    calm.pour([0, 0, -1], FULL);
+    assert_eq!(
+        calm.gust_traced(
+            Gust {
+                budget: 0,
+                ..wind(1, 0)
+            },
+            |_| true,
+            |_| panic!()
+        ),
+        0
+    );
+}

@@ -5,6 +5,7 @@ mod column;
 mod tests;
 mod transport;
 mod wind;
+pub use transport::{Transfer, Transport};
 pub use wind::Gust;
 
 use super::{FULL, Movement, Pos};

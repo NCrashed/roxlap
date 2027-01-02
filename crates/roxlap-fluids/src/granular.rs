@@ -31,7 +31,7 @@ pub use quicksand::{Bearing, Footing, Quicksand};
 pub use suspension::{Dilatant, Suspension};
 pub use wet::{Bank, BankFlow, Outfall, Runoff, Soil};
 mod drift;
-pub use drift::{Drift, DriftFrame, Gust};
+pub use drift::{Drift, DriftFrame, Gust, Transfer, Transport};
 mod load;
 pub use boundary::Jam;
 pub use load::{Bulk, Loads};
