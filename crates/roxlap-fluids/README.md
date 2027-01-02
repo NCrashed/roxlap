@@ -116,6 +116,32 @@ solver phase. Recreate the same walls on an empty patch before `restore`.
 The [stage measurements](../../docs/porting/PORTING-GRANULAR.md#stage-3-buried-courtyard)
 compare this with keeping every column expanded.
 
+### Watching sand move
+
+For a visual effect, collect crossings during a step. Each `Transfer`
+contains the actual source, destination, accepted amount in quanta and
+cause (`Wind`, `Slide` or `Fall`). `tick_traced` uses the same shelter
+predicate as `tick_with_shelter`. For a long hop use `gust_traced` with
+the exposure predicate from `gust`. Feed the events from both calls to
+the same observer when a pulse and gravity share a tick.
+
+```rust
+use roxlap_fluids::granular::{Drift, FULL, Transport};
+
+let mut bed = Drift::new([0, 0], [1, 1]);
+bed.pour([0, 0, -2], FULL);
+let mut moves = Vec::new();
+let step = bed.tick_traced([0, 0], |_| false, |m| moves.push(m));
+assert_eq!(moves[0].kind, Transport::Fall);
+assert_eq!(moves[0].to, [0, 0, -1]);
+assert_eq!(u64::from(moves[0].amount), step.fallen);
+```
+
+A single grain may cross several faces. Count stored mass with
+`inventory()`. The observer sees completed transfers in order and the
+solver retains no history. [Both demos](../../docs/porting/PORTING-GRANULAR.md#showing-dry-sand-in-motion)
+sample those events for wind streaks and falling grains.
+
 ## Tanit
 
 In Foundry, **F8** opens an ancient caravan town between a western bluff

@@ -114,15 +114,53 @@ Gravity and an alternating set of disjoint slope pairs run at 30 Hz.
 A 10 Hz gust visits exposed cells downwind first, carrying at most half
 a cell per face. A deterministic position and tick sample reduces pickup
 behind the roof parapet. Uniform gusts had moved thin layers in lockstep,
-drawing straight bars across the roof. The courtyard renders changed
-spans in a separate grid at 0.125 m pitch and uses it for tool hits and
-footing. The renderer drains deferred chunk addresses before repeating
-a pass, so a busy half of the yard cannot starve the other half.
+drawing straight bars across the roof. Footing and tools still use
+the 168 × 184 grid at 0.125 m pitch. The renderer drains deferred chunk
+addresses before repeating a pass, so a busy half of the yard cannot
+starve the other half.
 
-The [sand grid](../../crates/roxlap-scene-demo/src/scenes/thermae/courtyard/surface.rs)
-sets `gpu_residency_hint` for its 168 × 184 render columns before the
-first upload. This reserves four full GPU chunk slots. The static town
-still uses compact storage. Sizing the sand slots from their initial
+### Showing dry sand in motion
+
+Buried Courtyard and Tanit share the [sand surface](../../crates/roxlap-scene-demo/src/sand.rs).
+Attach it with `Surface::new(...).with_motion(scene)` before the first
+`sync`. The original grid stays queryable and is excluded from drawing.
+The second grid is presentation-only. It has four display voxels per
+simulation cell along each axis, 6.25 cm in the courtyard and 12.5 cm
+in Tanit. It casts the shadows. A settled bed stops rewriting columns.
+
+- Collect [transfers](../../crates/roxlap-fluids/README.md#watching-sand-move)
+  at the solver boundary. Advance `Surface::step` once per 30 Hz sand
+  tick, including quiet ticks while the last grains land. Its final
+  argument controls publication of the walkable grid.
+- The [visible surface](../../crates/roxlap-scene-demo/src/sand/skin.rs)
+  interpolates the exposed layer over a 3 × 3 neighbourhood. The filter
+  skips cliffs and changes of support. Lower deposits stay separate
+  beneath a roof. Small height changes approach the new level gradually,
+  with at most 0.81 cell of temporal lag. Large changes snap. A threshold
+  of 0.78 display voxel around the previous top suppresses chatter.
+- [Airborne grains](../../crates/roxlap-scene-demo/src/sand/spray.rs)
+  sample committed moves. The renderer advances each arc between ticks
+  and retains its launch direction through wind reversals. It draws up
+  to 240 groups from at most 2,048 retained trajectories. A group can
+  include up to four grains and two low-opacity streaks. These are visual
+  samples, with no mass or collision. Airborne material can look sparse.
+- Use `edit` for the shovel. Changed columns respond immediately while
+  other banks keep settling. Use `sync` for initialization and reload.
+  The display history and particles are transient. Existing saves still
+  contain only physical state.
+
+[Batching writes per chunk](../../crates/roxlap-scene-demo/src/sand/skin/batch.rs)
+lets erosion and deposition share one VXL row walk. Each affected chunk
+publishes one dirty box including newly exposed faces. In a release
+simulation of 50 seconds in Tanit (3,000 steps), this reduced elapsed
+time from 29.07 to 20.23 s and p95 step time from 26.27 to 17.58 ms
+compared with separate carve and fill passes on the same display grid.
+This measures CPU time for the scenario without rendering.
+
+The visual grid reserves GPU slots for the full patch before the first
+upload, nine slots in the courtyard and ten in Tanit. The figures below
+describe the earlier two-voxel renderer at four slots in the courtyard.
+Sizing the sand slots from their initial
 surface colours caused six full uploads of the 69-chunk scene in 48 s
 of wind at 860 × 520 on the RTX 3070 Laptop. Each took 154–174 ms in
 the render call. With the hint the initial resident grew from 106.9 to
@@ -147,11 +185,11 @@ The initial overview reduced the sand grid to a coarse mip. A small
 moving deposit could change the shadow of a much larger block. Courtyard
 now uses a GPU mip scan distance of at least 360 while active and restores
 the previous setting on exit. An explicit zero keeps mip selection off.
-For a continuous pile the visual height comes from the sum of its fills.
+In the original two-voxel renderer the height of a continuous pile came from the sum of its fills.
 A deadband of 3/16 of a simulation cell either side of the rounding
 threshold keeps tiny redistributions from toggling a whole shadow caster.
 A column with a real void keeps its separate runs. This affects the
-visible and walkable grid. It leaves the sand inventory untouched.
+walkable grid today. The finer surface has its own threshold above.
 
 In an 800 × 450 fixed-camera replay with shadows, compare successive
 frames of the dune at x=148..658 and y=243..424. Start the wind, advance
@@ -416,7 +454,8 @@ metre of sand. Closing the game does not create a checkpoint.
 - The [walkable raster](../../crates/roxlap-scene-demo/src/sand.rs) keeps
   separate bands at quarter-metre resolution and publishes changing
   spans at 10 Hz. The save holds the solver state, wind phase, gate,
-  shovel, residents and damage. Regenerate the raster and dust on load.
+  shovel, residents and damage. [The visual surface](#showing-dry-sand-in-motion)
+  follows the physical bed at 30 Hz. Regenerate both grids on load.
 
 ### Measurements on 2027-01-02
 
@@ -448,7 +487,8 @@ cargo run --release -p roxlap-scene-demo --example foundry -- --dune --fresh --b
 cargo run --release -p roxlap-scene-demo --example foundry -- --dune --fresh --bench --bench-size=640x360 --bench-seconds=76
 ```
 
-The simulation-only run steps 50 seconds after warm-up. These durations
+The following timings predate the four-voxel surface. The simulation-only
+run steps 50 seconds after warm-up. These durations
 include retries while the district finishes work. No step reached 40 ms.
 
 | Start | Time for 3,000 steps | p95 step | p99 step | Longest step |
