@@ -3,12 +3,16 @@
 use super::super::pit::{DT, METRE, Person};
 use roxlap_fluids::{
     flow::{FULL, WaterColumn},
-    granular::{Dilatant, Footing, Suspension},
+    granular::{Dilatant, Footing, Suspension, SuspensionBall},
 };
 
 pub const W: usize = 40;
 pub const H: usize = 20;
 pub const CELL: f32 = 4.;
+pub const HIGH: f32 = 3.2;
+pub const LOW: f32 = 0.04;
+const FILM: u32 = FULL / 8;
+pub const DOSE: u32 = FILM * (W * H) as u32;
 const PITCH: f32 = CELL / METRE;
 const DENSITY: f32 = 1250.;
 pub const POSTS: [[f32; 2]; 2] = [[-42., -6.], [42., -6.]];
@@ -84,6 +88,7 @@ pub struct Bath {
     pub cells: Vec<Suspension>,
     pub person: Person,
     pub tick: u32,
+    pub ball: Option<SuspensionBall>,
     pub clearance: [f32; 2],
     drop_age: Option<u32>,
     depth: [f32; 2],
@@ -91,12 +96,16 @@ pub struct Bath {
 
 impl Bath {
     pub fn new() -> Self {
+        Self::filled(4 * FULL, Dilatant::default())
+    }
+    fn filled(depth: u32, material: Dilatant) -> Self {
         let mut column = WaterColumn::new(0, 12 * FULL).unwrap();
-        column.pour(4 * FULL);
+        column.pour(depth);
         Self {
-            cells: vec![Suspension::new(column, Dilatant::default()); W * H],
+            cells: vec![Suspension::new(column, material); W * H],
             person: Person::default(),
             tick: 0,
+            ball: None,
             clearance: START,
             drop_age: None,
             depth: [0.; 2],
@@ -114,7 +123,40 @@ impl Bath {
             }
         }
     }
+    // B and N take the same measured batch from a separate shallow tray.
+    // On repeat, collect the puddle plus any material still in the air.
+    pub fn drop_ball(&mut self, height: f32) {
+        if let Some(previous) = self.ball.take() {
+            let mut left = previous.volume();
+            for cell in &mut self.cells {
+                left -= cell.pour(left);
+            }
+            assert_eq!(left, 0);
+        } else {
+            // Greater effective bed friction for the thin film on exposed tile.
+            *self = Self::filled(
+                FILM,
+                Dilatant {
+                    leveling_rate: 5.,
+                    ..Dilatant::default()
+                },
+            );
+            self.person.pos = [-54., 49.];
+        }
+        let drop = SuspensionBall::gather(&mut self.cells, height, 0.62)
+            .expect("one measured dose in the tray");
+        self.ball = Some(drop);
+        self.tick = 0;
+    }
+    pub fn solid_fraction(&self) -> f32 {
+        self.ball
+            .as_ref()
+            .map_or(0., |b| b.volume() as f32 / DOSE as f32)
+    }
     pub fn drop_pair(&mut self) {
+        if self.ball.is_some() {
+            *self = Self::new();
+        }
         self.drop_age = Some(0);
         self.clearance = START;
         self.depth = [0.; 2];
@@ -177,6 +219,17 @@ impl Bath {
         };
     }
     pub fn step(&mut self, cmd: Command) {
+        if let Some(ball) = &mut self.ball {
+            ball.advance(DT);
+            drain(ball, &mut self.cells);
+            self.level();
+        } else {
+            self.walk_and_press(cmd);
+        }
+        self.tick += 1;
+    }
+
+    fn walk_and_press(&mut self, cmd: Command) {
         let speed = stride(&mut self.person, cmd);
         let feet = if index(self.person.pos).is_some() {
             speed
@@ -194,7 +247,6 @@ impl Bath {
         }
         self.level();
         self.contacts();
-        self.tick += 1;
     }
 
     fn level(&mut self) {
@@ -212,6 +264,18 @@ impl Bath {
             if i % W != 0 {
                 after[0].exchange(&mut before[i - 1], DT);
             }
+        }
+    }
+}
+
+// A 1.5 m diameter footprint covers 32 cell centres. The surrounding
+// film spreads via the usual head differences, with no radial animation.
+pub(super) fn drain(ball: &mut SuspensionBall, cells: &mut [Suspension]) {
+    let share = ball.mobile().div_ceil(32);
+    for (row, half) in [2, 3, 3, 3, 3, 2].into_iter().enumerate() {
+        let mid = (H / 2 - 3 + row) * W + W / 2;
+        for site in &mut cells[mid - half..mid + half] {
+            ball.pour_into(site, share);
         }
     }
 }

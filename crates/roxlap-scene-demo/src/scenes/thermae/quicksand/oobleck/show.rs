@@ -9,8 +9,10 @@ use super::super::super::{
 use super::super::{art, display::Walker, pit::METRE};
 use super::bath::{Bath, CELL, H, POSTS, W, centre};
 use glam::IVec3;
-use roxlap_fluids::flow::FULL;
-use roxlap_render::{Kv6, Rgb, SceneRenderer, SpriteInstanceId as Part};
+use roxlap_fluids::{flow::FULL, granular::SuspensionBall};
+use roxlap_render::{
+    DynSpriteTransform as Pose, Kv6, Rgb, SceneRenderer, SpriteInstanceId as Part, SpriteModelId,
+};
 use roxlap_scene::{Grid, Scene, SpanOp};
 
 fn paving(g: &mut Grid) {
@@ -51,6 +53,22 @@ fn gantry(g: &mut Grid, x: i32, colour: u32) {
         block(g, [x - 14, 4, h + 3], [x - 13, 5, h + 4], RED);
     }
 }
+// A terracotta landing circle makes both lift-off and the wet front legible.
+fn tile(x: i32, y: i32) -> u32 {
+    let (u, v) = (x as f32 + 0.5, y as f32 + 0.5);
+    let r = u.hypot(v);
+    let ray = (u.atan2(v) * 8.).cos();
+    match r as i32 {
+        0..=10 | 28 | 34 => GOLD,
+        11 | 26..=27 | 35..=36 => NAVY,
+        12..=23 if r < 17. + 6. * ray => 0xff_eb_ae,
+        29..=33 if ray > 0. => WHITE,
+        0..=34 => 0xb7_54_35,
+        _ if ((x >> 3) ^ (y >> 3)) & 1 == 0 => BLUE,
+        _ => NAVY,
+    }
+}
+
 fn gear(g: &mut Grid) {
     g.set_rect(
         IVec3::new(-80, -40, FLOOR),
@@ -61,13 +79,7 @@ fn gear(g: &mut Grid) {
         IVec3::new(-80, -40, FLOOR + 16),
         IVec3::new(79, 39, FLOOR + 17),
         SpanOp::Insert,
-        |x, y, _| {
-            paint(if ((x >> 3) ^ (y >> 3)) & 1 == 0 {
-                BLUE
-            } else {
-                NAVY
-            })
-        },
+        |x, y, _| paint(tile(x, y)),
     );
     for (post, colour) in POSTS.into_iter().zip([BLUE, RED]) {
         gantry(g, post[0] as i32, colour);
@@ -94,8 +106,104 @@ fn stamp(colour: u32) -> Kv6 {
     })
 }
 
+const RADIUS: f32 = 16.5;
+
+fn pearl() -> Kv6 {
+    model([33; 3], |x, y, z| {
+        if x * x + y * y + z * z > 272 {
+            return None;
+        }
+        let light = ((-x + y + 2 * z) as f32 / 40.).clamp(-1., 1.);
+        let glint = (x + 6).pow(2) + (y - 11).pow(2) + (z - 11).pow(2);
+        let rim = (z as f32 * 0.5 + (x as f32 * 0.35).sin() * 0.75).cos();
+        let gray = (181. + 55. * light + 8. * rim) as u32;
+        Some(if glint < 14 {
+            0xff_ff_ff
+        } else {
+            gray * 0x01_01_01
+        })
+    })
+}
+
+// Equal-volume ellipsoid. Squash at impact recovers during the rebound.
+// Later the core spreads and shrinks according to the actual volume left.
+fn ball_pose(ball: &SuspensionBall, fraction: f32) -> Pose {
+    let volume = ball.volume() as f32 / FULL as f32 * CELL.powi(3);
+    let radius = (volume * (0.75 / std::f32::consts::PI)).cbrt();
+    let gap = ball.clearance_m() * METRE;
+    let impact = (1. - gap / 7.).max(0.) * (ball.velocity_m_s().abs() / 4.).min(1.);
+    let squash = (1. - 0.32 * impact) * (0.16 + 0.84 * fraction);
+    let h = radius * squash;
+    let width = radius / squash.sqrt();
+    let mut xf = pose(0., 0., -METRE + gap + h, 0.);
+    xf.right[0] = width / RADIUS;
+    xf.up[1] = xf.right[0];
+    xf.forward[2] = h / RADIUS;
+    xf
+}
+
+struct Pearl {
+    model: SpriteModelId,
+    shadow: SpriteModelId,
+    live: Option<[Part; 2]>,
+}
+
+impl Pearl {
+    fn new(r: &mut SceneRenderer) -> Self {
+        let disk = model([33, 33, 1], |x, y, _| {
+            (x * x + y * y <= 272).then_some(0x24_16_32_u32)
+        });
+        Self {
+            model: r.add_sprite_model(&pearl()),
+            shadow: r.add_sprite_model(&disk),
+            live: None,
+        }
+    }
+
+    fn spawn(&self, r: &mut SceneRenderer) -> [Part; 2] {
+        let [orb, shade] = [self.model, self.shadow]
+            .map(|id| r.add_sprite_instance_posed(id, Pose::default()).unwrap());
+        // The spherical gradient is baked into the model, avoiding flicker
+        // from the changing voxel face normals during compression.
+        r.set_sprite_instance_lighting(orb, roxlap_render::BillboardLighting::FullBright);
+        // Pond's thin alpha layer. The footprint stays on the tile.
+        r.set_sprite_instance_material(shade, 5);
+        r.set_sprite_instance_shadow_flags(
+            shade,
+            roxlap_render::ShadowFlags {
+                casts: false,
+                receives: false,
+            },
+        );
+        [orb, shade]
+    }
+
+    fn sync(&mut self, r: &mut SceneRenderer, b: &Bath) {
+        let Some(ball) = b.ball.as_ref().filter(|v| v.volume() > 0) else {
+            for id in self.live.take().into_iter().flatten() {
+                r.remove_sprite_instance(id);
+            }
+            return;
+        };
+        let [orb, shade] = self.live.unwrap_or_else(|| self.spawn(r));
+        self.live = Some([orb, shade]);
+        let fraction = b.solid_fraction();
+        let shape = ball_pose(ball, fraction);
+        r.set_sprite_instance_transform(orb, shape);
+        r.set_sprite_instance_tint(orb, tint(ball.locked().powi(2) * fraction, 0., 0.));
+        let size = shape.right[0] * (1. + 0.12 * ball.clearance_m());
+        let mut shadow = pose(0., 0., -METRE + 0.04, 0.);
+        shadow.right[0] = size;
+        shadow.up[1] = size;
+        shadow.forward[2] = 0.04;
+        r.set_sprite_instance_transform(shade, shadow);
+        r.set_sprite_instance_alpha(shade, (146. * fraction / (1. + ball.clearance_m())) as u8);
+    }
+}
+
 pub struct Apparatus {
     walker: Walker,
+    pearl: Pearl,
     stamps: [Part; 2],
     ropes: [Part; 2],
     pond: Pond,
@@ -137,6 +245,7 @@ impl Apparatus {
         let rope = model([1; 3], |_, _, _| Some(0x61_34_22));
         Self {
             walker: Walker::new(r),
+            pearl: Pearl::new(r),
             stamps: [BLUE, RED].map(|colour| {
                 spawn(
                     r,
@@ -151,9 +260,14 @@ impl Apparatus {
         }
     }
     pub fn sync(&mut self, r: &mut SceneRenderer, b: &Bath) {
+        self.pearl.sync(r, b);
         self.walker.sync(r, &b.person, surface(b, b.person.pos));
         for (k, [x, y]) in POSTS.into_iter().enumerate() {
-            let h = surface(b, [x, y]) + (b.clearance[k] - b.depths()[k]) * METRE;
+            let h = if b.ball.is_some() {
+                36.
+            } else {
+                surface(b, [x, y]) + (b.clearance[k] - b.depths()[k]) * METRE
+            };
             r.set_sprite_instance_transform(self.stamps[k], pose(x, y, h + 9.5, 0.));
             let top = h + 18.;
             let mut cord = pose(x, y, f32::midpoint(top, 60.), 0.);
@@ -181,4 +295,37 @@ impl Apparatus {
         }
         self.pond.finish(r);
     }
+}
+
+#[test]
+fn the_rendered_core_conserves_volume_and_never_rides_on_its_own_puddle() {
+    let mut b = Bath::new();
+    b.drop_ball(super::bath::HIGH);
+    let mut squashed = false;
+    let mut softening = false;
+    for _ in 0..360 {
+        b.step(super::Command::default());
+        let ball = b.ball.as_ref().unwrap();
+        if ball.volume() == 0 {
+            break;
+        }
+        let xf = ball_pose(ball, b.solid_fraction());
+        let width = xf.right[0] * RADIUS;
+        let h = xf.forward[2] * RADIUS;
+        let volume = 4. / 3. * std::f32::consts::PI * width * width * h;
+        let expected = ball.volume() as f32 / FULL as f32 * CELL.powi(3);
+        assert!((volume / expected - 1.).abs() < 1e-5);
+        assert_eq!(xf.right[0], xf.up[1]);
+        let gap = FLOOR as f32 + METRE - xf.pos[2] - h;
+        assert!((gap - ball.clearance_m() * METRE).abs() < 0.0001);
+        if !ball.at_rest() && ball.velocity_m_s().abs() < 0.32 {
+            assert!(h > 0.95 * width, "round again near each apex");
+        }
+        if (0.03..0.15).contains(&ball.clearance_m()) && ball.velocity_m_s().abs() > 4. {
+            assert!(h < 0.70 * width, "compress before lift-off");
+            squashed = true;
+        }
+        softening |= ball.at_rest() && h < width * 0.2;
+    }
+    assert!(squashed && softening);
 }

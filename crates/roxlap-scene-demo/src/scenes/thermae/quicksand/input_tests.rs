@@ -59,3 +59,19 @@ fn the_starch_tour_shows_the_drop_then_a_crossing_and_a_stop() {
     }
     assert!(b.person.pos[1] > 42. && b.person.depth == 0.);
 }
+
+#[test]
+fn the_starch_tour_finishes_with_a_single_drop_and_a_puddle() {
+    let mut b = oobleck::Bath::new();
+    b.release();
+    for _ in 0..1230 {
+        oobleck::step(&mut b, Controls::default(), true);
+    }
+    let ball = b.ball.as_ref().unwrap();
+    assert!(ball.clearance_m() > 0.5);
+    for _ in 0..1200 {
+        oobleck::step(&mut b, Controls::default(), true);
+    }
+    assert_eq!(b.ball.as_ref().unwrap().volume(), 0);
+    assert!(b.cells.iter().all(|c| c.column().depth() > 0));
+}

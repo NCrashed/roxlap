@@ -235,3 +235,99 @@ fn the_return_sweep_includes_the_far_corner() {
     b.step(Command::default());
     assert!(b.cells.last().unwrap().column().depth() < 5 * FULL);
 }
+
+#[test]
+fn the_dry_trial_spreads_the_whole_dose_and_can_press_it_back_into_one_ball() {
+    let mut b = Bath::new();
+    b.drop_pair();
+    for _ in 0..180 {
+        b.step(Command::default());
+    }
+    b.drop_ball(3.2);
+    let initial = b.ball.as_ref().unwrap().volume();
+    assert_eq!(initial, 100 * FULL);
+    assert_eq!(b.depths(), [0., 0.]);
+    let mut wet = 0;
+    for tick in 1..=480 {
+        b.step(Command::default());
+        let ball = b.ball.as_ref().unwrap();
+        let sum: u32 = b.cells.iter().map(|s| s.column().depth()).sum();
+        assert_eq!(ball.volume() + sum, initial);
+        assert!(b.cells.iter().all(|s| s.column().floor() == 0));
+        if tick == 70 {
+            assert!(ball.clearance_m() > 0.9 && ball.velocity_m_s() > 0.);
+            assert_eq!(sum, 0);
+        }
+        if tick == 210 {
+            assert!(ball.at_rest() && ball.volume() > 0 && sum > 0);
+            wet = b
+                .cells
+                .iter()
+                .filter(|s| s.column().depth() > FULL / 100)
+                .count();
+            assert!(wet > 12);
+            assert_eq!(b.cells[0].column().depth(), 0);
+        }
+    }
+    assert_eq!(b.ball.as_ref().unwrap().volume(), 0);
+    assert_eq!(b.solid_fraction(), 0.);
+    assert!(
+        b.cells
+            .iter()
+            .filter(|s| s.column().depth() > FULL / 100)
+            .count()
+            > 2 * wet
+    );
+    b.drop_ball(0.04);
+    assert_eq!(b.ball.as_ref().unwrap().volume(), initial);
+    assert!(b.cells.iter().all(|s| s.column().depth() == 0));
+    for _ in 0..12 {
+        b.step(Command::default());
+    }
+    assert!(b.ball.as_ref().unwrap().at_rest());
+    b.drop_pair();
+    assert!(b.ball.is_none());
+    assert_eq!(b.cells[0].column().depth(), 4 * FULL);
+}
+
+#[test]
+fn resetting_a_partial_drop_has_no_leftover_material_or_locked_patches() {
+    let mut b = Bath::new();
+    b.drop_ball(0.04);
+    for _ in 0..54 {
+        b.step(Command::default());
+    }
+    let partial = b.ball.as_ref().unwrap().volume();
+    assert!(partial > 0 && partial < 100 * FULL);
+    b.drop_ball(3.2);
+    assert_eq!(b.ball.as_ref().unwrap().volume(), 100 * FULL);
+    assert!(
+        b.cells
+            .iter()
+            .all(|s| s.column().depth() == 0 && s.locked() == 0.)
+    );
+    b.release();
+    assert!(b.ball.is_none());
+    assert_eq!(b.cells[0].column().depth(), 0);
+    assert_eq!(b.at([0., 0.]).unwrap().column().depth(), 8 * FULL);
+}
+
+#[test]
+fn the_first_spill_feeds_a_round_patch_below_the_ball() {
+    let mut b = Bath::new();
+    b.drop_ball(LOW);
+    assert_eq!(b.tick, 0);
+    assert_eq!(b.solid_fraction(), 1.);
+    assert!(b.person.pos[0] < -32.);
+    let ball = b.ball.as_mut().unwrap();
+    ball.advance(5.);
+    drain(ball, &mut b.cells);
+    assert_eq!(ball.volume(), 0);
+    for (i, c) in b.cells.iter().enumerate() {
+        let [x, y] = centre(i);
+        let expected = if x.hypot(y) < 12. { DOSE / 32 } else { 0 };
+        assert_eq!(c.column().depth(), expected);
+    }
+    b.drop_ball(HIGH);
+    assert_eq!(b.ball.as_ref().unwrap().clearance_m(), HIGH);
+}

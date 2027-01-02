@@ -72,6 +72,8 @@ impl Court {
         match (&mut self.trial, code, pressed) {
             (Trial::Sand(..), KeyCode::KeyE, _) => self.winch = pressed,
             (Trial::Sand(p, _), KeyCode::KeyX, false) => p.spring = !p.spring,
+            (Trial::Starch(b, _), KeyCode::KeyB, false) => b.drop_ball(oobleck::HIGH),
+            (Trial::Starch(b, _), KeyCode::KeyN, false) => b.drop_ball(oobleck::LOW),
             (Trial::Starch(b, _), KeyCode::KeyX, false) => b.drop_pair(),
             (Trial::Starch(b, _), KeyCode::KeyV, false) => b.release(),
             _ => return,
@@ -98,6 +100,8 @@ fn camera(view: u8) -> CameraPose {
     let (pos, aim) = match view {
         1 => ([20., 61., 141.], [0., 0., 169.]),
         2 => ([-52., 62., 150.], [-28., 0., 170.]),
+        5 => ([24., 97., 116.], [0., 0., 166.]),
+        6 => ([-36., 52., 100.], [0., 0., 175.]),
         4 => ([4., 113., 137.], [0., -6., 164.]),
         3 => ([0., 20., -4.], [0., 0., 180.]),
         _ => ([0., 159., 84.], [0., -5., 166.]),
@@ -105,18 +109,20 @@ fn camera(view: u8) -> CameraPose {
     look_at(pos, aim)
 }
 
-fn orbit(cam: &mut CameraRig, view: u8, person: &pit::Person) {
+fn orbit(cam: &mut CameraRig, view: u8, person: &pit::Person, core: f32) {
     let (x, y, h, r) = match view {
         1 => (person.pos[0], person.pos[1], 11. - person.depth * 8., 67.),
         2 => (-28., 0., 10., 70.),
         3 => (0., 0., 0., 185.),
+        5 => (0., 0., -12. + 35. * core, 90. + 38. * core),
+        6 => (0., 0., -13. + 33. * core, 78. + 32. * core),
         4 => (0., -6., 16., 126.),
         _ => (0., -5., 14., 184.),
     };
     cam.pitch = cam.pitch.clamp(0.06, 1.55);
     let target = [x as f64, y as f64, FLOOR as f64 - h as f64];
     let d = cam.camera().forward;
-    cam.pos = std::array::from_fn(|i| target[i] - d[i] * r);
+    cam.pos = std::array::from_fn(|i| target[i] - d[i] * f64::from(r));
 }
 
 #[derive(Default)]
@@ -135,11 +141,17 @@ impl Quicksand {
             ..Self::default()
         }
     }
+    fn ball_trial(&self) -> bool {
+        matches!(
+            self.court.as_ref().map(|c| &c.trial),
+            Some(Trial::Starch(b, _)) if b.ball.is_some()
+        )
+    }
     fn angle(&self) -> u8 {
-        if self.starch && self.view == 2 {
-            4
-        } else {
-            self.view
+        match self.view {
+            0 | 1 if self.ball_trial() => 5 + self.view,
+            2 if self.starch => 4,
+            _ => self.view,
         }
     }
 }
@@ -149,8 +161,11 @@ impl DemoScene for Quicksand {
         if self.starch { "Oobleck" } else { "Quicksand" }
     }
     fn controls(&self) -> &'static str {
+        if self.ball_trial() {
+            return "B Drop 3.2m  N Drop 4cm  X Presses  V Spread  C View  P Pause  R Bath";
+        }
         if self.starch {
-            return "WASD Walk  Shift Run  Space Stomp  X Drop  V Spread  C View  P Pause  R Reset";
+            return "WASD Walk  Shift Run  Space Stamp  X Press  V Spill  B Ball  C View  P Pause  R Reset";
         }
         "WASD Walk  Space Struggle  Shift Spread  X Spring  E Haul  C View  P Pause  R Reset"
     }
@@ -170,8 +185,10 @@ impl DemoScene for Quicksand {
         let mode = std::env::var(env).unwrap_or_default();
         let (trial, scene) = if self.starch {
             let mut bath = oobleck::Bath::new();
-            if mode == "cycle" || mode == "spread" {
-                bath.release();
+            match mode.as_str() {
+                "cycle" | "spread" => bath.release(),
+                "ball" => bath.drop_ball(oobleck::HIGH),
+                _ => {}
             }
             (
                 Trial::Starch(bath, oobleck::Apparatus::new(ctx.renderer)),
@@ -201,6 +218,7 @@ impl DemoScene for Quicksand {
         let SceneInput::Key { code, pressed } = *ev else {
             return;
         };
+        let was_ball = self.ball_trial();
         let court = self.court.as_mut().unwrap();
         match code {
             KeyCode::KeyP if !pressed => self.paused = !self.paused,
@@ -216,9 +234,12 @@ impl DemoScene for Quicksand {
             }
             _ => court.operate(code, pressed),
         }
+        if was_ball != self.ball_trial() {
+            self.view = 0;
+            *ctx.cam = CameraRig::from_pose(camera(self.angle()));
+        }
     }
     fn update(&mut self, ctx: &mut SceneCtx, dt: f64) {
-        let angle = self.angle();
         let court = self.court.as_mut().unwrap();
         let cmd = controls(ctx.input, ctx.cam.yaw as f32, court.winch);
         if cmd.wish != [0.; 2] || cmd.struggle || cmd.spread {
@@ -227,17 +248,19 @@ impl DemoScene for Quicksand {
         if !self.paused {
             court.advance(dt, cmd);
         }
-        let person = match &mut court.trial {
+        let angle = self.angle();
+        let court = self.court.as_mut().unwrap();
+        let (person, core) = match &mut court.trial {
             Trial::Sand(p, d) => {
                 d.sync(ctx.renderer, p);
-                &p.person
+                (&p.person, 0.)
             }
             Trial::Starch(b, d) => {
                 d.sync(ctx.renderer, b);
-                &b.person
+                (&b.person, b.solid_fraction())
             }
         };
-        orbit(ctx.cam, angle, person);
+        orbit(ctx.cam, angle, person, core);
     }
     fn render(&mut self, ctx: &mut SceneCtx) {
         render_valley(ctx, &mut self.court.as_mut().unwrap().scene);
