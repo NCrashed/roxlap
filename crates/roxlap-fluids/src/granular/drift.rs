@@ -4,6 +4,8 @@ mod column;
 #[cfg(test)]
 mod tests;
 mod transport;
+mod wind;
+pub use wind::Gust;
 
 use super::{FULL, Movement, Pos};
 use column::Column;

@@ -3,7 +3,7 @@
 use super::{Column, Drift, FULL, LEVELS, Movement, Point, Pos, bits};
 use crate::granular::{Bulk, slope};
 
-fn supported(c: &Column) -> u32 {
+pub(super) fn supported(c: &Column) -> u32 {
     c.grains & (((c.full | c.walls) << 1) | 1)
 }
 
@@ -42,7 +42,7 @@ fn blow(a: &Column, b: &Column) -> Option<(u32, u32, u32)> {
 }
 
 impl Drift {
-    fn send(&mut self, i: usize, j: usize, h: u32, to: u32, want: u32) -> u64 {
+    pub(super) fn send(&mut self, i: usize, j: usize, h: u32, to: u32, want: u32) -> u64 {
         let have = self.cols[i].at(h);
         let old = self.cols[j].at(to);
         let q = want.min(have).min(FULL - old);
@@ -51,7 +51,7 @@ impl Drift {
         u64::from(q)
     }
 
-    fn adjacent(&self, i: usize, [dx, dy]: Point) -> Option<usize> {
+    pub(super) fn adjacent(&self, i: usize, [dx, dy]: Point) -> Option<usize> {
         let [x, y] = self.point(i);
         self.index([x.checked_add(dx)?, y.checked_add(dy)?])
     }
