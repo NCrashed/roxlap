@@ -204,6 +204,14 @@ before opening the sluice with **X**, or watch the full cycle with
 
 ![Two ochre plumes entering a blue lagoon behind a crescent sandbar](docs/gallery/delta.png)
 
+In [**Quicksand**](crates/roxlap-fluids/README.md#quicksand), walk onto
+the dark patch and hold **Space** to struggle. Stop, let the pressure
+fall and hold **Left Shift** to work free. Open the spring with **X** to
+see how a wide board keeps one of two identical crates on the surface.
+Try `ROXLAP_SCENE=Quicksand ROXLAP_QUICKSAND=cycle` for a guided run.
+
+![A walker trapped in wet sand between the hoist and the loaded board](docs/gallery/quicksand.png)
+
 ## What is Voxlap?
 
 Voxlap is the voxel rendering engine [Ken Silverman](http://advsys.net/ken/)

@@ -267,6 +267,49 @@ A capacity limit protects the two inventories but cannot model pressure
 under a lid. Stage 4.4 adds transient pore pressure and bearing strength
 under a moving load.
 
+## Stage 4.4. Quicksand
+
+[Play Quicksand](../../crates/roxlap-fluids/README.md#quicksand) to
+compare two 450 kg crates and a 1,450 kg stone on a metre of sand. The
+court samples a wet lens on 40 × 30 banks at 25 cm pitch. A 60 Hz
+step combines local foot shear and a switchable spring. The pressure
+meter reads the excess pore pressure under the walker as a fraction
+of the original effective stress.
+
+Each [column](../../crates/roxlap-fluids/src/granular/quicksand.rs)
+relaxes toward a pressure set by saturation, looseness, disturbance and
+drainage. Shear leaves a compaction history that reduces later pressure
+peaks. The packing fraction in the mass balance stays fixed. Replace
+the state when replacing the material. The spring is a prescribed
+hydraulic forcing with no injection of free water.
+
+Bearing strength resists penetration. Buoyancy grows with displaced
+volume and drag is stronger during extraction. The contact stops at
+rock or full immersion. Once pressure drains, the bed can support
+the load at its new depth. Lifting requires an upward force. The
+walker can brace, spread the load and step back onto dry ground.
+The hoist pulls only the left crate. The board changes the effective
+area at a single sample. Tilting, lateral grain displacement and
+multi-point rigid-body support are outside this experiment.
+
+| Fixed-step trial | Observed penetration |
+| --- | --- |
+| Spring open for 6 s, crate on 0.64 m² | 25 cm |
+| Same mass and displaced volume, board on 3.2 m² | 0 cm |
+| Stone on 0.64 m² | 100 cm, stopped by rock |
+| Walk in for 100 ticks, struggle for 3 s without the spring | 66 cm |
+| Wait for 6 s, then brace and back out | 0 cm on the bank |
+
+In the release build at 860 × 520 on an RTX 3070 Laptop (NVK/Vulkan),
+the guided trial in the overview camera ran at a median 149.5 FPS
+(144.3–158.5 across 31 samples after startup, with a frame captured
+once a second). This measures the entire scene on one machine.
+
+```sh
+cargo test --release -p roxlap-fluids --test quicksand
+cargo test --release -p roxlap-scene-demo --bin roxlap-scene-demo -- quicksand
+```
+
 ## The scene we want to earn
 
 Stand on the roof of a granary in a fictional North African oasis town
@@ -509,7 +552,8 @@ make room for expelled water first. A sealed wet box is a rejection test.
    and signed face-flux interface before coupling infiltration or sediment
    to this solver. A pool has one water owner. A 3D inlet exchanges with
    it through a metered boundary. Keep the first oasis local if needed.
-4. **Liquefy a patch.** Give loose, saturated, poorly drained sand a
+4. **Liquefy a patch.** [Implemented in Quicksand](#stage-44-quicksand).
+   Give loose, saturated, poorly drained sand a
    transient excess pore pressure driven by shear or upward seepage.
    Reduce bearing strength as effective normal stress falls. Drain the
    excess over time and retain compaction. Bound immersion by displaced

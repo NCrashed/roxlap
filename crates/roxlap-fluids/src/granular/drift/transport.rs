@@ -99,7 +99,7 @@ impl Drift {
         moved
     }
     /// Advance gravity, a one-face surface wind and one matching of
-    /// avalanche faces. Wind is a cardinal unit vector or [0,0] for calm.
+    /// avalanche faces. Wind is a cardinal unit vector or `[0, 0]` for calm.
     /// # Panics
     /// If wind is neither calm nor cardinal.
     pub fn tick(&mut self, wind: Point) -> Movement {

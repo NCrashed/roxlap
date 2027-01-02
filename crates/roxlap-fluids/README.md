@@ -200,6 +200,47 @@ use `flow::FULL` units per cubic cell. Keep free space over the surface.
 See the [discharge tests](tests/bank_flow.rs) and
 [measurements](../../docs/porting/PORTING-GRANULAR.md#stage-43-delta).
 
+## Quicksand
+
+The dark sand in the spring court holds your weight until you disturb it.
+Try the same crossing twice, first walking steadily, then stopping in the
+middle and struggling.
+
+```sh
+ROXLAP_GPU=1 ROXLAP_SCENE=Quicksand cargo run --release -p roxlap-scene-demo
+```
+
+![Two loaded crates, a sinking walker and the top of a stone monument](../../docs/gallery/quicksand.png)
+
+* From the starting view, hold **W** for about two seconds. Hold **Space**
+  for three seconds and watch the pressure at your feet and depth in cm.
+  Release the keys. As pressure drains, the bed firms up around your legs.
+  Hold **Left Shift** to spread your weight and ease out, then use **S**
+  to return to the dry edge. **WASD** follows the camera.
+* **X** toggles the spring under the court. Compare the crate under the
+  hoist, the same load on a broad board and the stone. Close the spring
+  and hold **E** to haul out the first crate. Release it with the spring
+  running and it sinks again.
+* Click to capture the mouse and orbit. **C** cycles through the overview,
+  walker, hoist and overhead views. **P** pauses and **R** resets the experiment.
+* Set `ROXLAP_QUICKSAND=open` to start with the spring on or `cycle` for
+  one guided trial with a walk, struggle, recovery and lift. Moving or
+  operating the spring or winch takes over from the script.
+
+Keep one [`granular::Quicksand`](src/granular/quicksand.rs) per susceptible
+`Bank`. After water exchange, call `advance` once with the combined shear
+and upward seepage intensities, both in the range 0–1. Read `support`
+with the cell pitch in metres. Track a depth for each
+[`Footing`](tests/quicksand.rs) in your code. Pass that depth, the local
+support, the lift in newtons and the time step in seconds to `settle`.
+A larger contact area spreads the load without increasing buoyancy.
+
+The [court](../roxlap-scene-demo/src/scenes/thermae/quicksand/pit.rs)
+samples one column per load. The spring supplies pressure to already
+wet sand. This vertical contact model leaves the bank's water and
+sand inventories unchanged. It does not move grains around a body or
+simulate swimming in open water.
+
 ## Thermae
 
 Run the [interactive workbench](../roxlap-scene-demo/src/scenes/thermae)
