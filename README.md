@@ -102,6 +102,19 @@ dive and **Space** to rise. Press **X** and swim through the breach.
 cargo run --release -p roxlap-scene-demo --example foundry -- --flood --fresh
 ```
 
+### Tanit
+
+Press **F8** in Foundry to visit [the town below the dune](crates/roxlap-fluids/README.md#tanit).
+Press **X** and watch the wind carry sand over the outer wall. Walk down
+to the gate, let a bank form, then press **G**. Try **C** to send the
+same sand back across the market.
+
+![A moving dune above the ochre houses of Tanit](docs/gallery/tanit.png)
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --dune --fresh
+```
+
 ### Thermae
 
 Run a Stirling engine in the [seaside baths](crates/roxlap-fluids/README.md).

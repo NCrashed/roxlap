@@ -116,6 +116,71 @@ solver phase. Recreate the same walls on an empty patch before `restore`.
 The [stage measurements](../../docs/porting/PORTING-GRANULAR.md#stage-3-buried-courtyard)
 compare this with keeping every column expanded.
 
+## Tanit
+
+In Foundry, **F8** opens an ancient caravan town between a western bluff
+and a crescent dune. The town starts in calm weather. Press **X** and
+follow the sand from the crest to the arcades and temple. Check the
+market depth in the title. Climb back onto the new surface after the
+storm and use the shovel to uncover the paving.
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --dune --fresh
+```
+
+![Tanit and the sand pass](../../docs/gallery/tanit.png)
+
+Replace `--dune` with `--dune-street`, `--dune-court` or `--dune-crest`
+to start on the main road, in the courtyard or above the ridge.
+Omit `--fresh` to resume the last **F5** checkpoint in `tanit.rxsave`.
+
+| Input | Effect |
+| --- | --- |
+| **X** | Start a 45-second wind or stop it early. Sand continues settling. |
+| **C** | Reverse the direction, including during a storm. |
+| **G** | Open the gate once. Compare a bank against the closed gate with the flow after it opens. |
+| **B** | Undermine the structure under the crosshair. |
+| **V**, then left or right mouse on terrain | Scoop sand or cut stone, pour from the shovel. The shovel holds four full sand cells. |
+| **F5**, **F9**, **R** | Save, load or start again. Reset leaves the saved town alone. |
+| **F10** | Toggle a live MP4 recording with the stereo mix. |
+
+The [wind step](src/granular/drift/wind.rs) moves a finite stock over
+several cells. A high face blocks the path and shelters its lee. A
+lower roof can receive sand while the room below stays empty. The
+exposure predicate returns `true` where grains **may** lift. A pulse
+visits the downwind side first so it never lifts the same material twice.
+
+```rust
+use roxlap_fluids::granular::{Drift, FULL, Gust};
+
+let mut bed = Drift::new([0, 0], [24, 6]);
+bed.pour([18, 2, -1], FULL);
+let gust = Gust { direction: [-1, 0], tick: 0, reach: 6, lift: 3, budget: FULL / 2 };
+assert_eq!(bed.gust(gust, |_| true), u64::from(FULL / 2));
+for _ in 0..3 {
+    bed.tick([0, 0]);
+}
+assert_eq!(bed.inventory(), u64::from(FULL));
+```
+
+Tanit uses half-metre cells and a fixed, sealed bed. The walls respond
+to digging and structural failure. Small holes can still be below the
+sampling resolution. Flying debris has no wind shadow. The cistern is
+dry. [Oasis](#oasis) demonstrates runoff and sediment transport.
+
+For a reproducible flyover, use a new directory. The first two seconds
+run at normal speed and the remaining views cover three simulated
+seconds per second of video. The tour opens the gate after the wind starts.
+
+```sh
+cargo run --release -p roxlap-scene-demo --example foundry -- --dune --tour ./tanit-tour
+ffmpeg -framerate 30 -i tanit-tour/%04d.png -f f32le -ar 48000 -ac 2 -i tanit-tour/city.f32le \
+  -c:v libx264 -pix_fmt yuv420p -crf 17 -c:a aac -b:a 192k -movflags +faststart -shortest tanit.mp4
+```
+
+See the [town measurements](../../docs/porting/PORTING-GRANULAR.md#tanit) for the
+live benchmark, load model and save test.
+
 ## Oasis
 
 Open the cistern above a dry hillside. Watch the wet front darken the

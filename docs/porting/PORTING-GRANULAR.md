@@ -4,6 +4,8 @@ Design and delivery plan, 2027-01-01. Proposed work from `0771e88`.
 Companion to the
 [fluids study](PORTING-FLUIDS.md) and [Kallipolis](PORTING-KALLIPOLIS.md).
 
+For the latest playable stage, start with [Tanit](#tanit), the town beneath the moving dune.
+
 ## Stage 1 is playable
 
 The [Hourglass](../../crates/roxlap-fluids/README.md#hourglass) runs the
@@ -373,7 +375,124 @@ cargo test --release -p roxlap-fluids --test oobleck --test suspension_ball
 cargo test --release -p roxlap-scene-demo --bin roxlap-scene-demo -- quicksand
 ```
 
-## The scene we want to earn
+## Tanit
+
+Stages 5 and 6 have a playable dry route in [Foundry](../../crates/roxlap-fluids/README.md#tanit).
+Run it from the overlook, then try the street and the crest. Start **X**,
+let sand accumulate, open the gate with **G**, or turn the wind with **C**.
+The town keeps its own checkpoint and a shovel that can hold half a cubic
+metre of sand. Closing the game does not create a checkpoint.
+
+### From the dune to the street
+
+- The initial ridge contains 1,129,729,038 quanta, about 27,581 full
+  cells or 3,448 m³ at the demo packing. A 152 × 56 patch of half-metre
+  columns has 32 layers and a sealed bed. A column with a continuous
+  pile usually needs only a height. The same patch represents hollow
+  rooms, spans, roofs and avalanches with explicit layers where needed.
+- The [gust](../../crates/roxlap-fluids/src/granular/drift/wind.rs) travels
+  up to six cells and can clear three layers above takeoff. Only a
+  supported, exposed top layer can launch. Obstructions shorten flights
+  and shelter the lee. A thin deposit on rough paving moves more slowly.
+  Gravity and slope relaxation continue at 30 Hz when the wind stops.
+  A season lasts 450 pulses at 10 Hz. The physics clock stays at 60 Hz.
+- A [survey of the masonry](../../crates/roxlap-scene-demo/examples/foundry/props/city/dune/sand.rs)
+  samples 27 positions per candidate cell and retains a solid witness.
+  After a cut, revisit cells that lost their witness. Opening the gate
+  removes the timber inside the actual arch. The next survey lets sand
+  enter. No predetermined arrival times or scripted building failures.
+- Each second the [load sampler](../../crates/roxlap-scene-demo/examples/foundry/props/city/dune/loads.rs)
+  visits each of 23 plots once, at most one per tick. Uninterrupted
+  material above a solid face supplies weight. Differences between
+  opposing banks supply lateral loads with a coefficient of 0.36. Four
+  separate resultants per building preserve some leverage. The district
+  solver handles fracture, falling pieces and local physics activation.
+  A forced wake of all 23 intact sites releases no fragments in 600 ticks.
+- Twenty residents share the port's walkers, evacuation and ragdolls.
+  Escape routes avoid deep drifts and update each second. Only continuous
+  ground fill counts towards burial. A roof above an alley can be loaded
+  while people underneath still have a clear route. Dust and sound follow
+  the eroding surface. Dust is a short-lived visual effect with no mass.
+- The [walkable raster](../../crates/roxlap-scene-demo/src/sand.rs) keeps
+  separate bands at quarter-metre resolution and publishes changing
+  spans at 10 Hz. The save holds the solver state, wind phase, gate,
+  shovel, residents and damage. Regenerate the raster and dust on load.
+
+### Measurements on 2027-01-02
+
+First hold the masonry fixed to isolate transport. Each probe averages
+five adjacent columns along the road, in metres above the bed. The last
+column counts full cell equivalents east of the outer wall, rounded down.
+The total mass stayed exactly constant at every sample.
+
+| Simulated seconds | Inside gate | Market | Sanctuary approach | Upwind reserve |
+| ---: | ---: | ---: | ---: | ---: |
+| 6 | 0.80 | 0.06 | 0.00 | 25,896 |
+| 18 | 1.41 | 0.20 | 1.76 | 19,920 |
+| 24 | 4.55 | 0.54 | 1.82 | 15,918 |
+| 30 | 4.76 | 3.67 | 3.09 | 11,866 |
+| 45 | 4.98 | 4.55 | 4.78 | 2,768 |
+
+The solver reported 411–438 KiB of column and layer storage across
+the samples. This excludes the masonry, witnesses, render grids, bodies,
+snapshots and allocator overhead. With destruction enabled the market
+centre was 1.2 m deep at the 24-second checkpoint and 4.4 m at the end.
+The reload test compares every occupied cell and all resident poses
+before continuing, then rechecks the full inventory.
+
+```sh
+cargo test --release -p roxlap-fluids --test dune
+cargo test --release -p roxlap-scene-demo --example foundry -- dune --nocapture
+cargo test --release -p roxlap-scene-demo --example foundry -- tanit_peak --ignored --nocapture
+cargo run --release -p roxlap-scene-demo --example foundry -- --dune --fresh --bench-demolition
+cargo run --release -p roxlap-scene-demo --example foundry -- --dune --fresh --bench --bench-size=640x360 --bench-seconds=76
+```
+
+The simulation-only run steps 50 seconds after warm-up. These durations
+include retries while the district finishes work. No step reached 40 ms.
+
+| Start | Time for 3,000 steps | p95 step | p99 step | Longest step |
+| --- | ---: | ---: | ---: | ---: |
+| Overlook | 6.13 s | 7.10 ms | 8.68 ms | 12.48 ms |
+| Street | 6.73 s | 7.47 ms | 8.87 ms | 11.30 ms |
+| Crest | 6.96 s | 8.52 ms | 11.33 ms | 30.43 ms |
+
+The window benchmark used Intel Iris Xe (ADL GT2), Vulkan, 640 × 360,
+shadows and the overlook. The first 45 one-second samples averaged
+116.0 FPS with a minimum of 104.4 FPS. The following 31 samples averaged
+147.4 FPS. Physics averaged 60.0 ticks/s. The worst one-second p95 was
+11.37 ms. The longest frame was 12.88 ms, with zero frames ≥40 ms.
+These numbers describe a fixed camera, separate from the accelerated tour.
+
+The street and crest runs used the same device, size and shadows with
+`--bench-seconds=46`. Each minimum and percentile is from a one-second
+sample. The street run dipped to 49.6 simulation ticks/s in the busiest
+second. The window stayed responsive while the world slowed briefly.
+
+| Start | Mean FPS | Lowest FPS | Worst p99 | Longest frame | Frames ≥40 ms | Mean ticks/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Street | 99.4 | 68.7 | 34.83 ms | 34.83 ms | 0 | 58.7 |
+| Crest | 124.2 | 89.0 | 16.84 ms | 16.84 ms | 0 | 60.0 |
+
+Originally a dense patch at second 34 outgrew the first sand chunk's
+colour slot. Repacking the whole scene took 225 ms even with rubble
+disabled. Reserving 131,072 packed colour words per sand slot through
+`Grid::gpu_color_words_per_chunk` adds up to 1 MiB over the default floor
+for this four-slot pool. The same second peaked at 11.33 ms on the rerun.
+Other grids retain their default allocation.
+
+### Current limits
+
+This is a finite dry basin. The structural district streams independently
+of the sand patch, which remains resident. Fine holes may not clear a
+whole cell. The bed stays sealed even where the paving is cut. Moving
+rubble neither displaces the sand nor shelters the lee. The wall survey
+handles removal of original terrain, with no tracking of new construction.
+The pressure approximation drives gameplay. Separate Oasis and Delta
+experiments cover sluices and wet transport. A connected wet town, paging
+the sand to disk and measurements on the discrete GPU remain follow-ups.
+
+## Original scene brief
 
 Stand on the roof of a granary in a fictional North African oasis town
 in antiquity. Beyond the palms a long dune already rises above the gate.
@@ -425,7 +544,7 @@ Keep this distinct from sand settling out of suspension.
 
 [The phase plan](PORTING-PHASES.md) extends the starch drop to general
 contacts and shares mass transfers with freezing, lava and metal casting.
-The moving dune and oasis town remain the next granular stages.
+The [dry town](#tanit) is now playable.
 
 ## One inventory, two spatial representations
 
