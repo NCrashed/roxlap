@@ -23,6 +23,8 @@
 
 mod boundary;
 mod wet;
+mod quicksand;
+pub use quicksand::{Bearing, Footing, Quicksand};
 pub use wet::{Bank, BankFlow, Outfall, Runoff, Soil};
 mod drift;
 pub use drift::{Drift, DriftFrame};
