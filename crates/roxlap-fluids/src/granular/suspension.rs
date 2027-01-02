@@ -6,7 +6,7 @@ use crate::flow::{FULL, WaterColumn};
 
 /// Gameplay parameters for a shear-thickening mixture at one grid resolution.
 /// The defaults illustrate starch in water and are not laboratory measurements.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Dilatant {
     /// Relative contact speed in m/s at which jamming starts. Fully locked at twice this speed.
     pub onset_m_s: f32,
@@ -29,13 +29,20 @@ impl Default for Dilatant {
     }
 }
 
+impl Dilatant {
+    pub(super) fn response(self, locked: f32, speed: f32, seconds: f32) -> f32 {
+        let excitation = (speed / self.onset_m_s - 1.).clamp(0., 1.);
+        excitation.max(locked * (-seconds / self.relaxation_s).exp())
+    }
+}
+
 /// One free-surface column. Store one per site and visit each open face
 /// once per tick. The lock is local, not a second volume or a transported
 /// species. Use the same mixture and horizontal cell area on both sides.
 #[derive(Clone, Debug)]
 pub struct Suspension {
     column: WaterColumn,
-    material: Dilatant,
+    pub(super) material: Dilatant,
     locked: f32,
 }
 
@@ -106,9 +113,7 @@ impl Suspension {
         if self.column.depth() == 0 || seconds == 0. {
             return;
         }
-        let excitation = (speed_m_s / self.material.onset_m_s - 1.).clamp(0., 1.);
-        let decay = (-seconds / self.material.relaxation_s).exp();
-        self.locked = excitation.max(self.locked * decay);
+        self.locked = self.material.response(self.locked, speed_m_s, seconds);
     }
 
     /// Local support and depth for [super::Footing::settle_in].

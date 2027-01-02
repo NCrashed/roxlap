@@ -21,9 +21,11 @@
 //! assert_eq!(sand.take(bottom, FULL), FULL);
 //! ```
 
+mod ball;
 mod boundary;
 mod quicksand;
 mod suspension;
+pub use ball::SuspensionBall;
 mod wet;
 pub use quicksand::{Bearing, Footing, Quicksand};
 pub use suspension::{Dilatant, Suspension};
