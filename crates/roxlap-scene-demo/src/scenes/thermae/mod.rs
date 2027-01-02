@@ -16,6 +16,7 @@ pub mod junction;
 pub mod oasis;
 mod parts;
 mod plant;
+pub mod quicksand;
 use roxlap_scene_demo::{pond, pool};
 mod works;
 

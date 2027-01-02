@@ -250,6 +250,7 @@ impl Host {
             Box::new(crate::scenes::thermae::courtyard::Courtyard::default()),
             Box::new(crate::scenes::thermae::oasis::Oasis::default()),
             Box::new(crate::scenes::thermae::oasis::Oasis::delta()),
+            Box::new(crate::scenes::thermae::quicksand::Quicksand::default()),
             Box::new(EmptyScene::new()),
         ];
         // PS.4 — optional initial scene by menu name (case-insensitive),

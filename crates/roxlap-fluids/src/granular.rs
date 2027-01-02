@@ -22,8 +22,8 @@
 //! ```
 
 mod boundary;
-mod wet;
 mod quicksand;
+mod wet;
 pub use quicksand::{Bearing, Footing, Quicksand};
 pub use wet::{Bank, BankFlow, Outfall, Runoff, Soil};
 mod drift;
