@@ -209,6 +209,9 @@ fn start_run(play: &mut Playground, input: &mut Controls) -> io::Result<(usize, 
 
 pub fn bench_demolition() -> io::Result<()> {
     let mut play = Playground::new()?;
+    if play.location == super::Location::Dune {
+        return bench_dune(play);
+    }
     let mut input = Controls::default();
     let (ticks, initial) = start_run(&mut play, &mut input)?;
     let mut stalls = 0;
@@ -272,6 +275,44 @@ pub fn bench_demolition() -> io::Result<()> {
         times[ticks - 1]
     );
     complete
+}
+
+fn bench_dune(mut play: Playground) -> io::Result<()> {
+    let mut input = Controls::default();
+    let mut waits = 0;
+    for _ in 0..180 {
+        step(&mut play, &mut input, &mut waits)?;
+    }
+    play.trigger_demo(&mut input);
+    let mut times = Vec::new();
+    let mut retries = 0;
+    let now = Instant::now();
+    for i in 1..=3000 {
+        times.push(step(&mut play, &mut input, &mut retries)?);
+        if i % 300 == 0 {
+            println!(
+                "{}s  {} at {:.1?}  released={} pending={}",
+                i / 60,
+                play.city.as_ref().unwrap().title(),
+                play.centre(),
+                play.works.fragments(),
+                play.city.as_ref().unwrap().pending()
+            );
+        }
+    }
+    let elapsed = now.elapsed();
+    times.sort_unstable();
+    println!(
+        "Tanit, 3000 steps in {elapsed:?}, p95 {:?}, p99 {:?}, peak {:?}, {} >=40ms, {retries} retries",
+        times[2849],
+        times[2969],
+        times[2999],
+        times
+            .iter()
+            .filter(|&&t| t >= Duration::from_millis(40))
+            .count()
+    );
+    Ok(())
 }
 
 #[cfg(test)]

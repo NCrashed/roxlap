@@ -249,21 +249,12 @@ impl Port {
     // Version 3 ends here. Append new records after this common prefix.
     fn save_environment(&self, out: &mut Writer) -> io::Result<()> {
         out.write(&self.water)?;
-        out.write(&self.town.settling)?;
-        out.write(&self.town.shock)?;
-        self.town.district.save_damage(out)?;
-        for &id in &self.town.buildings {
-            out.write(&self.town.district.pending_forces(id))?;
-        }
-        Ok(())
+        self.town.save_district(out)
     }
 
     pub fn load(scene: &Scene, input: &mut Reader, version: u32) -> io::Result<Self> {
         let mut p = Self::with_water(scene, Some(input.read()?))?;
-        p.town.settling = input.read()?;
-        p.town.shock = input.read()?;
-        p.town.district.load_damage(input)?;
-        p.town.restore_forces(input)?;
+        p.town.restore_district(input)?;
         if version >= 4 {
             p.town.people.restore_port(input, version)?;
         }

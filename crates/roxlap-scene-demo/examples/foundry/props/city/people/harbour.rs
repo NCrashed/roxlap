@@ -122,12 +122,36 @@ impl People {
         water: impl Fn(DVec3) -> Option<WaterColumn>,
         out: &mut Vec<Cue>,
     ) {
+        self.advance_street(scene, base, water, out, true);
+    }
+    pub(in crate::props::city) fn advance_dune(
+        &mut self,
+        scene: &Scene,
+        base: GridId,
+        water: impl Fn(DVec3) -> Option<WaterColumn>,
+        out: &mut Vec<Cue>,
+    ) {
+        self.advance_street(scene, base, water, out, false);
+    }
+    fn advance_street(
+        &mut self,
+        scene: &Scene,
+        base: GridId,
+        water: impl Fn(DVec3) -> Option<WaterColumn>,
+        out: &mut Vec<Cue>,
+        buoyant: bool,
+    ) {
         let grid = scene.grid(base).unwrap();
         let rubble = self.rubble.and_then(|id| scene.grid(id));
         self.clock = self.clock.wrapping_add(1);
+        if !buoyant && self.clock.is_multiple_of(60) {
+            self.harbour.as_mut().unwrap().routes = Routes::avoiding(grid, |p| swept(water(p)));
+        }
         for i in 0..COUNT {
             if let Some(doll) = &mut self.down[i] {
-                doll.drift(&water);
+                if buoyant {
+                    doll.drift(&water);
+                }
                 doll.step_on(&mut self.supports, grid, rubble);
             } else {
                 self.evacuate(i, grid, &water, out);

@@ -8,11 +8,11 @@ fn the_render_thread_receives_the_dynamic_colour_reserve() {
     let id = scene.add_grid(GridTransform::identity());
     let g = scene.grid_mut(id).unwrap();
     g.gpu_residency_hint = Some(([0; 3], [3, 1, 1]));
-    g.gpu_color_words_per_chunk = 131072;
+    g.gpu_color_words_per_chunk = 131_072;
     let (_, view) = scene.terrain_mirror([]).unwrap();
     assert_eq!(
         view.scene().grid(id).unwrap().gpu_color_words_per_chunk,
-        131072
+        131_072
     );
 }
 

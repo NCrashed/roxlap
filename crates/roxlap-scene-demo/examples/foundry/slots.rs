@@ -34,6 +34,7 @@ impl Slots {
 
     fn path(&self, location: Location) -> PathBuf {
         self.0.join(match location {
+            Location::Dune => "tanit.rxsave",
             Location::Flood => "kallipolis.rxsave",
             Location::City => "city.rxsave",
             Location::Foundry => "workshop.rxsave",
@@ -48,6 +49,7 @@ impl Slots {
             Location::Foundry,
             Location::Aqueduct,
             Location::Breach,
+            Location::Dune,
             Location::Flood,
             Location::Temple,
             Location::City,

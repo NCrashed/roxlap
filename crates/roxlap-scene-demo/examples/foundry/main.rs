@@ -150,11 +150,13 @@ fn destination(key: KeyCode, current: play::Location) -> play::Location {
         (KeyCode::F2, Location::Aqueduct)
         | (KeyCode::F3, Location::Temple)
         | (KeyCode::F4, Location::City)
+        | (KeyCode::F8, Location::Dune)
         | (KeyCode::F7, Location::Flood)
         | (KeyCode::F6, Location::Breach) => Location::Foundry,
         (KeyCode::F2, _) => Location::Aqueduct,
         (KeyCode::F3, _) => Location::Temple,
         (KeyCode::F4, _) => Location::City,
+        (KeyCode::F8, _) => Location::Dune,
         (KeyCode::F7, _) => Location::Flood,
         (KeyCode::F6, _) => Location::Breach,
         _ => current,
@@ -370,7 +372,7 @@ impl Viewer {
             self.play.water = None;
         }
         self.advance(180);
-        if self.play.arcade.is_some() || self.play.location.coastal() {
+        if self.play.arcade.is_some() || self.play.location.urban() {
             let experiment = self.play.experiment;
             self.start().bench_cascade(experiment);
             return;
@@ -484,7 +486,7 @@ impl Viewer<Live> {
             KeyCode::F5 => self.save(),
             KeyCode::F9 => self.restore(self.play.location, true),
             KeyCode::KeyR => self.replace_playground(or_exit(Playground::open(self.play.location))),
-            KeyCode::F2 | KeyCode::F3 | KeyCode::F4 | KeyCode::F6 | KeyCode::F7 => {
+            KeyCode::F2 | KeyCode::F3 | KeyCode::F4 | KeyCode::F6 | KeyCode::F7 | KeyCode::F8 => {
                 self.restore(destination(key, self.play.location), false);
             }
             _ => self.view_key(key),
@@ -499,7 +501,7 @@ impl Viewer<Live> {
             playback.reset();
         }
         self.screen.renderer.clear_sprites();
-        if next.location != self.play.location || next.location.coastal() {
+        if next.location != self.play.location || next.location.urban() {
             self.screen.sky = view::setup(&mut self.screen.renderer, next.location);
         }
         self.screen.models = next.works.register(&mut self.screen.renderer);
@@ -634,8 +636,10 @@ impl Viewer<Live> {
         self.screen.last = Instant::now();
         let intact = flags.iter().any(|a| a == "--intact");
         let (key, seconds) = benchmark_input(experiment, flags.iter().map(String::as_str));
-        let key = if self.play.location == play::Location::Flood
-            && !flags.iter().any(|f| f == "--bench-blast")
+        let key = if matches!(
+            self.play.location,
+            play::Location::Flood | play::Location::Dune
+        ) && !flags.iter().any(|f| f == "--bench-blast")
         {
             KeyCode::KeyX
         } else {
@@ -682,6 +686,7 @@ impl Viewer<Live> {
             let (w, h) = self.screen.renderer.logical_dims();
             frames.sort_unstable();
             let p95 = frames[(frames.len() * 95).div_ceil(100) - 1];
+            let p99 = frames[(frames.len() * 99).div_ceil(100) - 1];
             let worst = frames[frames.len() - 1];
             let hitches = frames.len() - frames.partition_point(|&d| d < Duration::from_millis(40));
             let foundation = self
@@ -694,7 +699,7 @@ impl Viewer<Live> {
                     format!(", foundation {n}%, {left} masonry cells")
                 });
             eprintln!(
-                "sample {second:2}, {fps:.1} fps, p95 {p95:?}, peak {peak} fragments, {particles} particles, {w}×{h}, {hz:.1} ticks/s, {reused} reused{foundation}, max {worst:?}, {hitches} frames >=40ms"
+                "sample {second:2}, {fps:.1} fps, p95 {p95:?}, peak {peak} fragments, {particles} particles, {w}×{h}, {hz:.1} ticks/s, {reused} reused{foundation}, max {worst:?}, {hitches} frames >=40ms, p99 {p99:?}"
             );
         }
     }
@@ -949,4 +954,16 @@ fn flood_key_reaches_the_port_and_returns_to_the_workshop() {
         assert_eq!(destination(KeyCode::F7, from), Flood);
     }
     assert_eq!(destination(KeyCode::F7, Flood), Foundry);
+}
+
+#[test]
+fn the_dune_has_an_independent_scene_and_starts_with_a_finite_supply() {
+    use play::Location::{Dune, Foundry};
+    assert_eq!(destination(KeyCode::F8, Foundry), Dune);
+    assert_eq!(destination(KeyCode::F8, Dune), Foundry);
+    let mut play = play::Playground::open(Dune).unwrap();
+    let title = play.city.as_ref().unwrap().title();
+    assert!(title.contains("Tanit") && title.contains("calm"), "{title}");
+    play.cut(props::cascade::Cut::Collapse);
+    assert!(play.city.as_ref().unwrap().title().contains("west"));
 }

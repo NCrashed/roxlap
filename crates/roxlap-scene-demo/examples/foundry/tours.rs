@@ -97,6 +97,7 @@ impl Viewer {
         std::fs::create_dir(dir).expect("choose a new directory for the tour");
         self.advance(WARMUP);
         match self.play.location {
+            play::Location::Dune => self.dune_tour(dir),
             play::Location::City => self.city_tour(dir, CityRoute::select(std::env::args())),
             play::Location::Foundry => self.foundry_tour(dir),
             play::Location::Flood => self.flood_tour(dir),
@@ -105,6 +106,35 @@ impl Viewer {
         }
     }
 
+    fn dune_tour(&mut self, dir: &std::path::Path) {
+        const INTRO: usize = 60;
+        const END: usize = INTRO + 500;
+        let mut mix = sound::city::Mix::new(END);
+        self.play.take_sounds();
+        for i in 0..END {
+            if i == INTRO + 24 {
+                self.play.cut(props::cascade::Cut::Collapse);
+            }
+            if i == INTRO + 90 {
+                self.play.cut(props::cascade::Cut::Gate);
+            }
+            let cam = if i < INTRO {
+                self.advance(2);
+                let walk = tour::ease(i as f64, 0., INTRO as f64);
+                roxlap_core::Camera::from_yaw_pitch(
+                    [-95. + 25. * walk, -5. - 7. * walk, 150.],
+                    0.08,
+                    -0.09,
+                )
+            } else {
+                self.advance(6);
+                props::city::dune::camera(i - INTRO)
+            };
+            mix.add(cam, None, self.play.take_sounds());
+            self.capture_from(&dir.join(format!("{i:04}.png")), cam);
+        }
+        mix.save(dir).expect("write dune sound");
+    }
     fn flood_tour(&mut self, dir: &std::path::Path) {
         let mut mix = sound::city::Mix::new(420);
         self.play.take_sounds();

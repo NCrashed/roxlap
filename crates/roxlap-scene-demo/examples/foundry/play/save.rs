@@ -139,6 +139,12 @@ impl Playground {
                 header.version,
             )?);
         }
+        if self.location == Location::Dune {
+            self.city
+                .as_mut()
+                .unwrap()
+                .load_tanit(&mut self.scene, input)?;
+        }
         if self.location == Location::City {
             self.city = Some(super::City::load(&mut self.scene, input, header.version)?);
         }

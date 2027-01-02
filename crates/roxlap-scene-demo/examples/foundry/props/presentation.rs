@@ -14,7 +14,7 @@ pub struct Drawing {
     pages: HashMap<BodyId, TileDelta>,
     cables: HashMap<JointId, [DVec3; 2]>,
     shot: Option<(BodyId, BodyState)>,
-    dust: Vec<(DynSpriteTransform, Rgb, u8)>,
+    pub(crate) dust: Vec<(DynSpriteTransform, Rgb, u8, u8)>,
 }
 
 impl Drawing {
@@ -131,7 +131,7 @@ impl Works {
                 .pool
                 .particles()
                 .iter()
-                .map(|p| (p.transform(), p.tint, p.alpha))
+                .map(|p| (p.transform(), p.tint, p.alpha, 0))
                 .collect();
         }
         frame
@@ -181,13 +181,13 @@ impl Models {
         unchanged
     }
 
-    // Both Foundry emitters share the same model and material. Slots are
+    // A dust slot can switch between debris and windblown sand. Slots are
     // reusable even when the particle pool swap-removes a dead grain.
-    fn dust(&mut self, particles: &[(DynSpriteTransform, Rgb, u8)], r: &mut SceneRenderer) {
+    fn dust(&mut self, particles: &[(DynSpriteTransform, Rgb, u8, u8)], r: &mut SceneRenderer) {
         while self.dust.len() > particles.len() {
             r.remove_sprite_instance(self.dust.pop().unwrap());
         }
-        for (index, &(xf, tint, alpha)) in particles.iter().enumerate() {
+        for (index, &(xf, tint, alpha, material)) in particles.iter().enumerate() {
             let id = if let Some(&id) = self.dust.get(index) {
                 r.set_sprite_instance_transform(id, xf);
                 id
@@ -200,6 +200,7 @@ impl Models {
             };
             r.set_sprite_instance_tint(id, tint);
             r.set_sprite_instance_alpha(id, alpha);
+            r.set_sprite_instance_material(id, material);
         }
     }
 
@@ -271,7 +272,8 @@ mod tests {
         new.shot = Some((body, state));
         assert!(!new.unchanged(&old) && !old.unchanged(&new));
         new.shot = None;
-        new.dust.push((DynSpriteTransform::default(), Rgb(0), 255));
+        new.dust
+            .push((DynSpriteTransform::default(), Rgb(0), 255, 0));
         assert!(!new.unchanged(&old) && !old.unchanged(&new));
         new.dust.clear();
         let mut tiles = roxlap_render::VoxelTiles::new(PIVOT, &[]);

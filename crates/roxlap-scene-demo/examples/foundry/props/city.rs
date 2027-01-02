@@ -1,5 +1,6 @@
 //! An island town. Buildings share one editable grid, never a global support graph.
 mod arena;
+pub(crate) mod dune;
 pub(crate) mod flood;
 pub(crate) use arena::{festival_camera, tour_camera};
 mod buildings;
@@ -16,7 +17,7 @@ mod sky;
 mod trees;
 pub(crate) use country::height;
 pub(crate) use sea::Sea;
-pub(crate) use sky::{ash_sky, panorama};
+pub(crate) use sky::{ash_sky, desert, panorama};
 pub(crate) use trees::FALL_TICKS;
 
 use super::{
@@ -143,6 +144,7 @@ fn blast(world: &mut PhysicsWorld, plot: plan::Plot, body: &Fallen, surge: bool)
 }
 
 pub(crate) struct City {
+    pub(crate) dune: Option<Box<dune::Basin>>,
     grid: GridId,
     district: Destruction,
     plots: &'static [plan::Plot; PLOTS.len()],
@@ -230,6 +232,7 @@ impl City {
             plots,
             buildings: Vec::new(),
             crushing: Crushing::default(),
+            dune: None,
             wave: None,
             front: None,
             trees: trees::Grove::new(),
@@ -244,6 +247,9 @@ impl City {
     }
 
     pub fn title(&self) -> String {
+        if let Some(d) = &self.dune {
+            return d.title();
+        }
         let mut s = format!(
             "Helios    {}/{} structures loaded    {} pending",
             self.resident,
@@ -301,7 +307,7 @@ impl City {
         hit: roxlap_physics::TerrainImpact,
     ) -> io::Result<()> {
         self.wake_hit(hit.grid, hit.cell);
-        if hit.grid == self.grid {
+        if hit.grid == self.grid && self.dune.is_none() {
             self.trees.hit(
                 world,
                 scene.grid_mut(self.grid).unwrap(),
@@ -388,6 +394,10 @@ impl City {
         if self.sounds.len() >= 32 {
             self.sounds.clear();
         }
+        if let Some(dune) = &mut self.dune {
+            dune.advance(scene, self.grid, &mut self.people, &mut self.sounds, world);
+            return;
+        }
         self.people.advance_city(
             scene,
             self.grid,
@@ -460,6 +470,9 @@ impl City {
             )?;
             front.push(tick, works, world)?;
         }
+        if let Some(basin) = &self.dune {
+            basin.pressure(&mut self.district, &self.buildings)?;
+        }
         focus.radius = focus.radius.min(112.);
         let status = self
             .district
@@ -520,6 +533,11 @@ impl City {
     }
 
     pub fn save(&self, out: &mut Writer) -> io::Result<()> {
+        if let Some(dune) = &self.dune {
+            dune.save(out)?;
+            self.save_district(out)?;
+            return self.people.save_port(out);
+        }
         out.write(&self.wave)?;
         out.write(&self.settling)?;
         out.write(&self.shock)?;
@@ -530,6 +548,23 @@ impl City {
             out.write(&self.district.pending_forces(id))?;
         }
         Ok(())
+    }
+
+    fn save_district(&self, out: &mut Writer) -> io::Result<()> {
+        out.write(&self.settling)?;
+        out.write(&self.shock)?;
+        self.district.save_damage(out)?;
+        for &id in &self.buildings {
+            out.write(&self.district.pending_forces(id))?;
+        }
+        Ok(())
+    }
+
+    fn restore_district(&mut self, input: &mut Reader) -> io::Result<()> {
+        self.settling = input.read()?;
+        self.shock = input.read()?;
+        self.district.load_damage(input)?;
+        self.restore_forces(input)
     }
 
     fn extend_town(&self, scene: &mut Scene, version: u32) {

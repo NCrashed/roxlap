@@ -76,6 +76,7 @@ pub enum Location {
     City,
     Breach,
     Flood,
+    Dune,
 }
 
 pub(super) fn flood_street() -> bool {
@@ -98,18 +99,19 @@ impl Location {
             "--city" | "--colosseum" | "--festival" => Some(Self::City),
             "--cascade" => Some(Self::Aqueduct),
             "--flood" | "--flood-street" | "--dam-face" | "--flood-lake" => Some(Self::Flood),
+            "--dune" | "--dune-street" | "--dune-crest" | "--dune-court" => Some(Self::Dune),
             "--breach" => Some(Self::Breach),
             "--foundry" => Some(Self::Foundry),
             _ => None,
         })
     }
 
-    pub fn coastal(self) -> bool {
-        matches!(self, Self::City | Self::Flood)
+    pub fn urban(self) -> bool {
+        matches!(self, Self::City | Self::Flood | Self::Dune)
     }
 
     fn stream(self) -> roxlap_physics::DebrisConfig {
-        if self.coastal() {
+        if self.urban() {
             crate::props::city::STREAM
         } else {
             DEBRIS_STREAM
@@ -119,7 +121,7 @@ impl Location {
     fn impacts(self) -> Impacts {
         let impacts = Impacts::default();
         match self {
-            Self::Temple | Self::City | Self::Flood => impacts.with_terrain_loads(),
+            Self::Temple | Self::City | Self::Flood | Self::Dune => impacts.with_terrain_loads(),
             _ => impacts,
         }
     }
@@ -139,7 +141,7 @@ impl Location {
             Self::Foundry => 0.03,
             Self::Aqueduct => -0.10,
             Self::Breach => 0.322,
-            Self::Flood => 0.31,
+            Self::Flood | Self::Dune => 0.31,
             Self::Temple => -0.245,
             Self::City => 0.285,
         }
@@ -187,6 +189,7 @@ impl Experiment {
                     -0.27,
                 )
             }
+            Self::Default if location == Location::Dune => crate::props::city::dune::spawn(),
             Self::Default if location == Location::Flood => {
                 if std::env::args().any(|a| a == "--flood-lake") {
                     (DVec3::new(305., 0., 62.), std::f64::consts::PI, 0.07)
@@ -294,6 +297,7 @@ fn build_scene(
     match location {
         Location::Temple => Arcade::build_temple(world)
             .map(|(scene, chips, works, arcade)| (scene, chips, works, Some(arcade))),
+        Location::Dune => crate::props::city::dune::build().map(|(s, c, w)| (s, c, w, None)),
         Location::Flood => {
             let (scene, chips, mut works) = crate::props::city::flood::build()?;
             works.place_cargo(
@@ -391,7 +395,7 @@ impl Playground {
     pub fn open(location: Location) -> io::Result<Self> {
         let physics_radius = physics_radius(std::env::args())?;
         let mut world = physics_world(location)?;
-        let (scene, chips, mut works, arcade) = build_scene(location, &mut world)?;
+        let (mut scene, chips, mut works, arcade) = build_scene(location, &mut world)?;
         apply_budgets(&mut works)?;
         let experiment = Experiment::selected(location);
         let (start, yaw, pitch) = experiment.spawn(location);
@@ -408,9 +412,11 @@ impl Playground {
             port: (location == Location::Flood)
                 .then(|| crate::props::city::flood::Port::new(&scene))
                 .transpose()?,
-            city: (location == Location::City)
-                .then(|| City::register(&scene))
-                .transpose()?,
+            city: match location {
+                Location::Dune => Some(City::tanit(&mut scene, None)?),
+                Location::City => Some(City::register(&scene)?),
+                _ => None,
+            },
             brush: if location == Location::Foundry { 0 } else { 3 },
             strike: None,
             impacts: location.impacts(),
@@ -441,10 +447,12 @@ impl Playground {
         if let Some(port) = &mut self.port {
             port.cut(cut);
         }
-        if let Some(city) = &mut self.city
-            && cut == Cut::Collapse
-        {
-            city.collapse();
+        if let Some(city) = &mut self.city {
+            if let Some(basin) = &mut city.dune {
+                basin.cut(cut);
+            } else if cut == Cut::Collapse {
+                city.collapse();
+            }
         }
         if let Some(arcade) = &mut self.arcade {
             arcade.request_cut(cut);
@@ -467,7 +475,9 @@ impl Playground {
             Experiment::Colonnade => self.cut(Cut::Column),
             Experiment::Gate => self.cut(Cut::Gate),
             Experiment::Collapse => self.cut(Cut::Collapse),
-            Experiment::Default if self.port.is_some() => self.cut(Cut::Collapse),
+            Experiment::Default if self.port.is_some() || self.location == Location::Dune => {
+                self.cut(Cut::Collapse);
+            }
             Experiment::Default => input.terrain.demolish = true,
         }
     }
@@ -501,6 +511,9 @@ impl Playground {
         frame.water = self.water.as_ref().map(crate::breach::Basin::surface);
         if let Some(city) = self.town() {
             frame.people = city.people.poses();
+            if let Some(d) = &city.dune {
+                d.draw(&mut frame);
+            }
         }
         frame
     }
@@ -577,7 +590,14 @@ impl Playground {
     }
 
     pub fn edit(&mut self, add: bool) -> io::Result<bool> {
-        match self.selection() {
+        let target = self.selection();
+        if let Some(Selection::Ground(id, hit, _)) = target
+            && let Some(dune) = self.city.as_mut().and_then(|c| c.dune.as_mut())
+            && (add || dune.owns(id))
+        {
+            return Ok(dune.edit(&mut self.scene, id, hit, add));
+        }
+        match target {
             Some(Selection::Prop(target)) => {
                 self.works.edit(&mut self.world, target, add, self.brush)
             }
@@ -591,7 +611,7 @@ impl Playground {
                 // Other terrain keeps the ordinary island search.
                 if matches!(
                     self.location,
-                    Location::Temple | Location::City | Location::Flood
+                    Location::Temple | Location::City | Location::Flood | Location::Dune
                 ) && crate::props::stonework::is_masonry(self.chips.materials.at(id, hit.cell))
                 {
                     Ok(self

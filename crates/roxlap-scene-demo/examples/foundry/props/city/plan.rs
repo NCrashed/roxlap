@@ -10,6 +10,9 @@ pub(super) const TEMPLE_STEPS: i32 = 6;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Design {
     House(u8),
+    Adobe(u8),
+    Rampart(bool),
+    Silo,
     Temple,
     Shrine,
     Stoa,
@@ -67,7 +70,9 @@ impl Plot {
 
     pub fn bounds(self) -> [IVec3; 2] {
         let (a, b, top) = match self.design {
-            Design::House(_) => (26, 30, 83),
+            Design::House(_) | Design::Adobe(_) => (26, 30, 83),
+            Design::Rampart(_) => (13, 63, 92),
+            Design::Silo => (21, 21, 79),
             Design::Temple => (52, 52, 98),
             Design::Shrine => (39, 37, 77),
             Design::Stoa => (17, 65, 56),

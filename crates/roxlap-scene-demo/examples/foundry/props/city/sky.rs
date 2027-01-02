@@ -84,3 +84,35 @@ fn the_distant_water_has_no_fixed_boats_or_streaks_attached_to_the_camera() {
         assert_eq!(panorama(-0.42, elevation), panorama(1.7, elevation));
     }
 }
+
+/// Late sun, pale dust and two ridges of distant mesas. The horizon
+/// continues underneath the edge of the walkable patch.
+pub(crate) fn desert(u: f64, v: f64) -> [u8; 3] {
+    let far = 0.065 + 0.052 * (u * 7.).sin() + 0.018 * (u * 26.).cos() + 0.009 * (u * 74.).sin();
+    let near = 0.005 + 0.045 * (u * 5.).cos() + 0.014 * (u * 17.).sin() + 0.009 * (u * 39.).cos();
+    let light = (u + 0.66).hypot(v - 0.31);
+    let rgb = if v < near {
+        let dunes = (v * 80. + (u * 19.).sin() * 2.).cos() * 0.06;
+        mix([194., 110., 72.], [239., 173., 101.], 0.5 - v * 3. + dunes)
+    } else if v < far {
+        mix(
+            [201., 133., 96.],
+            [234., 167., 129.],
+            0.5 + 0.35 * (u * 18.).cos(),
+        )
+    } else {
+        let clear = mix(
+            [255., 203., 144.],
+            [58., 155., 204.],
+            (v * 2.15).min(1.).powf(0.82),
+        );
+        let streak = ((u * 12. + v * 13.).sin() + 0.4 * (u * 48.).sin() - (v - 0.28).abs() * 11.)
+            .clamp(0., 0.46);
+        mix(
+            clear,
+            [255., 243., 193.],
+            streak.max((0.045 / light).powf(1.46)),
+        )
+    };
+    rgb.map(|c| c as u8)
+}

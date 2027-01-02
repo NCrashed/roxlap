@@ -39,6 +39,10 @@ pub(super) struct Routes {
 
 impl Routes {
     pub fn new(grid: &Grid) -> Self {
+        Self::avoiding(grid, |_| false)
+    }
+    pub fn avoiding(grid: &Grid, blocked: impl Fn(DVec3) -> bool) -> Self {
+        let open = |p: IVec2| clear(grid, p) && !blocked(p.as_dvec2().extend(GROUND));
         let n = (WIDTH * HEIGHT) as usize;
         let mut next = vec![None; n];
         let mut seen = vec![false; n];
@@ -54,7 +58,7 @@ impl Routes {
             );
             let p = (at - ORIGIN) / STRIDE;
             let i = index(p).unwrap();
-            if clear(grid, at) {
+            if open(at) {
                 next[i] = Some(p);
                 seen[i] = true;
                 queue.push_back(p);
@@ -64,7 +68,7 @@ impl Routes {
             for step in AXES {
                 let from = p + step;
                 let Some(i) = index(from) else { continue };
-                if std::mem::replace(&mut seen[i], true) || !clear(grid, centre(from)) {
+                if std::mem::replace(&mut seen[i], true) || !open(centre(from)) {
                     continue;
                 }
                 next[i] = Some(p);

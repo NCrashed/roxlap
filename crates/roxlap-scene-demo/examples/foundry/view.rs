@@ -102,7 +102,9 @@ impl Atmosphere {
 
 pub fn setup(renderer: &mut SceneRenderer, location: crate::play::Location) -> Atmosphere {
     let mut skies = Vec::new();
-    let panorama = if location.coastal() {
+    let panorama = if location == crate::play::Location::Dune {
+        crate::props::city::desert
+    } else if location.urban() {
         crate::props::city::panorama
     } else {
         skyline
@@ -133,9 +135,11 @@ pub fn setup(renderer: &mut SceneRenderer, location: crate::play::Location) -> A
         shade: 0,
         ash: None,
         flood: None,
-        sea: location
-            .coastal()
-            .then(|| crate::props::city::Sea::new(renderer)),
+        sea: matches!(
+            location,
+            crate::play::Location::City | crate::play::Location::Flood
+        )
+        .then(|| crate::props::city::Sea::new(renderer)),
     }
 }
 
@@ -207,7 +211,7 @@ pub fn render(
         OpticastSettings::for_oracle_framebuffer(w, h).with_fov_y(64_f32.to_radians());
     // The CPU scan must reach the far cliffs from the offshore cameras.
     // Water sprites use a separate depth pass and otherwise show through.
-    if location.coastal() && renderer.backend() == roxlap_render::Backend::Cpu {
+    if location.urban() && renderer.backend() == roxlap_render::Backend::Cpu {
         settings.max_scan_dist = 2304;
     }
     let mut frame = FrameParams::new(&settings);
@@ -217,7 +221,7 @@ pub fn render(
     frame.treat_z_max_as_air = !location.solidity().bedrock_blocks;
     let temple = location == crate::play::Location::Temple;
     let mut lights = [PointLight::default(); 11];
-    frame.lights = Some(if location.coastal() {
+    frame.lights = Some(if location.urban() {
         LightRig {
             sun: Some(DirectionalLight {
                 direction: [0.6, 0.5, 0.9],
@@ -566,6 +570,14 @@ fn hint(
 ) -> (String, bool) {
     if p.editing {
         let side = p.brush * 2 + 1;
+        if p.location == crate::play::Location::Dune
+            && matches!(target, Some(crate::quarry::Selection::Ground(..)))
+        {
+            return (
+                "V  Exit edit     LMB  Scoop sand / cut stone     RMB  Pour saved sand".into(),
+                true,
+            );
+        }
         let mode = if matches!(target, Some(crate::quarry::Selection::Ground(..))) {
             "LMB  Cut terrain"
         } else {
@@ -582,6 +594,13 @@ fn hint(
     if p.swimming {
         return (
             "WASD  Swim    Ctrl  Dive    Space  Rise    X  Breach dam    R  Reset".into(),
+            false,
+        );
+    }
+    if p.location == crate::play::Location::Dune {
+        return (
+            "X  Wind on/off    C  Reverse    G  Open gate    B  Undermine    V  Dig    F8  Foundry"
+                .into(),
             false,
         );
     }

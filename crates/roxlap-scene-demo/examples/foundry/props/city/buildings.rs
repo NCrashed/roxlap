@@ -27,7 +27,10 @@ fn mosaic(u: i32, v: i32, trim: u32) -> u32 {
 impl Mason<'_> {
     pub fn build(&mut self) {
         match self.plot.design {
-            Design::House(i) => self.house(i),
+            Design::House(i) => self.house(i, false),
+            Design::Adobe(i) => self.house(i, true),
+            Design::Rampart(gate) => self.rampart(gate),
+            Design::Silo => self.silo(),
             Design::Temple => self.temple(49, 44, 55),
             Design::Shrine => self.temple(36, 31, 42),
             Design::Stoa => self.stoa(),
@@ -76,7 +79,7 @@ impl Mason<'_> {
         );
     }
 
-    fn house(&mut self, i: u8) {
+    fn house(&mut self, i: u8, flat: bool) {
         let wall = [0xf1_d6_a5, 0xff_eb_b9, 0xe9_aa_72, 0xf4_dd_bd, 0xec_a7_74][usize::from(i) % 5];
         let trim = [BLUE, 0x21_78_6e, RED, 0x43_84_9a][usize::from(i) % 4];
         let tall = matches!(i, 2 | 5 | 6 | 8 | 9);
@@ -98,17 +101,21 @@ impl Mason<'_> {
             self.timber([-25, -22, 39], [-25, 22, 40], WOOD);
         }
         self.timber([-22, -26, height], [22, 26, height + 1], WOOD);
-        for x in [-20, 20] {
-            for y in -23i32..=23 {
-                self.block(
-                    [x, y, height + 2],
-                    [x, y, height + 2 + (28 - y.abs()) / 3],
-                    wall,
-                );
+        if flat {
+            self.terrace(height, wall, trim);
+        } else {
+            for x in [-20, 20] {
+                for y in -23i32..=23 {
+                    self.block(
+                        [x, y, height + 2],
+                        [x, y, height + 2 + (28 - y.abs()) / 3],
+                        wall,
+                    );
+                }
             }
+            let roof = [0xb4_48_2b, 0xcd_58_30, 0x9d_3b_25][usize::from(i) % 3];
+            self.roof(23, 28, height + 2, roof);
         }
-        let roof = [0xb4_48_2b, 0xcd_58_30, 0x9d_3b_25][usize::from(i) % 3];
-        self.roof(23, 28, height + 2, roof);
         self.awning(trim);
         self.flask();
         self.interior(trim, i);
