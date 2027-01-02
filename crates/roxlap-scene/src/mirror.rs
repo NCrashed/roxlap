@@ -62,6 +62,7 @@ struct Settings {
     clip: Option<i32>,
     lod: LodThresholds,
     hint: Option<([i32; 3], [u32; 3])>,
+    color_words: u32,
     slots: u16,
     excluded: bool,
     presentation: bool,
@@ -76,6 +77,7 @@ impl Settings {
             clip: g.z_clip,
             lod: g.lod_thresholds,
             hint: g.gpu_residency_hint,
+            color_words: g.gpu_color_words_per_chunk,
             slots: g.gpu_detail_slots,
             excluded: g.render_excluded,
             presentation: g.presentation_only,
@@ -89,6 +91,7 @@ impl Settings {
         g.z_clip = self.clip;
         g.lod_thresholds = self.lod;
         g.gpu_residency_hint = self.hint;
+        g.gpu_color_words_per_chunk = self.color_words;
         g.gpu_detail_slots = self.slots;
         g.render_excluded = self.excluded;
         g.presentation_only = self.presentation;

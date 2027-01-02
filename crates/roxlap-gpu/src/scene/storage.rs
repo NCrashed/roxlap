@@ -11,6 +11,11 @@ pub enum GridAllocation {
     /// Back every logical slot, including unseen chunks. Suitable for
     /// rolling generator pools, fog-of-war twins and residency hints.
     Full,
+    /// As in [Self::Full], with additional room for a changing surface.
+    Reserved {
+        /// Lower bound on packed colour words in every slot, including empty ones.
+        min_words: u32,
+    },
     /// Permanent mip 1+ data from `decompress_backdrop`. All participating
     /// grids have the same chunk side and share one cache (the maximum
     /// requested slot count and colour stride, capped by device limits).
@@ -31,6 +36,14 @@ pub enum GridAllocation {
     },
 }
 
+impl GridAllocation {
+    /// Whether every logical slot keeps its own permanent payload.
+    #[must_use]
+    pub fn is_full(self) -> bool {
+        matches!(self, Self::Full | Self::Reserved { .. })
+    }
+}
+
 /// Colour words to reserve for each payload of a grid with `logical` slots.
 pub(super) fn capacities(
     grid: &GridUpload,
@@ -40,13 +53,14 @@ pub(super) fn capacities(
     let uploaded = grid.chunks.len();
     let (chunks, minimum, spare) = match allocation {
         GridAllocation::Full => (0, 0, logical),
+        GridAllocation::Reserved { min_words } => (0, min_words as usize, logical),
         GridAllocation::Streamed { .. } => (uploaded, 1024, 0),
         GridAllocation::Compact { spare } => {
             (uploaded, 4096, spare.min(logical.saturating_sub(uploaded)))
         }
     };
     let largest = grid.chunks.iter().map(|(_, c)| words(c)).max();
-    let stride = colors_stride_for(largest.unwrap_or_default());
+    let stride = colors_stride_for(largest.unwrap_or_default()).max(minimum);
     // Keep a quarter of headroom for carving. Even a bare surface can gain a
     // small patch of colour in place.
     let with_headroom = move |used: usize| (used + used / COLORS_HEADROOM_DIV).max(minimum);
@@ -83,7 +97,7 @@ impl Storage {
         for capacity in capacities(grid, logical, allocation) {
             storage.push(capacity);
         }
-        if allocation == GridAllocation::Full {
+        if allocation.is_full() {
             for (id, slot) in slots.iter_mut().enumerate() {
                 slot[3] = id as i32;
             }
@@ -172,6 +186,18 @@ mod tests {
             chunks_dims: [4, 1, 1],
             pool_dims: [4, 1, 1],
             chunks: vec![([-2, 0, 0], chunk), ([1, 0, 0], dense)],
+        }
+    }
+
+    #[test]
+    fn reserve_covers_empty_slots_without_shrinking_a_denser_payload() {
+        let grid = two_chunks();
+        for (min_words, stride) in [(160_000, 160_000), (72_000, 125_000)] {
+            let allocation = GridAllocation::Reserved { min_words };
+            let (mut store, slots) = Storage::plan(&grid, 4, allocation);
+            assert_eq!(store.total(), 4 * stride);
+            assert_eq!(store.release(0), 0);
+            assert_eq!(store.claim(slots[3], [3, 0, 0], stride), Some(3));
         }
     }
 

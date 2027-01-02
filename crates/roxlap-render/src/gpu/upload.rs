@@ -212,7 +212,11 @@ impl SceneLoader {
 }
 
 fn allocation(grid: &roxlap_scene::Grid) -> GridAllocation {
-    if grid.generator.is_some()
+    if grid.gpu_residency_hint.is_some() && grid.gpu_color_words_per_chunk > 0 {
+        GridAllocation::Reserved {
+            min_words: grid.gpu_color_words_per_chunk,
+        }
+    } else if grid.generator.is_some()
         || grid.gpu_residency_hint.is_some()
         || !grid.stream_radius.is_disabled()
     {
@@ -327,7 +331,7 @@ impl Region {
         let slots: u128 = full.iter().map(|&n| u128::from(n)).product();
         let pool = if slots <= MAX_BACKING_CHUNKS as u128 {
             full
-        } else if policy == GridAllocation::Full {
+        } else if policy.is_full() {
             // A chunk that arrives later would replace another.
             return None;
         } else {
@@ -665,6 +669,11 @@ mod tests {
         assert_eq!(allocation(grid), GridAllocation::Compact { spare: 1 });
         grid.gpu_residency_hint = Some(([0; 3], [4, 2, 1]));
         assert_eq!(allocation(grid), GridAllocation::Full);
+        grid.gpu_color_words_per_chunk = 98_304;
+        assert_eq!(
+            allocation(grid),
+            GridAllocation::Reserved { min_words: 98_304 }
+        );
         grid.gpu_residency_hint = None;
         grid.stream_radius = roxlap_scene::StreamRadius::new(64., 128.);
         assert_eq!(allocation(grid), GridAllocation::Full);

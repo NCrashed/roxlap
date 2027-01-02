@@ -229,6 +229,12 @@ pub struct Grid {
     /// grid's own chunks, the pre-FW behaviour. Not serialised
     /// (transient render state).
     pub gpu_residency_hint: Option<([i32; 3], [u32; 3])>,
+    /// Minimum packed colour words per GPU slot for a grid with a
+    /// [residency hint](Self::gpu_residency_hint). Use for surfaces that
+    /// start sparse and expose many more faces as they move. The reserve
+    /// counts against the scene buffer budget, including empty slots.
+    /// Set before the first upload. Zero uses the ordinary stride.
+    pub gpu_color_words_per_chunk: u32,
     /// Opt static terrain into the GPU renderer's shared mip-zero cache.
     /// All opted-in grids share the largest requested number of slots.
     /// Zero keeps the whole grid resident. Set before the initial upload.
@@ -268,6 +274,7 @@ impl Grid {
             render_excluded: false,
             presentation_only: false,
             gpu_residency_hint: None,
+            gpu_color_words_per_chunk: 0,
             gpu_detail_slots: 0,
         }
     }
