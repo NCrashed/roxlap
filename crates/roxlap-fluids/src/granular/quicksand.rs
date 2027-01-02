@@ -118,10 +118,32 @@ impl Footing {
     /// support, force and elapsed time must be finite and nonnegative.
     #[must_use]
     pub fn settle(self, depth: f32, bed: Bearing, lift_n: f32, seconds: f32) -> f32 {
+        self.settle_in(depth, bed, lift_n, seconds, 1900.)
+    }
+
+    /// Like [Self::settle], using the bulk density of a different suspension
+    /// for the displaced mass. The contact is overdamped and stores no velocity.
+    /// # Panics
+    /// As for [Self::settle]. Density must also be positive and finite.
+    #[must_use]
+    pub fn settle_in(
+        self,
+        depth: f32,
+        bed: Bearing,
+        lift_n: f32,
+        seconds: f32,
+        density_kg_m3: f32,
+    ) -> f32 {
         assert!(
-            [self.mass_kg, self.area_m2, self.volume_m3, self.height_m]
-                .into_iter()
-                .all(|v| v.is_finite() && v > 0.)
+            [
+                density_kg_m3,
+                self.mass_kg,
+                self.area_m2,
+                self.volume_m3,
+                self.height_m
+            ]
+            .into_iter()
+            .all(|v| v.is_finite() && v > 0.)
         );
         assert!(
             [depth, bed.depth_m, bed.strength_kpa, lift_n, seconds]
@@ -130,7 +152,7 @@ impl Footing {
         );
         let limit = bed.depth_m.min(self.height_m);
         let z = depth.min(limit);
-        let buoyancy = 1900. * 9.81 * self.volume_m3 / self.height_m;
+        let buoyancy = density_kg_m3 * 9.81 * self.volume_m3 / self.height_m;
         let net = self.mass_kg * 9.81 - lift_n - buoyancy * z;
         let yield_n = bed.strength_kpa * 1000. * self.area_m2;
         let drive = net.min(0.) + (net - yield_n).max(0.);
