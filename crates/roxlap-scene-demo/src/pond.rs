@@ -15,7 +15,7 @@ pub fn coverage(amount: f32) -> f32 {
 // A plane through the four edge midpoints plus the signed corner deviation.
 /// A water column with a free surface shared by adjacent patches.
 pub struct Patch {
-    size: f32,
+    size: [f32; 2],
     x: f32,
     y: f32,
     /// Height above the reference floor at the foot of the column.
@@ -31,9 +31,15 @@ pub struct Patch {
 impl Patch {
     /// Build from a bottom centre, cell width and depths in row order, all in world units.
     #[must_use]
-    pub fn from_corners(
+    pub fn from_corners(center: [f32; 3], size: f32, depths: [[f32; 2]; 2]) -> Self {
+        Self::from_rect(center, [size; 2], depths)
+    }
+
+    /// Like [Self::from_corners] with independent X and Y spans.
+    #[must_use]
+    pub fn from_rect(
         [x, y, ground]: [f32; 3],
-        size: f32,
+        size: [f32; 2],
         [[nw, ne], [sw, se]]: [[f32; 2]; 2],
     ) -> Self {
         let twist = ((nw - ne) - (sw - se)) * 0.25;
@@ -54,9 +60,21 @@ impl Patch {
         f32::midpoint(self.rear, self.front)
     }
 
+    fn scale(&self) -> f32 {
+        f32::midpoint(self.size[0], self.size[1])
+    }
+
+    fn glint(&self) -> Pose {
+        let h = self.height();
+        let mut glint = self.layer(h, h + 0.12 * (self.scale() / 6.));
+        glint.right = glint.right.map(|v| v * (4. / 6.));
+        glint.up = glint.up.map(|v| v * (0.7 / 6.));
+        glint
+    }
+
     // Pigment depends only on water depth. Per-cell phase is for glints.
     fn tint(&self) -> Rgb {
-        let shallow = (1. / (1. + self.depth() / self.size * 0.57)).sqrt();
+        let shallow = (1. / (1. + self.depth() / self.scale() * 0.57)).sqrt();
         let channel = |v: f32| v as u32;
         Rgb((channel(5. + 28. * shallow) << 16)
             | (channel(99. + 110. * shallow) << 8)
@@ -90,8 +108,8 @@ impl Patch {
             pos: [self.x, self.y, FLOOR as f32 - f32::midpoint(lo, hi)],
             ..Pose::default()
         };
-        p.right[0] = self.size;
-        p.up[1] = self.size;
+        p.right[0] = self.size[0];
+        p.up[1] = self.size[1];
         p.forward[2] = hi - lo;
         p.right[2] = self.across;
         p.up[2] = self.rear - self.front;
@@ -165,14 +183,7 @@ impl Pond {
             r.set_sprite_instance_tint(id, tint);
         }
         if shine > 0. {
-            let h = p.height();
-            let scale = p.size / 6.;
-            let mut glint = p.layer(h, h + 0.12 * scale);
-            glint.right[0] = 4. * scale;
-            glint.up[1] = 0.7 * scale;
-            glint.right[2] *= 4. / 6.;
-            glint.up[2] *= 0.7 / 6.;
-            self.foam.put(r, glint, (205. * shine) as u8);
+            self.foam.put(r, p.glint(), (205. * shine) as u8);
         }
     }
 }
@@ -203,5 +214,20 @@ mod tests {
         }
         let deep = Patch::from_corners([0.; 3], 4., [[12.; 2]; 2]);
         assert_ne!(deep.tint(), colour(0., 0.));
+    }
+
+    #[test]
+    fn a_rectangular_patch_keeps_its_tint_when_rotated_and_its_glint_on_the_slope() {
+        let p = Patch::from_rect([1., 2., 3.], [4., 8.], [[1., 2.], [2., 3.]]);
+        let rotated = Patch::from_rect([1., 2., 3.], [8., 4.], [[2., 1.], [3., 2.]]);
+        assert_eq!(p.tint(), rotated.tint());
+        assert_eq!(p.tint(), Rgb(0x1e_c7_d1));
+        let g = p.glint();
+        assert_eq!(g.pos, [1., 2., FLOOR as f32 - 5.06]);
+        assert!((g.forward[2] - 0.12).abs() < 0.00001);
+        let small = Patch::from_corners([0.; 3], 3., [[1.; 2]; 2]);
+        assert!((small.glint().forward[2] - 0.06).abs() < 0.00001);
+        assert_eq!(g.right, [4. * (4. / 6.), 0., -4. / 6.]);
+        assert_eq!(g.up, [0., 8. * (0.7 / 6.), -0.7 / 6.]);
     }
 }

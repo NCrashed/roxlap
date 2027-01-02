@@ -14,6 +14,8 @@ pub fn tint(load: f32, depth: f32) -> u32 {
         | channel(214. - 31. * deep, 61. - 29. * deep)
 }
 
+const VISIBLE: f32 = 0.08;
+
 #[derive(Clone, Copy, Default)]
 struct Film {
     bed: f32,
@@ -41,6 +43,50 @@ fn turbidity(film: &[Film], x: usize, y: usize) -> f32 {
     silt / depth
 }
 
+fn corner(film: &[Film], x: i32, y: i32, local: Film) -> f32 {
+    let mut sum = 0.;
+    let mut n = 0.;
+    for v in (y - 1).max(0)..=y.min(H as i32 - 1) {
+        for u in (x - 1).max(0)..=x.min(W as i32 - 1) {
+            let f = film[v as usize * W + u as usize];
+            if f.depth >= VISIBLE {
+                sum += f.level();
+                n += 1.;
+            }
+        }
+    }
+    // Keep a film visible over the quantized voxel stair.
+    let top = (sum / n).max(local.bed + 0.12) + 0.62;
+    top - local.bed + 0.8
+}
+
+fn channel_patch(film: &[Film], x: usize, y: usize) -> Patch {
+    let local = film[y * W + x];
+    let (x, y) = (x as i32, y as i32);
+    let corners = [y, y + 1].map(|v| [x, x + 1].map(|u| corner(film, u, v, local)));
+    // The box extends down into the bank. Its vertical faces must not
+    // share a plane with the sand risers. Move a wet seam downhill by
+    // the same amount on both sides. At a dry lip stay inside the bank.
+    let margin = |u: i32, v: i32| {
+        const CLEARANCE: f32 = 0.02;
+        if (0..W as i32).contains(&u) && (0..H as i32).contains(&v) {
+            let other = film[v as usize * W + u as usize];
+            if other.depth >= VISIBLE {
+                return (local.bed - other.bed).clamp(-1., 1.) * CLEARANCE;
+            }
+        }
+        -CLEARANCE
+    };
+    let span = |origin: i32, lo: f32, hi: f32| {
+        let start = origin as f32 - lo;
+        let end = (origin + SIZE) as f32 + hi;
+        (f32::midpoint(start, end), end - start)
+    };
+    let (a, w) = span(X + x * SIZE, margin(x - 1, y), margin(x + 1, y));
+    let (b, h) = span(Y + y * SIZE, margin(x, y - 1), margin(x, y + 1));
+    Patch::from_rect([a, b, local.bed - 0.8], [w, h], corners)
+}
+
 pub struct Water {
     pond: Pond,
     film: Vec<Film>,
@@ -64,18 +110,16 @@ impl Water {
     }
     pub fn present(&mut self, r: &mut SceneRenderer, w: &Wadi, mass: u64) {
         for (i, &f) in self.film.iter().enumerate() {
-            if f.depth < 0.08 {
+            if f.depth < VISIBLE {
                 continue;
             }
-            let x = (i % W) as i32;
-            let y = (i / W) as i32;
-            let a = (X + x * SIZE + SIZE / 2) as f32;
-            let b = (Y + y * SIZE + SIZE / 2) as f32;
-            let corners = [y, y + 1].map(|v| [x, x + 1].map(|u| self.corner(u, v, f)));
-            let patch = Patch::from_corners([a, b, f.bed - 0.8], SIZE as f32, corners);
+            let (x, y) = (i % W, i / W);
+            let a = (X + x as i32 * SIZE + SIZE / 2) as f32;
+            let b = (Y + y as i32 * SIZE + SIZE / 2) as f32;
+            let patch = channel_patch(&self.film, x, y);
             let current = w.current(i);
             let load = if current.is_some() {
-                turbidity(&self.film, x as usize, y as usize)
+                turbidity(&self.film, x, y)
             } else {
                 f.silt / f.depth
             };
@@ -98,22 +142,6 @@ impl Water {
         }
         self.cistern(r, w, mass);
         self.pond.finish(r);
-    }
-    fn corner(&self, x: i32, y: i32, local: Film) -> f32 {
-        let mut sum = 0.;
-        let mut n = 0.;
-        for v in (y - 1).max(0)..=y.min(H as i32 - 1) {
-            for u in (x - 1).max(0)..=x.min(W as i32 - 1) {
-                let f = self.film[v as usize * W + u as usize];
-                if f.depth >= 0.08 {
-                    sum += f.level();
-                    n += 1.;
-                }
-            }
-        }
-        // Keep a film visible over the quantized voxel stair.
-        let top = (sum / n).max(local.bed + 0.12) + 0.62;
-        top - local.bed + 0.8
     }
     fn cistern(&mut self, r: &mut SceneRenderer, w: &Wadi, mass: u64) {
         let [nx, ny, _] = TANK;
@@ -209,5 +237,92 @@ mod tests {
         assert!((a.pos[2] - b.pos[2] - 0.9).abs() < 0.0001);
         assert!(a.right[1] > 2. && a.right[2] < 0.);
         assert!(a.up[0] < 0. && a.up[1] == 0.);
+    }
+
+    fn bounds(p: &Patch, axis: usize) -> [f32; 2] {
+        let face = p.skins(1.).next().unwrap();
+        let half = [face.right[0], face.up[1]][axis] * 0.5;
+        [face.pos[axis] - half, face.pos[axis] + half]
+    }
+
+    #[test]
+    fn steep_water_meets_at_a_shared_edge_clear_of_the_sand_wall() {
+        let mut film = vec![Film::default(); W * H];
+        let wet = |bed| Film {
+            bed,
+            depth: 0.25,
+            silt: 0.,
+        };
+        let (x, y) = (24, 17);
+        let i = y * W + x;
+        film[i] = wet(45.);
+        for (axis, stride, edge) in [(0, 1, -12.), (1, W, -48.)] {
+            for drop in [4., -4., 0.] {
+                film[i + stride] = wet(45. - drop);
+                let a = channel_patch(&film, x, y);
+                let b = channel_patch(&film, x + stride % W, y + stride / W);
+                let hi = bounds(&a, axis)[1];
+                let lo = bounds(&b, axis)[0];
+                assert!((hi - lo).abs() < 0.00002, "wet seam {hi} vs {lo}");
+                assert!(
+                    (hi - edge - drop.clamp(-1., 1.) * 0.02).abs() < 0.00002,
+                    "edge {hi} over wall {edge}"
+                );
+            }
+            film[i + stride] = Film::default();
+        }
+    }
+
+    #[test]
+    fn a_wet_lip_stops_inside_the_dry_bank_even_at_the_grid_boundary() {
+        let mut film = vec![Film::default(); W * H];
+        for (x, y) in [(0, 0), (W - 1, H - 1), (20, 18)] {
+            let i = y * W + x;
+            film[i] = Film {
+                bed: 40.,
+                depth: 0.1,
+                silt: 0.,
+            };
+            let p = channel_patch(&film, x, y);
+            for (axis, edge) in [(0, X + x as i32 * SIZE), (1, Y + y as i32 * SIZE)] {
+                let [lo, hi] = bounds(&p, axis);
+                assert!((lo - edge as f32 - 0.02).abs() < 0.00002);
+                assert!((hi - (edge + SIZE) as f32 + 0.02).abs() < 0.00002);
+            }
+            let top = p.skins(1.).next().unwrap();
+            let level = super::super::super::pond::FLOOR as f32 - top.pos[2] + top.forward[2] * 0.5;
+            assert!((level - 40.74).abs() < 0.00002);
+        }
+    }
+
+    #[test]
+    fn the_first_visible_film_joins_its_neighbours_at_the_averaged_height() {
+        let mut film = vec![Film::default(); W * H];
+        for (i, bed, depth) in [
+            (0, 40., 0.08),
+            (1, 39., 3.),
+            (W, 38., 6.),
+            (W + 1, 36., 10.),
+        ] {
+            film[i] = Film {
+                bed,
+                depth,
+                silt: 0.,
+            };
+        }
+        let p = channel_patch(&film, 0, 0);
+        // North-west is clamped above the soil. Other corners average
+        // two or four free surfaces, including the first wet cell.
+        assert!((p.ground + p.rear - 41.20).abs() < 0.00002);
+        assert!((p.ground + p.front - 43.15).abs() < 0.00002);
+        // A newly flooded lower neighbour on the first row or column
+        // receives the edge of the higher tile, even at the depth cutoff.
+        film[0].bed = 35.;
+        assert!(
+            (bounds(&channel_patch(&film, 1, 0), 0)[0] - (X + SIZE) as f32 + 0.02).abs() < 0.00002
+        );
+        assert!(
+            (bounds(&channel_patch(&film, 0, 1), 1)[0] - (Y + SIZE) as f32 + 0.02).abs() < 0.00002
+        );
     }
 }
